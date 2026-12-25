@@ -230,7 +230,7 @@ def hosting_kind(repo: str) -> str:
         except ValueError:
             host = None
         if not host:
-            return GITHUB
+            raise SystemExit("pr-status: the repository URL has no readable host")
         host = host.lower()
     else:
         return GITHUB

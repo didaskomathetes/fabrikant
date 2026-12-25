@@ -892,6 +892,60 @@ def test_fix_step_with_other_fix_backend_without_default_has_no_secret():
     assert all(k not in fix for k in ("connection", "password", "username", "endpoint"))
 
 
+def test_fix_step_with_other_fix_backend_uses_its_default_model_and_drops_builder_variant():
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET, model="reviewer-model")
+    _save_agent_connection("default-oc", "opencode", _OC_DEFAULT_PW, model="p/default", is_default=True)
+    reviewer = connections.apply_to_step(
+        {"type": "pr_review", "connection": "reviewer-cc", "variant": "reviewer-variant", "fix_backend": "opencode"}
+    )
+    ctx = {
+        "last_agent_backend": "claude_code",
+        "last_agent_model": "sonnet",
+        "last_agent_variant": "high",
+        "last_agent_connection": "builder-cc",
+    }
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"], fix["variant"]) == ("opencode", "p/default", "")
+
+
+def test_fix_step_with_other_fix_backend_without_default_uses_no_builder_model_or_variant():
+    _save_agent_connection("builder-cc", "claude_code", _CC_BUILDER_SECRET, model="builder-model")
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET, model="reviewer-model")
+    reviewer = connections.apply_to_step(
+        {
+            "type": "pr_review",
+            "connection": "reviewer-cc",
+            "variant": "reviewer-variant",
+            "fix_backend": "opencode",
+        }
+    )
+    ctx = {
+        "last_agent_backend": "claude_code",
+        "last_agent_model": "builder-model",
+        "last_agent_variant": "high",
+        "last_agent_connection": "builder-cc",
+    }
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"], fix["variant"]) == ("opencode", "", "")
+
+
+def test_fix_step_with_other_fix_backend_keeps_explicit_fix_model_and_variant():
+    _save_agent_connection("default-oc", "opencode", _OC_DEFAULT_PW, model="p/default", is_default=True)
+    reviewer = connections.apply_to_step(
+        {
+            "type": "pr_review",
+            "backend": "copilot",
+            "model": "critic",
+            "fix_backend": "opencode",
+            "fix_model": "p/fix",
+            "fix_variant": "low",
+        }
+    )
+    ctx = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_variant": "high"}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"], fix["variant"]) == ("opencode", "p/fix", "low")
+
+
 def test_fix_step_without_recorded_builder_connection_does_not_apply_default():
     _save_agent_connection("default-cc", "claude_code", _CC_BUILDER_SECRET, is_default=True)
     reviewer = connections.apply_to_step({"type": "pr_review", "backend": "codex", "model": "critic"})

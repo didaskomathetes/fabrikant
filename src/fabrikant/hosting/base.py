@@ -343,8 +343,8 @@ def repo_host(ref: str | None) -> str | None:
             parts = urlsplit(ref)
             host = parts.hostname
             port = parts.port
-        except ValueError as e:
-            raise HostingConfigError("repo reference has no readable host") from e
+        except ValueError:  # its text quotes a part of the URL, possibly of a password: not chained
+            raise HostingConfigError("repo reference has no readable host") from None
         if not host:
             raise HostingConfigError("repo reference has no readable host")
         scheme = parts.scheme.lower()

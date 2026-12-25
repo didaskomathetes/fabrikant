@@ -46,7 +46,8 @@ backend/model/variant/connection of the last agent step (`last_agent_backend`/`l
 `last_agent_variant`/`last_agent_connection`), overridable via
 `fix_backend`/`fix_model`/`fix_variant`. The builder's connection name (never its secret) is
 recorded by the engine; a `fix_backend` selecting another backend resolves that backend's own
-connection instead.
+connection instead and, without `fix_model`/`fix_variant`, uses the model of that connection (else
+the server's configuration) and drops the builder's variant.
 
 If issue context is present (`issue_number`/`issue_title`/`issue_body`), the
 reviewer checks the diff against the acceptance criteria — without it it only judges the
@@ -79,8 +80,10 @@ Step def:
                            # (default: none — the PR author is always allowed; other names get a
                            # zero-width space, images are not rendered)
     fix_backend: …         # optional; default: backend of the builder agent step
-    fix_model: …           # optional; default: model of the builder agent step
-    fix_variant: …         # optional; default: `variant` of the builder agent step (opencode)
+    fix_model: …           # optional; default: model of the builder agent step; on another fix_backend,
+                           # the default connection's model else the server configuration
+    fix_variant: …         # optional; default: `variant` of the builder agent step (opencode);
+                           # not inherited on another fix_backend
     fix_timeout: 1800      # optional; timeout of the fix-round agent session in s (default 1800)
     fix_checks: [cmd, …]   # optional; shell checks (e.g. lint/test) after the fix, BEFORE commit/push
     fix_check_timeout: 900 # optional; timeout per fix check in s (default 900)

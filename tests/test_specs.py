@@ -1104,3 +1104,9 @@ def test_pr_review_fix_commit_is_a_message(tmp_path):
     specs._validate_spec(_step(s, step))  # no raise
     with pytest.raises(ValueError, match="fix_commit.*is not of type 'string'"):
         specs._validate_spec(_step(s, {**step, "fix_commit": True}))
+
+
+def test_warnings_of_a_spec_with_an_unreadable_github_url_do_not_crash():
+    from fabrikant.specs import validation
+
+    assert validation._gitlab_identity_warnings({"github": "https://gitlab.example.org:port/g/p"}) == []

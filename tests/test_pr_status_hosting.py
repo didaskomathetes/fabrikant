@@ -235,3 +235,10 @@ def test_missing_package_is_a_clear_error(mod, monkeypatch):
 )
 def test_utc(mod, stamp, utc):
     assert mod._utc(stamp) == utc
+
+
+def test_hosting_kind_stops_on_a_url_without_a_readable_host(mod, monkeypatch):
+    monkeypatch.delenv("FABRIKANT_HOSTING", raising=False)
+    with pytest.raises(SystemExit, match="no readable host") as exc:
+        mod.hosting_kind("https://bot:sec/ret@gitlab.example.org/g/p")
+    assert "sec" not in str(exc.value)

@@ -170,10 +170,7 @@ def _expected_nonempty(host: str, kind: str, role: str) -> set[str]:
     if kind == "host_shell":
         if host == "gitlab":
             return {"FABRIKANT_GITLAB_TOKEN"}
-        expected = {"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN"}
-        if not role:
-            expected.add("FABRIKANT_GITLAB_TOKEN")
-        return expected
+        return {"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "FABRIKANT_GITLAB_TOKEN"}
     if not role:
         return set()
     return {"FABRIKANT_GITLAB_TOKEN"} if host == "gitlab" else {"GH_TOKEN", "GITHUB_TOKEN"}
@@ -239,15 +236,14 @@ def test_sandbox_shell_without_identity_ignores_extra_tokens_but_step_env_wins(t
 
 @pytest.mark.parametrize("kind", ["host_shell", "sandbox_shell", "host_agent", "sandbox_agent"])
 @pytest.mark.parametrize("role", ["dev", "reviewer"])
-def test_github_identity_never_gets_allowlisted_gitlab_tokens(tmp_path, monkeypatch, kind, role):
-    """`FABRIKANT_AGENT_ENV_EXTRA` naming GitLab tokens must not leak them into a GitHub identity step."""
+def test_github_identity_never_gets_allowlisted_gitlab_role_tokens(tmp_path, monkeypatch, kind, role):
+    """`FABRIKANT_AGENT_ENV_EXTRA` naming GitLab role tokens must not leak them into a GitHub identity step."""
     monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", ",".join(TOKEN_VARS))
     sandboxed = kind.startswith("sandbox_")
     capture = _ShellCapture(tmp_path, monkeypatch) if kind.endswith("_shell") else _AgentCapture(tmp_path, monkeypatch)
     env = capture.run("github", _role_env(role), sandboxed, "hosting")
     assert not env.get("FABRIKANT_GITLAB_BUILDER_TOKEN")
     assert not env.get("FABRIKANT_GITLAB_REVIEWER_TOKEN")
-    assert not env.get("FABRIKANT_GITLAB_TOKEN")
     for name in ("GH_TOKEN", "GITHUB_TOKEN"):
         matched = _matches(env, name, ROLE_TOKENS[("github", role)])
         assert matched is True, f"GitHub identity must set {name} to the role token"

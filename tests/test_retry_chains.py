@@ -2455,12 +2455,15 @@ class _FakeClaim:
 def test_init_record_prefers_chain_key(runs_dir, projects_dir):
     """An attempt carries its chain's key, not the one from the changed spec."""
     from fabrikant import engine
+    from fabrikant.engine import RunStart
 
     spec = {
         "_path": str(projects_dir / "none.yaml"),
         "loops": {"l": {"triggers": [{"type": "cron", "cron": "30 * * * *"}]}},
     }
-    rec, _, _ = engine._init_record(spec, "p", {}, "l", "cron", "", None, "r1", runs_dir, chain_key="cron:0 * * * *")
+    rec, _, _ = engine._init_record(
+        spec, {}, RunStart("p", "l", trigger="cron", run_id="r1", chain_key="cron:0 * * * *"), runs_dir
+    )
     assert rec["trigger_key"] == "cron:0 * * * *"
-    rec, _, _ = engine._init_record(spec, "p", {}, "l", "cron", "", None, "r2", runs_dir)
+    rec, _, _ = engine._init_record(spec, {}, RunStart("p", "l", trigger="cron", run_id="r2"), runs_dir)
     assert rec["trigger_key"] == "cron:30 * * * *"

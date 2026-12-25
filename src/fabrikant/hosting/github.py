@@ -604,7 +604,7 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
             host, sep, path = rest.partition(":")
             if not sep:
                 host, sep, path = rest.partition("/")
-            owner, _, name = path.lstrip("/").partition("/")
+            owner, _, name = path.strip("/").partition("/")
             if sep and host.lower() == self.HOST and owner and name:
                 return RepoRef(self.HOST, owner, name.removesuffix(".git"))
             raise HostingConfigError("unparseable GitHub repo ref")
@@ -616,7 +616,8 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
             if not owner or not name:
                 raise HostingConfigError("unparseable GitHub repo ref")
             return RepoRef(self.HOST, owner, name.removesuffix(".git"))
-        raise HostingConfigError("unparseable GitHub repo ref")
+        shown = "" if "@" in ref else f": {ref!r}"  # never a part of a password
+        raise HostingConfigError(f"unparseable GitHub repo ref{shown}")
 
     # -- issues --------------------------------------------------------------
     def create_issue(self, ref, title, body="", labels=None, milestone=None):

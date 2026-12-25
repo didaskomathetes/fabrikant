@@ -471,7 +471,8 @@ class GitLabProvider(Provider):
             return RepoRef(host, owner, name.removesuffix(".git"))
         owner, _, name = ref.partition("/")
         if not owner or not name:
-            raise HostingConfigError("unparseable GitLab repo ref")
+            shown = "" if "@" in ref else f": {ref!r}"  # never a part of a password
+            raise HostingConfigError(f"unparseable GitLab repo ref{shown}")
         return RepoRef(self._host, owner, name.removesuffix(".git"))
 
     # -- issues --------------------------------------------------------------

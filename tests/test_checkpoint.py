@@ -1035,23 +1035,23 @@ def test_init_record_seeds_the_start_vars(runs_dir, tmp_path):
     """A run that dies before it ends — a pod death — still carries its issue number in the record from the start:
     that is what the durable checkpoint matches a retried run against."""
     from fabrikant import engine
+    from fabrikant.engine import RunStart
 
     spec = {"_path": str(tmp_path / "none.yaml")}
     rec, _, _ = engine._init_record(
         spec,
-        "p",
         {},
-        "l",
-        "manual",
-        "",
-        None,
-        "r1",
+        RunStart(
+            "p",
+            "l",
+            initial_vars={
+                "issue_number": "42",
+                "decision_token": "forge",
+                **dict.fromkeys(checkpoint.ENGINE_ONLY_VARS, "forged"),
+            },
+            run_id="r1",
+        ),
         runs_dir,
-        initial_vars={
-            "issue_number": "42",
-            "decision_token": "forge",
-            **dict.fromkeys(checkpoint.ENGINE_ONLY_VARS, "forged"),
-        },
     )
 
     assert rec["vars"] == {"issue_number": "42"}  # decision_* and checkpoint* stay engine-only

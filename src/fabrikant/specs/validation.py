@@ -449,7 +449,11 @@ def _gitlab_identity_warnings(spec: dict) -> list[str]:
       until someone rotates it.
 
     GitHub projects get none of these, and no warning contains a token value."""
-    if resolve_kind(spec=spec) != "gitlab":
+    try:
+        kind = resolve_kind(spec=spec)
+    except HostingConfigError:  # an error of :func:`_validate_spec_hosting`
+        return []
+    if kind != "gitlab":
         return []
     found: list[str] = []
     set_vars = {var for var in GITLAB_ROLE_TOKEN_ENV.values() if os.environ.get(var, "").strip()}

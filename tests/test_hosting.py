@@ -2654,3 +2654,11 @@ def test_ssh_github_url_names_the_host_and_sends_only_there(monkeypatch):
     assert isinstance(provider, GitLabProvider)
     assert provider.default_branch("g/p") == "main"
     assert seen == ["https://gitlab.example.org/api/v4/projects/g%2Fp"]
+
+
+def test_unreadable_host_error_carries_no_part_of_the_url():
+    """Also not in the traceback: urlsplit's own error quotes the "port", here a part of the password."""
+    with pytest.raises(hosting_base.HostingConfigError) as exc:
+        hosting_base.repo_host("https://bot:sec/ret@gitlab.example.org/g/p")
+    assert exc.value.__cause__ is None and exc.value.__suppress_context__
+    assert "sec" not in str(exc.value)

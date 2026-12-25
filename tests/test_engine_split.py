@@ -99,3 +99,88 @@ def test_finish_workdir_uses_engine_patched_helpers(monkeypatch):
     rn.worktree = False
     engine._finish_workdir(rn, paused=True)  # type: ignore[arg-type]
     assert calls == ["merge", "scratch"]
+
+
+def test_gate_helpers_reexported_identically():
+    from fabrikant import engine_gates
+
+    names = (
+        "_pause_for_approval",
+        "_withdraw_orphan",
+        "set_decision_waker",
+        "_wake_if_decided",
+        "_gate_subject",
+        "_retry_update_branch_edges",
+        "_gate_pr_number",
+        "_gate_leads_to_merge",
+        "_gate_repo",
+        "_gate_head_checks",
+        "_resolve_gate_head",
+        "_reused_gate_approval",
+        "_bind_approved_head",
+        "_apply_reused_approval",
+        "_gate_request",
+        "_approve_hint",
+        "_tier_gate",
+        "_Grant",
+        "_grant_decision",
+        "_not_granted",
+        "_gate_nonce",
+        "_grant_human_answer",
+        "_grant_earlier_rejection",
+    )
+    for name in names:
+        assert getattr(engine, name) is getattr(engine_gates, name)
+    assert hasattr(engine, "_decision_waker")
+    assert not hasattr(engine_gates, "_decision_waker")
+
+
+def test_gate_function_replacement_on_engine_reaches_moved_code(monkeypatch):
+    """Replacing a moved function on ``engine`` is seen by callers inside ``engine_gates``."""
+    from fabrikant import engine_gates
+    from fabrikant.approval import ApprovalRequest
+
+    calls = []
+    approval = ApprovalRequest(reason="step", step="build")
+    monkeypatch.setattr(engine, "_gate_request", lambda rn, appr, **_: calls.append(appr) or appr)
+    monkeypatch.setattr(engine, "_persist", lambda *a, **k: calls.append("persist"))
+    monkeypatch.setattr(engine, "_emit_approval", lambda *a, **k: calls.append("approval"))
+    rn = SimpleNamespace(
+        project="p",
+        run_id="r1",
+        record={"status": "running", "steps": []},
+        ctx={},
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda _msg: None,
+    )
+    engine_gates._pause_for_approval(rn, "build", approval, "waiting")  # type: ignore[arg-type]
+    assert calls == [approval, "persist", "approval"]
+    assert rn.record["status"] == "needs_approval"
+
+
+def test_decision_waker_state_lives_on_engine(monkeypatch):
+    """Setting or replacing the waker on ``engine`` is what the moved wake code reads."""
+    from fabrikant import engine_gates
+    from fabrikant.approval import ApprovalRequest
+    from fabrikant.runmodel import DecisionStatus
+
+    monkeypatch.setattr(engine, "_decision_waker", None)
+    seen = []
+    wake = lambda req: seen.append(req)  # noqa: E731
+    engine_gates.set_decision_waker(wake)
+    assert engine._decision_waker is wake
+
+    req = SimpleNamespace(is_open=False, status=DecisionStatus.REJECTED, id="req-1")
+    monkeypatch.setattr(engine_gates.decisions, "get", lambda _id: req)
+    rn = SimpleNamespace(emit=lambda _msg, *_a: None)
+    paused = {
+        "status": "needs_approval",
+        "approval": ApprovalRequest(reason="step", decision_request="req-1").to_dict(),
+    }
+    engine_gates._wake_if_decided(rn, paused)  # type: ignore[arg-type]
+    assert seen == [req]
+
+    replacement = lambda req: seen.append(("replacement", req))  # noqa: E731
+    monkeypatch.setattr(engine, "_decision_waker", replacement)
+    engine_gates._wake_if_decided(rn, paused)  # type: ignore[arg-type]
+    assert seen[-1] == ("replacement", req)
