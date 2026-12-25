@@ -29,14 +29,14 @@ from .pr_merge_update import _HOST_ERRORS, UPDATE_CHECKS_TIMEOUT_KEY, Emit, _Req
 _MERGE_METHODS = ("squash", "merge", "rebase")
 _MERGE_REFUSED_STATUSES = frozenset({405, 409})  # GitHub: not mergeable or conflict/head changed
 DELETE_BRANCH_KEY = "delete_branch"  # step key: false keeps the work branch after the merge (default true)
-BREAKING_MISMATCH_KEY = "breaking_mismatch"  # step key: breaking mismatch mode (default ask)
+BREAKING_MISMATCH_KEY = "breaking_mismatch"  # step key: breaking mismatch mode (default pr, `ask` from 0.6.0)
 BREAKING_MISMATCH_ASK, BREAKING_MISMATCH_PR, BREAKING_MISMATCH_COMMITS, BREAKING_MISMATCH_FAIL = (
     "ask",
     "pr",
     "commits",
     "fail",
 )
-BREAKING_MISMATCH_DEFAULT = BREAKING_MISMATCH_ASK
+BREAKING_MISMATCH_DEFAULT = BREAKING_MISMATCH_PR
 _BREAKING_MISMATCH_MODES = (
     BREAKING_MISMATCH_ASK,
     BREAKING_MISMATCH_PR,

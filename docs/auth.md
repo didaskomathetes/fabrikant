@@ -18,13 +18,13 @@ proxy (+ `FABRIKANT_COOKIE_SECURE=1`).
 rejected with an error. Browsers scope cookies by host and ignore the port, so two installations on
 one host — e.g. a local `fabrikant serve` on `localhost:8321` and a port-forwarded installation on
 `localhost:8322` — overwrite each other's session unless they use different names. Configure a
-distinct name per installation. With `FABRIKANT_COOKIE_SECURE=1` the server prefixes the name with
-`__Host-` unless it already starts with it, and emits the cookie with `Secure` and `Path=/` and no
-`Domain` attribute; a configured `__Host-` or `__Secure-` name without secure cookies is rejected
-(prefix matching is case-insensitive, as in browsers). Without secure cookies the configured name is
-used as given. Changing the name, or toggling
-`FABRIKANT_COOKIE_SECURE`, logs existing browser sessions out once, because the browser no longer
-sends the cookie under the old name; sessions live in memory and a restart ends them anyway.
+distinct name per installation. The configured name is used as given. With `FABRIKANT_COOKIE_SECURE=1` the
+cookie is sent with `Secure` and `Path=/` and no `Domain` attribute, so the name can carry the `__Host-` prefix,
+which keeps other hosts of the same domain from setting it: `FABRIKANT_COOKIE_NAME=__Host-fabrikant_session` is
+recommended there. In 0.6.0 that becomes the default name with secure cookies; until then the server logs a warning
+at startup while the name is not set. A `__Host-` or `__Secure-` name without secure cookies is rejected (matched
+case-insensitively, as in browsers). Changing the name logs existing browser sessions out once; sessions live in
+memory and a restart ends them anyway.
 
 ```bash
 export FABRIKANT_AUTH=local

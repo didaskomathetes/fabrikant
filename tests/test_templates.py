@@ -129,7 +129,7 @@ def test_hotfix_warning_ignores_a_spec_broken_after_loading(tmp_path):
     path = _hotfix_spec(tmp_path)
     spec = specs.load_spec(path)
     path.write_text("loops: [1")
-    assert not any("loop fast" in w for w in specs.identity_warnings(spec, check_push=False))
+    assert not any("tier: 2" in w for w in specs.identity_warnings(spec, check_push=False))
 
 
 def test_hotfix_with_an_approval_step_gets_no_warning(tmp_path, monkeypatch):
@@ -137,7 +137,36 @@ def test_hotfix_with_an_approval_step_gets_no_warning(tmp_path, monkeypatch):
     after_gate = {"name": "ask", "type": "shell", "cmd": "true", "approval": True}
     path = _hotfix_spec(tmp_path, insert=[{"after": "gate", "steps": [after_gate]}])
     warnings = specs.identity_warnings(specs.load_spec(path), check_push=False)
-    assert not any("loop fast" in w for w in warnings)
+    assert not any("tier: 2" in w for w in warnings)
+
+
+def test_hotfix_with_a_second_gate_for_critical_changes_still_warns(tmp_path):
+    gate = {"name": "second", "type": "human_gate", "repo": "o/r"}
+    path = _hotfix_spec(tmp_path, insert=[{"after": "gate", "steps": [gate]}])
+    assert any("tier: 2" in w for w in specs.identity_warnings(specs.load_spec(path), check_push=False))
+
+
+@pytest.mark.parametrize(
+    ("loop", "spec_vars", "warned"),
+    [
+        ({"use": "develop"}, {}, True),
+        ({"use": "develop", "with": {"breaking_mismatch": "pr"}}, {}, False),
+        ({"use": "develop"}, {"breaking_mismatch": "ask"}, False),
+        ({"use": "docs"}, {}, False),
+        ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7"}]}, {}, True),
+        ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7", "breaking_mismatch": "pr"}]}, {}, False),
+        ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7", "method": "rebase"}]}, {}, False),
+    ],
+)
+def test_unset_breaking_mismatch_warns(tmp_path, monkeypatch, loop, spec_vars, warned):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    (tmp_path / "p.md").write_text("fix it")
+    if "use" in loop:
+        loop = {**loop, "with": {**SAMPLE_PARAMS[loop["use"]], **loop.get("with", {})}}
+    path = tmp_path / "t.fabrikant.yaml"
+    path.write_text(yaml.safe_dump({"name": "t", "root": str(tmp_path), "vars": spec_vars, "loops": {"one": loop}}))
+    warnings = [w for w in specs.identity_warnings(specs.load_spec(path), check_push=False) if "breaking_mismatch" in w]
+    assert len(warnings) == int(warned) and all("loop one" in w for w in warnings)
 
 
 def test_list_templates_reports_required_params():

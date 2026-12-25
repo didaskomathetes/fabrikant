@@ -15,7 +15,6 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
 from jsonschema import Draft202012Validator
 
 from .. import (
@@ -54,7 +53,6 @@ from ..steps import registry as step_registry
 from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
 from ..steps.review import _same_model
 from . import schema, snapshot, sources
-from .yaml import load_yaml
 
 
 def _validate_approval_when(st: dict, where: str) -> list[str]:
@@ -410,12 +408,13 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`fabrikant.specs.fix_escalation.fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same
     known model as the last ``agent`` step before it (:func:`_review_model_warnings`); on GitLab, an unbalanced
     pair of role tokens (one set, the other falling back to the general token) and a sandboxed step opting into a
-    static GitLab token (:func:`_gitlab_identity_warnings`); a ``hotfix`` loop that merges non-critical changes
-    without any approval (:func:`_hotfix_approval_warnings`). Warnings only, never validation errors.
+    static GitLab token (:func:`_gitlab_identity_warnings`); settings left unset although their
+    default changed or will change (:mod:`fabrikant.specs.changing_defaults`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
-    from .fix_escalation import fix_escalation_warnings  # local: that module needs this one
+    from .changing_defaults import changing_default_warnings  # local: these modules need this one
+    from .fix_escalation import fix_escalation_warnings
 
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
@@ -439,33 +438,8 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         + fix_escalation_warnings(spec)
         + _review_model_warnings(spec)
         + _gitlab_identity_warnings(spec)
-        + _hotfix_approval_warnings(spec)
+        + changing_default_warnings(spec)
     )
-
-
-def _hotfix_approval_warnings(spec: dict) -> list[str]:
-    """Loops of the ``hotfix`` template with ``gate_always: false`` that do not set ``tier`` themselves: valid in
-    0.4.2 with the template's tier 2, but tier 1 (the default since 0.5.0) leaves a non-critical merge unapproved.
-    Reads the spec file, because the expanded loop no longer tells whose ``tier`` it has."""
-    path = spec.get("_path")
-    if spec.get("_error") or not isinstance(path, str) or not path:
-        return []  # a spec that did not load is reported as such
-    try:
-        raw = load_yaml(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, yaml.YAMLError):
-        return []  # changed since it was loaded; the next load reports it
-    declared = raw.get("loops") if isinstance(raw, dict) else None
-    found: list[str] = []
-    for name, ldef in declared.items() if isinstance(declared, dict) else ():
-        if not isinstance(ldef, dict) or ldef.get("use") != "hotfix" or "tier" in ldef:
-            continue
-        loop = (spec.get("loops") or {}).get(name) or {}
-        steps = loop.get("steps") or []
-        gates = [st for st in steps if st.get("type") == "human_gate"]
-        asks = any(st.get("approval") is True for st in steps) or any(st.get("always") is not False for st in gates)
-        if loop.get("tier") == 1 and gates and not asks:
-            found.append(_t("specs.hotfix_without_approval", loop=name))
-    return found
 
 
 def _gitlab_identity_warnings(spec: dict) -> list[str]:

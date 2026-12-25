@@ -88,22 +88,25 @@ def _cookie_secure() -> bool:
 
 
 def session_cookie_name() -> str:
-    """Effective session cookie name (``FABRIKANT_COOKIE_NAME``, default ``fabrikant_session``).
+    """Session cookie name (``FABRIKANT_COOKIE_NAME``, default ``fabrikant_session``), used as configured.
 
     Rejects names outside cookie-token characters and browser-enforced prefixes
     (``__Host-``, ``__Secure-``; matched case-insensitively) without
-    ``FABRIKANT_COOKIE_SECURE=1`` (``AuthError``). With secure cookies, adds the ``__Host-``
-    prefix unless the configured name already carries it."""
+    ``FABRIKANT_COOKIE_SECURE=1`` (``AuthError``)."""
     name = os.environ.get("FABRIKANT_COOKIE_NAME", "") or COOKIE_NAME
     if not COOKIE_NAME_RE.fullmatch(name):
         raise AuthError(t("auth.cookie_name_invalid", name=name))
-    secure = _cookie_secure()
     prefix = next((p for p in _BROWSER_PREFIXES if name.lower().startswith(p.lower())), None)
-    if prefix is not None and not secure:
+    if prefix is not None and not _cookie_secure():
         raise AuthError(t("auth.cookie_name_host_prefix_needs_secure", name=name, prefix=prefix))
-    if secure and prefix != HOST_COOKIE_PREFIX:
-        return f"{HOST_COOKIE_PREFIX}{name}"
     return name
+
+
+def cookie_name_warning() -> str | None:
+    """Secure session cookies with the unset name: the default gets the ``__Host-`` prefix in 0.6.0."""
+    if mode() == MODE_NONE or not _cookie_secure() or os.environ.get("FABRIKANT_COOKIE_NAME"):
+        return None
+    return t("auth.cookie_name_default_changes", name=COOKIE_NAME, secure_name=HOST_COOKIE_PREFIX + COOKIE_NAME)
 
 
 def session_ttl() -> int:

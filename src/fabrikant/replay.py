@@ -128,6 +128,7 @@ def replay_run(
         actor=actor,
         held_scope=held_scope,
         claim_held=claim_held,
+        claim=True,
         replay_of=run_id,
     )
     return orig, rec

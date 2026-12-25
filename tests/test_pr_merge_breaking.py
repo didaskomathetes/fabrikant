@@ -374,22 +374,31 @@ def test_unknown_breaking_mismatch_fails_at_runtime(monkeypatch):
     assert "breaking_mismatch" in res["summary"]
 
 
+def test_unset_mismatch_mode_merges_like_pr(monkeypatch):
+    lines: list[str] = []
+    host = _Host(commits=[_commit(SHA1, "feat!: drop")])
+    res = _run(monkeypatch, host, emit_lines=lines)
+    assert res["ok"] is True and not res.get("needs_approval")
+    assert host.merged[0]["commit_title"] == "feat: x"
+    assert any("ignored" in line for line in lines)
+
+
 def test_ask_pause_keeps_the_work_branch_with_default_delete_branch(monkeypatch):
     pr = _pr("feat: x", "body", head_ref="work", from_fork=False)
     host = _Host(prs=[pr], commits=[_commit(SHA1, "feat!: drop")])
-    res = _run(monkeypatch, host, ctx={"branch": "work"})
+    res = _run(monkeypatch, host, {"breaking_mismatch": "ask"}, ctx={"branch": "work"})
     assert res["ok"] is True and res["needs_approval"] is True
     assert host.deleted == []
 
 
-def test_ask_default_pauses_without_merging_and_lists_commits_and_title(monkeypatch):
+def test_ask_pauses_without_merging_and_lists_commits_and_title(monkeypatch):
     lines: list[str] = []
     host = _Host(
         prs=[_pr("feat: x", "body")],
         commits=[_commit(SHA1, "feat!: drop\n\nBREAKING CHANGE: old api")],
     )
     ctx: dict = {}
-    res = _run(monkeypatch, host, emit_lines=lines, ctx=ctx)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "ask"}, emit_lines=lines, ctx=ctx)
     assert res["ok"] is True and res["needs_approval"] is True
     assert host.merged == []
     what = res["approval"]["what"]
@@ -406,10 +415,10 @@ def test_ask_resumed_approved_as_is_merges_unchanged_and_records_note(monkeypatc
     lines: list[str] = []
     host = _Host(prs=[_pr("feat: x", "body")], commits=[_commit(SHA1, "feat!: drop")])
     ctx: dict = {}
-    first = _run(monkeypatch, host, ctx=ctx)
+    first = _run(monkeypatch, host, {"breaking_mismatch": "ask"}, ctx=ctx)
     assert first["needs_approval"] is True
     ctx["decision_note"] = "confirmed no break"
-    res = _run(monkeypatch, host, emit_lines=lines, ctx=ctx)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "ask"}, emit_lines=lines, ctx=ctx)
     assert res["ok"] is True and res.get("needs_approval") is None
     assert host.merged[0]["commit_title"] == "feat: x"
     assert host.merged[0]["commit_message"] == "body"
@@ -421,10 +430,10 @@ def test_ask_resumed_approved_as_is_merges_unchanged_and_records_note(monkeypatc
 def test_ask_resumed_after_pr_text_correction_merges_re_read_text_unchanged(monkeypatch):
     host = _Host(prs=[_pr("feat: x", "body")], commits=[_commit(SHA1, "feat!: drop")])
     ctx: dict = {}
-    assert _run(monkeypatch, host, ctx=ctx)["needs_approval"] is True
+    assert _run(monkeypatch, host, {"breaking_mismatch": "ask"}, ctx=ctx)["needs_approval"] is True
     host.prs = [_pr("feat!: x", "body\n\nBREAKING CHANGE: old api")]
     ctx["decision_note"] = "fixed"
-    res = _run(monkeypatch, host, ctx=ctx)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "ask"}, ctx=ctx)
     assert res["ok"] is True and res.get("needs_approval") is None
     assert host.merged[0]["commit_title"] == "feat!: x"
     assert host.merged[0]["commit_message"] == "body\n\nBREAKING CHANGE: old api"
@@ -434,9 +443,9 @@ def test_ask_resumed_after_pr_text_correction_merges_re_read_text_unchanged(monk
 def test_ask_asks_again_for_a_new_breaking_commit(monkeypatch):
     host = _Host(prs=[_pr("feat: x", "body")], commits=[_commit(SHA1, "feat!: drop")])
     ctx: dict = {}
-    assert _run(monkeypatch, host, ctx=ctx)["needs_approval"] is True
+    assert _run(monkeypatch, host, {"breaking_mismatch": "ask"}, ctx=ctx)["needs_approval"] is True
     host.commits = [_commit(SHA1, "feat!: drop"), _commit(SHA2, "fix!: another")]
-    res = _run(monkeypatch, host, ctx=ctx)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "ask"}, ctx=ctx)
     assert res["needs_approval"] is True and host.merged == []
     assert SHA2[:12] in res["approval"]["what"] and "fix!: another" in res["approval"]["what"]
     assert ctx[pr_merge.BREAKING_MISMATCH_CHECKED_CTX].endswith(f"{SHA1},{SHA2}")
@@ -454,7 +463,7 @@ github: o/r
 loops:
   s:
     steps:
-      - {{name: merge, type: pr_merge, repo: o/r, pr: "{{pr_number}}"{delete}}}
+      - {{name: merge, type: pr_merge, repo: o/r, pr: "{{pr_number}}", breaking_mismatch: ask{delete}}}
 """
     )
     return "askproj"
@@ -565,7 +574,7 @@ def test_ask_gate_pause_keeps_the_work_branch_with_default_delete_branch(runs_di
 def test_breaking_gate_what_omits_whole_entries_and_names_the_remaining_count(monkeypatch):
     commits = [_commit(f"{i:012d}", f"feat!: change {i}\n\nBREAKING CHANGE: " + "x" * 180) for i in range(40)]
     host = _Host(prs=[_pr("feat: x", "body")], commits=commits)
-    res = _run(monkeypatch, host)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "ask"})
     what = res["approval"]["what"]
     assert len(what) <= pr_merge._BREAKING_REQUEST_MAX_CHARS
     lines = what.splitlines()
@@ -579,7 +588,7 @@ def test_breaking_gate_what_omits_whole_entries_and_names_the_remaining_count(mo
         prs=[_pr("feat: x", "body")],
         commits=[_commit(SHA1, "feat!: drop\n\nBREAKING CHANGE: " + "y" * 3000)],
     )
-    what_huge = _run(monkeypatch, huge)["approval"]["what"]
+    what_huge = _run(monkeypatch, huge, {"breaking_mismatch": "ask"})["approval"]["what"]
     assert len(what_huge) <= pr_merge._BREAKING_REQUEST_MAX_CHARS
     assert what_huge.splitlines()[-1].endswith("and 1 more breaking commit(s) not listed")
 
@@ -587,7 +596,7 @@ def test_breaking_gate_what_omits_whole_entries_and_names_the_remaining_count(mo
         prs=[_pr("feat: " + "t" * 3000, "body")],
         commits=[_commit(SHA1, "feat!: drop")],
     )
-    what_title = _run(monkeypatch, long_title)["approval"]["what"]
+    what_title = _run(monkeypatch, long_title, {"breaking_mismatch": "ask"})["approval"]["what"]
     assert len(what_title) <= pr_merge._BREAKING_REQUEST_MAX_CHARS
     assert what_title.splitlines()[-1].endswith("and 1 more breaking commit(s) not listed")
 

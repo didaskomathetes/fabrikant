@@ -141,9 +141,6 @@ from .validation import (
     _host_image_warnings as _host_image_warnings,
 )
 from .validation import (
-    _hotfix_approval_warnings as _hotfix_approval_warnings,
-)
-from .validation import (
     _image_ignored_by_unsandboxed_agent as _image_ignored_by_unsandboxed_agent,
 )
 from .validation import (

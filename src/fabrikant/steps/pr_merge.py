@@ -19,7 +19,7 @@ Step def:
     update_branch_checks_timeout: 1800  # s to wait for the required checks of the head being merged (0 = don't wait)
     queue: auto | always | never        # merge queues (issue #399; default auto)
     delete_branch: false   # false keeps the work branch after the merge (default true; issue #558)
-    breaking_mismatch: ask | pr | commits | fail  # breaking-change mismatch mode (default ask)
+    breaking_mismatch: ask | pr | commits | fail  # breaking-change mismatch mode (default pr)
 
 See the module docstrings for the update-branch/approved-head, merge-queue and
 direct-merge/cleanup behavior (including conflicts, cancellation and branch deletion).

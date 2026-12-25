@@ -27,6 +27,7 @@ params:
   commit_add: [":/"]  # repo root — workdir can be a subpath
   review_rounds: 2  # fix rounds after the reviewer requests changes
   escalate_on_fix_failure: false  # opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs
+  breaking_mismatch: pr  # a commit marks a breaking change, the PR text does not: pr = merge, ask = a person decides, commits = mark the merge, fail; `ask` becomes the default in 0.6.0
   fix_timeout: 1800  # timeout per fix round of the PR review (builder session), s
   builder_timeout: 3600  # timeout of the builder agent step, in seconds
   test_timeout: 1800  # timeout of the test step and of each fix check of the PR review, in seconds
@@ -140,6 +141,7 @@ loop:
       type: pr_merge
       repo: "{repo}"
       method: squash
+      breaking_mismatch: "{breaking_mismatch}"
       # PR fell behind the base during review/gate → update before merging, then wait for the host's
       # required checks on the updated head; conflict, red check or foreign push = red run (failure alert).
       # The update merge commit is not tested again locally (see pr_merge).
