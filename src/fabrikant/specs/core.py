@@ -69,8 +69,6 @@ from ..backends import known_backends as known_backends
 from ..backends._oneshot import csv_arg as csv_arg
 from ..backends.registry import BACKEND_ENV_VAR as BACKEND_ENV_VAR
 from ..failures import SPEC_FAILURE_KINDS as SPEC_FAILURE_KINDS
-from ..gitauth import origin_url as origin_url
-from ..gitauth import project_remote as project_remote
 from ..gitops import (
     GH_TOKEN_ENV as GH_TOKEN_ENV,
 )
@@ -80,6 +78,8 @@ from ..gitops import (
 from ..gitops import (
     SPEC_ENV_FILE_KEY as SPEC_ENV_FILE_KEY,
 )
+from ..gitops.auth import origin_url as origin_url
+from ..gitops.auth import project_remote as project_remote
 from ..hosting import registered_providers as registered_providers
 from ..hosting.select import HOSTING_KEY as HOSTING_KEY
 from ..relay.config import expand_loops as expand_relay_loops
@@ -132,10 +132,10 @@ from .validation import (
     _checked_push_identities as _checked_push_identities,
 )
 from .validation import (
-    _fix_escalation_warnings as _fix_escalation_warnings,
+    _fix_round_int as _fix_round_int,
 )
 from .validation import (
-    _fix_round_int as _fix_round_int,
+    _gitlab_identity_warnings as _gitlab_identity_warnings,
 )
 from .validation import (
     _host_image_warnings as _host_image_warnings,
@@ -166,6 +166,9 @@ from .validation import (
 )
 from .validation import (
     _logged_retry_warnings as _logged_retry_warnings,
+)
+from .validation import (
+    _review_model_warnings as _review_model_warnings,
 )
 from .validation import (
     _unconfigured_sandbox_images as _unconfigured_sandbox_images,
@@ -337,6 +340,9 @@ from .validation import (
 )
 from .validation import (
     _walk_spec_steps as _walk_spec_steps,
+)
+from .validation import (
+    _walk_step as _walk_step,
 )
 from .validation import (
     _walk_steps as _walk_steps,

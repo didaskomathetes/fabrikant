@@ -5,6 +5,9 @@ from __future__ import annotations
 import pytest
 
 from fabrikant import gitops
+from fabrikant.approval import ApprovalRequest
+from fabrikant.decisions import step_run
+from fabrikant.decisions.model import DecisionRequest
 from fabrikant.steps import human_gate
 
 FILES_ADR = [{"filename": "docs/adr/0001-x.md", "additions": 1, "deletions": 1, "patch": "+x"}]
@@ -116,6 +119,69 @@ def test_not_critical_passes(monkeypatch):
     assert res.get("needs_approval") is None
     assert "nicht kritisch" in res["summary"]
     assert calls["llm"] == 1
+
+
+@pytest.mark.parametrize(
+    ("lang", "what", "prefix", "summary"),
+    [
+        ("en", "This loop always asks for human approval", "  ⚠ approval: ", "human_gate: PR #7 always asks — pause"),
+        (
+            "de",
+            "Dieser Loop fragt immer nach menschlicher Freigabe",
+            "  ⚠ Freigabe: ",
+            "human_gate: PR #7 fragt immer — Pause",
+        ),
+    ],
+)
+def test_always_pauses_when_not_critical(monkeypatch, lang, what, prefix, summary):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    calls = _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": False, "gate_reason": "ok"})
+    ctx = _ctx()
+    emits: list[str] = []
+    res = human_gate._step_human_gate(ctx, {"repo": "o/r", "always": True}, emits.append)
+    assert res["ok"] is True and res["needs_approval"] is True
+    assert res["approval"] == {"reason": "criticality", "what": what}
+    assert res["summary"] == summary
+    assert len(emits) == 1 and emits[0].startswith(prefix) and what in emits[0]
+    assert ctx["human_gate_passed"] == "true"
+    assert calls["llm"] == 1  # the check still runs as today
+
+
+def test_always_non_critical_request_summary_is_not_labelled_critical(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": False, "gate_reason": "ok"})
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r", "always": True}, lambda m: None)
+    approval = ApprovalRequest(reason=res["approval"]["reason"], step="gate", what=res["approval"]["what"])
+    subject = step_run.subject_for(approval, run_id="r1", loop="hotfix", step_index=1)
+    req = DecisionRequest(
+        id="dr_" + "0" * 24,
+        kind="step_run",
+        source="run:r1",
+        subject=subject,
+        requested_by="run:r1",
+        requested_at="2026-01-01T00:00:00Z",
+        project="p",
+        run_id="r1",
+    )
+    summary = step_run.StepRun().summary(req)
+    assert summary == "hotfix · gate (human_gate) This loop always asks for human approval"
+    assert "critical" not in summary.lower()
+
+
+def test_always_critical_names_reasons_not_the_always_text(monkeypatch):
+    _patch(monkeypatch, FILES_ADR, llm={"gate_critical": False})
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r", "always": True}, lambda m: None)
+    assert res["needs_approval"] is True
+    assert "ADR" in res["approval"]["what"]
+    assert "always" not in res["approval"]["what"].lower()
+    assert res["summary"].endswith(("critical — pause", "kritisch — Pause"))
+
+
+def test_always_check_failure_still_fails(monkeypatch):
+    _patch(monkeypatch, FILES_SMALL, llm=None, llm_ok=False)
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r", "always": True}, lambda m: None)
+    assert res["ok"] is False
+    assert "LLM check failed" in res["summary"] or "LLM-Prüfung fehlgeschlagen" in res["summary"]
 
 
 @pytest.mark.parametrize(

@@ -36,7 +36,7 @@ Defaults for missing or wrongly typed fields:
   otherwise ``approved`` if the run was resumed (``resumed``/``approved_by``), else ``pending``.
 - ``failure_kind`` (ADR 0035): for failed runs (``fail``/``error``) or steps (``fail``/``timeout``/
   ``error``) missing or unknown → ``unknown`` (legacy data, no backfill); otherwise ``None``.
-  ``retry_after``: ``""``.
+  ``retry_after``: ``""``. ``retry_blocked``: ``False`` (only ``True`` is stored).
 - ``attempt`` (ADR 0036): ``0``; only non-negative integers remain, otherwise ``0``.
 - ``steps_output`` and unknown fields are ignored.
 """
@@ -50,7 +50,7 @@ from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
 from . import config
 from .failures import Failure, parse_kind
@@ -78,6 +78,9 @@ from .runmodel import (
 )
 from .runquery import RunQuery
 from .steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary, parse_record_kind
+
+if TYPE_CHECKING:
+    from .runstore_sql import SqlRunStore
 
 _E = TypeVar("_E", bound=Enum)
 
@@ -282,6 +285,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         ),
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
         retry_after=_text(d.get("retry_after")),
+        retry_blocked=d.get("retry_blocked") is True,
         verdict=_text(d.get("verdict")),
         extra_records=extras,
         kind=parse_record_kind(d.get("kind")),
@@ -375,6 +379,7 @@ def parse_run(rec: Mapping[str, Any], project: str | None = None) -> Run:
         error=_text(rec.get("error")),
         failure_kind=_failure_kind(rec, status in FAILED_RUN_STATUSES),
         retry_after=_text(rec.get("retry_after")),
+        retry_blocked=rec.get("retry_blocked") is True,
         retry_of=_text(rec.get("retry_of")),
         replay_of=_text(rec.get("replay_of")),
         push_branch=_text(rec.get(PUSH_BRANCH_FIELD)),
@@ -467,6 +472,10 @@ class BaseRunStore(ABC):
     typed model (:class:`~fabrikant.runmodel.Run`)."""
 
     # ------------------------------------------------------------ Backend primitives
+    def backend(self) -> BaseRunStore:
+        """The concrete backend behind this store; a single-backend store is its own backend."""
+        return self
+
     @abstractmethod
     def _modify(self, project: str, run_id: str, mutate: Mutation) -> dict:
         """Apply ``mutate`` exclusively to the stored state and store the result
@@ -897,4 +906,13 @@ class _LazySqlStore:
 
 
 # Shared store instance: runs are only read and written via the store (ADR 0034).
-STORE: Any = _LazySqlStore()
+STORE: BaseRunStore = cast(BaseRunStore, _LazySqlStore())
+
+
+def sql_store(store: BaseRunStore | None = None) -> SqlRunStore:
+    """Typed SQL backend behind ``store`` (default :data:`STORE`) for SQL-only members.
+
+    The shared store is typed as the backend-neutral :class:`BaseRunStore`; the SQL session log,
+    artifact chunks and run-log chunks reach :class:`~fabrikant.runstore_sql.SqlRunStore` members
+    through this accessor. The lazy store resolves ``config.db_url()`` at call time."""
+    return cast("SqlRunStore", (STORE if store is None else store).backend())

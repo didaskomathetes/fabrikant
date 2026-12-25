@@ -37,7 +37,7 @@
     },
     "gitlab_host": {
       "type": "string",
-      "description": "GitLab host for owner/name repos (default FABRIKANT_GITLAB_HOST, else gitlab.com). git fetch/push authenticate with the GitLab token on this host only."
+      "description": "GitLab host for owner/name repos: a non-GitHub URL in the step's repo wins, then this key, then a non-GitHub URL in github, then FABRIKANT_GITLAB_HOST, else gitlab.com. git fetch/push authenticate with the GitLab token on this host only."
     },
     "gitlab_base_url": {
       "type": "string",
@@ -512,7 +512,8 @@
         "variant": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend variant." },
         "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write). pr_review: review rounds default to read-only." },
         "username": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth user (default: FABRIKANT_AGENT_USERNAME or opencode)." },
-        "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD; prefer the env var or a connection over a password in the spec)." },
+        "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD); with backend claude_code: the CLI's own credential instead of the server's, requiring the step's own auth_mode (a blank value counts as unset; a connection's secret uses the connection's auth_mode instead). Prefer the env var or a connection over a secret in the spec." },
+        "auth_mode": { "x-types": ["agent", "review", "pr_review"], "type": "string", "enum": ["api_key", "subscription"], "description": "agent with backend claude_code: explicit authentication mode of the step's own password (`api_key` = Anthropic API key, sent as ANTHROPIC_API_KEY; `subscription` = claude setup-token OAuth token, sent as CLAUDE_CODE_OAUTH_TOKEN). Applies only to a password set on the step itself; when the secret comes from a connection, the connection's auth_mode decides, and a claude_code connection with a secret requires auth_mode on the connection. Never derived from the secret's shape." },
         "tools": {
           "x-types": ["agent", "review", "pr_review"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
@@ -543,7 +544,7 @@
         "restart_on_lost_sandbox": {
           "x-types": ["agent"],
           "type": "boolean",
-          "description": "agent: opt in to restarting the session after a sandbox lost midway (e.g. exit 75, a lost exec session) even when the step has `github_identity` (#1016). Without it such a failure stays `unknown` so a restart or run retry cannot repeat the agent's GitHub actions (pushes, comments, reviews, replies). A sandbox proven never-started restarts regardless of this setting. When a restarted session follows one that may have acted on GitHub, its prompt warns that the earlier session was interrupted and to check remote branches, comments and replies before repeating actions."
+          "description": "agent: opt in to restarting the session after a sandbox lost midway (e.g. exit 75, a lost exec session) even when the step has `github_identity` (#1016). Without it such a failure keeps its runtime class (e.g. `transient`) but is marked `retry_blocked`, so a restart or run retry cannot repeat the agent's GitHub actions (pushes, comments, reviews, replies). A sandbox proven never-started restarts regardless of this setting. When a restarted session follows one that may have acted on GitHub, its prompt warns that the earlier session was interrupted and to check remote branches, comments and replies before repeating actions."
         },
         "allow_agent_token": {
           "x-types": ["agent", "shell"],
@@ -657,7 +658,7 @@
         "fix_checks": { "x-types": ["pr_review"], "type": "array", "items": { "type": "string" }, "description": "pr_review: shell commands that must pass after a fix round." },
         "allowed_mentions": { "x-types": ["pr_review"], "type": "array", "items": { "type": "string" }, "description": "pr_review: logins whose `@mentions` in agent text still notify (default: none; the PR author is always allowed). Other names get a zero-width space, images are not rendered." },
         "fix_checks_sandboxed": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: run fix_checks in the per-run agent container when FABRIKANT_SANDBOX is on (ADR 0054), like a `sandboxed: true` shell step and without any GitHub identity. Without FABRIKANT_SANDBOX they run on the host." },
-        "escalate_on_fix_failure": { "x-types": ["pr_review"], "type": "boolean", "default": false, "description": "pr_review: when a fix_checks command is red (`outcome`), post a `fabrikant-escalate kind=exhausted` marker comment naming the check, its summary and the round's findings, and add the project's escalation label (no duplicate when the PR is already labelled). The run still ends `outcome`; environment/transient check failures do not escalate." },
+        "escalate_on_fix_failure": { "x-types": ["pr_review"], "type": "boolean", "default": false, "description": "pr_review: when a fix_checks command is red (`outcome`), post a `fabrikant-escalate kind=exhausted` marker comment naming the check, its summary and the round's findings, and add the project's escalation label (no duplicate when the PR is already labelled). The run still ends `outcome`; environment/transient check failures do not escalate. Validation warns when no escalation loop for the PR's repository would start for the PR." },
         "comment_only": { "x-types": ["pr_review"], "type": "boolean", "description": "pr_review: post every verdict as a COMMENT review instead of APPROVE / REQUEST_CHANGES (the loop never approves or blocks a PR)." },
         "fix_commit": { "x-types": ["pr_review"], "type": "string", "default": "fabrikant: review fixes ({run_id})", "description": "pr_review: commit message of the fix rounds on the PR branch; `{…}` placeholders are substituted. Default: `fabrikant: review fixes ({run_id})`." },
         "pr": { "x-types": ["pr_review", "pr_merge", "human_gate"], "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
@@ -705,6 +706,7 @@
         "keywords": { "x-types": ["human_gate"], "type": "array", "items": { "type": "string" }, "description": "human_gate: keywords that make the gate critical (default: GDPR/data-loss/migration terms)." },
         "adr_paths": { "x-types": ["human_gate"], "type": "array", "items": { "type": "string" }, "description": "human_gate: paths whose touch always makes the gate critical (default: docs/adr)." },
         "llm": { "x-types": ["human_gate"], "type": "boolean", "description": "human_gate: use an LLM critique in addition to the heuristics." },
+        "always": { "x-types": ["human_gate"], "type": "boolean", "description": "human_gate: always pause for approval after running the check, even when it finds nothing critical (the request names critical reasons if there are any, otherwise that the loop always asks)." },
         "routes": {
           "x-types": ["alert_route"],
           "type": "object",

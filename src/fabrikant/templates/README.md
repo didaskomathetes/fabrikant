@@ -2,7 +2,9 @@
 
 Curated, documented loop templates for fabrikant (ADR 0067). A template
 is an [ADR 0047](../../../docs/adr/0047-spec-sources-vars-templates.md) file in this folder
-(`params:` + `loop:`) that a spec can instantiate with `use:`/`with:`.
+(`params:` + `loop:`, optionally `default_retry:`) that a spec can instantiate with `use:`/`with:`.
+`default_retry:` is the template's default retry policy (ADR 0036 amendment 2026-12-24); loop/project
+`retry:` blocks replace it, and it does not apply to cron-triggered or `insert:`/`steps:` loops.
 
 **Resolution order** (first hit wins): the user dir (`FABRIKANT_DATA/templates`)
 overrides the bundled dir (this folder) — same order as the engine.
@@ -21,6 +23,13 @@ then `fabrikant validate`.
 
 Optional `autofix_cmd` (default `true`, a no-op) of `develop` and `hotfix` runs sandboxed before `lint` and before every review fix push: put formatter fixes and generators there.
 
+With the opt-in `escalate_on_fix_failure: true` (default `false`), `develop` and `hotfix` also ask a human when a
+check is red after a review fix round: an escalation comment and the project's escalation label on the pull request.
+This needs an `escalation` loop for the same repository whose `item_label` is the `pr_label` of these pull requests
+(`fabrikant-develop`, `fabrikant-hotfix`; the default is `fabrikant`); validation warns when
+none would start for them. The escalation label is taken from the first escalation step in spec order, so several escalation loops
+must share the same `human_label`.
+
 The builder identity has no GitHub `workflows` permission, so a change under `.github/workflows/` fails the agent step
 early as `outcome` (before lint/test); a push refused by the host for the missing permission is classified as
 `environment` with the refused path in the summary. Let `develop` change workflows only with a `protected_paths`
@@ -34,7 +43,7 @@ early as `outcome` (before lint/test); a push refused by the host for the missin
 | `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | yes (after `human_gate` for critical changes) |
 | `review-pr` | cross-model review of labeled PRs (ADR 0003) | `repo`, `prompt_file`, `reviewer_model` | n/a (no merge step) |
 | `docs` | documentation issues → PR | `repo`, `prompt_file`, `builder_model` | **no** (no merge step; PR creation needs approval) |
-| `hotfix` | fast fix onto a release branch | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model`, `base` | yes (after `human_gate`, always) |
+| `hotfix` | fast fix onto a release branch | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model`, `base` | yes (after a `human_gate` that always pauses, before the merge) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | `repo`, `test_pathspec`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | **no** (no merge step; the engineer approves test, root cause and push) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
@@ -106,8 +115,10 @@ loops:
       base: release/1.0                          # required — release branch
 ```
 
-Hotfixes cut ahead of dependency gates (`skip_blocked: false`) and always pass
-a `human_gate` before the squash merge.
+Hotfixes cut ahead of dependency gates (`skip_blocked: false`). The `human_gate` runs its criticality check and
+uses `always: true`, so a person approves every merge before it happens: a critical change names its reasons in
+the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no second approval
+after the merge.
 
 ### dogfood — the on-ramp for new projects
 
@@ -127,8 +138,9 @@ loops:
 ```
 
 Deliberately minimal: one loop, no refine, no review loop, no auto-merge. Grow
-from here (`develop` + `review-pr` + `escalation` is the full dogfooding shape,
-see `projects/fabrikant.fabrikant.yaml`).
+from here (`develop` + `review-pr` + two `escalation` loops, one for `fabrikant`
+PRs and one for `fabrikant-develop` PRs, is the full dogfooding shape; see
+`projects/fabrikant.fabrikant.yaml`).
 
 `docs`, `dogfood` and `hotfix` all take a `commit_add` parameter (default `[":/"]`, the
 repo root) for the paths the ship step stages; override it when the workdir is a subpath.

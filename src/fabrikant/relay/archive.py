@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .. import config
-from ..gitenv import hardened_git_env
+from ..gitops.env import hardened_git_env
 from ..i18n import t
 from .model import TrailRef, format_time
 from .workspace import AUDIT_REPORT, GIT_TIMEOUT_S, HANDOFF_FILE, Workspace, relay_dir

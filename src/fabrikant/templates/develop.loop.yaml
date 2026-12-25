@@ -17,6 +17,7 @@ params:
   builder_backend: claude_code  # agent backend that writes the change
   reviewer_backend: copilot  # agent backend of the reviewer
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
+  gate_timeout: 180  # timeout of the human_gate LLM criticality check, in seconds
   base: main  # base branch of the pull request
   branch_prefix: fabrikant/auto  # work branch is <prefix>/<issue number>
   title_prefix: fabrikant  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
@@ -25,6 +26,7 @@ params:
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
   commit_add: [":/"]  # repo root — workdir can be a subpath
   review_rounds: 2  # fix rounds after the reviewer requests changes
+  escalate_on_fix_failure: false  # opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs
   fix_timeout: 1800  # timeout per fix round of the PR review (builder session), s
   builder_timeout: 3600  # timeout of the builder agent step, in seconds
   test_timeout: 1800  # timeout of the test step and of each fix check of the PR review, in seconds
@@ -34,6 +36,12 @@ params:
   review_context: []  # extra_context of the review step (pr_review: review and fix prompt)
   human_label: needs human  # do not (re)pick up escalated issues (ADR 0059)
   skip_blocked: true  # wait for unresolved "blocked by" dependencies (ADR 0031); GitLab has none: set false
+# Default retry policy (ADR 0036 amendment 2026-12-24): a loop or project `retry:` block replaces it.
+default_retry:
+  max: 3
+  backoff: [5m, 30m, 2h]
+  "on": [interrupted, transient]
+  max_wait: 24h
 loop:
   description: "Issue development (dual-identity, ADR 0010): issue → PR → LLM review → merge (human only for critical changes)"
   tier: 2
@@ -121,10 +129,12 @@ loop:
       # Fix rounds commit after lint/test of `ship` — the same checks before every fix push.
       fix_checks: ["{autofix_cmd}", "{lint_cmd}", "{test_cmd}"]
       fix_checks_sandboxed: true  # runs repo code the fix agent changed (ADR 0054)
+      escalate_on_fix_failure: "{escalate_on_fix_failure}"  # ADR 0059: red fix check → `exhausted` marker + label
     - name: gate
       type: human_gate
       repo: "{repo}"
       provider: "{gate_provider}"
+      timeout: "{gate_timeout}"
       adr_paths: "{adr_paths}"
     - name: merge
       type: pr_merge

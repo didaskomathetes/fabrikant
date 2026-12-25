@@ -9,8 +9,6 @@ names are re-exported by :mod:`fabrikant.retry_chains`.
 from __future__ import annotations
 
 import json
-import os
-import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -18,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .. import config
+from ..atomicfile import write_atomic
 from ..filelock import locked
 from ..i18n import t as _t
 from ..runmodel import InvalidTransition, check_transition
@@ -133,14 +132,8 @@ class ChainStore:
         return {k: v for k, v in data.items() if isinstance(v, dict)}
 
     def _save(self, chains: dict[str, dict]) -> None:
-        p = self.root
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(chains, indent=1, ensure_ascii=False))
-            f.flush()
-            os.fsync(f.fileno())  # before the rename: no truncated store after a power outage
-        tmp.replace(p)
+        # fsync before the replace: no truncated store after a power outage
+        write_atomic(self.root, json.dumps(chains, indent=1, ensure_ascii=False), fsync=True)
 
     @staticmethod
     def _parse(d: dict) -> RetryChain | None:
@@ -350,6 +343,39 @@ class ChainStore:
             now=now,
             next_attempt_at=None if state is ChainState.DISMISSED else _UNSET,
         )
+
+    def defer_claim(
+        self,
+        project: str,
+        loop: str,
+        trigger_key: str,
+        run_id: str,
+        now: datetime,
+        *,
+        next_attempt_at: datetime,
+    ) -> RetryChain | None:
+        """Move the due time of a claimed pending attempt without releasing its claim
+        (e.g. waiting for blockers). Only the holder ``run_id`` may defer; None otherwise."""
+        key = _store_key(project, loop, trigger_key)
+        with locked(self.root):
+            chains = self._load()
+            chain = self._parse(chains.get(key, {}))
+            if chain is None or chain.claimed_run_id != run_id or chain.state is not ChainState.PENDING:
+                return None
+            updated = RetryChain(
+                project=chain.project,
+                loop=chain.loop,
+                trigger_key=chain.trigger_key,
+                state=chain.state,
+                next_attempt_at=_iso(next_attempt_at),
+                last_run_id=chain.last_run_id,
+                claimed_run_id=chain.claimed_run_id,
+                created=chain.created,
+                updated=_iso(now),
+            )
+            chains[key] = asdict(updated)
+            self._save(chains)
+        return updated
 
     def due(self, now: datetime) -> list[RetryChain]:
         """Due, unclaimed ``pending`` chains (``next_attempt_at <= now``)."""

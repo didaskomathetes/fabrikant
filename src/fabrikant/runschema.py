@@ -149,6 +149,7 @@ runs = Table(
     Column("error", Text),
     Column("failure_kind", Text),
     Column("retry_after", Text),
+    Column("retry_blocked", Boolean),
     Column("retry_of", Text),
     Column("replay_of", Text),
     Column("push_branch", Text),
@@ -198,6 +199,7 @@ steps = Table(
     Column("output", Text),
     Column("failure_kind", Text),
     Column("retry_after", Text),
+    Column("retry_blocked", Boolean),
     Column("verdict", Text),  # business outcome (migration 0003)
     CheckConstraint("idx >= 0", name="idx_non_negative"),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
@@ -410,6 +412,8 @@ RECORD_CHILD_TABLES = (
 
 # Named connections (ADR 0052): LLM providers and agent backends, managed in the UI.
 # ``secret`` is Fernet-encrypted (API key or server password), never plaintext.
+# ``auth_mode`` (ADR 0052 amendment 2026-12-24): the explicit authentication mode of a CLI connection's
+# secret (``api_key`` or ``subscription``); empty = unset (existing rows stay empty in migration 0029).
 # ``models`` (ADR 0052 amendment 2026-12-09): a JSON list of model entries (``id`` plus optional
 # per-model pricing) served by one endpoint/credential set; ``model`` above stays the default model.
 # Stored as JSON text (like ``run_events.data``) — the default store is SQLite, which has no JSONB.
@@ -424,6 +428,7 @@ connections = Table(
     Column("models", Text, nullable=False, server_default="[]"),
     Column("username", Text, nullable=False, server_default=""),
     Column("secret", Text, nullable=False, server_default=""),
+    Column("auth_mode", Text, nullable=False, server_default=""),
     Column("is_default", Boolean, nullable=False, server_default="0"),
     Column("updated_at", Text, nullable=False, server_default=""),
     CheckConstraint("kind IN ('llm', 'agent')", name="kind_known"),

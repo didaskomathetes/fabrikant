@@ -7,6 +7,8 @@ for an unknown `connection:` and a UI hint for secrets below the masking limit. 
 Amendment 2026-12-09: connections may carry a list of models — one endpoint and credential set per provider, a model
 picker in the chat, bare-`<connection>` or `<connection>/<model>` resolution everywhere, collision-safe provider naming and optional
 per-model pricing (see the amendment below).
+Amendment 2026-12-24 (with #878): a connection's secret can be the login of a CLI agent backend, first for
+`claude_code`.
 **Builds on:** ADR 0030 (auth/roles), ADR 0034 (SQL run store), ADR 0049 (UI i18n). Implements the settings requirement from `features.md` (first stage).
 
 ## Context
@@ -120,3 +122,58 @@ per-project assignment.
   model together (still one persisted active choice, ADR 0052 §5).
 - Connection names and opencode provider ids diverge: debugging must map the internal name back to
   the connection (the backend logs both).
+
+## Amendment 2026-12-24: a connection's secret as the login of a CLI backend
+
+**Status:** Decided by the maintainer on 2026-12-24. It takes effect with the merge of #878.
+
+**Context.** Decision 4 fills `password` of an agent step from the connection and says "the backends stay unchanged".
+Only the `opencode` backend reads that field, as the password of its server. A `claude_code` connection with a secret
+therefore ran on the server-wide Claude login without any hint. A deployment could not use Bedrock by default and a
+Claude subscription or an API key for selected loops.
+
+**Decision.**
+
+1. **A CLI backend may use the connection's secret as its login.** `claude_code` is the first. For it, "the backends
+   stay unchanged" in decision 4 no longer applies. A backend that does not support this keeps its present behaviour.
+2. **One variable per secret.** The secret reaches the CLI as exactly one environment variable: `ANTHROPIC_API_KEY`
+   for an Anthropic API key, `CLAUDE_CODE_OAUTH_TOKEN` for a subscription token. **The connection states which kind it
+   is** in an explicit authentication mode (`api_key` or `subscription`, part of #184). The kind is never derived from
+   the secret. The known key format only serves as a check: a secret that does not fit the mode is refused when the
+   connection is saved. A `claude_code` connection with a secret but without a mode is an error that names the missing
+   setting, both when it is saved and when a step uses it.
+3. **No mixing with the server-wide login.** If the connection carries a secret, the server's own Claude login and
+   routing variables are kept out of that step's environment: the other login variable, every `ANTHROPIC_*`, the
+   `CLAUDE_CODE_USE_*` switches and `AWS_BEARER_TOKEN_BEDROCK`. This also holds for names listed in
+   `FABRIKANT_AGENT_ENV_EXTRA` (ADR 0050). Values the step sets itself are kept.
+4. **A secret stays with the backend it was resolved for.** It is never handed to another backend.
+   `FABRIKANT_AGENT_PASSWORD` is the password of an OpenCode server and applies to `opencode` only.
+5. **Fix rounds of `pr_review` use the builder's connection.** The run records the name of the connection the builder
+   step used, together with its backend, model and variant, and never the secret. The fix round resolves that name
+   again. The first matching case applies:
+
+   | Case | What the fix round uses |
+   |---|---|
+   | The fix backend differs from the builder's (without a builder: from the reviewer's) | the normal default of the fix backend, nothing from the reviewer |
+   | A builder connection is recorded | that connection |
+   | A builder ran without a recorded connection, and the reviewer names a connection or uses another backend | the server-wide setup, nothing from the reviewer |
+   | Otherwise | the reviewer step's values, as before |
+
+   If the recorded connection was deleted or now has another driver, the round fails as `environment`. It does not
+   fall back to another account.
+6. **Protection of the secret is unchanged.** It is masked in logs, never stored in the run record or the step intent,
+   and never passed on a command line. In a sandbox it is part of the step's environment, so the agent can read it, as
+   it can read the server-wide login today.
+7. **Billing** follows the login used: `api` for an API key, `subscription` for a subscription token.
+
+**Not part of this amendment.** Cloud logins (Bedrock, Vertex) as a connection secret, an authentication mode for other
+backends (#184), short-lived secrets (proposed in #932), a default connection per loop.
+
+**Consequences.**
+
+- Behaviour changes for an existing `claude_code` connection that already has a secret: until now the secret was
+  ignored. From now on its steps fail as `environment` until an admin sets the mode or removes the secret; then they
+  log in and are billed with it. The release notes must say so.
+- A connection without a secret behaves as before.
+- In dispatcher mode the run Job needs `FABRIKANT_SECRET_KEY` (`dispatcher.runJobSecretKeys`), as for every stored
+  connection secret.

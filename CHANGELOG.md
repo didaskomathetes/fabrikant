@@ -8,12 +8,41 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Breaking changes
 
+- `claude_code` connections with a stored secret now need an explicit `auth_mode` (`api_key` or
+  `subscription`): existing connections that already have a secret fail as `environment` until an admin sets
+  the mode or removes the secret. The mode is never derived from the secret's shape.
+- A `password` set on a `claude_code` step was ignored and is now used as its login; it needs `auth_mode` on
+  the step (`api_key` or `subscription`), otherwise the step fails as `environment`.
+- Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM
+  connections (e.g. from `http` to a CLI driver); enter a new secret or clear the stored one.
 - **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
   `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
   hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
 
 ### Added
 
+- `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:
+  `api_key` sends it as `ANTHROPIC_API_KEY` (the secret must start `sk-ant-api…`), `subscription` as
+  `CLAUDE_CODE_OAUTH_TOKEN` (the secret must not). The mode is stated on the connection (Settings → Connections)
+  and never guessed from the secret; saving refuses a missing mode or a secret that does not fit. For those steps
+  the server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
+  `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the mode
+  (`api` or `subscription`). Steps without a connection secret keep the server's auth
+  ([docs/backends.md](docs/backends.md#claude_code)).
+- GitLab supports separate project access tokens for builder and reviewer:
+  `FABRIKANT_GITLAB_BUILDER_TOKEN` (`dev` role) and `FABRIKANT_GITLAB_REVIEWER_TOKEN` (`reviewer` role), each
+  falling back to `FABRIKANT_GITLAB_TOKEN` / the token file. On GitLab, `github_identity` selects the role
+  (`dev` or `reviewer`) and GitLab steps receive the role's token as `FABRIKANT_GITLAB_TOKEN` without any GitHub
+  token; `pr_review` and `pr-status.py` use the reviewer role, the other in-process steps the builder role;
+  `pr_merge` still runs as the builder, so Developers need GitLab's "Allowed to merge" for the default branch.
+  `fabrikant validate` warns when only one role token is set or a sandboxed step opts into the static GitLab token.
+  `review-pr`'s `escalation-check` now runs as the reviewer identity on both GitHub and GitLab; without a
+  token for the reviewer role (on GitHub `GITHUB_REVIEWER_TOKEN`; on GitLab the reviewer role token or its
+  general fallback) it fails before the command runs (non-gating), so a stalled PR is no longer escalated
+  ([docs/configuration.md](docs/configuration.md#gitlab)) (#928). The GitLab host is chosen in the order a
+  non-GitHub URL in the step's `repo`, `gitlab_host`, a non-GitHub URL in `github`, `FABRIKANT_GITLAB_HOST`,
+  `gitlab.com`; a `github` URL now wins over `FABRIKANT_GITLAB_HOST`, and an unreadable host in `github` is a
+  validation error instead of falling back to `gitlab.com`.
 - `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
   per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.
   Extra-record names are always fixed English (`<step> · fix N`, `· retry N`, `· round N`, `· check N`)
@@ -21,14 +50,47 @@ All notable changes to fabrikant are documented here. The format follows
 - `pr_review` accepts `escalate_on_fix_failure: true` (default `false`): a red `fix_checks` posts an `exhausted`
   escalation marker comment and adds the project's escalation label, so the escalation step opens a `human_input`
   request; nothing is committed or pushed (#940).
+- The `develop` and `hotfix` templates accept the opt-in `escalate_on_fix_failure` parameter (default `false`):
+  when set to `true`, a check that is red after a fix round posts an escalation comment on the pull request and adds
+  the escalation label; the run still ends `outcome` and nothing is pushed. It needs an `escalation` loop whose
+  `item_label` is the `pr_label` of these pull requests; validation warns when no escalation
+  loop would start for them.
+- `fabrikant validate` warns when a `review` or `pr_review` step declares the same model as the last top-level
+  `agent` step before it, which the run would refuse; the spec still loads (#71).
 - `on_alert` accepts `source: datadog`: fabrikant polls an allowlist of Datadog monitors and starts one run per
   trigger of a monitor group, also when the alert recovered before the poll. It needs no public address, only an
   access token in an env variable (`token_env`); see [triggers](docs/triggers.md) (#266).
 - `on_slack` reads a message's blocks and attachments as alert text, not only its `text`: integration bots that
   post with an empty `text` now start runs, and `pattern` matches e.g. an attachment title (#933).
 
+### Changed
+
+- Bundled loop templates now carry default retry policies: `develop` and `hotfix` retry failed runs up to 3 more
+  times (`backoff: [5m, 30m, 2h]`), `docs` and `dogfood` once (`[5m]`), for `interrupted`/`transient` failures with
+  `max_wait: 24h`; `review-pr`, `bugfix-hitm` and `escalation` keep no retry. Existing specs using these templates
+  start retrying after the upgrade (each retry can cost additional model usage), and `fabrikant retry-backfill`
+  now also covers their failed triggers; set `retry: {max: 0}` on a loop or project to switch it off. A loop or
+  project `retry:` block replaces the template default as a whole, cron-triggered loops get no default, and
+  attempts re-check trigger label conditions and blockers (#68; [docs/templates.md](docs/templates.md#default-retry-policy)).
+
 ### Fixed
 
+- Relay's verify command on the host (without the sandbox) no longer sees GitHub or GitLab tokens or any
+  token-file variable, also not with a project `github_env_file`; it matches the sandbox path and keeps
+  `PATH`, `HOME` and the hosting selection (#1106).
+- Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
+  and dates instead of the sandbox identity and the current time (#1114).
+- `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without
+  `fix_model`, the model comes from that backend's default connection (else the server's configuration);
+  `fix_model`/`fix_variant` still win (#1107).
+- `pr_review` fix rounds run on the connection the last `agent` step used, no longer on the reviewer's endpoint and
+  credentials with the builder's backend. Loops without an `agent` step keep the reviewer's connection
+  ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).
+- `FABRIKANT_AGENT_PASSWORD` reaches the `opencode` backend only. With another backend in `FABRIKANT_AGENT_BACKEND` it
+  is ignored.
+- The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
+  option and the loop runs at tier 1, so a non-critical change still pauses and a critical change asks once
+  before the merge (naming its reasons) instead of again at the tier gate after it.
 - Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;

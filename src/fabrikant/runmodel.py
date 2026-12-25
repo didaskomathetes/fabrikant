@@ -267,6 +267,7 @@ class Step:
     verify: tuple[VerifyCheck, ...] = ()
     failure_kind: FailureKind | None = None  # set only on fail/timeout/error
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
+    retry_blocked: bool = False  # known class but automatic retries are explicitly blocked
     verdict: str = ""  # domain result of the step (e.g. audit `fail`), independent of the step status
     # Extra visible executions the step produced (ADR 0097), e.g. a gate's fix session and re-run.
     extra_records: tuple[Step, ...] = ()
@@ -445,6 +446,7 @@ class Run:
     error: str = ""
     failure_kind: FailureKind | None = None  # set only on fail/error (ADR 0035)
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
+    retry_blocked: bool = False  # known class but automatic retries are explicitly blocked
     retry_of: str = ""  # Run id of the previous attempt (ADR 0036); "" = no retry
     replay_of: str = ""  # Run id of the original if this is a replay (ADR 0061); "" = no replay
     push_branch: str = ""  # the one branch this run may push to, bound at start (ADR proposal 0078); "" = none

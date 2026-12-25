@@ -41,7 +41,7 @@ from typing import Any
 
 from .. import gitops, pushpolicy, pushtarget
 from ..failures import GitError
-from ..gitauth import origin_url
+from ..gitops.auth import origin_url
 from ..i18n import t
 from ..pushpolicy import DIFF_OPTS, LOCAL_IDENTITY, PolicyAction, PushNeedsDecision, PushPolicy, git
 from ..secrets import secret_shapes

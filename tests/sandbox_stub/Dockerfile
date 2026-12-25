@@ -1,6 +1,6 @@
 # Minimal agent sandbox image for integration tests: what the sandbox entrypoint needs (sh, git)
 # plus stand-in `claude`, `copilot` and `opencode`. Not for real agents (see deploy/agent-sandbox/).
-FROM alpine:3.22
+FROM alpine:3.25
 # Deliberately unpinned (hadolint DL3018): the base tag floats, so git resolves to the base
 # archive's candidate at build time.
 # hadolint ignore=DL3018

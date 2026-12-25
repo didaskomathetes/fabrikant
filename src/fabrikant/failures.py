@@ -58,20 +58,28 @@ class Headers(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class Failure:
-    """Class of a failure plus earliest sensible retry time (only for ``transient``)."""
+    """Class of a failure plus earliest sensible retry time (only for ``transient``).
+
+    ``retry_blocked`` reports a known runtime class while explicitly withholding automatic retries:
+    the class is meaningful (e.g. ``transient``), but a restart or run retry could repeat external
+    effects the agent may already have performed."""
 
     kind: FailureKind = FailureKind.UNKNOWN
     retry_after: datetime | None = None
+    retry_blocked: bool = False
 
     def __post_init__(self) -> None:
         if self.kind is not FailureKind.TRANSIENT and self.retry_after is not None:
             object.__setattr__(self, "retry_after", None)  # ADR 0035: only allowed for transient
 
-    def fields(self) -> dict[str, str]:
-        """Fields for step result or record: ``failure_kind`` and, if known, ``retry_after`` (ISO, UTC)."""
-        out = {"failure_kind": self.kind.value}
+    def fields(self) -> dict[str, str | bool]:
+        """Fields for step result or record: ``failure_kind`` and, if known, ``retry_after`` (ISO, UTC)
+        and ``retry_blocked``."""
+        out: dict[str, str | bool] = {"failure_kind": self.kind.value}
         if self.retry_after is not None:
             out["retry_after"] = self.retry_after.astimezone(UTC).isoformat()
+        if self.retry_blocked:
+            out["retry_blocked"] = True
         return out
 
 
@@ -491,18 +499,24 @@ def parse_retry_after(value: object) -> datetime | None:
 
 
 def from_result(res: Mapping[str, Any]) -> Failure:
-    """Class of a step result (``failure_kind``/``retry_after``); ``unknown`` if not given."""
-    return Failure(parse_kind(res.get("failure_kind")), parse_retry_after(res.get("retry_after")))
+    """Class of a step result (``failure_kind``/``retry_after``/``retry_blocked``); ``unknown`` if not given."""
+    return Failure(
+        parse_kind(res.get("failure_kind")),
+        parse_retry_after(res.get("retry_after")),
+        res.get("retry_blocked") is True,
+    )
 
 
 def run_failure(steps: Iterable[Mapping[str, Any]], aborted_by: int | None) -> Failure:
     """Class of the run (ADR 0035 no. 2): that of the aborting step (index ``aborted_by``), otherwise that of the
     first failed step. ``retry_after`` = latest value of *all* failed steps (even non-
-    decisive ones; ADR 0035: contradictions are resolved by the maximum), only for ``transient``."""
+    decisive ones; ADR 0035: contradictions are resolved by the maximum), only for ``transient``.
+    ``retry_blocked`` is set when any failed step blocks automatic retries."""
     failed_steps = [(i, s) for i, s in enumerate(steps) if s.get("status") in FAILED_STEP_STATUSES]
     if not failed_steps:
         return Failure(_F.UNKNOWN)
     decisive = next((s for i, s in failed_steps if i == aborted_by), failed_steps[0][1])
     kind = parse_kind(decisive.get("failure_kind"))
     times = [t for _, s in failed_steps if (t := parse_retry_after(s.get("retry_after"))) is not None]
-    return Failure(kind, max(times) if times else None)
+    blocked = any(s.get("retry_blocked") is True for _, s in failed_steps)
+    return Failure(kind, max(times) if times else None, blocked)

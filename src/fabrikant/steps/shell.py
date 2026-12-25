@@ -81,10 +81,11 @@ from ..gitops import (
     GH_TOKEN_ENV,
     IDENTITY_ENV_VARS,
     cleared_tokens,
-    github_env,
+    identity_env,
     process_env,
     token_expiry_problem,
 )
+from ..hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
 from ..i18n import t
 from ..runmodel import (
     FailureKind,
@@ -98,7 +99,7 @@ from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_helper_paths, resolve_script_references
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
-_TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
+_TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GITLAB_TOKEN_ENV)  # only the role token goes into the container
 _TAIL_LINES = 8  # output lines the summary is taken from
 
 
@@ -108,22 +109,23 @@ def run_shell(cmd: str, workdir: str, env: dict, timeout: int) -> subprocess.Com
 
 
 def container_env(identity_env: dict[str, str] | None, step_env: dict[str, str]) -> dict[str, str]:
-    """Env in the container: agent allowlist + the role's token (if any) + the step's `env:`.
+    """Env in the container: agent allowlist + the code-host role token (if any) + provider selection + the step's `env:`.
 
-    GitHub token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
-    a step without `github_identity` gets no token unless its own `env:` sets one. The identity marker
-    and token-file location are never chosen by `env:` either: fabrikant's derived identity (or its
-    absence) wins (#594)."""
-    tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS}
+    Code-host token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
+    a step without `github_identity` gets no token of either host unless its own `env:` sets one. An
+    identity on GitHub contributes ``GH_TOKEN``/``GITHUB_TOKEN``; on GitLab it contributes
+    ``FABRIKANT_GITLAB_TOKEN``. The identity marker and token-file location are never chosen by `env:`
+    either: fabrikant's derived identity (or its absence) wins (#594)."""
+    tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS and v}
     if (identity := (identity_env or {}).get(GH_IDENTITY_VAR)) is not None:
         tokens[GH_IDENTITY_VAR] = identity  # not masked, not a secret: tells an isolated runtime which token to refresh
     inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens() and k not in IDENTITY_ENV_VARS}
     step = {k: v for k, v in step_env.items() if k not in IDENTITY_ENV_VARS}
-    return {**inherited, **tokens, **step}
+    return {**inherited, **hosting.subprocess_env(), **tokens, **step}
 
 
 def _mask_tokens(identity_env: dict[str, str] | None) -> None:
-    """Mask the role token: a rotated or project-file token is not in the startup secret snapshot."""
+    """Mask the role token (GitHub or GitLab): a rotated or project-file token is not in the startup snapshot."""
     for name in _TOKEN_VARS:
         register_secret((identity_env or {}).get(name, ""))
 
@@ -193,7 +195,7 @@ def _github_identity_env(role: str, sandboxed: bool, timeout: int, emit) -> tupl
     if not role:
         return None, None
     try:
-        identity_env = github_env(role)
+        identity = identity_env(role)
     except (RuntimeError, ValueError) as e:
         msg = t("steps.shell.github_identity_failed", role=role, error=e)
         emit(f"  ERROR: {msg}")
@@ -201,7 +203,7 @@ def _github_identity_env(role: str, sandboxed: bool, timeout: int, emit) -> tupl
     if sandboxed and (problem := token_expiry_problem(role, timeout_s=timeout)):
         emit(f"  ERROR: {problem}")
         return None, failed(problem, FailureKind.TRANSIENT, exit_code=1, output="", reason="github-token-expiry")
-    return identity_env, None
+    return identity, None
 
 
 def _use_sandbox(step: dict, emit) -> bool:

@@ -30,17 +30,19 @@ then `fabrikant validate`.
 | `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | yes (after `human_gate` for critical changes) |
 | `review-pr` | cross-model review of labeled PRs (ADR 0003) | n/a (no merge step) |
 | `docs` | documentation issues → PR | **no** (no merge step; PR creation needs approval) |
-| `hotfix` | fast fix onto a release branch | yes (after `human_gate`, always) |
+| `hotfix` | fast fix onto a release branch | yes (after a `human_gate` that always pauses, before the merge) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
-`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
-ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and token instead (the spec needs
-`hosting: gitlab`; `python3` must be the Python fabrikant is installed in, as in the Docker image); it reads the
+`{fabrikant_scripts}/pr-status.py` as the reviewer identity (`github_identity: reviewer`), the account that posted
+the review. On GitHub that requires the reviewer app token (`GITHUB_REVIEWER_TOKEN`) and an authenticated `gh` on
+`PATH` (the server Docker image ships `gh`); on GitLab it uses the reviewer project access token (the spec needs
+`hosting: gitlab`; `python3` must be the Python fabrikant is installed in, as in the Docker image). It reads the
 verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
-non-gating, so look for it in the run log if PRs are never escalated.
+non-gating, so look for it in the run log if PRs are never escalated. Roles and tokens:
+[GitLab](configuration.md#gitlab).
 
 The review itself is a `pr_review` step with `max_rounds: 0` (review-only, ADR 0071 s.2): the agent holds no host
 token — the engine collects the verdict and posts the review with the reviewer identity (head binding, verdict
@@ -92,6 +94,27 @@ the GitHub-only features: [GitLab](configuration.md#gitlab).
 
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
+
+## Default retry policy
+
+Bundled templates carry a default run retry policy (ADR 0036, amendment 2026-12-24). A loop that uses a
+bundled template with `use:` gets it automatically, including existing specs:
+
+| Template | `max` | `backoff` | `on` | `max_wait` |
+|---|---|---|---|---|
+| `develop`, `hotfix` | 3 | `[5m, 30m, 2h]` | `interrupted`, `transient` | `24h` |
+| `docs`, `dogfood` | 1 | `[5m]` | `interrupted`, `transient` | `24h` |
+| `review-pr`, `bugfix-hitm`, `escalation` | none | — | — | — |
+
+The default is a template field (`default_retry:`), not a loop `retry:` block. Precedence is the loop's own
+`retry:` block, then the project `retry:` block, then the template default — exactly one block applies as a
+whole, and a present block counts even with `max: 0`. A loop with any cron trigger gets no template default
+(neither do its issue/PR triggers); set `retry:` on the loop to retry it. Loops copied from a template, user
+templates shadowing a bundled name, and loops with `insert:` or `steps:` get no default either.
+
+To switch it off, set `retry: {max: 0}` on the loop, or project-wide on `retry:` for all loops without their
+own `retry:` block. Before every attempt the trigger is checked again: changed label conditions dismiss the
+chain, and an issue with unresolved blockers waits (under `skip_blocked: true`) without consuming budget.
 
 ## Parameters
 
@@ -153,6 +176,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `builder_backend` | `"claude_code"` | agent backend that writes the change |
 | `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
+| `gate_timeout` | `180` | timeout of the human_gate LLM criticality check, in seconds |
 | `base` | `"main"` | base branch of the pull request |
 | `branch_prefix` | `"fabrikant/auto"` | work branch is <prefix>/<issue number> |
 | `title_prefix` | `"fabrikant"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
@@ -161,6 +185,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
 | `commit_add` | `[":/"]` | repo root — workdir can be a subpath |
 | `review_rounds` | `2` | fix rounds after the reviewer requests changes |
+| `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
 | `fix_timeout` | `1800` | timeout per fix round of the PR review (builder session), s |
 | `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
 | `test_timeout` | `1800` | timeout of the test step and of each fix check of the PR review, in seconds |
@@ -231,6 +256,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `reviewer_model` | **required** | cross-model reviewer ≠ builder (ADR 0001) |
 | `reviewer_backend` | `"copilot"` | agent backend of the reviewer |
 | `gate_provider` | `"copilot"` | pinned: a UI toggle must not switch the merge gate |
+| `gate_timeout` | `180` | timeout of the human_gate LLM criticality check, in seconds |
 | `base` | **required** | release branch — hotfixes rarely target main |
 | `branch_prefix` | `"fabrikant/hotfix"` | work branch is <prefix>/<issue number> |
 | `title_prefix` | `"hotfix"` | starts the PR title and commit subject; "{issue_commit_type}" follows the issue label |
@@ -239,6 +265,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `adr_paths` | `["docs/adr"]` | repo-relative (monorepo: subdirectory prefix) |
 | `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
 | `review_rounds` | `1` | fix rounds after the reviewer requests changes |
+| `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
 | `fix_timeout` | `900` | timeout per fix round, in seconds |
 | `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
 | `poll` | `30` | seconds between two polls of the trigger |
@@ -259,6 +286,29 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 
 <!-- [[[end]]] -->
+
+**Failed fix rounds (`develop`, `hotfix`):** with the opt-in `escalate_on_fix_failure: true` (default `false`), when a
+check is red after a fix round of the review step, the run fails and the step also asks a human: it posts an escalation
+comment on the pull request and adds the project's escalation label
+([escalations](runs.md#escalations-human_input-requests)). An `escalation` loop turns that into a request. Its
+`item_label` must match the `pr_label` of the loop that opened the pull request, and its default `fabrikant` does not:
+
+```yaml
+loops:
+  escalation-develop:
+    use: escalation
+    with:
+      repo: owner/name
+      item_label: fabrikant-develop  # pr_label of `develop`; `hotfix`: fabrikant-hotfix
+```
+
+The answer removes the label, but no bundled loop continues a `develop` or `hotfix` pull request after it: do that by hand.
+
+Validation warns when `escalate_on_fix_failure` is on and no `escalation` loop for the same repository would start for
+these pull requests, and says what its trigger must look like. The trigger must ask for the escalation label itself: with
+`reconcile: head` a loop runs once per head and does not start again when the label arrives. The escalation label is taken from the first
+escalation step for the repository in spec order, so several escalation loops must share the same `human_label`; the
+`human_label` of `develop` does not change it.
 
 **Workflow files (`develop`):** the builder identity deliberately has no GitHub `workflows` permission
 ([configuration](configuration.md#github-identity-and-commits)). A change under `.github/workflows/` therefore fails
@@ -311,8 +361,10 @@ loops:
 The work branch starts at `origin/<base>`, so the pull request carries only the fix, whatever branch the project
 runs on.
 
-Hotfixes cut ahead of dependency gates (`skip_blocked: false`) and always pass
-a `human_gate` before the squash merge.
+Hotfixes cut ahead of dependency gates (`skip_blocked: false`). The `human_gate` runs its criticality check and
+uses `always: true`, so a person approves every merge before it happens: a critical change names its reasons in
+the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no second approval
+after the merge.
 
 ### dogfood — the on-ramp for new projects
 
@@ -332,8 +384,9 @@ loops:
 ```
 
 Deliberately minimal: one loop, no refine, no review loop, no auto-merge. Grow
-from here (`develop` + `review-pr` + `escalation` is the full dogfooding shape,
-see `projects/fabrikant.fabrikant.yaml`).
+from here (`develop` + `review-pr` + two `escalation` loops, one for `fabrikant`
+PRs and one for `fabrikant-develop` PRs, is the full dogfooding shape; see
+`projects/fabrikant.fabrikant.yaml`).
 
 ## Adding a template
 

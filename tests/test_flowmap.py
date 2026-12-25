@@ -502,6 +502,13 @@ def test_trigger_summaries_carry_label_fields_as_lists():
     ]
 
 
+def test_pr_step_labels_survive_as_a_string_like_the_flow_map_shows_them():
+    """Issue #1071: the flow map labels for a pr step equal what the step sets for a comma string or scalar."""
+    assert flowmap._labels("bug,p1") == ("bug", "p1")
+    assert flowmap._labels(42) == ("42",)
+    assert flowmap._labels([" bug ", "p1", "bug", ""]) == ("bug", "p1")
+
+
 def test_several_triggers_of_a_kind_know_only_their_common_labels():
     loop = {
         "triggers": [{"type": "on_issue", "labels": ["a", "x"]}, {"type": "on_issue", "labels": ["a"]}],
@@ -1451,7 +1458,7 @@ def flow_project(tmp_path, monkeypatch):
 
 
 def test_flow_endpoint(flow_project, monkeypatch):
-    from fabrikant import server_endpoints_projects as ep
+    from fabrikant.server import endpoints_projects as ep
 
     class _Store:
         def active(self, project):

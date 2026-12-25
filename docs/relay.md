@@ -50,11 +50,13 @@ scope: src/my_import/**, docs/my_import.md
   line is the progress evidence (stall detection, status comment). Without it, the `progress`
   field in the handoff counts. With `FABRIKANT_SANDBOX=1` it runs in the agent container, like the
   agent: it executes files the session just changed. It gets the agent environment (add names with
-  `FABRIKANT_AGENT_ENV_EXTRA`), no GitHub token, and reaches only what the sandbox may reach (ADR 0051);
+  `FABRIKANT_AGENT_ENV_EXTRA`), no hosting token, and reaches only what the sandbox may reach (ADR 0051);
   a command that needs services or variables of the host has to be adjusted. Its tools must be in the
-  sandbox image, and downloads work only from hosts on the egress allowlist. A command that fails there
-  does not fail the step: the error becomes the progress evidence, and if it stays the same, stall
-  detection blocks the task.
+  sandbox image, and downloads work only from hosts on the egress allowlist. Without the sandbox it runs
+  on the host with the host environment, but also with no GitHub or GitLab token and no token-file
+  variable (not even the project's `github_env_file`); `PATH`, `HOME` and the hosting selection stay
+  available. A command that fails there does not fail the step: the error becomes the progress evidence,
+  and if it stays the same, stall detection blocks the task.
 - **Lint:** fabrikant writes `.fabrikant/relay/<N>/ruff.toml` (`exclude = ["*"]`) so worker scripts and audit
   evidence stay byte-for-byte and don't fail the target repo's ruff check. An existing file is kept.
 - **`scope`**: paths a session may commit in addition to `.fabrikant/relay/<N>/`. Everything else
@@ -109,7 +111,9 @@ A run whose `publish` did not complete is a failure. Without `relay.retry` it bl
 ADR 0035) are retried after the backoff, at most `max` additional times; if the run reports a `retry_after` (e.g.
 a rate-limit reset), the retry waits until then, at most `max_wait`. The relay steps report their class through
 the exit code (75 = `transient`: network, GitHub 5xx, rate limit; 78 = `environment`: 401/403, wrong
-`bot_login`). `unknown` always blocks.
+`bot_login`). `unknown` always blocks. A run with `retry_blocked` also blocks at once, even when its
+failure class is `transient` (for example after a lost sandbox on a step acting on GitHub): the agent may
+already have pushed or commented, so an automatic retry could repeat those actions.
 
 ## Limits
 

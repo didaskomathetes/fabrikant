@@ -342,7 +342,7 @@ def test_save_golden_concurrent_no_lost_updates(projects_dir):
 
 
 def test_save_golden_failure_cleans_temp(projects_dir, monkeypatch):
-    monkeypatch.setattr(golden.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("boom")))
+    monkeypatch.setattr("os.replace", lambda *a: (_ for _ in ()).throw(OSError("boom")))
     g = {"loop": "l", "baseline_run": "x", "expect": {"status": "pass", "steps": []}}
     with pytest.raises(OSError, match="boom"):
         golden.save_golden("p", "l", g)
@@ -652,14 +652,14 @@ def test_mark_baseline_failure_is_logged_not_raised(projects_dir, runs_dir, capl
 
 # ------------------------------------------------------------------ review follow-ups (ADR 0068)
 def test_unmark_baseline_logs_store_error_and_swallows(runs_dir, monkeypatch, caplog):
-    from fabrikant.runstore import STORE
+    from fabrikant.runstore import sql_store
 
     _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", golden="l")
 
     def boom(*a, **k):
         raise RuntimeError("disk gone")
 
-    monkeypatch.setattr(type(STORE.backend()), "update_fields", boom)  # class-level: STORE is a proxy
+    monkeypatch.setattr(type(sql_store()), "update_fields", boom)  # class-level: patch the concrete store class
     with caplog.at_level("WARNING", logger="fabrikant.golden"):
         assert golden.unmark_baseline("p", "orig-1", "l") is False
     assert any(r.levelname == "WARNING" for r in caplog.records)
@@ -678,9 +678,9 @@ def test_unmark_keeps_mark_of_other_golden(runs_dir):
 
 
 def test_golden_for_run_without_project_is_unmarked(runs_dir, monkeypatch):
-    from fabrikant.runstore import STORE
+    from fabrikant.runstore import sql_store
 
-    monkeypatch.setattr(type(STORE.backend()), "get_record", lambda *a, **k: {"golden": "l", "project": ""})
+    monkeypatch.setattr(type(sql_store()), "get_record", lambda *a, **k: {"golden": "l", "project": ""})
     assert golden.golden_for_run("x") is None
 
 

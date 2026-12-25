@@ -17,7 +17,8 @@ a crash (CLI crash banner, Python traceback) the cause is at the end. A failed r
 before `finish()`, proves out of band that the runtime never started the command (#1016) and the
 result's exit code is `EX_UNAVAILABLE`; command output and other exit codes are never trusted for it.
 
-Optional hooks: `_env()` (additional process env), `_sid_prefix()`,
+Optional hooks: `_env()` (additional process env), `_env_drop()` (server-wide names to
+keep out of it), `_sid_prefix()`,
 `_stale_after()` (the step's `stale_after`; ≤ 0 disables the staleness check).
 `extra_env` (set by the agent step, e.g. the GitHub identity) overlays
 the process env of all adapters.
@@ -34,16 +35,25 @@ writing and discard the rest on shutdown (copilot:
 
 from __future__ import annotations
 
+import logging
 import subprocess
 import threading
 import time
 import uuid
-from typing import TypedDict, cast
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, TypedDict, cast
 
-from .. import egress, procs, sandbox
+from .. import cancellation, egress, procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
-from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE, Execution, ExecutionRequest
+from ..execution.port import (
+    DIAGNOSTICS_MARKER,
+    EX_UNAVAILABLE,
+    Execution,
+    ExecutionRequest,
+    SalvageableExecution,
+)
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_for
 from ..failures import ENVIRONMENT_EXIT_CODES, github_auth_excerpt, is_strong_github_auth_failure
 from ..i18n import t
@@ -63,10 +73,28 @@ AUTH_OUTPUT_TAIL_CHARS = 500
 # Seconds to wait for a killed process's pipes to reach EOF when refreshing the partial
 # snapshot in `cancel()` — a grandchild holding the pipe must not stall the cancel.
 _CANCEL_DRAIN_JOIN_S = 2.0
+# Best-effort takeover of a timed-out sandbox session: signal only the agent, let the entrypoint
+# export the result bundle and wait for the client to deliver it — all bounded.
+# The limit is generous: the entrypoint needs up to about 3 s to stop the agent, and staging, bundling and
+# copying out (on Kubernetes through the API server) grow with the change. It is only used up when the
+# result does not come back.
+SALVAGE_TIMEOUT_S = 60.0
+STOP_AGENT_TIMEOUT_S = 5.0
+# When stop_agent fails with an error, a client that finished on its own may still deliver its result:
+# wait this short while (within the salvage deadline) before discarding, enough to copy a usual bundle out.
+# A stop that only timed out may still have signalled the agent, so the client gets the whole takeover limit.
+_SALVAGE_STOP_SETTLE_S = 3.0
+# Tick of the takeover waits (client exit, sandbox finish, bounded calls); cancellation is read at the
+# normal polling rate of the run store, not on every tick.
+_WAIT_POLL_S = 0.05
+_SALVAGE_METHODS = ("stop_agent", "finish_sandbox", "finish_host")
+log = logging.getLogger(__name__)
 TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 # Minimum effective staleness window for backends that can be silent while working
 # (a long tool execution, a slow first token): claude_code/opencode_cli opt into it.
 SILENT_TOOL_STALE_FLOOR_S = 1800
+# Stable exception name the Kubernetes runtime client writes on stderr when the exec session/pod was lost.
+_EXEC_LOST_MARKER = "ClusterExecLost"
 
 
 class PartialOutput(TypedDict, total=False):
@@ -77,6 +105,28 @@ class PartialOutput(TypedDict, total=False):
     idle_s: float
     output_bytes: int
     execution_diagnostics: str
+
+
+class _SalvageCanceled(Exception):
+    """A cancel request arrived before the host apply: discard the exchange instead of applying it."""
+
+
+@dataclass(frozen=True)
+class _StopResult:
+    """Outcome of stopping the sandbox agent: warning reason (None on success) and whether it timed out."""
+
+    warning: str | None
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class _BoundedResult:
+    """Outcome of a bounded call whose wait may end early on a cancel request."""
+
+    finished: bool
+    value: Any = None
+    error: BaseException | None = None
+    canceled: bool = False
 
 
 def _pod_diagnostics_from_stderr(err: str) -> str:
@@ -362,6 +412,12 @@ class OneShotCliBackend:
         provides the base."""
         return None
 
+    def _env_drop(self) -> Callable[[str], bool] | None:
+        """Names to keep out of the server-wide part of the agent env (``build_agent_env(drop=…)``), even when
+        ``FABRIKANT_AGENT_ENV_EXTRA`` lists them; None = keep the allowlist as is. ``_env()`` and
+        ``extra_env`` are laid over afterwards and are not affected."""
+        return None
+
     def _sid_prefix(self) -> str:
         return f"{self.name}-"
 
@@ -474,7 +530,7 @@ class OneShotCliBackend:
             "stderr": subprocess.PIPE,
             "start_new_session": True,  # own process group — cancel() can kill the group
         }
-        env = build_agent_env({**(self._env() or {}), **self.extra_env})
+        env = build_agent_env({**(self._env() or {}), **self.extra_env}, drop=self._env_drop())
         # Sandbox runtime port (ADR 0075): on the host directly in `directory`, or isolated (ADR 0054) in a
         # hardened container or pod; the worktree state goes in via git bundle and the result comes back
         # in poll() (no mount of the worktree).
@@ -554,13 +610,13 @@ class OneShotCliBackend:
         return {**base, **live, "status": "running", "text": str(live.get("text") or "")}
 
     def _stale_failure(self, s: dict, session_id: str, directory: str, base: dict, idle: float) -> dict:
-        """The failed result for a session that went silent past `stale_after`."""
+        """The failed result for a session that went silent past `stale_after`.
+
+        Leaves the session running for the caller: the agent step either restarts the session (cancel
+        and discard as before) or ends the step, which salvages a sandbox session's work (#1077); chat
+        calls cancel it before returning."""
         drain = s.get("drain")
         partial = drain.snapshot() if drain else self._empty_partial(idle)
-        if s.get("isolated"):  # stop the container or pod, discard the exchange
-            self.cancel(session_id, directory)
-            # cancel() captured the refreshed snapshot (incl. pod diagnostics) before discarding.
-            partial = self.partial_output(session_id) or partial
         # `retryable`: a hanging CLI is transient — a fresh session heals it (agent step retry, ADR 0035).
         # Keep the live tokens/tools counted so far (not the live text — the failure text below names the cause).
         live = {k: v for k, v in self._live_partial(s).items() if k != "text"}
@@ -569,6 +625,7 @@ class OneShotCliBackend:
             **live,
             "status": "failed",
             "retryable": True,
+            "stale": True,
             "text": t("backends._oneshot.inactive_for_s_no_activity", v1=self.name, v2=int(idle)),
             **partial,
         }
@@ -698,11 +755,15 @@ class OneShotCliBackend:
         `stderr_tail` only when stderr reports a GitHub auth failure (#534).
 
         A failed result with exit code :data:`EX_UNAVAILABLE` and the execution's out-of-band never-started
-        proof becomes `sandbox_not_started` (#1016); other exit codes or statuses never do."""
+        proof becomes `sandbox_not_started` (#1016); other exit codes or statuses never do.
+        Exit :data:`EX_UNAVAILABLE` whose stderr names a lost exec session (``ClusterExecLost``) becomes
+        `sandbox_lost`, so the summary reports the lost sandbox before the agent's own output."""
         if sandbox_not_started and res.get("status") == "failed" and returncode == EX_UNAVAILABLE:
             res = {**res, "sandbox_not_started": True}
         if res.get("status") == "failed":
-            return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+            res = {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+            if returncode == EX_UNAVAILABLE and _EXEC_LOST_MARKER in err:
+                res = {**res, "sandbox_lost": True}
         if res.get("status") == "done" and is_strong_github_auth_failure(err):
             return {**res, "stderr_tail": github_auth_excerpt(_redact(err), STDERR_TAIL_CHARS)}
         return res
@@ -753,6 +814,260 @@ class OneShotCliBackend:
         if stored_diag := (s.get("partial") or {}).get("execution_diagnostics"):
             snap["execution_diagnostics"] = stored_diag
         return snap
+
+    @staticmethod
+    def _wait_until(
+        done: Callable[[], bool],
+        deadline: float,
+        cancel_requested: Callable[[], bool] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> bool:
+        """Wait until ``done()`` is true or ``deadline`` passes; True when a cancel request ended it.
+
+        ``cancel_requested`` is read at the normal cancellation polling rate; ``sleep`` waits between
+        checks, bounded by the poll tick and the remaining time before ``deadline``."""
+        next_cancel_check = time.monotonic() + _WAIT_POLL_S
+        while not done() and time.monotonic() < deadline:
+            now = time.monotonic()
+            if cancel_requested is not None and now >= next_cancel_check:
+                if cancel_requested():
+                    return True
+                next_cancel_check = now + cancellation.POLL_INTERVAL_S
+            sleep(min(_WAIT_POLL_S, max(0.0, deadline - now)))
+        return False
+
+    @classmethod
+    def _bounded_call(
+        cls,
+        fn: Callable[[], Any],
+        timeout: float,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> _BoundedResult:
+        """Run ``fn`` in a daemon thread and wait at most ``timeout``.
+
+        A cancel request observed while waiting ends the wait early (``canceled=True``); the store is
+        read at the normal cancellation polling rate."""
+        values: list[Any] = []
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                values.append(fn())
+            except BaseException as e:  # noqa: BLE001 - handed back to the bounded caller
+                errors.append(e)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        canceled = cls._wait_until(
+            lambda: not worker.is_alive(),
+            time.monotonic() + max(0.0, timeout),
+            cancel_requested,
+            sleep=worker.join,
+        )
+        if canceled:
+            return _BoundedResult(finished=False, canceled=True)
+        if worker.is_alive():
+            return _BoundedResult(finished=False)
+        if errors:
+            return _BoundedResult(finished=True, error=errors[0])
+        return _BoundedResult(finished=True, value=values[0] if values else None)
+
+    @staticmethod
+    def _is_salvageable(execution: Execution | None) -> bool:
+        """Whether the isolated execution offers the whole takeover capability (all three methods)."""
+        if execution is None or not isinstance(execution, SalvageableExecution):
+            return False
+        return all(callable(getattr(execution, name, None)) for name in _SALVAGE_METHODS)
+
+    @classmethod
+    def _stop_sandbox_agent(
+        cls,
+        execution: SalvageableExecution,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> _StopResult:
+        """Signal the sandbox entrypoint to stop the agent, bounded; warning reason or None.
+
+        An error raised at or after the stop limit is how the adapters report their own timeout, so it
+        counts as a timeout too. Raises ``_SalvageCanceled`` when a cancel request ends the wait."""
+        started = time.monotonic()
+        result = cls._bounded_call(
+            lambda: execution.stop_agent(STOP_AGENT_TIMEOUT_S), STOP_AGENT_TIMEOUT_S, cancel_requested
+        )
+        if result.canceled:
+            raise _SalvageCanceled
+        timed_out = not result.finished or (
+            result.error is not None and time.monotonic() - started >= STOP_AGENT_TIMEOUT_S
+        )
+        if timed_out:
+            return _StopResult(t("backends._oneshot.sandbox_stop_agent_timeout"), timed_out=True)
+        if result.error is not None:
+            return _StopResult(t("backends._oneshot.sandbox_stop_agent_failed", error=result.error))
+        return _StopResult(None)
+
+    @classmethod
+    def _salvage_stop_and_wait(
+        cls,
+        execution: SalvageableExecution,
+        proc: object,
+        deadline: float,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> str | None:
+        """Stop the sandbox agent unless the client already finished, then wait for the client.
+
+        A client that exited on its own has its result ready: skip ``stop_agent`` and take it over.
+        When stopping fails with an error, wait briefly within the salvage deadline for a client that
+        exits anyway; after a stop that timed out the client gets the whole salvage deadline. A cancel
+        request during the stop or wait ends it at once by raising ``_SalvageCanceled``. Returns the
+        warning reason, or None when the client delivered its result."""
+        if proc is None:
+            return cls._stop_sandbox_agent(execution, cancel_requested).warning
+        client = cast(subprocess.Popen, proc)
+        if client.poll() is not None:
+            return None
+        stop = cls._stop_sandbox_agent(execution, cancel_requested)
+        wait_until = deadline
+        if stop.warning is not None and not stop.timed_out:
+            wait_until = min(deadline, time.monotonic() + _SALVAGE_STOP_SETTLE_S)
+        if cls._wait_until(lambda: client.poll() is not None, wait_until, cancel_requested):
+            raise _SalvageCanceled
+        if client.poll() is None:
+            return stop.warning or t("backends._oneshot.sandbox_result_timeout")
+        return None
+
+    @classmethod
+    def _salvage_finish(
+        cls,
+        execution: SalvageableExecution,
+        timeout: float,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> str | None:
+        """Take over the exported result: bound only stopping the sandbox/copying the bundle out.
+
+        The host's check and apply (``finish_host``) run without a time limit once the sandbox part
+        (``finish_sandbox``) succeeded, so a started apply is never abandoned halfway (which would
+        race the fallback discard). A cancel request seen while waiting for or before the host apply
+        discards the exchange instead (raises ``_SalvageCanceled``). Warning reason or None on success."""
+        result = cls._bounded_call(execution.finish_sandbox, timeout, cancel_requested)
+        if result.canceled:
+            raise _SalvageCanceled
+        if not result.finished:
+            return t("backends._oneshot.sandbox_result_timeout")
+        if result.error is not None:
+            return str(result.error)
+        if not result.value:
+            return t("backends._oneshot.sandbox_result_missing")
+        if cancel_requested is not None and cancel_requested():
+            raise _SalvageCanceled
+        try:
+            execution.finish_host()
+        except Exception as e:  # noqa: BLE001 - best effort takeover: reason goes to the run log
+            return str(e)
+        return None
+
+    @classmethod
+    def _salvage_discard(cls, execution: Execution, proc: object, drain: object) -> None:
+        """Fallback after failed salvage: kill the client, stop the sandbox, discard the exchange."""
+        if proc is not None:
+            if cast(subprocess.Popen, proc).poll() is None:
+                procs.kill_group(cast(subprocess.Popen, proc))
+            procs.untrack(cast(subprocess.Popen, proc))
+        if drain is not None:
+            cast("_PipeDrain", drain).join(timeout=_CANCEL_DRAIN_JOIN_S)
+        result = cls._bounded_call(execution.discard, STOP_AGENT_TIMEOUT_S)
+        if not result.finished:
+            log.warning(t("backends._oneshot.sandbox_discard_timeout"))
+        elif result.error is not None:
+            log.warning(t("backends._oneshot.sandbox_discard_failed", error=result.error))
+
+    @classmethod
+    def _salvage_diagnostics(cls, execution: Execution, drain: object) -> str:
+        """Pod/execution diagnostics captured before the sandbox is discarded (ADR 0081)."""
+        stderr_text = getattr(drain, "stderr_text", None) if drain is not None else None
+        full_err = str(stderr_text() or "") if callable(stderr_text) else ""
+        return _pod_diagnostics_from_stderr(full_err) or cls._execution_diagnostics(execution)
+
+    @classmethod
+    def _salvage_cleanup(
+        cls,
+        session: dict,
+        execution: Execution,
+        proc: object,
+        drain: object,
+        failure: str | None,
+        canceled: bool,
+        diagnostics: str,
+    ) -> None:
+        """Discard a failed/canceled takeover or untrack the delivered client; keep the diagnostics."""
+        if failure is not None or canceled:
+            cls._salvage_discard(execution, proc, drain)
+        elif proc is not None:
+            procs.untrack(cast(subprocess.Popen, proc))
+        if drain is not None:
+            session["partial"] = cast("_PipeDrain", drain).snapshot()
+        if diagnostics:
+            session["partial"] = {**(session.get("partial") or {}), "execution_diagnostics": diagnostics}
+
+    @classmethod
+    def _salvage_takeover(
+        cls,
+        session: dict,
+        execution: Execution,
+        proc: object,
+        drain: object,
+        cancel_requested: Callable[[], bool] | None,
+    ) -> str | None:
+        """Stop the agent, take over its result and clean up; unexpected errors still discard."""
+        discarded = False
+        try:
+            if drain is not None:
+                session["partial"] = cast("_PipeDrain", drain).snapshot()
+            deadline = time.monotonic() + SALVAGE_TIMEOUT_S
+            salvage = cast(SalvageableExecution, execution)
+            failure: str | None = None
+            canceled = False
+            try:
+                failure = cls._salvage_stop_and_wait(salvage, proc, deadline, cancel_requested)
+            except _SalvageCanceled:
+                canceled = True
+            diagnostics = cls._salvage_diagnostics(execution, drain)
+            if failure is None and not canceled:
+                try:
+                    failure = cls._salvage_finish(salvage, deadline - time.monotonic(), cancel_requested)
+                except _SalvageCanceled:
+                    canceled = True
+            discarded = failure is not None or canceled
+            cls._salvage_cleanup(session, execution, proc, drain, failure, canceled, diagnostics)
+            return failure
+        except BaseException:
+            if not discarded:
+                cls._salvage_discard(execution, proc, drain)
+            raise
+
+    def salvage_timeout(
+        self,
+        session_id: str,
+        directory: str,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> str | None:
+        """On a step timeout, stop only the sandbox agent and take over its work (best effort).
+
+        Unlike :meth:`cancel` (a cancelled run or a session restarted within the step, which discards
+        the exchange), an isolated agent session has its entrypoint stop the agent and its process
+        tree, export the result bundle as after a normal end, and the result is taken over with the
+        regular checks before the container or pod is removed. A cancel request seen during the stop
+        or wait or before ``finish_host`` discards the exchange without applying it. Returns a warning
+        line for the run log when the work could not be taken over (failures or timeouts end as
+        before: discarded)."""
+        s = self._sessions.get(session_id)
+        if not s:
+            return None
+        execution: Execution | None = s.get("execution")
+        if not s.get("isolated") or execution is None or not self._is_salvageable(execution):
+            self.cancel(session_id, directory)
+            return None
+        # From here poll() must no longer take over the result.
+        s.pop("execution", None)
+        return self._salvage_takeover(s, execution, s.get("proc"), s.get("drain"), cancel_requested)
 
     def cancel(self, session_id: str, directory: str) -> None:
         s = self._sessions.get(session_id)

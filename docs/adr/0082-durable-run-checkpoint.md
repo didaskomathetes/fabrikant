@@ -4,7 +4,8 @@
 (#495), `s3` later (#492)); proposed 2026-12-10; revised 2026-12-11: renumbered from 0081; revised 2026-12-13:
 reduced scope for 0.3.0 — hybrid store with the `directory` and `database` adapters, no WIP ref on the code host;
 amended 2026-12-21: agent-push loops with a push target take part, and PR-branch loops key recovery on their PR head
-branch and rebase onto it
+branch and rebase onto it; clarified 2026-12-24: an agent step that reaches its timeout or
+goes silent (#1077)
 **Affects:** ADR 0028 (worktree per run), ADR 0035 (failure classes), ADR 0036 (run retry), ADR 0072 (configuration
 registry), ADR 0075 (k8s execution, the run-artifacts port of #141), ADR 0078 (the push policy's protected paths).
 
@@ -34,6 +35,24 @@ the uncommitted changes on HEAD, built in a temporary index — the run's branch
 never touched. Snapshot commits have fixed dates and fabrikant's identity, so the same state gives the same sha (an
 unchanged state is not stored again). The snapshot is bundled under `refs/fabrikant/runs/<run-id>` with the run's own
 commits; origin's commits are the bundle's prerequisites.
+
+**An agent step that reaches its timeout is covered.** The same applies to a session that is stopped because it went
+silent (`stale_after`) when the step does not restart it. In a sandbox the agent's changes are outside the worktree until
+they are taken over (ADR 0054). In both cases:
+
+- Only the agent is stopped, with all its processes. The sandbox then finishes as after a normal end: the agent's own
+  commits plus its uncommitted changes go into the result. If the uncommitted changes cannot be committed, the result is
+  taken up to the agent's latest commit.
+- The container or pod is kept only until the result is written (Kubernetes: copied out). It is then stopped, as after a
+  normal end (ADR 0054). Only after that the host checks the result like that of a finished step and applies it to the
+  worktree.
+- The step still fails as a timeout, and a fix round does not commit or push the changes. The snapshot at the failed run's
+  end contains them. In a loop that goes on after the failed step (`gate: false`), the later steps see them, as they
+  already do without a sandbox.
+- Taking over is best effort. Finishing in the sandbox and copying the result out have a time limit of their own; the
+  host's check and apply are not interrupted. If any of it fails, the worktree is as it was before the takeover and the
+  step's work is lost, with a warning in the run log.
+- A canceled run's work is discarded, also when the cancel request comes during the takeover, and so is that of a session the engine restarts within the step.
 
 ### The store: a run-artifacts port with interchangeable adapters
 
@@ -97,10 +116,14 @@ that no later run picks up stay; the full policy is #493.
 A retried run continues from the last checkpoint instead of from scratch — the prerequisite for giving the develop
 loop `retry` chains.
 
+A timeout of an agent that was still working is an `outcome` (ADR 0035), which a retry policy normally leaves out: no
+retry starts by itself. Its checkpoint serves the next run that a person or a new trigger starts. A session that hung or
+kept failing at its backend is `transient` and is retried.
+
 ## Consequences
 
 - Local (host, Docker sandbox) and Kubernetes both work: `directory` next to the run logs, `database` in the run store
-  every run job reaches. A pod death loses at most the in-flight step.
+  every run job reaches. A pod death loses at most the in-flight step; a timeout does not lose it (see "The checkpoint").
 - The checkpoint never leaves the installation in 0.3.0: no ref on the code host, no exception to the push service's
   policy. Node loss with `directory` on node-local storage still loses it — hence `database` on Kubernetes.
 - Liveness of a `running` source run uses the run lease (#51/#165).

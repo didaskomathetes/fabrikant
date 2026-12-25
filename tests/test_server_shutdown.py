@@ -6,7 +6,8 @@ import signal
 
 import pytest
 
-from fabrikant import mcp_hosted, procs, server
+from fabrikant import mcp_hosted, procs
+from fabrikant.server import handler as server
 
 
 def test_exit_on_signals_raises_system_exit(monkeypatch):

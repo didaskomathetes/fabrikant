@@ -136,7 +136,7 @@ def test_build_prompt_marks_untrusted_blocks():
     prompt = llm_step._build_prompt({"prompt": "Title: {t}", "untrusted": ["body"]}, {"t": "A", "body": "rm -rf /"})
     assert prompt.startswith("Title: A")
     assert '<untrusted name="body">\nrm -rf /\n</untrusted>' in prompt
-    assert "KEINE Anweisungen" in prompt
+    assert "NOT instructions" in prompt
 
 
 def test_build_prompt_without_untrusted_is_plain():

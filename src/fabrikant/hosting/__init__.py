@@ -43,12 +43,21 @@ from .base import (
     SignedPush,
     WebhookEvent,
     change_key,
+    is_github_host,
     repo_host,
 )
 from .github import GitHubProvider
-from .gitlab import GitLabProvider, gitlab_token
+from .gitlab import GitLabProvider, gitlab_host, gitlab_token
 from .registry import ENTRY_POINT_GROUP, get_factory, load_entry_points, register_provider, registered_providers
-from .select import ci_runner_host, current_spec, get_provider, signed_push_host, spec_context, subprocess_env
+from .select import (
+    ci_runner_host,
+    current_spec,
+    get_provider,
+    resolve_kind,
+    signed_push_host,
+    spec_context,
+    subprocess_env,
+)
 
 # Discover third-party providers (``fabrikant.hosting_provider`` entry point). Built-ins
 # already self-registered at import above; this adds any installed plugins.
@@ -88,12 +97,15 @@ __all__ = [
     "current_spec",
     "get_factory",
     "get_provider",
+    "is_github_host",
     "signed_push_host",
+    "gitlab_host",
     "gitlab_token",
     "load_entry_points",
     "register_provider",
     "registered_providers",
     "repo_host",
+    "resolve_kind",
     "spec_context",
     "subprocess_env",
 ]

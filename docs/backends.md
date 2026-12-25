@@ -48,7 +48,7 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
 
   | Backend | `api` when | `subscription` when |
   |---|---|---|
-  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode) | only `CLAUDE_CODE_OAUTH_TOKEN` |
+  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode), or the connection's secret has `auth_mode: api_key` | only `CLAUDE_CODE_OAUTH_TOKEN`, or the connection's secret has `auth_mode: subscription` |
   | `codex` | only `OPENAI_API_KEY` | only `CODEX_AUTH_JSON_B64` (ChatGPT login) |
   | `copilot` | – | always (premium requests) |
   | `opencode` (sandbox CLI) | connection has a secret (pay-as-you-go key) | endpoint is opencode Go (`/inference/go`) or the env declares the opencode account subscription (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) |
@@ -135,6 +135,40 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
 - **`endpoint` is ignored** (interface compatibility) — only `model` is needed.
+- **Auth:** by default the CLI gets the server's Claude auth: `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`
+  plus whatever `FABRIKANT_AGENT_ENV_EXTRA` adds (e.g. `CLAUDE_CODE_USE_BEDROCK` and AWS credentials for
+  [Amazon Bedrock](#amazon-bedrock)). An agent connection with driver `claude_code` and a **secret** gives its
+  steps their own credential instead, so one deployment can run e.g. Bedrock by default and a Claude
+  subscription for selected loops (for the fix rounds of `pr_review` see
+  [Connection of a fix round](#connection-of-a-fix-round)):
+  - the connection states an explicit `auth_mode`; the kind is never derived from the secret's shape:
+    `api_key` sends the secret as `ANTHROPIC_API_KEY` and requires the Anthropic API key prefix
+    `sk-ant-api`; `subscription` sends it as `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` OAuth token)
+    and refuses a secret with that API key prefix. A `claude_code` connection with a secret but without
+    `auth_mode` is refused when saved, and steps using such an existing connection fail as `environment`
+    before any session starts. A step's own `auth_mode` applies only to a `password` set on the step itself
+    (a blank password counts as unset); when the secret comes from the connection, the connection's
+    `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
+    refused — enter a new secret or clear the old one;
+  - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
+    lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
+    `CLAUDE_CODE_SUBAGENT_MODEL`, the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and
+    `AWS_BEARER_TOKEN_BEDROCK`. Other variables (e.g. `AWS_REGION` and AWS access keys listed in
+    `FABRIKANT_AGENT_ENV_EXTRA`, such as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) are kept and remain
+    readable by the agent process, but no longer select the route;
+  - set the connection's `model` to an Anthropic API model name or alias (`sonnet`, `opus`), not a
+    Bedrock/Vertex model id; billing is recorded as `api` for `api_key` or `subscription` for `subscription`;
+  - the CLI talks to `api.anthropic.com`, which is on the built-in egress allowlist (Docker and Kubernetes).
+
+  The secret travels like every agent credential (ADR 0050): in the process env of the sandbox client,
+  never in the argv, the pod spec, the step intent or the run record, and it is masked in logs. Select the
+  connection per step with `connection: <name>`; marking it as the default connection applies it to every
+  `claude_code` step without its own `connection:`. Under `FABRIKANT_EXECUTION=dispatcher` the run Job
+  resolves the connection from the store and needs `FABRIKANT_SECRET_KEY` in `dispatcher.runJobSecretKeys`.
+
+  ```yaml
+  - {type: agent, name: implement, backend: claude_code, connection: claude-subscription, prompt_file: prompts/develop.md}
+  ```
 - **Staleness:** byte-level (ADR 0081): no output byte for `stale_after` seconds (default 900 s) fails the
   session `retryable` and the agent step restarts it; `stale_after: 0` disables the check. The step timeout
   is the backstop. A long tool execution (or a slow first token) is silent while working, so the effective
@@ -159,6 +193,11 @@ forwards the variables named there from `existingSecret` to the run-Job pods). I
 `bedrock.<region>.amazonaws.com`; the proxy refuses it and the session still works, so the control plane can stay
 blocked.
 
+A `claude_code` agent connection with its own **secret** overrides this route for its steps: the connection's
+credential is sent to the Anthropic API and the Bedrock routing stays out of the step env (see the Auth bullet
+under [claude_code](#claude_code)). AWS access keys listed in `FABRIKANT_AGENT_ENV_EXTRA` remain readable by the
+agent process, but no longer select the route on such a step.
+
 Pitfalls:
 
 - **Model names:** specs use Anthropic model names (e.g. `claude-opus-5-5`), but on Bedrock Claude Code needs a
@@ -172,7 +211,7 @@ Pitfalls:
 
 ## codex (OpenAI Codex CLI)
 
-One-shot: `send_prompt` starts `codex exec --json --sandbox … [--model …]` in the workdir, prompt via stdin (no
+One-shot: `send_prompt` starts `codex exec --json -c approval_policy="never" --sandbox … [--model …]` in the workdir (the approval policy is fixed to `never` so unattended runs never wait for or reject an approval request), prompt via stdin (no
 argument limits, no shell interpolation). `poll` waits for the exit — exit 0 = `done` (the last agent message of the
 JSONL events as text), otherwise `failed` with the error event's message, else the `ERROR:` lines of stderr as the
 failure text (deduplicated; codex prints banners, warnings and the prompt before them), else stderr. `cancel` kills the process group (killpg) — no orphans.
@@ -252,6 +291,25 @@ deny rules (keep MCP servers out of a serve process that reviews untrusted PRs);
 still read files the CLI process can reach and put them into its review text — the per-run sandbox (ADR 0054)
 is what keeps host secrets out of reach.
 
+## Connection of a fix round
+
+A `pr_review` fix round continues the builder's work, so it runs on the connection the last `agent` step used. The run
+records only the connection's name; the fix round looks it up again. The first matching case applies:
+
+| Case | The fix round uses |
+|---|---|
+| `fix_backend` names another backend than the builder's (without an `agent` step: than the reviewer's) | the default connection of that backend, or the server's own configuration |
+| the last `agent` step ran on a connection | that connection |
+| the last `agent` step ran without a connection, and the reviewer names one or uses another backend | the server's own configuration |
+| otherwise, e.g. a loop without an `agent` step | the reviewer's connection or the values the `pr_review` step sets |
+
+- If the builder's connection was deleted or has another driver by then, the round fails as `environment`. It never
+  falls back to another account.
+- An `agent` step that sets its own `endpoint`, `username` or `password` counts as running without a connection (for
+  `claude_code` only `password` counts; it ignores the other two). Set the same values on the `pr_review` step.
+- Without an `agent` step, `FABRIKANT_AGENT_BACKEND` selects the backend of the fix round before the reviewer's; if the
+  two differ, the first case applies.
+
 ## Security layers for agent processes
 
 Can be enabled individually; see the ADRs.
@@ -283,10 +341,16 @@ Can be enabled individually; see the ADRs.
   and git; template with claude-code, codex, copilot, opencode, gh, Python/uv:
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
-  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`). Where the
-  exchange's time goes is measurable: `scripts/measure-sandbox-exchange.py` times every phase (bundle, transfer
-  payload, clone, `docker run`, and with `--k8s` the pod create/start/upload) on a built or an existing
-  repository (#148).
+  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`). When an
+  agent step reaches its `timeout` — or a session goes silent past `stale_after` and the step does not restart it —
+  only the agent and its process tree are stopped: the sandbox entrypoint still exports the agent's commits and
+  uncommitted changes. The container or pod is stopped once the bundle is written (Kubernetes: copied out), and only
+  then fabrikant checks and applies the result (best effort; stopping/copying is time-bounded, the host check and
+  apply are not interrupted; a rejected or missing result is logged and discarded, and the step still fails as
+  before). Cancelled runs and sessions restarted within the step still discard their sandbox changes. Where the
+  exchange's time goes is measurable: `scripts/measure-sandbox-exchange.py` times
+  every phase (bundle, transfer payload, clone, `docker run`, and with `--k8s` the pod create/start/upload) on a
+  built or an existing repository (#148).
 - **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
   sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
   (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). A runtime other than `docker` with the sandbox off is an error
@@ -363,21 +427,30 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
   transient error, classified by its text (e.g. a truncated stream without `finish_reason`) or, when the text names
   no cause, by exit code 75 of a one-shot CLI (e.g. a lost sandbox pod) — up to `retries`
   (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
-  restarted. With a `github_identity`, exit code 75 alone neither restarts the session nor makes it `transient`: the
-  agent may already have pushed or replied. Two cases differ (#1016): a sandbox that provably never
-  started restarts within `retries` even with a `github_identity`, because no GitHub action could have
-  happened. Only the Kubernetes runtime proves that today, out of band: its client records the proof in
-  the exchange's private directory (never in sandbox output or stderr, which the command can forge)
-  when the failure happened before the command launched. Uncertain status counts as started, and
+  restarted (a lost sandbox's text is never treated as context exhaustion). With a `github_identity`, a
+  sandbox lost midway is classified from the loss itself, never from the agent's text or a backend text
+  classification; its `transient` class is marked `retry_blocked`: the agent may already have pushed or
+  replied, so neither the session restarts nor a run retry repeats that. Two cases differ (#1016): a sandbox
+  that provably never started restarts within `retries` even with a `github_identity`, because no GitHub
+  action could have happened. Only the Kubernetes runtime proves that today, out of band: its client records
+  the proof in the exchange's private directory (never in sandbox output or stderr, which the command can
+  forge) when the failure happened before the command launched. Uncertain status counts as started, and
   Docker's pre-start failure (exit 125) is ambiguous with the command's own exit code, so Docker never
   counts as proven never-started. A sandbox lost midway with a `github_identity` restarts only with the
-  agent step's explicit `restart_on_lost_sandbox: true`. A restarted session that follows an attempt
-  which may have acted on GitHub receives a prompt warning that the earlier session was interrupted and
-  may already have pushed commits or posted comments, reviews or replies, and to check remote branches
-  and existing comments and replies before repeating anything. The first prompt is unchanged.
+  agent step's explicit `restart_on_lost_sandbox: true`, which also lifts `retry_blocked`. A restarted
+  session that follows an attempt which may have acted on GitHub receives a prompt warning that the earlier
+  session was interrupted and may already have pushed commits or posted comments, reviews or replies, and to
+  check remote branches and existing comments and replies before repeating anything. The first prompt is
+  unchanged.
   **Risk:** with `restart_on_lost_sandbox: true`, an agent that already commented, reviewed, replied or
   pushed before its sandbox was lost may repeat those actions despite the warning; enable it only where
   duplicate comments, reviews, replies or pushes can be tolerated or cleaned up.
+- A lost execution sandbox (`ClusterExecLost`, exit 75) is reported first in the step summary with its
+  known reason (e.g. `Evicted` and the kubelet message), followed by the agent's own stderr marked as
+  agent output. The Kubernetes client waits a short bounded time for the kubelet's terminal pod status
+  so that reason also reaches `execution_diagnostics`; when the pod is gone or stays running, the summary
+  says the sandbox was lost for an unknown reason. Failures of the agent itself with a live sandbox are
+  reported as before.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

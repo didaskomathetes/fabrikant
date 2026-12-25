@@ -23,10 +23,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import gitstage
 from .failures import failed
-from .gitenv import hardened_git_env
 from .gitops import run_worktree_path
+from .gitops import stage as gitstage
+from .gitops.env import hardened_git_env
 from .i18n import t
 from .runmodel import FailureKind
 

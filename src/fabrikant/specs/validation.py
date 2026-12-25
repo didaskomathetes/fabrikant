@@ -35,10 +35,11 @@ from ..backends._oneshot import csv_arg
 from ..backends.registry import BACKEND_ENV_VAR
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
-from ..gitauth import origin_url, project_remote
 from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
-from ..hosting import registered_providers
-from ..hosting.select import HOSTING_KEY
+from ..gitops.auth import origin_url, project_remote
+from ..hosting import HostingConfigError, registered_providers, repo_host
+from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
+from ..hosting.select import HOSTING_KEY, resolve_kind
 from ..i18n import t as _t
 from ..runs import LOCK_KEY_SEP
 from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
@@ -50,6 +51,7 @@ from ..secrets import redact_text
 from ..steps import ci_run, extra_context
 from ..steps import registry as step_registry
 from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
+from ..steps.review import _same_model
 from . import schema, snapshot, sources
 
 
@@ -287,15 +289,19 @@ _logged_identity_warnings: set[str] = set()
 _checked_push_identities: set[tuple[str, str, str, str]] = set()
 
 
+def _walk_step(step: dict, where: str) -> Iterator[tuple[str, dict]]:
+    """``(location, step)`` for ``step`` and its (nested) ``verify.checks``."""
+    yield where, step
+    yield from _walk_steps(step.get("checks"), f"{where}: verify-Check")
+
+
 def _walk_steps(steps: object, prefix: str) -> Iterator[tuple[str, dict]]:
     """``(location, step)`` for every step, including (nested) ``verify.checks``."""
     if not isinstance(steps, list):
         return
     for i, st in enumerate(steps):
         if isinstance(st, dict):
-            where = f"{prefix} {i}"
-            yield where, st
-            yield from _walk_steps(st.get("checks"), f"{where}: verify-Check")
+            yield from _walk_step(st, f"{prefix} {i}")
 
 
 def _walk_spec_steps(spec: dict) -> Iterator[tuple[str, dict]]:
@@ -398,11 +404,16 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
     (:func:`fabrikant.sources.script_drift_warnings`); a push identity whose installation does not reach the
     project repository with the permissions it needs (:func:`push_identity_warnings`); a ``pr_review``
-    ``escalate_on_fix_failure`` without any ``escalation`` step in the project
-    (:func:`_fix_escalation_warnings`). Warnings only, never validation errors.
+    ``escalate_on_fix_failure`` without an escalation loop that starts for the pull request
+    (:func:`fabrikant.specs.fix_escalation.fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same
+    known model as the last ``agent`` step before it (:func:`_review_model_warnings`); on GitLab, an unbalanced
+    pair of role tokens (one set, the other falling back to the general token) and a sandboxed step opting into a
+    static GitLab token (:func:`_gitlab_identity_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
+    from .fix_escalation import fix_escalation_warnings  # local: that module needs this one
+
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
         if isinstance(ldef, dict):
@@ -419,20 +430,78 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         found += sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
-    return found + _host_image_warnings(spec) + _fix_escalation_warnings(spec)
+    return (
+        found
+        + _host_image_warnings(spec)
+        + fix_escalation_warnings(spec)
+        + _review_model_warnings(spec)
+        + _gitlab_identity_warnings(spec)
+    )
 
 
-def _fix_escalation_warnings(spec: dict) -> list[str]:
-    """pr_review steps with ``escalate_on_fix_failure`` when the project has no ``escalation`` step: the marker
-    would have no escalation run to turn it into a ``human_input`` request (warning only, never an error)."""
-    steps = list(_walk_spec_steps(spec))
-    if any(st.get("type") == "escalation" for _, st in steps):
+def _gitlab_identity_warnings(spec: dict) -> list[str]:
+    """GitLab-only identity warnings (ADR 0062 amendment 2026-12-24, ADR 0093):
+
+    - Exactly one of the builder/reviewer role token variables is set: the other role falls back to the general
+      ``FABRIKANT_GITLAB_TOKEN``.
+    - An agent step, or a shell step with ``sandboxed: true``, has ``github_identity`` and
+      ``allow_agent_token: true``: the sandbox receives a static GitLab project access token that stays valid
+      until someone rotates it.
+
+    GitHub projects get none of these, and no warning contains a token value."""
+    try:
+        kind = resolve_kind(spec=spec)
+    except HostingConfigError:  # an error of :func:`_validate_spec_hosting`
         return []
-    return [
-        _t("specs.escalate_on_fix_failure_needs_escalation", where=where)
-        for where, st in steps
-        if st.get("type") == "pr_review" and st.get("escalate_on_fix_failure") is True
-    ]
+    if kind != "gitlab":
+        return []
+    found: list[str] = []
+    set_vars = {var for var in GITLAB_ROLE_TOKEN_ENV.values() if os.environ.get(var, "").strip()}
+    if len(set_vars) == 1:
+        (missing_role, missing_var) = next(
+            (role, var) for role, var in GITLAB_ROLE_TOKEN_ENV.items() if var not in set_vars
+        )
+        found.append(_t("specs.gitlab_role_token_fallback_warning", role=missing_role, missing=missing_var))
+    for where, st in _walk_spec_steps(spec):
+        sandbox_exposes_token = (
+            (st.get("type") == "agent" or (st.get("type") == "shell" and st.get("sandboxed") is True))
+            and bool(st.get("github_identity"))
+            and st.get("allow_agent_token") is True
+        )
+        if sandbox_exposes_token:
+            found.append(_t("specs.gitlab_sandbox_static_token_warning", where=where))
+    return found
+
+
+def _review_model_warnings(spec: dict) -> list[str]:
+    """``review``/``pr_review`` steps whose known model equals the last top-level ``agent`` step's known model.
+
+    Static counterpart of the runtime cold-critic check (reusing :func:`_same_model`); only warns when both
+    models are declared in the spec. An unknown model (e.g. from ``FABRIKANT_AGENT_MODEL`` or a connection)
+    stays silent, because the run-time check still catches it when the model is resolved. Like the run-time
+    tracking in :func:`fabrikant.engine._step_pass`, only top-level ``agent`` steps update the builder model;
+    review steps nested in ``verify.checks`` are still compared with the current builder.
+
+    Limit: an ``agent`` step without any backend runs its legacy ``cmd`` and leaves the run's builder model
+    unchanged, but the backend can come from the environment, so this check treats such a step like any other."""
+    found: list[str] = []
+    for lname, ldef in (spec.get("loops") or {}).items():
+        if not isinstance(ldef, dict):
+            continue
+        steps = ldef.get("steps")
+        builder_model = ""
+        for i, st in enumerate(steps if isinstance(steps, list) else []):
+            if not isinstance(st, dict):
+                continue
+            if st.get("type") == "agent":
+                builder_model = str(st.get("model") or "")
+            for where, sub in _walk_step(st, f"loop {lname} step {i}"):
+                model = str(sub.get("model") or "")
+                if sub.get("type") in ("review", "pr_review") and _same_model(model, builder_model):
+                    found.append(
+                        _t("specs.review_model_equals_builder_model_warning", where=where, model=model.strip())
+                    )
+    return found
 
 
 def _host_image_warnings(spec: dict) -> list[str]:
@@ -818,11 +887,18 @@ def _validate_spec_paths(spec: dict, *, check_root: bool) -> list[str]:
 
 
 def _validate_spec_hosting(spec: dict) -> list[str]:
-    """A string ``hosting`` must name a registered provider (the schema checks non-strings)."""
+    """A string ``hosting`` must name a registered provider; a ``github`` URL must have a readable host
+    (the schema checks non-strings)."""
     hosting_name = spec.get(HOSTING_KEY)
     # The schema type-checks non-strings; only here: a string must be a registered provider.
     if isinstance(hosting_name, str) and hosting_name.strip().lower() not in registered_providers():
         return [_t("specs.must_be_registered_provider", v1=HOSTING_KEY, v2=registered_providers(), name=hosting_name)]
+    github_ref = spec.get("github")
+    if isinstance(github_ref, str):
+        try:
+            repo_host(github_ref)
+        except HostingConfigError:
+            return [_t("specs.github_url_unreadable_host")]
     return []
 
 

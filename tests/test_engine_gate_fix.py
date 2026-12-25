@@ -63,15 +63,15 @@ def fake_agent(monkeypatch):
         calls["sessions"].append((step["name"], backend, prompt))
         return calls["fixes"].pop(0)(ctx)
 
-    orig_apply = connections.apply_to_step
+    orig_resolve = connections.resolve_step
 
-    def apply(step):
+    def resolve(step):
         calls["connections"].append(step.get("name"))
-        return orig_apply(step)
+        return orig_resolve(step)
 
     monkeypatch.setattr(engine, "_dispatch_step", dispatch)
     monkeypatch.setattr(engine, "_step_agent_backend", session)
-    monkeypatch.setattr(connections, "apply_to_step", apply)
+    monkeypatch.setattr(connections, "resolve_step", resolve)
     return calls
 
 
@@ -137,9 +137,9 @@ def test_invalid_connection_fails_the_fix_session_as_environment(
     def bad(step):
         if step["type"] == "agent":
             raise connections.InvalidConnection("unknown connection 'x'")
-        return step
+        return step, ""
 
-    monkeypatch.setattr(connections, "apply_to_step", bad)
+    monkeypatch.setattr(connections, "resolve_step", bad)
     rec = run_loop("gf_conn", "s")
     test = next(s for s in rec["steps"] if s["name"] == "test")
     fix = test[EXTRA_RECORDS_KEY][0]
