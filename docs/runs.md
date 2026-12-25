@@ -287,7 +287,10 @@ modal), the history filters by it.
 Classification happens at the source (`src/fabrikant/failures.py`): steps report the class in the result or raise
 typed errors; text patterns exist only as a fallback for foreign CLI output (agent CLIs, `git`). With
 `transient`, a run can carry `retry_after` (UTC), e.g. from `Retry-After`. The class doesn't change the flow
-behavior; auto-retry builds on it (ADR 0036).
+behavior; auto-retry builds on it (ADR 0036). Failed runs and steps can also carry `retry_blocked: true`: the
+failure class is known and stays meaningful (e.g. `transient`), but automatic retries are explicitly withheld —
+for example a sandbox lost midway for an agent with `github_identity`, which may already have pushed or replied.
+Retry chains, backfill and the relay treat `retry_blocked` like a non-retryable failure.
 
 ## Failure summary and log excerpt
 

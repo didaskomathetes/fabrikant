@@ -427,21 +427,30 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
   transient error, classified by its text (e.g. a truncated stream without `finish_reason`) or, when the text names
   no cause, by exit code 75 of a one-shot CLI (e.g. a lost sandbox pod) — up to `retries`
   (default 2). The worktree keeps the work, so the fresh session can continue; exhausted context is not
-  restarted. With a `github_identity`, exit code 75 alone neither restarts the session nor makes it `transient`: the
-  agent may already have pushed or replied. Two cases differ (#1016): a sandbox that provably never
-  started restarts within `retries` even with a `github_identity`, because no GitHub action could have
-  happened. Only the Kubernetes runtime proves that today, out of band: its client records the proof in
-  the exchange's private directory (never in sandbox output or stderr, which the command can forge)
-  when the failure happened before the command launched. Uncertain status counts as started, and
+  restarted (a lost sandbox's text is never treated as context exhaustion). With a `github_identity`, a
+  sandbox lost midway and reported only by exit code 75 keeps its class (usually `transient`) but is marked
+  `retry_blocked`: the agent may already have pushed or replied, so neither the session restarts nor a run
+  retry repeats that; text/backend errors are still classified normally. Two cases differ (#1016): a sandbox
+  that provably never started restarts within `retries` even with a `github_identity`, because no GitHub
+  action could have happened. Only the Kubernetes runtime proves that today, out of band: its client records
+  the proof in the exchange's private directory (never in sandbox output or stderr, which the command can
+  forge) when the failure happened before the command launched. Uncertain status counts as started, and
   Docker's pre-start failure (exit 125) is ambiguous with the command's own exit code, so Docker never
   counts as proven never-started. A sandbox lost midway with a `github_identity` restarts only with the
-  agent step's explicit `restart_on_lost_sandbox: true`. A restarted session that follows an attempt
-  which may have acted on GitHub receives a prompt warning that the earlier session was interrupted and
-  may already have pushed commits or posted comments, reviews or replies, and to check remote branches
-  and existing comments and replies before repeating anything. The first prompt is unchanged.
+  agent step's explicit `restart_on_lost_sandbox: true`, which also lifts `retry_blocked`. A restarted
+  session that follows an attempt which may have acted on GitHub receives a prompt warning that the earlier
+  session was interrupted and may already have pushed commits or posted comments, reviews or replies, and to
+  check remote branches and existing comments and replies before repeating anything. The first prompt is
+  unchanged.
   **Risk:** with `restart_on_lost_sandbox: true`, an agent that already commented, reviewed, replied or
   pushed before its sandbox was lost may repeat those actions despite the warning; enable it only where
   duplicate comments, reviews, replies or pushes can be tolerated or cleaned up.
+- A lost execution sandbox (`ClusterExecLost`, exit 75) is reported first in the step summary with its
+  known reason (e.g. `Evicted` and the kubelet message), followed by the agent's own stderr marked as
+  agent output. The Kubernetes client waits a short bounded time for the kubelet's terminal pod status
+  so that reason also reaches `execution_diagnostics`; when the pod is gone or stays running, the summary
+  says the sandbox was lost for an unknown reason. Failures of the agent itself with a live sandbox are
+  reported as before.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

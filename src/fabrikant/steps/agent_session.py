@@ -313,7 +313,7 @@ def _handle_failed_agent_session(
     auth_evidence = _github_auth_evidence(last, messages)
     acts_on_github = bool(identity_role)
     auth_retryable = acts_on_github and (is_github_auth_failure(text) or bool(auth_evidence))
-    exhausted = is_context_exhausted(text)
+    exhausted = is_context_exhausted(text) and not last.get("sandbox_lost")
     failure = _session_failure(
         last,
         auth_retryable=auth_retryable,

@@ -149,6 +149,7 @@ runs = Table(
     Column("error", Text),
     Column("failure_kind", Text),
     Column("retry_after", Text),
+    Column("retry_blocked", Boolean),
     Column("retry_of", Text),
     Column("replay_of", Text),
     Column("push_branch", Text),
@@ -198,6 +199,7 @@ steps = Table(
     Column("output", Text),
     Column("failure_kind", Text),
     Column("retry_after", Text),
+    Column("retry_blocked", Boolean),
     Column("verdict", Text),  # business outcome (migration 0003)
     CheckConstraint("idx >= 0", name="idx_non_negative"),
     CheckConstraint(in_enum("status", StepStatus), name="status"),

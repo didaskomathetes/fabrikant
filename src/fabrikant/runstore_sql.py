@@ -160,6 +160,7 @@ _RUN_FIELDS: Mapping[str, str] = {
     "error": _TEXT,
     "failure_kind": _TEXT,
     "retry_after": _TEXT,
+    "retry_blocked": _BOOL,
     "retry_of": _TEXT,
     "replay_of": _TEXT,
     "push_branch": _TEXT,
@@ -192,6 +193,7 @@ _STEP_FIELDS: Mapping[str, str] = {
     "output": _TEXT,
     "failure_kind": _TEXT,
     "retry_after": _TEXT,
+    "retry_blocked": _BOOL,
     "verdict": _TEXT,
 }
 _STEP_NESTED = ("usage", "review", "verify", EXTRA_RECORDS_KEY)
@@ -497,7 +499,9 @@ class _Children:
     def step(self, row: Mapping) -> dict[str, Any]:
         key = (row["run_id"], row["idx"])
         out = {"name": row["name"], "type": row["type"], "status": row["status"]}
-        out |= _present(row, ("duration_s", "summary", "output", "failure_kind", "retry_after", "verdict"))
+        out |= _present(
+            row, ("duration_s", "summary", "output", "failure_kind", "retry_after", "retry_blocked", "verdict")
+        )
         if (usage := self.usage.get(key)) is not None:
             out["usage"] = _present(usage, tuple(_USAGE_FIELDS))
         if (review := self.reviews.get(key)) is not None:

@@ -36,7 +36,7 @@ Defaults for missing or wrongly typed fields:
   otherwise ``approved`` if the run was resumed (``resumed``/``approved_by``), else ``pending``.
 - ``failure_kind`` (ADR 0035): for failed runs (``fail``/``error``) or steps (``fail``/``timeout``/
   ``error``) missing or unknown → ``unknown`` (legacy data, no backfill); otherwise ``None``.
-  ``retry_after``: ``""``.
+  ``retry_after``: ``""``. ``retry_blocked``: ``False`` (only ``True`` is stored).
 - ``attempt`` (ADR 0036): ``0``; only non-negative integers remain, otherwise ``0``.
 - ``steps_output`` and unknown fields are ignored.
 """
@@ -285,6 +285,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         ),
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
         retry_after=_text(d.get("retry_after")),
+        retry_blocked=d.get("retry_blocked") is True,
         verdict=_text(d.get("verdict")),
         extra_records=extras,
         kind=parse_record_kind(d.get("kind")),
@@ -378,6 +379,7 @@ def parse_run(rec: Mapping[str, Any], project: str | None = None) -> Run:
         error=_text(rec.get("error")),
         failure_kind=_failure_kind(rec, status in FAILED_RUN_STATUSES),
         retry_after=_text(rec.get("retry_after")),
+        retry_blocked=rec.get("retry_blocked") is True,
         retry_of=_text(rec.get("retry_of")),
         replay_of=_text(rec.get("replay_of")),
         push_branch=_text(rec.get(PUSH_BRANCH_FIELD)),
