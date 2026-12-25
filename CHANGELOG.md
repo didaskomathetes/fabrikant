@@ -11,6 +11,10 @@ All notable changes to fabrikant are documented here. The format follows
 - `claude_code` connections with a stored secret now need an explicit `auth_mode` (`api_key` or
   `subscription`): existing connections that already have a secret fail as `environment` until an admin sets
   the mode or removes the secret. The mode is never derived from the secret's shape.
+- A `password` set on a `claude_code` step was ignored and is now used as its login; it needs `auth_mode` on
+  the step (`api_key` or `subscription`), otherwise the step fails as `environment`.
+- Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM
+  connections (e.g. from `http` to a CLI driver); enter a new secret or clear the stored one.
 - **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
   `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
   hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.

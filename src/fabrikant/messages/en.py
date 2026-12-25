@@ -331,6 +331,7 @@ MESSAGES: dict[str, str] = {
     "connections.auth_mode_invalid": "auth_mode must be 'api_key' or 'subscription'",
     "connections.driver_change_keep_secret": "Connection '{name}': cannot keep the stored secret when changing the driver — enter a new secret or clear the stored one",
     "connections.claude_code_auth_mode_required": "Connection '{name}': a claude_code secret requires an explicit authentication mode — set auth_mode to 'api_key' or 'subscription'",
+    "connections.claude_code_step_auth_mode_required": "Step: a claude_code password requires a valid auth_mode — set auth_mode on the step to 'api_key' or 'subscription'",
     "connections.claude_code_api_key_prefix": "Connection '{name}': auth_mode 'api_key' requires a secret with the Anthropic API key prefix '{prefix}'",
     "connections.claude_code_subscription_prefix": "Connection '{name}': auth_mode 'subscription' accepts a subscription token, not a secret with the Anthropic API key prefix '{prefix}'",
     "connections.auth_mode_only_claude_code": "Connection '{name}': auth_mode is only supported for claude_code agent connections",

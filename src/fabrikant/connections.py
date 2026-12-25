@@ -80,15 +80,23 @@ def parse_auth_mode(value: Any) -> AuthMode | None:
         raise InvalidConnection(_t("connections.auth_mode_invalid")) from None
 
 
-def validate_claude_auth(secret: str, auth_mode: Any, *, name: str) -> AuthMode | None:
+def validate_claude_auth(secret: str, auth_mode: Any, *, name: str, step: bool = False) -> AuthMode | None:
     """Check a claude_code secret against its explicit authentication mode.
 
     A secret requires a mode; ``api_key`` needs the Anthropic API-key prefix and ``subscription``
-    must not carry it. The error names the connection and the ``auth_mode`` setting, never the secret."""
-    mode = parse_auth_mode(auth_mode)
+    must not carry it. The error names the connection (or the step for a step's own password) and the
+    ``auth_mode`` setting, never the secret."""
+    try:
+        mode = parse_auth_mode(auth_mode)
+    except InvalidConnection:
+        if step:
+            raise InvalidConnection(_t("connections.claude_code_step_auth_mode_required")) from None
+        raise
     if not secret:
         return mode
     if mode is None:
+        if step:
+            raise InvalidConnection(_t("connections.claude_code_step_auth_mode_required"))
         raise InvalidConnection(_t("connections.claude_code_auth_mode_required", name=name))
     if mode is AuthMode.API_KEY and not secret.startswith(CLAUDE_API_KEY_PREFIX):
         raise InvalidConnection(_t("connections.claude_code_api_key_prefix", name=name, prefix=CLAUDE_API_KEY_PREFIX))
@@ -705,19 +713,19 @@ def resolve_step(step: dict, *, with_secret: bool = True) -> tuple[dict, str]:
     step_password = str(out.get("password") or "").strip()
     if step_password:
         out["password"] = step_password
-    else:
-        out.pop("password", None)
-    if step_password:
         # A step's auth_mode applies only to the step's own password, never to a connection secret.
         if with_secret and out.get("backend") == CLAUDE_CODE_DRIVER:
-            validate_claude_auth(step_password, out.get("auth_mode"), name=conn.name)
-    elif conn.secret:
-        out["password"] = conn.secret
-        # The connection's mode decides for its secret; never let a step auth_mode replace or supply it.
-        out["auth_mode"] = conn.auth_mode.value if conn.auth_mode is not None else ""
-        if with_secret and out.get("backend") == CLAUDE_CODE_DRIVER:
-            validate_claude_auth(conn.secret, conn.auth_mode, name=conn.name)
-    elif conn.auth_mode is not None and not out.get("auth_mode"):
-        out["auth_mode"] = conn.auth_mode.value
-    own_target = any(str(step.get(field) or "").strip() for field in ("endpoint", "username", "password"))
+            validate_claude_auth(step_password, out.get("auth_mode"), name=conn.name, step=True)
+    else:
+        out.pop("password", None)
+        if conn.secret:
+            out["password"] = conn.secret
+            # The connection's mode decides for its secret; never let a step auth_mode replace or supply it.
+            out["auth_mode"] = conn.auth_mode.value if conn.auth_mode is not None else ""
+            if with_secret and out.get("backend") == CLAUDE_CODE_DRIVER:
+                validate_claude_auth(conn.secret, conn.auth_mode, name=conn.name)
+        elif conn.auth_mode is not None and not out.get("auth_mode"):
+            out["auth_mode"] = conn.auth_mode.value
+    own_fields = ("password",) if out.get("backend") == CLAUDE_CODE_DRIVER else ("endpoint", "username", "password")
+    own_target = any(str(step.get(field) or "").strip() for field in own_fields)
     return out, "" if own_target else conn.name

@@ -1325,6 +1325,24 @@ def test_connections_put_driver_change_cannot_keep_the_stored_secret(fabrikant_u
     assert _put_conn(fabrikant_url, "c", clear)[0] == 200
 
 
+def test_connections_put_llm_driver_change_cannot_keep_the_stored_secret(fabrikant_url):
+    start = {
+        "kind": "llm",
+        "driver": "http",
+        "endpoint": "http://h/v1/chat/completions",
+        "model": "m",
+        "secret": "key-secret-123",
+    }
+    assert _put_conn(fabrikant_url, "c", start)[0] == 200
+    change = {"kind": "llm", "driver": "claude", "endpoint": "", "model": "sonnet"}
+    status, resp, _ = _put_conn(fabrikant_url, "c", change)
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "secret" in error.lower() and start["secret"] not in error
+    assert _put_conn(fabrikant_url, "c", {**change, "secret": "sk-ant-new"})[0] == 200
+    assert _put_conn(fabrikant_url, "c", {**change, "clear_secret": True})[0] == 200
+
+
 def test_connections_put_roundtrips_the_models_list(fabrikant_url):
     """ADR 0052 amendment: PUT carries ``models`` (id + optional pricing), GET shows them back;
     an update without ``models`` keeps the stored list, an explicit empty list clears it."""

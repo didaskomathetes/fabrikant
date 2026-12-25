@@ -200,6 +200,14 @@ def test_changing_the_driver_cannot_keep_a_stored_secret():
     assert saved.driver == "opencode" and saved.secret == ""
 
 
+def test_changing_an_llm_driver_cannot_keep_a_stored_secret():
+    connections.save_connection(_llm(name="llm", secret="key-secret-123"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(_llm(name="llm", driver="claude", endpoint="", secret=""), keep_secret=True)
+    message = str(exc.value)
+    assert "llm" in message and "secret" in message.lower() and "key-secret-123" not in message
+
+
 def test_changing_the_driver_to_claude_code_cannot_keep_an_opencode_password():
     connections.save_connection(_agent(name="oc"))
     with pytest.raises(InvalidConnection) as exc:
@@ -725,6 +733,32 @@ def test_resolve_step_names_no_connection_when_the_step_overrides_its_target(own
     step, name = connections.resolve_step({"type": "agent", "connection": "oc", **own})
     assert name == ""
     assert own.items() <= step.items()
+
+
+@pytest.mark.parametrize("leftover", [{"endpoint": "http://leftover:1"}, {"username": "leftover"}])
+def test_resolve_step_claude_code_leftover_endpoint_and_username_are_not_own_targets(leftover):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc", **leftover})
+    assert name == "cc"
+    assert step["password"] == "sk-ant-api03-conn" and step["auth_mode"] == "api_key"
+
+
+def test_resolve_step_claude_code_step_password_wins_over_the_connection():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    step, name = connections.resolve_step(
+        {"type": "agent", "connection": "cc", "password": "sk-ant-oat01-own", "auth_mode": "subscription"}
+    )
+    assert name == ""
+    assert step["password"] == "sk-ant-oat01-own" and step["auth_mode"] == "subscription"
+
+
+def test_resolve_step_claude_code_step_password_without_auth_mode_names_the_step():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step({"type": "agent", "connection": "cc", "password": "sk-ant-oat01-own"})
+    message = str(exc.value)
+    assert "step" in message.lower() and "auth_mode" in message
+    assert "connection" not in message.lower() and "cc" not in message and "sk-ant-oat01-own" not in message
 
 
 def test_resolve_step_auth_mode_is_not_an_own_target_and_connection_mode_wins():
