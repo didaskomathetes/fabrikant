@@ -47,6 +47,18 @@ class TestGitHubParseRepo:
         r = GitHubProvider().parse_repo("https://github.com/owner/name")
         assert (r.host, r.slug) == ("github.com", "owner/name")
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://github.com:443/owner/name",
+            "https://github.com:8443/owner/name",
+            "https://user:token@github.com:443/owner/name",
+        ],
+    )
+    def test_https_url_with_port_and_credentials(self, url):
+        r = GitHubProvider().parse_repo(url)
+        assert (r.host, r.owner, r.name) == ("github.com", "owner", "name")
+
     def test_ssh_url(self):
         r = GitHubProvider().parse_repo("git@github.com:owner/name")
         assert (r.host, r.slug) == ("github.com", "owner/name")
@@ -58,6 +70,13 @@ class TestGitHubParseRepo:
     def test_url_without_name_raises(self):
         with pytest.raises(HostingConfigError):
             GitHubProvider().parse_repo("https://github.com/owner/")
+
+    def test_errors_never_include_credentials_or_unreadable_path(self):
+        url = "https://bot:pa/ss@github.com/owner/name"
+        with pytest.raises(HostingConfigError) as exc:
+            GitHubProvider().parse_repo(url)
+        rendered = str(exc.value)
+        assert "pa/ss" not in rendered and "ss@github.com" not in rendered and "/owner/name" not in rendered
 
 
 # --------------------------------------------------------------------------- GitLab: parse_repo
@@ -79,6 +98,10 @@ class TestGitLabParseRepo:
         r = GitLabProvider().parse_repo("git@gitlab.example.com:owner/name")
         assert (r.host, r.slug) == ("gitlab.example.com", "owner/name")
 
+    def test_ssh_scheme_url(self):
+        r = GitLabProvider().parse_repo("ssh://git@gitlab.example.com:2222/owner/name")
+        assert (r.host, r.slug) == ("gitlab.example.com", "owner/name")
+
     def test_unparseable_slug_raises(self):
         with pytest.raises(HostingConfigError):
             GitLabProvider().parse_repo("no-slash")
@@ -86,6 +109,17 @@ class TestGitLabParseRepo:
     def test_url_without_name_raises(self):
         with pytest.raises(HostingConfigError):
             GitLabProvider().parse_repo("https://h.co/onlyowner")
+
+    def test_errors_never_include_credentials_or_unreadable_path(self):
+        for url in (
+            "https://bot:pa/ss@gitlab.example.com/owner/name",
+            "https://gitlab.example.com:port/owner/name",
+        ):
+            with pytest.raises(HostingConfigError) as exc:
+                GitLabProvider(host="gitlab.example.com").parse_repo(url)
+            rendered = str(exc.value)
+            assert "pa/ss" not in rendered and "ss@gitlab.example.com" not in rendered and "/owner/name" not in rendered
+            assert "port" not in rendered
 
 
 # --------------------------------------------------------------------------- normalization
@@ -2552,9 +2586,71 @@ def test_a_rerun_is_ordered_by_host_timestamp_when_reported():
         ("https://user:pass-word@gitlab.example.org:8443/g/p", "gitlab.example.org:8443"),
         ("http://[2001:db8::1]:8080/g/p", "[2001:db8::1]:8080"),
         ("http://user@[2001:db8::1]/g/p", "[2001:db8::1]"),
-        ("https://gitlab.example.org:port/g/p", None),
+        ("https://gitlab.example.org:443/g/p", "gitlab.example.org"),
+        ("http://gitlab.example.org:80/g/p", "gitlab.example.org"),
+        ("ssh://git@gitlab.example.org:2222/g/p", "gitlab.example.org"),
+        ("ssh://git@gitlab.example.org/g/p", "gitlab.example.org"),
+        ("file:///tmp/repo", None),
+        ("/tmp/repo", None),
         ("g/p", None),
     ],
 )
 def test_repo_host_keeps_the_address_and_drops_credentials(ref, host):
     assert hosting_base.repo_host(ref) == host
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "https://gitlab.example.org:port/g/p",
+        "https://bot:pa/ss@gitlab.example.org/g/p",
+        "https://[::1/g/p",
+    ],
+)
+def test_repo_host_rejects_unreadable_host_without_the_url(ref):
+    with pytest.raises(HostingConfigError) as exc:
+        hosting_base.repo_host(ref)
+    rendered = str(exc.value)
+    assert ref not in rendered and "pa/ss" not in rendered and "/g/p" not in rendered
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://gitlab.example.org:port/g/p",
+        "https://bot:pa/ss@gitlab.example.org/g/p",
+    ],
+)
+def test_unreadable_github_url_sends_no_request(monkeypatch, url):
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
+    monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "provider-selection-token")
+    for key in gitlab_mod.GITLAB_ROLE_TOKEN_ENV.values():
+        monkeypatch.delenv(key, raising=False)
+
+    def no_request(req, timeout):
+        pytest.fail("no request may be sent for an unreadable host")
+
+    monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", no_request)
+    spec = {"hosting": "gitlab", "github": url}
+    with pytest.raises(HostingConfigError):
+        get_provider("g/p", spec=spec).default_branch("g/p")
+
+
+def test_ssh_github_url_names_the_host_and_sends_only_there(monkeypatch):
+    import io
+
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
+    monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "provider-selection-token")
+    for key in gitlab_mod.GITLAB_ROLE_TOKEN_ENV.values():
+        monkeypatch.delenv(key, raising=False)
+    seen: list[str] = []
+
+    def fake_urlopen(req, timeout):
+        seen.append(req.full_url)
+        return io.BytesIO(b'{"default_branch": "main"}')
+
+    monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", fake_urlopen)
+    provider = get_provider("g/p", spec={"hosting": "gitlab", "github": "ssh://git@gitlab.example.org/g/p"})
+    assert isinstance(provider, GitLabProvider)
+    assert provider.default_branch("g/p") == "main"
+    assert seen == ["https://gitlab.example.org/api/v4/projects/g%2Fp"]

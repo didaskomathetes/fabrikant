@@ -405,7 +405,7 @@ def identity_env(role: str) -> dict[str, str]:
     hosting_env = hosting_select.subprocess_env(spec)
     if kind != "gitlab":
         env = {**_g().github_env(role), **hosting_env}
-        for key in GITLAB_ROLE_TOKEN_ENV.values():
+        for key in (TOKEN_ENV, *GITLAB_ROLE_TOKEN_ENV.values()):
             env[key] = ""
         return env
     try:

@@ -37,7 +37,7 @@
     },
     "gitlab_host": {
       "type": "string",
-      "description": "GitLab host for owner/name repos (default FABRIKANT_GITLAB_HOST, else gitlab.com). git fetch/push authenticate with the GitLab token on this host only."
+      "description": "GitLab host for owner/name repos: a non-GitHub URL in the step's repo wins, then this key, then a non-GitHub URL in github, then FABRIKANT_GITLAB_HOST, else gitlab.com. git fetch/push authenticate with the GitLab token on this host only."
     },
     "gitlab_base_url": {
       "type": "string",

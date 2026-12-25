@@ -814,6 +814,7 @@ MESSAGES: dict[str, str] = {
     "specs.loop_trigger_mapping_expected": "loop {lname} trigger {i}: Mapping erwartet",
     "specs.approval_reason_must_be_a": "{where}: approval_reason muss ein String (Template) sein",
     "specs.must_be_registered_provider": "{v1} muss ein registrierter Provider sein {v2} (ist {name!r})",
+    "specs.github_url_unreadable_host": "github:-URL hat keinen lesbaren Host",
     "specs.loop_trigger_exclude_labels": "loop {lname} trigger {i}: exclude_labels nur für on_issue/on_pr, Liste nicht-leerer Strings (ist {exclude!r})",
     "steps.agent.github_identity_only_for_cli": "github_identity: nur für CLI-Backends (claude_code, codex, copilot; opencode in der Sandbox), nicht {v1}",
     "steps.agent.agent_step_prompt_or_prompt": "agent-step: prompt oder prompt_file fehlt",

@@ -172,6 +172,8 @@ def test_hosting_kind(mod, monkeypatch, repo, hosting, kind):
         ("o/r", {"hosting": "github"}),
         ("o/r", {"hosting": "gitlab"}),
         ("https://github.com/o/r", {}),
+        ("https://github.com:443/o/r", {}),
+        ("https://user:token@github.com/o/r", {}),
         ("https://gitlab.example.org/g/p", {}),
         ("https://gitlab.example.org:8443/g/p", {}),
         ("o/r", {}),

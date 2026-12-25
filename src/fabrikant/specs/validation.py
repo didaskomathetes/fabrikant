@@ -37,7 +37,7 @@ from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
 from ..gitauth import origin_url, project_remote
 from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
-from ..hosting import registered_providers
+from ..hosting import HostingConfigError, registered_providers, repo_host
 from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
 from ..hosting.select import HOSTING_KEY, resolve_kind
 from ..i18n import t as _t
@@ -883,11 +883,18 @@ def _validate_spec_paths(spec: dict, *, check_root: bool) -> list[str]:
 
 
 def _validate_spec_hosting(spec: dict) -> list[str]:
-    """A string ``hosting`` must name a registered provider (the schema checks non-strings)."""
+    """A string ``hosting`` must name a registered provider; a ``github`` URL must have a readable host
+    (the schema checks non-strings)."""
     hosting_name = spec.get(HOSTING_KEY)
     # The schema type-checks non-strings; only here: a string must be a registered provider.
     if isinstance(hosting_name, str) and hosting_name.strip().lower() not in registered_providers():
         return [_t("specs.must_be_registered_provider", v1=HOSTING_KEY, v2=registered_providers(), name=hosting_name)]
+    github_ref = spec.get("github")
+    if isinstance(github_ref, str):
+        try:
+            repo_host(github_ref)
+        except HostingConfigError:
+            return [_t("specs.github_url_unreadable_host")]
     return []
 
 

@@ -26,7 +26,7 @@ A project spec (`*.fabrikant.yaml` / `*.fabrikant.json`) defines loops that run 
 | `max_parallel` | → `numeric` | optional | Maximum parallel runs of this project (integer >= 1, default 3, ADR 0028). |
 | `github` | string | optional | GitHub repo as owner/name. Default repo for on_issue/on_pr triggers, issue/pr steps and alerts. |
 | `hosting` | string | optional | Code-hosting provider name, e.g. github, gitlab, or a registered third-party provider. Inferred from the repo host if omitted. |
-| `gitlab_host` | string | optional | GitLab host for owner/name repos (default FABRIKANT_GITLAB_HOST, else gitlab.com). git fetch/push authenticate with the GitLab token on this host only. |
+| `gitlab_host` | string | optional | GitLab host for owner/name repos: a non-GitHub URL in the step's repo wins, then this key, then a non-GitHub URL in github, then FABRIKANT_GITLAB_HOST, else gitlab.com. git fetch/push authenticate with the GitLab token on this host only. |
 | `gitlab_base_url` | string | optional | GitLab API base URL, e.g. http://gitlab.internal/api/v4 for an instance without https; overrides gitlab_host for API calls and git authentication. |
 | `repo` | object | optional | Git repo of the project: every run gets a worktree detached on origin/<branch> (ADR 0028). |
 | `github_env_file` | string | optional | Absolute path to a KEY=VALUE file with GitHub tokens (GITHUB_TOKEN, GITHUB_REVIEWER_TOKEN). |

@@ -57,7 +57,7 @@ MODE_FILE = "100644"
 MODE_SUBMODULE = "160000"
 HTTP_NOT_FOUND = 404
 HTTP_UNPROCESSABLE = 422
-_GITHUB_REMOTE = re.compile(r"github\.com[:/](?P<repo>[^/]+/[^/]+?)(?:\.git)?/?$")
+_GITHUB_REMOTE = re.compile(r"github\.com(?::\d+)?[:/](?P<repo>[^/]+/[^/]+?)(?:\.git)?/?$")
 # Wording as with `git push`, so logs/failure classes look the same.
 NON_FAST_FORWARD = "rejected (non-fast-forward)"
 

@@ -50,15 +50,16 @@ from .base import (
     RequiredChecks,
     Review,
     SignedPush,
+    is_github_host,
+    repo_host,
 )
 from .registry import register_provider
 
 if TYPE_CHECKING:
     from .. import ghapp
 
-# ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they fall through to ``_GITHUB_URL``.
+# ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they are parsed separately.
 _GITHUB_SLUG = re.compile(r"^(?P<owner>[^/:@]+)/(?P<name>[^/:@]+?)(?:\.git)?/?$")
-_GITHUB_URL = re.compile(r"^(?:https?://|git@)(?:[^@/]+@)?(?P<host>github\.com)[:/](?P<path>.+?)(?:\.git)?/?$")
 
 
 def _normalize_http_error(error: urllib.error.HTTPError) -> NoReturn:
@@ -598,13 +599,24 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
         m = _GITHUB_SLUG.match(ref)
         if m:
             return RepoRef(self.HOST, m.group("owner"), m.group("name"))
-        m = _GITHUB_URL.match(ref)
-        if m:
-            owner, _, name = m.group("path").partition("/")
-            if not name:
-                raise HostingConfigError(f"unparseable GitHub repo ref: {ref!r}")
-            return RepoRef(self.HOST, owner, name)
-        raise HostingConfigError(f"unparseable GitHub repo ref: {ref!r}")
+        if ref.startswith("git@"):
+            rest = ref[len("git@") :]
+            host, sep, path = rest.partition(":")
+            if not sep:
+                host, sep, path = rest.partition("/")
+            owner, _, name = path.lstrip("/").partition("/")
+            if sep and host.lower() == self.HOST and owner and name:
+                return RepoRef(self.HOST, owner, name.removesuffix(".git"))
+            raise HostingConfigError("unparseable GitHub repo ref")
+        if "://" in ref:
+            host = repo_host(ref)
+            if not is_github_host(host):
+                raise HostingConfigError("unparseable GitHub repo ref")
+            owner, _, name = urllib.parse.urlsplit(ref).path.strip("/").partition("/")
+            if not owner or not name:
+                raise HostingConfigError("unparseable GitHub repo ref")
+            return RepoRef(self.HOST, owner, name.removesuffix(".git"))
+        raise HostingConfigError("unparseable GitHub repo ref")
 
     # -- issues --------------------------------------------------------------
     def create_issue(self, ref, title, body="", labels=None, milestone=None):

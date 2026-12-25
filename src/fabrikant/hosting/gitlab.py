@@ -455,24 +455,23 @@ class GitLabProvider(Provider):
     # -- repo / urls ---------------------------------------------------------
     def parse_repo(self, ref: str) -> RepoRef:
         ref = (ref or "").strip()
-        if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
-            parts = urllib.parse.urlsplit(ref)
-            path = parts.path.strip("/")
-            owner, _, name = path.partition("/")
-            host = repo_host(ref)
-            if not host or not owner or not name:
-                raise HostingConfigError(f"unparseable GitLab repo URL on {host or '?'}: {path!r}")
-            return RepoRef(host, owner, name.removesuffix(".git"))
         if ref.startswith("git@"):
-            host = ref[len("git@") :].partition(":")[0]  # strip the ``git@`` prefix
-            _, _, path = ref.partition(":")
+            host, _, path = ref[len("git@") :].partition(":")
             owner, _, name = path.partition("/")
+            if not host or not owner or not name:
+                raise HostingConfigError("unparseable GitLab repo ref")
+            return RepoRef(host, owner, name.removesuffix(".git"))
+        if "://" in ref:
+            host = repo_host(ref)
+            if not host:
+                raise HostingConfigError("unparseable GitLab repo ref")
+            owner, _, name = urllib.parse.urlsplit(ref).path.strip("/").partition("/")
             if not owner or not name:
-                raise HostingConfigError(f"unparseable GitLab repo ref: {ref!r}")
+                raise HostingConfigError("unparseable GitLab repo ref")
             return RepoRef(host, owner, name.removesuffix(".git"))
         owner, _, name = ref.partition("/")
         if not owner or not name:
-            raise HostingConfigError(f"unparseable GitLab repo ref: {ref!r}")
+            raise HostingConfigError("unparseable GitLab repo ref")
         return RepoRef(self._host, owner, name.removesuffix(".git"))
 
     # -- issues --------------------------------------------------------------

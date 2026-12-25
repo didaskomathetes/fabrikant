@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -219,10 +220,18 @@ def hosting_kind(repo: str) -> str:
     if explicit:
         return explicit
     ref = repo.strip()
-    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
-        host = ref.split("://", 1)[1].split("/", 1)[0].lower()
-    elif ref.startswith("git@"):
-        host = ref.split("@", 1)[1].split(":", 1)[0].lower()
+    if ref.lower().startswith("file://") or ref.startswith(("/", "./", "../", "~/")):
+        return GITHUB
+    if ref.startswith("git@"):
+        host = ref.partition("@")[2].partition(":")[0].lower()
+    elif "://" in ref:
+        try:
+            host = urllib.parse.urlsplit(ref).hostname
+        except ValueError:
+            host = None
+        if not host:
+            return GITHUB
+        host = host.lower()
     else:
         return GITHUB
     return GITHUB if host == GITHUB_HOST else "gitlab"

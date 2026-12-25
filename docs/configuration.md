@@ -178,7 +178,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_ENV_FILE` | `~/.config/fabrikant/fabrikant.env` | Env file with the GitHub tokens |
 | `FABRIKANT_COMMIT_VIA` | `git` | How commits are pushed: `git` or `api` (the project's `commit_via` wins) |
 | `FABRIKANT_REVIEWER_LOGIN` | — | Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do |
-| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host (the spec's `gitlab_host` wins) |
+| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host fallback (order: URL in the step's `repo`, `gitlab_host`, URL in `github`, this variable, `gitlab.com`) |
 | `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token (fallback for every role) |
 | `FABRIKANT_GITLAB_BUILDER_TOKEN` (secret) | — | GitLab project access token for the builder (`dev`) role |
 | `FABRIKANT_GITLAB_REVIEWER_TOKEN` (secret) | — | GitLab project access token for the reviewer (`reviewer`) role |
@@ -300,10 +300,14 @@ Maintainers may merge) refuses a merge into the default branch; set the project'
 Developers so the builder can merge, rather than making the builder a Maintainer (a leaked Maintainer token could
 change the protected branch).
 
+The GitLab host is resolved in this order (first match wins): a non-GitHub URL in the step's `repo`,
+`gitlab_host`, a non-GitHub URL in `github`, `FABRIKANT_GITLAB_HOST`, `gitlab.com`. A URL in `github` therefore
+wins over the variable (and over the old behaviour that only looked at `gitlab_host` / `FABRIKANT_GITLAB_HOST`).
+
 `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
-when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or `gitlab_host`, else
-`FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an HTTP header in git's environment, not in the
-remote URL. Other hosts, SSH remotes and remotes with their own credentials use git's own setup.
+when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or the host resolved in the order
+above. The token goes to git as an HTTP header in git's environment, not in the remote URL. Other hosts, SSH remotes
+and remotes with their own credentials use git's own setup.
 
 **Works on GitLab** (tested against GitLab CE in CI, `tests/test_gitlab_integration.py`):
 

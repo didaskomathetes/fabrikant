@@ -149,8 +149,9 @@ dispatcher:
   # `FABRIKANT_GITLAB_TOKEN` and both role tokens `FABRIKANT_GITLAB_BUILDER_TOKEN` and
   # `FABRIKANT_GITLAB_REVIEWER_TOKEN` as needed: the pods do not inherit the server's environment, so with only
   # `FABRIKANT_GITLAB_TOKEN` listed both roles silently fall back to it (while `fabrikant validate` on the server
-  # sees both role tokens and does not warn). Do not route these keys through `FABRIKANT_AGENT_ENV_EXTRA`, which
-  # also delivers them to steps without an identity. Empty: the run Job pods
+  # sees both role tokens and does not warn). Do not route these keys through `FABRIKANT_AGENT_ENV_EXTRA`: role
+  # tokens are cleared for steps without an identity on both hosts, but a host `agent` step without an identity on
+  # a GitHub project still receives the general `FABRIKANT_GITLAB_TOKEN` through that list. Empty: the run Job pods
   # carry only the database URL. The keys must exist in `existingSecret` (Helm cannot check the Secret's
   # contents; a missing key leaves the run Job pod in CreateContainerConfigError). Trust note: the run
   # Job pods are the runs' own orchestrators — listing `FABRIKANT_SECRET_KEY` lets them decrypt every

@@ -324,23 +324,32 @@ class WebhookEvent:
 def repo_host(ref: str | None) -> str | None:
     """The host (and port, if any) of a repo reference, or ``None`` for a bare ``owner/name`` slug.
 
-    Understands ``http(s)://`` URLs and ``git@host:owner/name`` SSH refs. User name and
-    password embedded in an HTTP URL are never part of the returned host. Shared by
-    provider selection and the adapters' own host resolution (so a factory can resolve
-    its host without importing :mod:`fabrikant.hosting.select`).
+    Understands ``http(s)://`` and ``ssh://`` URLs as well as ``git@host:owner/name`` SSH refs.
+    User name and password embedded in a URL are never part of the returned host. Local paths
+    and ``file://`` remotes name no host (``None``). A value containing ``://`` whose host
+    cannot be read raises :class:`HostingConfigError` without echoing the value. Shared by
+    provider selection and the adapters' own host resolution (so a factory can resolve its
+    host without importing :mod:`fabrikant.hosting.select`).
     """
     if not ref:
         return None
     ref = ref.strip()
-    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
-        parts = urlsplit(ref)
+    if not ref:
+        return None
+    if ref.lower().startswith("file://") or ref.startswith(("/", "./", "../", "~/")):
+        return None
+    if "://" in ref:
         try:
+            parts = urlsplit(ref)
             host = parts.hostname
             port = parts.port
-        except ValueError:
-            return None
+        except ValueError as e:
+            raise HostingConfigError("repo reference has no readable host") from e
         if not host:
-            return None
+            raise HostingConfigError("repo reference has no readable host")
+        scheme = parts.scheme.lower()
+        if scheme == "ssh" or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+            port = None
         if ":" in host:  # IPv6: ``hostname`` drops the brackets an address needs
             host = f"[{host}]"
         return f"{host}:{port}" if port is not None else host

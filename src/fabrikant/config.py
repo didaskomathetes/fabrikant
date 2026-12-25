@@ -1084,7 +1084,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _H,
         "Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do",
     ),
-    EnvVar("FABRIKANT_GITLAB_HOST", _H, "GitLab host (the spec's `gitlab_host` wins)", "`gitlab.com`"),
+    EnvVar(
+        "FABRIKANT_GITLAB_HOST",
+        _H,
+        "GitLab host fallback (order: URL in the step's `repo`, `gitlab_host`, URL in `github`, this variable, `gitlab.com`)",
+        "`gitlab.com`",
+    ),
     EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token (fallback for every role)", secret=True),
     EnvVar(
         "FABRIKANT_GITLAB_BUILDER_TOKEN",
