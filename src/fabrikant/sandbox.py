@@ -49,7 +49,9 @@ repos do not travel in, and on the way back the gitlink check rejects them.
 This way the agent can write neither the host repo's `.git` (hooks, config) nor files
 outside the worktree. `cancel()` additionally stops the container
 (`docker rm -f`) — a `killpg` on the docker CLI process group does not end the image
-— and discards the result.
+— and discards the result. On an agent step timeout, the entrypoint instead stops only the
+agent's process tree (SIGTERM to the entrypoint, trapped) and still exports its result, which
+the host checks and applies before the container or pod is removed (#1077).
 """
 
 from __future__ import annotations
@@ -132,6 +134,7 @@ _FORBIDDEN_MODES = frozenset({"120000", "160000"})
 IN_BUNDLE = "/in/base.bundle"
 OUT_DIR = "/out"
 RESULT_BUNDLE_NAME = "result.bundle"
+ENTRYPOINT_PID_NAME = "fabrikant-entrypoint.pid"
 WORK_DIR = "/work"
 # uv cache on the container's /tmp, away from the worktree: the clone and helpers walking it
 # (e.g. check-adr-numbers.py) must never see or bundle the downloaded wheels.
@@ -188,6 +191,16 @@ _FORCE_ADD = ("add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul")
 _ENTRYPOINT_GIT = f"git -c user.name={_GIT_NAME} -c user.email={_GIT_EMAIL}"
 
 
+# Executed inside the sandbox by the transport on an agent timeout: signals the entrypoint shell
+# (which traps TERM, stops the agent and its process tree, then exports the result bundle as after a
+# normal end). The entrypoint records its PID in `/out` at start.
+ENTRYPOINT_PID_PATH = f"{OUT_DIR}/{ENTRYPOINT_PID_NAME}"
+STOP_AGENT_SCRIPT = f'p=$(cat {shlex.quote(ENTRYPOINT_PID_PATH)}) || exit 1; kill -TERM "$p"'
+# Name of the per-run marker on the agent's environment (name=unique value). Descendants inherit it
+# even after reparenting or a new session; the entrypoint itself and its helpers never carry it.
+AGENT_MARKER_VAR = "FABRIKANT_SANDBOX_AGENT_ID"
+
+
 def entrypoint_script(
     work_dir: str = WORK_DIR, in_bundle: str = IN_BUNDLE, out_dir: str = OUT_DIR, carry: tuple[str, ...] = CARRY_DIRS
 ) -> str:
@@ -242,15 +255,81 @@ stage_carry() {{
   rm -f "$raw"
   return $status
 }}
-rc=0
-"$@" || rc=$?
-{{ stage_all && git {unstage} {dirs} \\
-  && carried=$(mktemp) && stage_carry \\
-  && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
-  && {_ENTRYPOINT_GIT} \\
-    commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result" \\
-  && git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD; }} >&2 \\
-  || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
+agent_pid=""
+stop_requested=0
+nonce=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')
+[ -n "$nonce" ] || nonce="$$-$(date +%s)"
+agent_marker="{AGENT_MARKER_VAR}=$nonce"
+agent_pid_running() {{
+  [ -n "$agent_pid" ] || return 1
+  [ -r "/proc/$agent_pid/status" ] || return 1
+  while read -r key state rest; do
+    [ "$key" = "State:" ] || continue
+    case "$state" in
+      Z|X) return 1 ;;
+      *) return 0 ;;
+    esac
+  done <"/proc/$agent_pid/status" 2>/dev/null
+  return 1
+}}
+agent_pids() {{
+  # Between fork and exec the agent child does not yet carry the marker in its environ.
+  agent_pid_running && printf '%s\\n' "$agent_pid"
+  for proc in /proc/[0-9]*; do
+    [ -r "$proc/environ" ] || continue
+    if tr '\\0' '\\n' <"$proc/environ" 2>/dev/null | grep -Fqx "$agent_marker"; then
+      printf '%s\\n' "${{proc#/proc/}}"
+    fi
+  done
+}}
+stop_agent() {{
+  stop_requested=1
+  pids=$(agent_pids)
+  [ -n "$pids" ] || return 0
+  kill -TERM $pids 2>/dev/null || true
+  i=0
+  while [ "$i" -lt 10 ]; do
+    sleep 0.1
+    pids=$(agent_pids)
+    [ -z "$pids" ] && return 0
+    i=$((i+1))
+  done
+  while [ "$i" -lt 30 ]; do
+    pids=$(agent_pids)
+    [ -z "$pids" ] && return 0
+    kill -KILL $pids 2>/dev/null || true
+    sleep 0.1
+    i=$((i+1))
+  done
+}}
+trap 'stop_agent' TERM INT
+printf '%s\n' "$$" > {out_dir}/{ENTRYPOINT_PID_NAME} || true
+exec 3<&0
+# A non-interactive shell starts background commands with SIGINT/SIGQUIT ignored. GNU env can restore
+# both before replacing itself with the command (same PID); custom images without the option start it raw.
+if env --default-signal=INT,QUIT true 2>/dev/null; then
+  {AGENT_MARKER_VAR}="$nonce" env --default-signal=INT,QUIT "$@" <&3 &
+else
+  {AGENT_MARKER_VAR}="$nonce" "$@" <&3 &
+fi
+agent_pid=$!
+if [ "$stop_requested" = 1 ]; then stop_agent; fi
+exec 3<&-
+wait "$agent_pid"; rc=$?
+if [ "$stop_requested" = 1 ]; then
+  wait "$agent_pid" 2>/dev/null || true
+fi
+commit_failed=0
+export_result() {{
+  {{ stage_all && git {unstage} {dirs} \\
+    && carried=$(mktemp) && stage_carry \\
+    && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
+    && {_ENTRYPOINT_GIT} \\
+      commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result"; }} >&2 || commit_failed=1
+  git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD
+}}
+export_result >&2 || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
+[ "$commit_failed" = 0 ] || [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}
 exit "$rc"
 """
 
@@ -1053,50 +1132,77 @@ def _record_merges(workdir: str, parents: tuple[str, ...]) -> None:
         (git_dir / "MERGE_HEAD").write_text("\n".join(parents) + "\n", encoding="ascii")
 
 
+def _snapshot_merge_state(workdir: str) -> tuple[Path, dict[str, bytes | None]]:
+    """The host's pending merge-state files before a result is taken over, for rollback."""
+    git_dir = Path(_git(workdir, "rev-parse", "--absolute-git-dir").stdout.decode().strip())
+    return git_dir, {
+        name: (git_dir / name).read_bytes() if (git_dir / name).exists() else None for name in _MERGE_STATE_FILES
+    }
+
+
+def _restore_merge_state(git_dir: Path, state: dict[str, bytes | None]) -> None:
+    """Put pending merge state back after a failed result takeover."""
+    for name, content in state.items():
+        path = git_dir / name
+        if content is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(content)
+
+
 def apply_result(ex: Exchange, workdir: str) -> bool:
     """Take over the container's result bundle into the worktree. False = no result.
 
     A merge in the result is kept as merge state (``MERGE_HEAD``), so the next git commit records
-    the merge parents instead of squashing the merged-in commits into the run's own changes.
+    the merge parents instead of squashing the merged-in commits into the run's own changes. A
+    failed takeover restores the pending merge state it found (and ``git apply`` applies all or
+    nothing), so the worktree stays as it was before the takeover.
 
     Raises:
         SandboxError: bundle invalid/not a regular file, unsafe path or the diff cannot be applied.
         SandboxResultRejected: the result failed validation (a permanent rejection when ``retryable``
             is false; a history rewrite is ``retryable``)."""
-    _record_merges(workdir, ())  # no stale merge state from a result whose merge was not committed
-    bundle = ex.result_bundle
-    if not os.path.lexists(bundle):
-        return False
-    st = os.lstat(bundle)
-    if not stat.S_ISREG(st.st_mode):  # no symlink to host files
-        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_is"))
-    if st.st_size > MAX_BUNDLE_BYTES:
-        raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES))
-    _git(
-        workdir,
-        "-c",
-        "fetch.fsckObjects=true",
-        "-c",
-        "transfer.fsckObjects=true",
-        "fetch",
-        "-q",
-        "--no-tags",
-        "--no-write-fetch-head",
-        str(bundle),
-        f"+HEAD:{ex.result_ref}",
-    )
-    if not _result_history_is_sound(ex, workdir):
-        raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True)
-    diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
-    raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
-    _reject_unsafe_entries(_parse_raw_diff(raw))
-    patch = _git(workdir, "diff", "--binary", *diff_args).stdout
-    if len(patch) > MAX_PATCH_BYTES:
-        raise SandboxResultRejected(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
-    if patch:
-        _git(workdir, "apply", "--binary", "--whitespace=nowarn", "-", stdin=patch)
-    _record_merges(workdir, _result_merge_parents(ex, workdir))
-    return True
+    git_dir, merge_state = _snapshot_merge_state(workdir)
+    try:
+        _record_merges(workdir, ())  # no stale merge state from a result whose merge was not committed
+        bundle = ex.result_bundle
+        if not os.path.lexists(bundle):
+            return False
+        st = os.lstat(bundle)
+        if not stat.S_ISREG(st.st_mode):  # no symlink to host files
+            raise SandboxResultRejected(t("sandbox.result_rejected_result_bundle_is"))
+        if st.st_size > MAX_BUNDLE_BYTES:
+            raise SandboxResultRejected(
+                t("sandbox.result_rejected_result_bundle_too", v1=st.st_size, v2=MAX_BUNDLE_BYTES)
+            )
+        _git(
+            workdir,
+            "-c",
+            "fetch.fsckObjects=true",
+            "-c",
+            "transfer.fsckObjects=true",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--no-write-fetch-head",
+            str(bundle),
+            f"+HEAD:{ex.result_ref}",
+        )
+        if not _result_history_is_sound(ex, workdir):
+            raise SandboxResultRejected(t("sandbox.result_rejected_does_not_descend"), retryable=True)
+        diff_args = ("--no-renames", "--no-ext-diff", "--no-textconv", ex.base, ex.result_ref)
+        raw = _git(workdir, "diff", "--raw", "-z", *diff_args).stdout.decode(errors="surrogateescape")
+        _reject_unsafe_entries(_parse_raw_diff(raw))
+        patch = _git(workdir, "diff", "--binary", *diff_args).stdout
+        if len(patch) > MAX_PATCH_BYTES:
+            raise SandboxResultRejected(t("sandbox.result_rejected_patch_too_large", v1=len(patch), v2=MAX_PATCH_BYTES))
+        if patch:
+            _git(workdir, "apply", "--binary", "--whitespace=nowarn", "-", stdin=patch)
+        _record_merges(workdir, _result_merge_parents(ex, workdir))
+        return True
+    except BaseException:
+        _restore_merge_state(git_dir, merge_state)
+        raise
 
 
 def discard_exchange(ex: Exchange, workdir: str) -> None:
@@ -1106,15 +1212,29 @@ def discard_exchange(ex: Exchange, workdir: str) -> None:
     shutil.rmtree(ex.tmpdir, ignore_errors=True)
 
 
-def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> SandboxError | None:
-    """After process end: take over the result and clean up. The error (typed, see ``SandboxResultRejected``) or None.
+def stop_exchange(ex: Exchange, stop: Callable[[str], None] | None = None) -> SandboxError | None:
+    """Stop the execution's runtime once its result bundle is written/copied out; the error or None.
 
-    The execution is stopped beforehand: after a timeout/kill of the client process it may keep running
-    and still write to `/out` while we read. ``stop`` is the stop of the execution's own runtime; without
-    it, the configured runtime's (``execution.registry``)."""
+    The sandbox side of finishing: after a timeout/kill of the client process it may keep running
+    and still write to `/out` while we read. ``stop`` is the stop of the execution's own runtime;
+    without it, the configured runtime's (``execution.registry``)."""
+    if not ex.session_id:
+        return None
     try:
-        if ex.session_id:
-            (stop or _runtime().stop)(ex.session_id)
+        (stop or _runtime().stop)(ex.session_id)
+        return None
+    except SandboxError as e:
+        return e
+    except OSError as e:
+        return SandboxError(str(e))
+
+
+def finish_host(ex: Exchange, workdir: str) -> SandboxError | None:
+    """Check and apply the result bundle on the host, then drop the exchange; the error or None.
+
+    Host side of finishing, not time-limited: once the result is being checked/applied it is not
+    abandoned halfway. A failed takeover leaves the worktree as it was (:func:`apply_result`)."""
+    try:
         apply_result(ex, workdir)
         return None
     except SandboxError as e:
@@ -1123,6 +1243,22 @@ def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | No
         return SandboxError(str(e))
     finally:
         discard_exchange(ex, workdir)
+
+
+def finish_exchange(ex: Exchange, workdir: str, stop: Callable[[str], None] | None = None) -> SandboxError | None:
+    """After process end: stop the execution, take over the result and clean up.
+
+    The error (typed, see ``SandboxResultRejected``) or None. The runtime is stopped before the
+    host checks and applies the result; a result rejected is discarded."""
+    try:
+        error = stop_exchange(ex, stop)
+    except BaseException:
+        discard_exchange(ex, workdir)
+        raise
+    if error is not None:
+        discard_exchange(ex, workdir)
+        return error
+    return finish_host(ex, workdir)
 
 
 def _runtime() -> SandboxRuntime:

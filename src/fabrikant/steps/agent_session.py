@@ -267,6 +267,17 @@ def _flush_agent_messages(
         )
 
 
+def _refresh_stale_partial(last: dict, be: AgentBackend, sid: str) -> dict:
+    """Merge the backend's refreshed partial snapshot (tails, pod diagnostics) into a stale result."""
+    partial_fn = getattr(be, "partial_output", None)
+    if not callable(partial_fn):
+        return last
+    partial = partial_fn(sid)
+    if not isinstance(partial, dict):
+        return last
+    return {**last, **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}}}
+
+
 def _handle_failed_agent_session(
     be: AgentBackend,
     sid: str,
@@ -286,9 +297,15 @@ def _handle_failed_agent_session(
     max_retries: int,
     wait,
     restart_on_lost_sandbox: bool = False,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[dict | None, dict]:
-    """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result."""
-    be.cancel(sid, workdir)
+    """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result.
+
+    A stale session (`_stale_failure`) is left running by the backend: a restarted attempt cancels
+    and discards it as before, a step that ends instead salvages a sandbox session's work (#1077)."""
+    stale = bool(last.get("stale"))
+    if not stale:
+        be.cancel(sid, workdir)
     messages = be.transcript(sid, workdir)
     _flush_agent_messages(emit, lg, sname, messages, state, tool_counter)
     text = str(last.get("text") or "")
@@ -305,6 +322,9 @@ def _handle_failed_agent_session(
     )
     reason = _restart_reason(last, failure)
     if reason and not exhausted and attempt < max_retries:
+        if stale:
+            be.cancel(sid, workdir)
+            last = _refresh_stale_partial(last, be, sid)
         # Flush the evidence before restarting (#427): a stale session the retry heals must still
         # leave its partial output in the run log — `_session_failed` never runs on this path.
         _emit_failure_evidence(emit, last)
@@ -322,8 +342,16 @@ def _handle_failed_agent_session(
             )
             raise
         return None, new_carry
+    canceled = False
+    if stale:
+        canceled = _salvage_or_cancel(be, sid, workdir, emit, cancel_requested=cancel_requested)
+        last = _refresh_stale_partial(last, be, sid)
     usage = _agent_usage(last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, last)
+    if canceled:
+        _emit_failure_evidence(emit, last)
+        _emit_liveness(emit, last)
+        raise cancellation.RunCanceled()
     result = _session_failed(
         last,
         sid,
@@ -436,6 +464,34 @@ def _validate_agent_backend_config(backend_name: str, endpoint: str, model: str)
     return None
 
 
+def _salvage_or_cancel(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    cancel_requested: Callable[[], bool] | None = None,
+) -> bool:
+    """Stop a timed-out or stale session: take over a sandbox session's work if supported, else cancel.
+
+    ``cancel_requested`` is checked before the host applies a taken-over result and again after the
+    takeover. Returns whether a cancel arrived meanwhile (the exchange was discarded): the caller
+    flushes the transcript/evidence and records usage before raising ``RunCanceled``. The takeover
+    checks read the store fresh (without the polling throttle)."""
+    salvage = getattr(be, "salvage_timeout", None)
+    if callable(salvage):
+        try:
+            warning = salvage(sid, workdir, cancel_requested=cancel_requested)
+        except Exception as e:  # noqa: BLE001 - best effort takeover must not break the timeout result
+            warning = str(e)
+            with contextlib.suppress(Exception):
+                be.cancel(sid, workdir)
+        if warning:
+            emit(f"  ⚠ {warning}")
+    else:
+        be.cancel(sid, workdir)
+    return cancel_requested is not None and cancel_requested()
+
+
 def _flush_agent_timeout_transcript(
     be: AgentBackend,
     sid: str,
@@ -446,9 +502,13 @@ def _flush_agent_timeout_transcript(
     emitted_n: int,
     recorded_n: int,
     tool_counter: _ToolCallCounter,
-) -> None:
-    """Cancel a timed-out session and flush its remaining transcript to the log (best effort)."""
-    be.cancel(sid, workdir)
+    cancel_requested: Callable[[], bool] | None = None,
+) -> bool:
+    """Cancel a timed-out session and flush its remaining transcript to the log (best effort).
+
+    Returns whether a cancel request arrived during the takeover; the caller still records usage
+    and evidence before raising ``RunCanceled``."""
+    canceled = _salvage_or_cancel(be, sid, workdir, emit, cancel_requested=cancel_requested)
     # suppress: in the timeout case the backend may be gone — a transcript error must not additionally
     # crash the (already failed) step.
     with contextlib.suppress(Exception):
@@ -456,6 +516,7 @@ def _flush_agent_timeout_transcript(
         _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
         if lg is not None:
             _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+    return canceled
 
 
 def _agent_timeout_evidence(be: AgentBackend, sid: str, last: dict, emit) -> tuple[dict, str]:
@@ -568,11 +629,23 @@ def _agent_timeout_result(
     model: str,
     carry: dict,
     billing: Billing,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Result of a session that timed out while polling."""
     # Timeout (while condition false) — no retry: restarting a hanging
     # session would only double the wait time.
-    _flush_agent_timeout_transcript(be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter)
+    canceled = _flush_agent_timeout_transcript(
+        be,
+        sid,
+        workdir,
+        emit,
+        lg,
+        sname,
+        state.emitted_n,
+        state.recorded_n,
+        tool_counter,
+        cancel_requested=cancel_requested,
+    )
     # Make the timeout output usable: last known text + tools,
     # so one sees WHAT the session was waiting for (instead of just
     # "timeout after 1800s"). On a persistent backend error name
@@ -580,6 +653,8 @@ def _agent_timeout_result(
     usage = _agent_usage(state.last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, state.last)
     evidence, tail = _agent_timeout_evidence(be, sid, state.last, emit)
+    if canceled:
+        raise cancellation.RunCanceled()
     if state.last_err:
         err_extra: dict = {"usage": usage}
         if record := _record_evidence(evidence, tail):
@@ -664,8 +739,12 @@ class _AgentRun:
         return bool(self.ctx.get("project") and self.ctx.get("run_id"))
 
     def cancel_requested(self) -> bool:
-        """Whether a human asked to cancel this run."""
+        """Whether a human asked to cancel this run (polling the store at most every 0.5 s)."""
         return self.cancelable and cancellation.requested(str(self.ctx["project"]), str(self.ctx["run_id"]))
+
+    def cancel_requested_now(self) -> bool:
+        """Whether a human asked to cancel this run, reading the store without the polling throttle."""
+        return self.cancelable and cancellation.requested(str(self.ctx["project"]), str(self.ctx["run_id"]), force=True)
 
     def wait(self, delay: float) -> None:
         """Cancel-aware wait (ADR 0098): raises RunCanceled when the run is cancelled meanwhile."""
@@ -811,6 +890,7 @@ def _attempt_timeout(run: _AgentRun, attempt: _AgentAttempt) -> dict:
         run.model,
         run.carry,
         run.billing,
+        run.cancel_requested_now,
     )
 
 
@@ -835,6 +915,7 @@ def _attempt_failed(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         run.max_retries,
         run.wait,
         restart_on_lost_sandbox=run.restart_on_lost_sandbox,
+        cancel_requested=run.cancel_requested_now,
     )
     if result is None and not attempt.state.last.get("sandbox_not_started"):
         run.prior_session_started = True

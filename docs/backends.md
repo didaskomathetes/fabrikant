@@ -283,10 +283,16 @@ Can be enabled individually; see the ADRs.
   and git; template with claude-code, codex, copilot, opencode, gh, Python/uv:
   `docker build -t fabrikant/agent-sandbox:latest deploy/agent-sandbox` (versions via `--build-arg`, base images
   pinned by digest; fabrikant starts it with `--pull never`). A GitHub token only enters the container with
-  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`). Where the
-  exchange's time goes is measurable: `scripts/measure-sandbox-exchange.py` times every phase (bundle, transfer
-  payload, clone, `docker run`, and with `--k8s` the pod create/start/upload) on a built or an existing
-  repository (#148).
+  `github_identity`; without it all token variables are empty (also for projects with `github_env_file`). When an
+  agent step reaches its `timeout` — or a session goes silent past `stale_after` and the step does not restart it —
+  only the agent and its process tree are stopped: the sandbox entrypoint still exports the agent's commits and
+  uncommitted changes. The container or pod is stopped once the bundle is written (Kubernetes: copied out), and only
+  then fabrikant checks and applies the result (best effort; stopping/copying is time-bounded, the host check and
+  apply are not interrupted; a rejected or missing result is logged and discarded, and the step still fails as
+  before). Cancelled runs and sessions restarted within the step still discard their sandbox changes. Where the
+  exchange's time goes is measurable: `scripts/measure-sandbox-exchange.py` times
+  every phase (bundle, transfer payload, clone, `docker run`, and with `--k8s` the pod create/start/upload) on a
+  built or an existing repository (#148).
 - **Sandbox runtime (ADR 0075):** agents and shell steps start through one port, `fabrikant.execution`. Without the
   sandbox the host adapter runs the command in the worktree as before; with it the configured isolated adapter does
   (`FABRIKANT_SANDBOX_RUNTIME`, default `docker`). A runtime other than `docker` with the sandbox off is an error
