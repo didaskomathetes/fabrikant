@@ -1495,7 +1495,7 @@ MESSAGES: dict[str, str] = {
     "step_run.gate.approval": "approval: true",
     "step_run.gate.approval_when": "approval_when",
     "step_run.gate.dynamic": "vom Step gesetztes Gate",
-    "step_run.gate.human_gate": "human_gate: kritisch",
+    "step_run.gate.human_gate": "human_gate",
     "step_run.gate.tier": "Tier-Gate",
     "step_run.summary": "{loop} · {step} ({gate}) {detail}",
     "step_run.stale_not_waiting": "Run {run_id} wartet nicht mehr auf diese Anfrage (Status {status})",

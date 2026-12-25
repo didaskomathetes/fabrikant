@@ -5,6 +5,9 @@ from __future__ import annotations
 import pytest
 
 from fabrikant import gitops
+from fabrikant.approval import ApprovalRequest
+from fabrikant.decisions import step_run
+from fabrikant.decisions.model import DecisionRequest
 from fabrikant.steps import human_gate
 
 FILES_ADR = [{"filename": "docs/adr/0001-x.md", "additions": 1, "deletions": 1, "patch": "+x"}]
@@ -142,6 +145,27 @@ def test_always_pauses_when_not_critical(monkeypatch, lang, what, prefix, summar
     assert len(emits) == 1 and emits[0].startswith(prefix) and what in emits[0]
     assert ctx["human_gate_passed"] == "true"
     assert calls["llm"] == 1  # the check still runs as today
+
+
+def test_always_non_critical_request_summary_is_not_labelled_critical(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": False, "gate_reason": "ok"})
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r", "always": True}, lambda m: None)
+    approval = ApprovalRequest(reason=res["approval"]["reason"], step="gate", what=res["approval"]["what"])
+    subject = step_run.subject_for(approval, run_id="r1", loop="hotfix", step_index=1)
+    req = DecisionRequest(
+        id="dr_" + "0" * 24,
+        kind="step_run",
+        source="run:r1",
+        subject=subject,
+        requested_by="run:r1",
+        requested_at="2026-01-01T00:00:00Z",
+        project="p",
+        run_id="r1",
+    )
+    summary = step_run.StepRun().summary(req)
+    assert summary == "hotfix · gate (human_gate) This loop always asks for human approval"
+    assert "critical" not in summary.lower()
 
 
 def test_always_critical_names_reasons_not_the_always_text(monkeypatch):
