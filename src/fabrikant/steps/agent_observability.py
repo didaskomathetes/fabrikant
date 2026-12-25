@@ -357,14 +357,16 @@ def _session_failure(
         return reported
     if last.get("retryable"):
         return Failure(FailureKind.TRANSIENT)
-    if last.get("prose_failure"):
+    sandbox_lost = bool(last.get("sandbox_lost"))
+    prose = bool(last.get("prose_failure"))
+    if prose and not sandbox_lost:
         return Failure(FailureKind.OUTCOME)
     if auth_evidence and not is_github_auth_failure(text):
         return Failure(FailureKind.ENVIRONMENT)
-    # A lost sandbox's text is never treated as context exhaustion: the loss is the cause, so
-    # classify from the exit code (keeping `retry_blocked` for a step acting on GitHub).
-    lost_context_text = bool(last.get("sandbox_lost")) and is_context_exhausted(text)
-    failure = Failure() if lost_context_text else classify_agent_output(text)
+    # A lost sandbox's text is never treated as model prose or context exhaustion: the loss is
+    # the cause, so classify from the exit code (keeping `retry_blocked` for a step acting on GitHub).
+    lost_text = sandbox_lost and (prose or is_context_exhausted(text))
+    failure = Failure() if lost_text else classify_agent_output(text)
     if failure.kind is FailureKind.UNKNOWN:
         return _exit_code_failure(last, acts_on_github=acts_on_github, restart_on_lost_sandbox=restart_on_lost_sandbox)
     return failure
@@ -396,7 +398,7 @@ def _restart_reason(last: dict, failure: Failure) -> str | None:
         return None  # e.g. an agent with a GitHub identity may already have acted
     if failure.kind is FailureKind.AUTH:
         return None  # stale credentials never heal by restarting a session
-    if last.get("prose_failure"):
+    if last.get("prose_failure") and not last.get("sandbox_lost"):
         return "prose"
     if last.get("retryable") or failure.kind is FailureKind.TRANSIENT:
         return "transient"
@@ -554,7 +556,7 @@ def _session_failed(
     )
     if failure.kind is FailureKind.AUTH:
         emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))
-    if last.get("prose_failure"):
+    if last.get("prose_failure") and not sandbox_lost:
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     if sandbox_lost:
         summary = _lost_sandbox_summary(last, sid, exit_note, liveness, text)

@@ -1209,6 +1209,49 @@ def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
     assert fake.attempt == 1
 
 
+def test_agent_lost_sandbox_prose_failure_restarts_as_transient(monkeypatch):
+    """A lost sandbox is the cause even when the model already streamed prose: classify by exit
+    code instead of `outcome`, restart the session and do not forward `prose_failure`."""
+    lost_prose = {
+        "status": "failed",
+        "text": "all done",
+        "prose_failure": True,
+        "exit_code": 75,
+        "sandbox_lost": True,
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[lost_prose], [_done_session()]]))
+    assert res["ok"] is True and fake.attempt == 2
+
+    res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[lost_prose]] * 3), {"retries": 0})
+    assert res["ok"] is False and res["failure_kind"] == "transient"
+    assert "prose_failure" not in res
+
+
+def test_agent_lost_sandbox_prose_failure_with_github_identity_is_not_restarted(monkeypatch):
+    """A lost sandbox with a GitHub identity keeps `transient` but sets `retry_blocked`, so the
+    prose streamed before the loss does not restart the session."""
+    _set_identity_token(monkeypatch)
+    lost_prose = {
+        "status": "failed",
+        "text": "all done",
+        "prose_failure": True,
+        "exit_code": 75,
+        "sandbox_lost": True,
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    fake = _OneShotRetryFake([[lost_prose]] * 3)
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is False
+    assert res["failure_kind"] == "transient" and res["retry_blocked"] is True
+    assert "prose_failure" not in res
+    assert fake.attempt == 1
+
+
 def test_agent_never_started_sandbox_restarts_with_github_identity_and_unchanged_prompt(monkeypatch):
     """#1016: a runtime-proven never-started sandbox restarts within retries even with a github_identity;
     no GitHub action was possible, so the prompt needs no interrupted-session warning."""
@@ -1405,6 +1448,11 @@ def test_session_failed_passes_never_started_and_lost_sandbox_settings():
         ({"text": "invalid api key", "exit_code": 75}, "auth", None),
         ({"text": "boom", "failure_kind": "outcome", "exit_code": 75}, "outcome", None),
         ({"text": "all done", "prose_failure": True, "exit_code": 75}, "outcome", "prose"),
+        (
+            {"text": "all done", "prose_failure": True, "exit_code": 75, "sandbox_lost": True},
+            "transient",
+            "transient",
+        ),
         ({"text": "Sandbox: path touches .git", "result_rejected": True, "exit_code": 75}, "unknown", None),
     ],
 )
