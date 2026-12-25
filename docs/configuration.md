@@ -45,6 +45,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
 | `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
+| `FABRIKANT_COOKIE_NAME` | `fabrikant_session` | Name of the session cookie (cookie-token characters only; a `__Host-` name needs `FABRIKANT_COOKIE_SECURE=1`) |
 | `FABRIKANT_COOKIE_SECURE` | — | `1` marks the session cookie `Secure` (behind TLS) |
 | `FABRIKANT_OIDC_ISSUER` | — | OIDC issuer URL (required for `oidc`) |
 | `FABRIKANT_OIDC_CLIENT_ID` | — | OIDC client ID (required for `oidc`) |

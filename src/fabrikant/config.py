@@ -664,6 +664,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
     EnvVar("FABRIKANT_SESSION_TTL", _S, "Lifetime of a login session in seconds (at least 60)", "`28800`"),
+    EnvVar(
+        "FABRIKANT_COOKIE_NAME",
+        _S,
+        "Name of the session cookie (cookie-token characters only; a `__Host-` name needs `FABRIKANT_COOKIE_SECURE=1`)",
+        "`fabrikant_session`",
+    ),
     EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),
     EnvVar("FABRIKANT_OIDC_ISSUER", _S, "OIDC issuer URL (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_ID", _S, "OIDC client ID (required for `oidc`)"),

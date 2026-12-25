@@ -179,12 +179,66 @@ def test_session_ttl_parsing(monkeypatch):
 
 
 def test_cookie_helpers(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_COOKIE_NAME", raising=False)
     assert auth.cookie_value(f"a=b; {auth.COOKIE_NAME}=xyz; c=d") == "xyz"
     assert auth.cookie_value("a=b") is None
     c = auth.set_cookie_header("sid")
     assert "HttpOnly" in c and "SameSite=Strict" in c and "Secure" not in c
     monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
     assert "Secure" in auth.set_cookie_header("sid")
+    assert "Max-Age=0" in auth.set_cookie_header("", clear=True)
+
+
+def test_session_cookie_name_default_custom_and_secure(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_COOKIE_NAME", raising=False)
+    monkeypatch.delenv("FABRIKANT_COOKIE_SECURE", raising=False)
+    assert auth.session_cookie_name() == auth.COOKIE_NAME
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "")
+    assert auth.session_cookie_name() == auth.COOKIE_NAME
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_two")
+    assert auth.session_cookie_name() == "fab_two"
+    monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
+    assert auth.session_cookie_name() == "__Host-fab_two"
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__Host-fab_two")
+    assert auth.session_cookie_name() == "__Host-fab_two"
+    monkeypatch.delenv("FABRIKANT_COOKIE_SECURE")
+    with pytest.raises(auth.AuthError, match="FABRIKANT_COOKIE_NAME"):
+        auth.session_cookie_name()
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["bad name", "a;b", "a=b", "a,b", "a\tb", "a\nb", "a\x1fb", "naïve", "a/b", "a:b", 'a"b', "a(b)"],
+)
+def test_session_cookie_name_rejects_invalid(monkeypatch, name):
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", name)
+    monkeypatch.delenv("FABRIKANT_COOKIE_SECURE", raising=False)
+    with pytest.raises(auth.AuthError, match="FABRIKANT_COOKIE_NAME"):
+        auth.session_cookie_name()
+
+
+def test_session_cookie_two_installations_isolated(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_COOKIE_SECURE", raising=False)
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_one")
+    first = auth.set_cookie_header("sid-one")
+    assert first.startswith("fab_one=sid-one;")
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_two")
+    second = auth.set_cookie_header("sid-two")
+    assert second.startswith("fab_two=sid-two;")
+    combined = "fab_one=sid-one; fab_two=sid-two"
+    assert auth.cookie_value(combined) == "sid-two"
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_one")
+    assert auth.cookie_value(combined) == "sid-one"
+    assert auth.cookie_value("fab_two=sid-two") is None
+    assert "fab_one=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" in auth.set_cookie_header("", clear=True)
+
+
+def test_secure_cookie_prefix_and_attributes(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_tls")
+    monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
+    cookie = auth.set_cookie_header("sid")
+    assert cookie.startswith("__Host-fab_tls=sid;")
+    assert "Secure" in cookie and "Path=/" in cookie and "Domain" not in cookie
     assert "Max-Age=0" in auth.set_cookie_header("", clear=True)
 
 
@@ -226,6 +280,15 @@ def test_serve_refuses_non_loopback_without_auth(monkeypatch):
     monkeypatch.delenv("FABRIKANT_AUTH", raising=False)
     with pytest.raises(auth.AuthError):
         server.serve(0, "0.0.0.0")
+
+
+def test_serve_refuses_invalid_cookie_name(monkeypatch):
+    from fabrikant import server
+
+    monkeypatch.delenv("FABRIKANT_AUTH", raising=False)
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "bad cookie;name")
+    with pytest.raises(auth.AuthError, match="FABRIKANT_COOKIE_NAME"):
+        server.serve(0, "127.0.0.1")
 
 
 def test_cli_serve_reports_bind_refusal(monkeypatch, capsys):
@@ -320,6 +383,25 @@ def test_session_cookie_flags(local_url):
     _, _, headers = _req(local_url + "/api/login", "POST", {"user": "admin", "password": PASSWORD})
     cookie = headers["Set-Cookie"]
     assert "HttpOnly" in cookie and "SameSite=Strict" in cookie and "Path=/" in cookie
+
+
+def test_local_login_logout_use_effective_cookie_name(local_url, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_local")
+    status, _, headers = _req(local_url + "/api/login", "POST", {"user": "operator", "password": PASSWORD})
+    assert status == 200
+    cookie = headers["Set-Cookie"]
+    assert cookie.startswith("fab_local=")
+    session_headers = {"Cookie": cookie.split(";")[0]}
+    _, body, _ = _req(local_url + "/api/session", headers=session_headers)
+    info = json.loads(body)
+    assert info["user"] == "operator"
+    session_headers[auth.CSRF_HEADER] = info["csrf"]
+    status, _, resp = _req(local_url + "/api/logout", "POST", {}, session_headers)
+    assert status == 200
+    assert resp["Set-Cookie"].startswith("fab_local=;") and "Max-Age=0" in resp["Set-Cookie"]
+    assert _req(local_url + "/api/session", headers={"Cookie": session_headers["Cookie"]})[0] == 200
+    _, body, _ = _req(local_url + "/api/session", headers={"Cookie": session_headers["Cookie"]})
+    assert json.loads(body)["user"] is None
 
 
 # ---------------------------------------------------------------- CSRF / Origin / Token

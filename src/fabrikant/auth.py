@@ -13,6 +13,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -30,6 +31,8 @@ MODE_NONE, MODE_LOCAL, MODE_OIDC = "none", "local", "oidc"
 MODES = (MODE_NONE, MODE_LOCAL, MODE_OIDC)
 
 COOKIE_NAME = "fabrikant_session"
+HOST_COOKIE_PREFIX = "__Host-"
+COOKIE_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+\-.^_`|~]+$")
 CSRF_HEADER = "X-CSRF-Token"
 DEFAULT_SESSION_TTL_S = 8 * 3600
 MIN_PASSWORD_LEN = 8
@@ -75,6 +78,27 @@ def mode() -> str:
     if value not in MODES:
         raise AuthError(t("auth.fabrikant_auth_unknown_allowed", value=value, v2=", ".join(MODES)))
     return value
+
+
+def _cookie_secure() -> bool:
+    """True when ``FABRIKANT_COOKIE_SECURE=1`` (behind TLS)."""
+    return os.environ.get("FABRIKANT_COOKIE_SECURE") == "1"
+
+
+def session_cookie_name() -> str:
+    """Effective session cookie name (``FABRIKANT_COOKIE_NAME``, default ``fabrikant_session``).
+
+    Rejects names outside cookie-token characters and a ``__Host-`` prefix without
+    ``FABRIKANT_COOKIE_SECURE=1`` (``AuthError``). With secure cookies, adds the ``__Host-``
+    prefix unless the configured name already carries it."""
+    name = os.environ.get("FABRIKANT_COOKIE_NAME", "") or COOKIE_NAME
+    if not COOKIE_NAME_RE.fullmatch(name):
+        raise AuthError(t("auth.cookie_name_invalid", name=name))
+    if name.startswith(HOST_COOKIE_PREFIX):
+        if not _cookie_secure():
+            raise AuthError(t("auth.cookie_name_host_prefix_needs_secure", name=name))
+        return name
+    return f"{HOST_COOKIE_PREFIX}{name}" if _cookie_secure() else name
 
 
 def session_ttl() -> int:
@@ -310,8 +334,10 @@ def csrf_ok(principal: Principal, supplied: str) -> bool:
     return principal.csrf is None or hmac.compare_digest(principal.csrf, supplied)
 
 
-def cookie_value(cookie_header: str, name: str = COOKIE_NAME) -> str | None:
-    """Extract the value of cookie ``name`` (default: session id) from the ``Cookie`` header."""
+def cookie_value(cookie_header: str, name: str | None = None) -> str | None:
+    """Extract the value of cookie ``name`` (default: effective session cookie name) from the ``Cookie`` header."""
+    if name is None:
+        name = session_cookie_name()
     for part in cookie_header.split(";"):
         key, _, value = part.strip().partition("=")
         if key == name and value:
@@ -322,11 +348,11 @@ def cookie_value(cookie_header: str, name: str = COOKIE_NAME) -> str | None:
 def cookie_header(name: str, value: str, max_age: int, *, same_site: str = "Strict") -> str:
     """``Set-Cookie`` value (HttpOnly; ``Secure`` via ``FABRIKANT_COOKIE_SECURE=1``); ``max_age=0`` deletes."""
     attrs = f"{name}={value}; Path=/; HttpOnly; SameSite={same_site}; Max-Age={max_age}"
-    if os.environ.get("FABRIKANT_COOKIE_SECURE") == "1":
+    if _cookie_secure():
         attrs += "; Secure"
     return attrs
 
 
 def set_cookie_header(sid: str, *, clear: bool = False) -> str:
     """Session ``Set-Cookie`` (SameSite=Strict, lifetime ``session_ttl()``)."""
-    return cookie_header(COOKIE_NAME, "" if clear else sid, 0 if clear else session_ttl())
+    return cookie_header(session_cookie_name(), "" if clear else sid, 0 if clear else session_ttl())
