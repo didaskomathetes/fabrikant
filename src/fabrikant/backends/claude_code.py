@@ -194,8 +194,12 @@ class ClaudeCodeBackend(OneShotCliBackend):
         self._auth_subject = auth_subject or claude_step_subject(CLAUDE_CODE_DRIVER)
         # Explicit authentication mode (ADR 0052 amendment): never derived from the secret's shape.
         self._auth_mode: AuthMode | None = (
-            validate_claude_auth(self._secret, auth_mode, subject=self._auth_subject) if self._secret else None
+            validate_claude_auth(self._secret, auth_mode, subject=self._auth_subject, required=False)
+            if self._secret
+            else None
         )
+        if self._auth_mode is None:
+            self._secret = None  # without a mode the secret is not used: the server's auth applies
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> ClaudeCodeBackend:

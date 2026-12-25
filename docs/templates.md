@@ -98,7 +98,9 @@ sample parameters and validates the result against the spec schema.
 ## Default retry policy
 
 Bundled templates carry a default run retry policy (ADR 0036, amendment 2026-12-24). A loop that uses a
-bundled template with `use:` gets it automatically, including existing specs:
+bundled template with `use:` gets it when the project sets `template_retry: true`. While the setting is missing,
+nothing is retried and `fabrikant validate` and the server log name the affected loops; from 0.6.0 the default is
+`true`. The policies:
 
 | Template | `max` | `backoff` | `on` | `max_wait` |
 |---|---|---|---|---|
@@ -112,8 +114,7 @@ whole, and a present block counts even with `max: 0`. A loop with any cron trigg
 (neither do its issue/PR triggers); set `retry:` on the loop to retry it. Loops copied from a template, user
 templates shadowing a bundled name, and loops with `insert:` or `steps:` get no default either.
 
-To switch it off, set `retry: {max: 0}` on the loop, or project-wide on `retry:` for all loops without their
-own `retry:` block. Before every attempt the trigger is checked again: changed label conditions dismiss the
+To switch it off for the project, set `template_retry: false`; for one loop, set `retry: {max: 0}` on it. Before every attempt the trigger is checked again: changed label conditions dismiss the
 chain, and an issue with unresolved blockers waits (under `skip_blocked: true`) without consuming budget.
 
 ## Parameters

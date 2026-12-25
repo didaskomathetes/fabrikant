@@ -15,6 +15,9 @@ from .. import config, cron
 from ..i18n import t as _t
 from .policy import RetryPolicy
 
+#: Project setting: the bundled templates' default retry policies apply (unset = no, with a warning; yes from 0.6.0).
+TEMPLATE_RETRY_KEY = "template_retry"
+
 # Canonical trigger keys (ADR 0036, terms): stable over the lifetime
 # of the job — not the id of the single tick/event/delivery.
 _ISSUE_TRIGGER_RE = re.compile(r"^on_issue:#(\d+)$")
@@ -32,8 +35,8 @@ def policy_for(spec: dict, loop_name: str) -> RetryPolicy | None:
 
     A loop ``retry`` replaces the project block completely (no field merge);
     ``max: 0`` at loop level disables a project policy for the loop. Without
-    either block, a bundled template's default applies — unless the loop has a
-    cron trigger. None = no retry. Broken blocks are spec errors (specs.py
+    either block, a bundled template's default applies if the project sets
+    ``template_retry: true`` — unless the loop has a cron trigger. None = no retry. Broken blocks are spec errors (specs.py
     validates); here parsing is tolerant (None)."""
     loop = (spec.get("loops") or {}).get(loop_name) or {}
     if "retry" in loop:
@@ -41,13 +44,18 @@ def policy_for(spec: dict, loop_name: str) -> RetryPolicy | None:
     elif spec.get("retry") is not None:
         raw = spec.get("retry")
     else:
-        defaults = spec.get(config.TEMPLATE_RETRY_DEFAULTS_KEY)
-        raw = defaults.get(loop_name) if isinstance(defaults, dict) else None
-        if raw is not None and _loop_triggers(spec, loop_name, "cron"):
-            raw = None
+        raw = template_default(spec, loop_name) if spec.get(TEMPLATE_RETRY_KEY) is True else None
     if raw is None:
         return None
     return RetryPolicy.parse(raw, f"loop {loop_name}.retry", [])
+
+
+def template_default(spec: dict, loop_name: str) -> object | None:
+    """The retry default of the loop's bundled template; None without one or with a cron trigger."""
+    defaults = spec.get(config.TEMPLATE_RETRY_DEFAULTS_KEY)
+    if not isinstance(defaults, dict) or _loop_triggers(spec, loop_name, "cron"):
+        return None
+    return defaults.get(loop_name)
 
 
 def trigger_key(spec: dict, loop_name: str, trigger: str) -> str | None:

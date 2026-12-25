@@ -236,20 +236,15 @@ def test_resolve_step_carries_auth_mode_next_to_the_password():
     assert step["auth_mode"] == "api_key" and step["password"] == "sk-ant-api03-step"
 
 
-def test_resolve_step_refuses_a_claude_connection_secret_without_auth_mode():
-    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode="subscription"))
-    with connections._store().write_tx() as db:
-        db.execute(
-            connections.update(connections.connections_table)
-            .where(connections.connections_table.c.name == "cc")
-            .values(auth_mode="")
-        )
-    with pytest.raises(InvalidConnection) as exc:
-        connections.resolve_step({"type": "agent", "connection": "cc"})
-    message = str(exc.value)
-    assert "cc" in message and "auth_mode" in message and "sk-ant-oat01-legacy" not in message
+def test_resolve_step_leaves_out_a_claude_connection_secret_without_auth_mode(caplog):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode=None), keep_auth_mode=True)
+    caplog.clear()
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc"})
+    assert name == "cc" and step["backend"] == "claude_code" and "password" not in step
+    assert "cc" in caplog.text and "auth_mode" in caplog.text and "sk-ant-oat01-legacy" not in caplog.text
+    caplog.clear()
     display, _ = connections.resolve_step({"type": "agent", "connection": "cc"}, with_secret=False)
-    assert "password" not in display
+    assert "password" not in display and not caplog.records
 
 
 def test_from_payload_rejects_unknown_kind():
@@ -752,14 +747,13 @@ def test_resolve_step_claude_code_step_password_wins_over_the_connection():
     assert step["password"] == "sk-ant-oat01-own" and step["auth_mode"] == "subscription"
 
 
-def test_resolve_step_claude_code_step_password_without_auth_mode_names_the_step():
+def test_resolve_step_claude_code_step_password_without_auth_mode_is_not_used(caplog):
     connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
-    with pytest.raises(InvalidConnection) as exc:
-        connections.resolve_step({"type": "agent", "name": "build", "connection": "cc", "password": "sk-ant-oat01-own"})
-    message = str(exc.value)
-    assert "Step 'build'" in message and "auth_mode" in message
-    assert "connection" not in message.lower() and "verbindung" not in message.lower()
-    assert "cc" not in message and "sk-ant-oat01-own" not in message
+    step, name = connections.resolve_step(
+        {"type": "agent", "name": "build", "connection": "cc", "password": "sk-ant-oat01-own"}
+    )
+    assert name == "cc" and step["password"] == "sk-ant-api03-conn" and step["auth_mode"] == "api_key"
+    assert "Step 'build'" in caplog.text and "auth_mode" in caplog.text and "sk-ant-oat01-own" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -804,18 +798,36 @@ def test_resolve_step_auth_mode_is_not_an_own_target_and_connection_mode_wins():
     assert step["auth_mode"] == "subscription" and step["password"] == "sk-ant-oat01-sub"
 
 
-def test_resolve_step_connection_without_mode_refuses_a_step_auth_mode():
-    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode="subscription"))
-    with connections._store().write_tx() as db:
-        db.execute(
-            connections.update(connections.connections_table)
-            .where(connections.connections_table.c.name == "cc")
-            .values(auth_mode="")
-        )
-    with pytest.raises(InvalidConnection) as exc:
-        connections.resolve_step({"type": "agent", "connection": "cc", "auth_mode": "subscription"})
-    message = str(exc.value)
-    assert "cc" in message and "auth_mode" in message and "sk-ant-oat01-legacy" not in message
+def test_resolve_step_connection_without_mode_ignores_a_step_auth_mode():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode=None), keep_auth_mode=True)
+    step, _ = connections.resolve_step({"type": "agent", "connection": "cc", "auth_mode": "subscription"})
+    assert "password" not in step and not step["auth_mode"]
+
+
+def test_a_client_that_does_not_send_auth_mode_keeps_the_stored_one():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-kept", auth_mode="subscription"))
+    update = _claude(name="cc", secret="", auth_mode=None, model="opus")
+    saved = connections.save_connection(update, keep_secret=True, keep_auth_mode=True)
+    assert saved.auth_mode == "subscription" and saved.model == "opus" and saved.secret == "sk-ant-oat01-kept"
+    with pytest.raises(InvalidConnection):  # a new secret has to fit the kept mode
+        connections.save_connection(_claude(name="cc", secret="sk-ant-api03-new", auth_mode=None), keep_auth_mode=True)
+
+
+def test_unused_claude_secrets_names_each_connection_and_step_once():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode=None), keep_auth_mode=True)
+    connections.save_connection(_claude(name="ok", secret="sk-ant-oat01-used", auth_mode="subscription"))
+    own = {"type": "agent", "backend": "claude_code", "password": "sk-ant-oat01-own"}
+    steps = [
+        {"type": "agent", "name": "a", "connection": "cc"},
+        {"type": "review", "name": "b", "connection": "cc"},
+        {"type": "agent", "name": "c", "connection": "ok"},
+        {**own, "name": "d"},
+        {**own, "name": "e", "auth_mode": "subscription"},
+        {"type": "shell", "name": "f", "cmd": "true"},
+    ]
+    found = connections.unused_claude_secrets({"loops": {"l": {"steps": steps}}})
+    assert len(found) == 2 and "'cc'" in found[0] and "'d'" in found[1]
+    assert "sk-ant" not in "".join(found)
 
 
 @pytest.mark.parametrize("blank", ["", "   "])

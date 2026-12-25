@@ -1,8 +1,5 @@
 """Engine helpers: record persistence (store write: indentation + redaction) and abort-status mapping."""
 
-import json
-import logging
-
 import pytest
 from helpers import stored_run
 
@@ -92,42 +89,17 @@ def test_dispatch_unknown_connection_fails_as_environment():
     assert res["failure_kind"] == FailureKind.ENVIRONMENT.value
 
 
-def test_dispatch_legacy_claude_connection_without_auth_mode_fails_as_environment(caplog):
-    """An existing claude_code connection with a secret but empty auth_mode fails before dispatch,
-    naming the connection and setting, and never exposing the secret."""
-    from fabrikant import connections
-    from fabrikant.connections import AuthMode, Connection, ConnectionKind
-    from fabrikant.engine import _dispatch_step
-    from fabrikant.failures import FailureKind
+def test_dispatch_claude_connection_without_auth_mode_runs_without_its_secret(monkeypatch, caplog):
+    from fabrikant import connections, engine_step
+    from fabrikant.connections import Connection, ConnectionKind
 
     secret = "sk-ant-oat01-legacy-secret"
-    connections.save_connection(
-        Connection(
-            "legacy-claude",
-            ConnectionKind.AGENT,
-            "claude_code",
-            model="sonnet",
-            secret=secret,
-            auth_mode=AuthMode.SUBSCRIPTION,
-        )
-    )
-    with connections._store().write_tx() as db:
-        db.execute(
-            connections.update(connections.connections_table)
-            .where(connections.connections_table.c.name == "legacy-claude")
-            .values(auth_mode="")
-        )
-    connections._invalidate()
-    calls = []
-    with caplog.at_level(logging.INFO):
-        res = _dispatch_step(
-            {}, {"type": "agent", "connection": "legacy-claude", "prompt": "x"}, lambda *_: calls.append(1)
-        )
-    assert calls == []
-    assert res["ok"] is False and res["failure_kind"] == FailureKind.ENVIRONMENT.value
-    text = json.dumps(res)
-    assert "legacy-claude" in text and "auth_mode" in text and secret not in text
-    assert secret not in caplog.text
+    conn = Connection("legacy-claude", ConnectionKind.AGENT, "claude_code", model="sonnet", secret=secret)
+    connections.save_connection(conn, keep_auth_mode=True)
+    caplog.clear()
+    step, name, failure = engine_step._with_connection({"type": "agent", "connection": "legacy-claude", "prompt": "x"})
+    assert failure is None and name == "legacy-claude" and "password" not in step
+    assert "legacy-claude" in caplog.text and "auth_mode" in caplog.text and secret not in caplog.text
 
 
 def test_run_start_defaults_and_hides_lease_token_from_repr():

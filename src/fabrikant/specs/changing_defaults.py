@@ -11,6 +11,7 @@ import yaml
 
 from .. import config
 from ..i18n import t as _t
+from ..retry.triggers import TEMPLATE_RETRY_KEY, template_default
 from . import expand
 from .validation import _walk_steps
 from .yaml import load_yaml
@@ -22,7 +23,7 @@ _MISMATCH = "breaking_mismatch"
 def changing_default_warnings(spec: dict) -> list[str]:
     """All warnings of this module for a loaded spec; none for one that did not load."""
     raw = _declared(spec)
-    return _hotfix_approval(spec, raw) + _breaking_mismatch(spec, raw)
+    return _hotfix_approval(spec, raw) + _breaking_mismatch(spec, raw) + _template_retry(spec)
 
 
 def _declared(spec: dict) -> dict:
@@ -100,3 +101,17 @@ def _loops_with_unset_param(spec: dict, raw: dict, param: str) -> list[str]:
         if param in (template.get("params") or {}):
             names.append(name)
     return names
+
+
+def _template_retry(spec: dict) -> list[str]:
+    """Loops of a bundled template that would retry failed runs if ``template_retry`` were set."""
+    if TEMPLATE_RETRY_KEY in spec or spec.get("retry") is not None:
+        return []
+    loops = [
+        name
+        for name, loop in (spec.get("loops") or {}).items()
+        if isinstance(loop, dict) and "retry" not in loop and template_default(spec, name) is not None
+    ]
+    if not loops:
+        return []
+    return [_t("specs.template_retry_default_changes", loops=", ".join(loops), release=config.NEXT_DEFAULTS_RELEASE)]

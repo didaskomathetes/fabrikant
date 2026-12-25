@@ -450,6 +450,7 @@ _TEMPLATE_RETRY_DEFAULT = {
 
 def _with_template_default(spec, default=None):
     spec[config.TEMPLATE_RETRY_DEFAULTS_KEY] = {"l": default or _TEMPLATE_RETRY_DEFAULT}
+    spec["template_retry"] = True
     return spec
 
 
@@ -461,6 +462,13 @@ def test_policy_for_bundled_template_default():
         on=frozenset({FailureKind.INTERRUPTED, FailureKind.TRANSIENT}),
         max_wait=timedelta(hours=24),
     )
+
+
+@pytest.mark.parametrize("setting", [{}, {"template_retry": False}])
+def test_policy_for_template_default_is_opt_in(setting):
+    spec = _with_template_default(_spec())
+    del spec["template_retry"]
+    assert policy_for({**spec, **setting}, "l") is None
 
 
 def test_policy_for_loop_block_replaces_template_default_without_field_merge():

@@ -177,6 +177,26 @@ def test_unset_breaking_mismatch_warns(tmp_path, monkeypatch, loop, spec_vars, w
     assert len(warnings) == int(warned) and all("loop one" in w for w in warnings)
 
 
+@pytest.mark.parametrize(
+    ("project", "loop", "warned"),
+    [
+        ({}, {}, True),
+        ({"template_retry": True}, {}, False),
+        ({"template_retry": False}, {}, False),
+        ({"retry": {"max": 0}}, {}, False),
+        ({}, {"retry": {"max": 1}}, False),
+        ({}, {"triggers": [{"type": "cron", "cron": "0 6 * * *"}]}, False),
+    ],
+)
+def test_unset_template_retry_warns(tmp_path, project, loop, warned):
+    (tmp_path / "p.md").write_text("fix it")
+    path = tmp_path / "t.fabrikant.yaml"
+    loops = {"one": {"use": "docs", "with": SAMPLE_PARAMS["docs"], **loop}}
+    path.write_text(yaml.safe_dump({"name": "t", "root": str(tmp_path), "loops": loops, **project}))
+    warnings = [w for w in specs.identity_warnings(specs.load_spec(path), check_push=False) if "template_retry" in w]
+    assert len(warnings) == int(warned) and all("one" in w for w in warnings)
+
+
 def test_list_templates_reports_required_params():
     by_name = {t.name: t for t in templates.list_templates()}
     assert by_name["develop"].required and "repo" in by_name["develop"].required
@@ -202,7 +222,9 @@ RETRY_DEFAULTS = {
 
 @pytest.mark.parametrize("name", sorted(SAMPLE_PARAMS))
 def test_template_default_retry_policy(name):
-    expanded = expand_spec({"name": "t", "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name]}}})
+    expanded = expand_spec(
+        {"name": "t", "template_retry": True, "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name]}}}
+    )
     policy = policy_for(expanded, name)
     if name not in RETRY_DEFAULTS:
         assert policy is None
@@ -251,7 +273,9 @@ def test_user_template_shadowing_bundled_name_gets_no_default(tmp_path, monkeypa
     user_dir.mkdir()
     (user_dir / "develop.loop.yaml").write_text(SHADOW_TEMPLATE)
     monkeypatch.setattr(config, "USER_TEMPLATES_DIR", user_dir)
-    expanded = expand_spec({"name": "t", "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}})
+    expanded = expand_spec(
+        {"name": "t", "template_retry": True, "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}}
+    )
     assert policy_for(expanded, "l") is None
     assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
 
@@ -261,7 +285,7 @@ def test_spec_local_template_shadowing_bundled_name_gets_no_default(tmp_path):
     local.mkdir()
     (local / "develop.loop.yaml").write_text(SHADOW_TEMPLATE)
     expanded = expand_spec(
-        {"name": "t", "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}},
+        {"name": "t", "template_retry": True, "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}},
         tmp_path / "x.fabrikant.yaml",
     )
     assert policy_for(expanded, "l") is None
@@ -272,6 +296,7 @@ def test_copied_loop_gets_no_template_default():
     expanded = expand_spec(
         {
             "name": "t",
+            "template_retry": True,
             "loops": {
                 "l": {
                     "triggers": [{"type": "on_issue", "repo": "o/r"}],
@@ -293,7 +318,7 @@ def test_copied_loop_gets_no_template_default():
 )
 def test_template_default_retry_skipped_with_insert_or_steps(extra):
     loop = {"use": "docs", "with": SAMPLE_PARAMS["docs"], **extra}
-    expanded = expand_spec({"name": "t", "loops": {"l": loop}})
+    expanded = expand_spec({"name": "t", "template_retry": True, "loops": {"l": loop}})
     assert policy_for(expanded, "l") is None
     assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
 

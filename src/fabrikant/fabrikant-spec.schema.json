@@ -159,6 +159,10 @@
     "retry": {
       "$ref": "#/$defs/retry"
     },
+    "template_retry": {
+      "type": "boolean",
+      "description": "true = loops that use a bundled template retry failed runs with that template's default policy; false = they do not. A `retry:` block of the loop or project replaces the default either way. Unset = false with a warning; the default becomes true in 0.6.0."
+    },
     "vars": {
       "type": "object",
       "description": "Spec-level variables substituted as {name} in all strings (ADR 0047). Keys must be identifiers and must not shadow reserved runtime variables (project, root, issue_number, ...).",
@@ -545,8 +549,8 @@
         "variant": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend variant." },
         "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write). pr_review: review rounds default to read-only." },
         "username": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth user (default: FABRIKANT_AGENT_USERNAME or opencode)." },
-        "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD); with backend claude_code: the CLI's own credential instead of the server's, requiring the step's own auth_mode (a blank value counts as unset; a connection's secret uses the connection's auth_mode instead). Prefer the env var or a connection over a secret in the spec." },
-        "auth_mode": { "x-types": ["agent", "review", "pr_review"], "type": "string", "enum": ["api_key", "subscription"], "description": "agent with backend claude_code: explicit authentication mode of the step's own password (`api_key` = Anthropic API key, sent as ANTHROPIC_API_KEY; `subscription` = claude setup-token OAuth token, sent as CLAUDE_CODE_OAUTH_TOKEN). Applies only to a password set on the step itself; when the secret comes from a connection, the connection's auth_mode decides, and a claude_code connection with a secret requires auth_mode on the connection. Never derived from the secret's shape." },
+        "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD); with backend claude_code: the CLI's own credential instead of the server's, used only with the step's own auth_mode (without it the server's login applies and a warning is logged; a blank value counts as unset; a connection's secret uses the connection's auth_mode instead). Prefer the env var or a connection over a secret in the spec." },
+        "auth_mode": { "x-types": ["agent", "review", "pr_review"], "type": "string", "enum": ["api_key", "subscription"], "description": "agent with backend claude_code: explicit authentication mode of the step's own password (`api_key` = Anthropic API key, sent as ANTHROPIC_API_KEY; `subscription` = claude setup-token OAuth token, sent as CLAUDE_CODE_OAUTH_TOKEN). Applies only to a password set on the step itself; when the secret comes from a connection, the connection's auth_mode decides, and without one the connection's secret is not used. Never derived from the secret's shape." },
         "tools": {
           "x-types": ["agent", "review", "pr_review"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
