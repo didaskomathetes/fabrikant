@@ -1171,6 +1171,7 @@ MESSAGES: dict[str, str] = {
     "server.sandbox_runtime_problem": "[fabrikant] Sandbox-Runtime {name}: {problem}",
     "launcher.registry.unknown_substrate": "run-launcher: unbekanntes Substrat '{name}' (verfügbar: {available})",
     "config.dispatch_poll_interval_invalid": "Ungültig: {env}={value!r} (positive endliche Sekundenzahl erwartet)",
+    "config.step_progress_interval_invalid": "Ungültig: {env}={value!r} (endliche nicht-negative Sekundenzahl erwartet); Shell-Schritt-Fortschrittsproben sind deaktiviert",
     "config.execution_invalid": "Ungültig: {env}={value!r} (`inprocess` oder `dispatcher` erwartet)",
     "config.triggers_invalid": "Ungültig: {env}={value!r} (`active` oder `paused` erwartet)",
     "dispatch.book_failure_failed": "Dispatcher: Fehler von {run_id} konnte nicht gebucht werden: {error}",

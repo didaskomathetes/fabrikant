@@ -118,6 +118,22 @@ class KubernetesRuntime:
         """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
         return ClientProcessEnv(client=client_env(), execution=env).to_environ()
 
+    def cpu_source(self, session_id: str):
+        """CPU source of a running pod: its cgroup ``cpu.stat`` (``None`` when unavailable)."""
+        from ..step_progress import CgroupCpuSource
+
+        def read() -> str | None:
+            import io
+
+            kube = runtime_api(self.settings)
+            pod = kube.pod(pod_name(session_id), manifests.CONTAINER)
+            out = io.BytesIO()
+            if pod.run(["cat", "/sys/fs/cgroup/cpu.stat"], {1: out}, 4096, timeout=2.0) != 0:
+                return None
+            return out.getvalue().decode(errors="replace")
+
+        return CgroupCpuSource(read)
+
     def stop_agent(self, session_id: str, timeout: float) -> None:
         """Signal the entrypoint in the pod to stop the agent and still export the result."""
         kube = runtime_api(self.settings)

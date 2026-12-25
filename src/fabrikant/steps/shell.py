@@ -66,7 +66,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import cancellation, hosting, pushpolicy, sandbox, step_artifacts
+from .. import cancellation, config, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..envvars import RUN_ID_ENV
@@ -97,6 +97,7 @@ from ..runmodel import (
 )
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_helper_paths, resolve_script_references
+from ..step_progress import CURRENT_STEP_CTX, STEP_PROGRESS_KIND, StepProgressSampler
 
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GITLAB_TOKEN_ENV)  # only the role token goes into the container
@@ -156,19 +157,42 @@ def _execute(
     sandboxed: bool,
     helpers: list[str],
     cancel=None,
+    progress=None,
 ):
     """Execute the command through the sandbox runtime port (ADR 0075): isolated through the ADR 0054 exchange
     (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors, timeouts and cancellation
     propagate."""
     session_id = f"shell-{uuid.uuid4().hex[:12]}"
     if sandboxed:
-        if cancel is None:
-            return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
-        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), cancel=cancel)
+        options = {}
+        if cancel is not None:
+            options["cancel"] = cancel
+        if progress is not None:
+            options["progress"] = progress
+        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), **options)
     request = ExecutionRequest(session_id=session_id, cmd=("sh", "-c", cmd), workdir=workdir, env=env, shell_step=True)
-    if cancel is None:
-        return run_execution(runtime_for(isolated=False), request, timeout)
-    return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
+    options = {}
+    if cancel is not None:
+        options["cancel"] = cancel
+    if progress is not None:
+        options["progress"] = progress
+    return run_execution(runtime_for(isolated=False), request, timeout, **options)
+
+
+def _progress_sampler(ctx: dict, step: dict, emit) -> StepProgressSampler | None:
+    """The step's progress sampler when configured and an observability event emitter is available."""
+    event_emit = getattr(emit, "event", None)
+    if not callable(event_emit):
+        return None
+    interval = config.configured_step_progress_interval()
+    if interval <= 0:
+        return None
+    step_name = str(ctx.get(CURRENT_STEP_CTX) or step.get("name") or "")
+
+    def emit_progress(attributes: dict) -> None:
+        event_emit(STEP_PROGRESS_KIND, attributes, step=step_name)
+
+    return StepProgressSampler(emit_progress, interval=interval)
 
 
 def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
@@ -447,12 +471,18 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
     artifacts = _ArtifactExchange.load(ctx, step, workdir, sandboxed, emit)
     exec_cmd = artifacts.prepare(cmd, emit)
+    progress = _progress_sampler(ctx, step, emit)
+    if progress is not None:
+        progress.start()
     try:
-        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx))
+        exec_options = {} if progress is None else {"progress": progress}
+        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx), **exec_options)
         artifacts.collect()
     except sandbox.SandboxError as e:
         return _sandbox_failure(e, emit)
     finally:
+        if progress is not None:
+            progress.stop()
         artifacts.cleanup()
     out = _ShellOutput.parse(p.stdout or "", p.stderr or "", done_marker=step.get("done_marker") is True)
     if out.created_issues:  # also when the step failed: the issues were created before the failure

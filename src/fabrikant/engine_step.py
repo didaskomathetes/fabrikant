@@ -24,6 +24,7 @@ from .observability import Level
 from .runmodel import StepStatus
 from .runstore import RunStoreError
 from .secrets import _redact
+from .step_progress import CURRENT_STEP_CTX
 from .steprecords import (
     EXTRA_RECORDS_KEY,
     RUNNING_STEP_CTX,
@@ -133,11 +134,13 @@ def _dispatch_step_with_extras(rn: Any, eff: dict, step_record: dict) -> dict:
 
     rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
     rn.ctx[RUNNING_STEP_CTX] = RunningStep.last_of(rn.record["steps"], save_output)
+    rn.ctx[CURRENT_STEP_CTX] = str(step_record.get("name") or "")
     try:
         return _eng()._dispatch_step(rn.ctx, eff, rn.emit)
     finally:
         rn.ctx.pop(_EXISTING_EXTRAS_CTX, None)
         rn.ctx.pop(RUNNING_STEP_CTX, None)
+        rn.ctx.pop(CURRENT_STEP_CTX, None)
 
 
 def _step_event_result(res: dict, stored_base: dict | None, dur: float) -> tuple[dict, float]:

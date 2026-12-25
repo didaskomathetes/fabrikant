@@ -224,8 +224,44 @@ class Histogram:
         return "\n".join(lines)
 
 
+class Gauge:
+    """Gauge with label dimensions (Prometheus ``gauge``); latest value per label combination.
+
+    Thread-safe like :class:`Counter`. Invalid (non-finite) values are rejected with ``ValueError``.
+    """
+
+    def __init__(self, name: str, help: str, labels: list[str]):
+        _validate_metric(name, help, labels)
+        self.name = name
+        self.help = help
+        self.labels = list(labels)
+        self._lock = threading.Lock()
+        self._values: dict[tuple[str, ...], float] = {}
+
+    def set(self, value: float, **labels: str) -> None:
+        """Set the gauge for the label combination; non-finite values are rejected."""
+        if not math.isfinite(value):
+            raise ValueError(t("metrics.counter_amount_must_be_finite", v1=self.name, amount=value))
+        key = tuple(str(labels.get(name, "")) for name in self.labels)
+        with self._lock:
+            self._values[key] = value
+
+    def value(self, **labels: str) -> float | None:
+        """Current value of a label combination, or ``None`` when never set."""
+        key = tuple(str(labels.get(name, "")) for name in self.labels)
+        with self._lock:
+            return self._values.get(key)
+
+    def render(self) -> str:
+        """This gauge as Prometheus text format (HELP/TYPE + samples)."""
+        with self._lock:
+            items = sorted(self._values.items())
+        return render_samples(self.name, self.help, "gauge", self.labels, items)
+
+
 _counters: list[Counter] = []
 _histograms: list[Histogram] = []
+_gauges: list[Gauge] = []
 _counters_guard = threading.Lock()
 
 
@@ -242,10 +278,27 @@ def register(counter: Counter) -> Counter:
     return counter
 
 
+def register_gauge(gauge: Gauge) -> Gauge:
+    """Registers a gauge for the global export (`render()`); duplicate names are rejected like counters."""
+    with _counters_guard:
+        if (
+            any(g.name == gauge.name for g in _gauges)
+            or any(c.name == gauge.name for c in _counters)
+            or any(h.name == gauge.name for h in _histograms)
+        ):
+            raise ValueError(t("metrics.counter_is_already_registered", v1=gauge.name))
+        _gauges.append(gauge)
+    return gauge
+
+
 def register_histogram(histogram: Histogram) -> Histogram:
     """Registers a histogram for the global export (`render()`); duplicate names are rejected like counters."""
     with _counters_guard:
-        if any(h.name == histogram.name for h in _histograms) or any(c.name == histogram.name for c in _counters):
+        if (
+            any(h.name == histogram.name for h in _histograms)
+            or any(c.name == histogram.name for c in _counters)
+            or any(g.name == histogram.name for g in _gauges)
+        ):
             raise ValueError(t("metrics.counter_is_already_registered", v1=histogram.name))
         _histograms.append(histogram)
     return histogram
@@ -256,7 +309,8 @@ def render() -> str:
     with _counters_guard:
         cs = list(_counters)
         hs = list(_histograms)
-    return "\n".join([c.render() for c in cs] + [h.render() for h in hs]) + "\n"
+        gs = list(_gauges)
+    return "\n".join([c.render() for c in cs] + [h.render() for h in hs] + [g.render() for g in gs]) + "\n"
 
 
 # KPIs (docs/roadmap.md, Factory KPIs). Each counter is registered where the
@@ -297,6 +351,24 @@ AGENT_TIME_TO_FIRST_TOKEN_SECONDS = register_histogram(
 # stream by `observability_live.MetricsSink`, not incremented by hand.
 FABRIKANT_EVENTS_TOTAL = register(
     Counter("fabrikant_events_total", "Observability events emitted, by kind and level", ["kind", "level"])
+)
+
+
+# Live step-progress series (ADR 0088, issue #673): updated from `step.progress` events through the
+# observability pipeline, never by hand. Unknown CPU is not exported (no sample for that label set).
+STEP_LAST_OUTPUT_AGE_SECONDS = register_gauge(
+    Gauge(
+        "fabrikant_step_last_output_age_seconds",
+        "Seconds since the last stdout/stderr output of a running shell step",
+        ["project", "run_id", "step"],
+    )
+)
+STEP_CPU_RATE = register_gauge(
+    Gauge(
+        "fabrikant_step_cpu_rate",
+        "CPU seconds per wall second of a running shell step (unknown CPU is absent)",
+        ["project", "run_id", "step"],
+    )
 )
 
 
