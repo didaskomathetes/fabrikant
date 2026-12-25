@@ -228,7 +228,7 @@ class ReportLogSource:
 
     def _adopt_baseline_change_locked(self, baseline: _ReportBaseline, st: os.stat_result) -> bool:
         """Accept an append to the pre-existing stale file, ignoring its old prefix; otherwise reset."""
-        if (st.st_dev, st.st_ino) != (baseline.dev, baseline.ino) or st.st_size < baseline.size:
+        if (st.st_dev, st.st_ino) != (baseline.dev, baseline.ino) or st.st_size <= baseline.size:
             return False
         if not self._prefix_matches(baseline.prefix_len, baseline.digest):
             return False

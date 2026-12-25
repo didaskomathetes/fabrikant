@@ -204,6 +204,21 @@ def test_report_log_ignores_stale_file_and_reads_only_new_append(tmp_path):
     assert attrs2["tests_started"] == 1 and attrs2["running_tests"] == ["new"]
 
 
+def test_report_log_identical_same_size_rewrite_after_baseline_is_not_an_append(tmp_path):
+    """A retried hang rewrites the same test_start line (same inode/size/prefix, new mtime)."""
+    report = tmp_path / "report.jsonl"
+    line = '{"event":"test_start","nodeid":"A"}\n'
+    report.write_text(line, encoding="utf-8")
+    source = step_progress.ReportLogSource(report)
+    assert source.snapshot()["tests_started"] == 0
+    old_ns = report.stat().st_mtime_ns
+    report.write_text(line, encoding="utf-8")
+    os.utime(report, ns=(old_ns + 1_000_000_000, old_ns + 1_000_000_000))
+    attrs = source.snapshot()
+    assert attrs["tests_started"] == 1
+    assert attrs["running_tests"] == ["A"]
+
+
 def test_report_log_rewritten_file_grown_past_old_offset_is_not_merged(tmp_path):
     report = tmp_path / "report.jsonl"
     source = step_progress.ReportLogSource(report)
