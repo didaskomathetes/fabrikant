@@ -57,18 +57,58 @@ def test_token_file_is_re_read_on_every_call(monkeypatch, tmp_path):
     assert gitops._gh_token_safe("dev") == "rotated"  # picked up without a restart
 
 
+TOKEN_NAMES = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_REVIEWER_TOKEN",
+    "FABRIKANT_GITLAB_TOKEN",
+    "FABRIKANT_GITLAB_BUILDER_TOKEN",
+    "FABRIKANT_GITLAB_REVIEWER_TOKEN",
+)
+
+
+def _present_token_names(env):
+    return {name for name in TOKEN_NAMES if env.get(name)}
+
+
 def test_identity_env_gitlab_uses_role_token(monkeypatch):
     from fabrikant.hosting.select import spec_context
 
-    monkeypatch.setenv("FABRIKANT_GITLAB_REVIEWER_TOKEN", "rev-tok")
-    monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", "single")
-    monkeypatch.setenv("GITHUB_TOKEN", "gh-dev")
+    reviewer_token = "reviewer-token-1234"
+    monkeypatch.setenv("FABRIKANT_GITLAB_REVIEWER_TOKEN", reviewer_token)
+    monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", "general-token-1234")
+    monkeypatch.setenv("GITHUB_TOKEN", "github-token-1234")
     with spec_context({"hosting": "gitlab", "gitlab_host": "gitlab.example.com"}):
         env = gitops.identity_env("reviewer")
-    assert env["FABRIKANT_GITLAB_TOKEN"] == "rev-tok"
+    assert bool(env["FABRIKANT_GITLAB_TOKEN"] == reviewer_token)
     assert env["FABRIKANT_GITLAB_HOST"] == "gitlab.example.com"
-    assert env[gitops.GH_IDENTITY_VAR] == "reviewer"
-    assert env["GITHUB_TOKEN"] == "" and env["GH_TOKEN"] == ""
+    assert gitops.GH_IDENTITY_VAR not in env
+    assert _present_token_names(env) == {"FABRIKANT_GITLAB_TOKEN"}
+    assert env["FABRIKANT_GITLAB_REVIEWER_TOKEN"] == ""
+
+
+def test_identity_env_gitlab_wraps_only_hosting_and_os_errors(monkeypatch):
+    from fabrikant.hosting.base import HostingError
+    from fabrikant.hosting.select import spec_context
+
+    for exc in (HostingError("no token"), OSError("unreadable token file")):
+
+        def fail(role, exc=exc):
+            raise exc
+
+        monkeypatch.setattr("fabrikant.hosting.gitlab.gitlab_token", fail)
+        with (
+            spec_context({"hosting": "gitlab"}),
+            pytest.raises(RuntimeError, match="no GitLab token for identity 'reviewer'"),
+        ):
+            gitops.identity_env("reviewer")
+
+    def programming_error(role):
+        raise ValueError("bad role")
+
+    monkeypatch.setattr("fabrikant.hosting.gitlab.gitlab_token", programming_error)
+    with spec_context({"hosting": "gitlab"}), pytest.raises(ValueError, match="bad role"):
+        gitops.identity_env("reviewer")
 
 
 def test_identity_env_gitlab_host_follows_from_github_url(monkeypatch):
@@ -246,6 +286,23 @@ def test_token_expiry_prefers_own_metadata_over_the_shared_file_mtime(monkeypatc
     f.write_text(f"GITHUB_TOKEN=ghs_new\nGITHUB_REVIEWER_TOKEN=ghs_old\nGITHUB_REVIEWER_TOKEN_EXPIRES_AT={NOW - 60}\n")
     os.utime(f, (NOW, NOW))
     assert gitops.token_expiry_problem("reviewer", now=NOW) is not None
+
+
+def test_token_expiry_problem_is_skipped_for_gitlab_projects(monkeypatch, tmp_path):
+    """GitLab tokens are static project tokens; an unrelated expired GitHub token must not stop the step."""
+    from fabrikant.hosting.select import spec_context
+
+    _clear_token_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("GITHUB_TOKEN", "expired-github-token")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", str(NOW - 10))
+    with spec_context({"hosting": "gitlab"}):
+        assert gitops.token_expiry_problem("dev", now=NOW) is None
+    # The host also follows from a GitLab URL.
+    with spec_context({"github": "https://gitlab.example.org/group/project"}):
+        assert gitops.token_expiry_problem("dev", now=NOW) is None
+    # A GitHub project still refuses the expired token.
+    with spec_context({"hosting": "github"}):
+        assert gitops.token_expiry_problem("dev", now=NOW) is not None
 
 
 def test_token_expiry_problem_ignores_unknown_or_missing_token(monkeypatch, tmp_path):
