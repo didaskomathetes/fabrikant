@@ -27,223 +27,12 @@ import sys
 import types
 from typing import Any
 
-from .api import (
-    _STORE_ERRORS as _STORE_ERRORS,
-)
-from .api import (
-    CHAIN_MAX as CHAIN_MAX,
-)
-from .api import (
-    CLAIM_KEY_VAR as CLAIM_KEY_VAR,
-)
-from .api import (
-    LOCK_KEY_SEP as LOCK_KEY_SEP,
-)
-from .api import (
-    STEP_MARKS as STEP_MARKS,
-)
-from .api import (
-    LastRun as LastRun,
-)
-from .api import (
-    QueuedResume as QueuedResume,
-)
-from .api import (
-    RunClaim as RunClaim,
-)
-from .api import (
-    _active_keys as _active_keys,
-)
-from .api import (
-    _await_slot as _await_slot,
-)
-from .api import (
-    _change_priority as _change_priority,
-)
-from .api import (
-    _ClaimRequest as _ClaimRequest,
-)
-from .api import (
-    _group_busy as _group_busy,
-)
-from .api import (
-    _list_key as _list_key,
-)
-from .api import (
-    _log as _log,
-)
-from .api import (
-    _loop_waiters as _loop_waiters,
-)
-from .api import (
-    _mark_loop_waiter as _mark_loop_waiter,
-)
-from .api import (
-    _prepare_lookup as _prepare_lookup,
-)
-from .api import (
-    _priority_waiters as _priority_waiters,
-)
-from .api import (
-    _read_pause as _read_pause,
-)
-from .api import (
-    _read_resumed as _read_resumed,
-)
-from .api import (
-    _release_seq as _release_seq,
-)
-from .api import (
-    _reserve as _reserve,
-)
-from .api import (
-    _slots_cond as _slots_cond,
-)
-from .api import (
-    _slots_used as _slots_used,
-)
-from .api import (
-    _StoreRetry as _StoreRetry,
-)
-from .api import (
-    _str_field as _str_field,
-)
-from .api import (
-    _take as _take,
-)
-from .api import (
-    _Uncounted as _Uncounted,
-)
-from .api import (
-    _valid_project as _valid_project,
-)
-from .api import (
-    _valid_run_id as _valid_run_id,
-)
-from .api import (
-    _wait_on_pause as _wait_on_pause,
-)
-from .api import (
-    awaits_human as awaits_human,
-)
-from .api import (
-    claim_item as claim_item,
-)
-from .api import (
-    claim_run as claim_run,
-)
-from .api import (
-    dedupe_key as dedupe_key,
-)
-from .api import (
-    display_status as display_status,
-)
-from .api import (
-    exclusive_groups as exclusive_groups,
-)
-from .api import (
-    export_run as export_run,
-)
-from .api import (
-    find_run as find_run,
-)
-from .api import (
-    get_run as get_run,
-)
-from .api import (
-    get_run_log as get_run_log,
-)
-from .api import (
-    get_run_log_path as get_run_log_path,
-)
-from .api import (
-    has_priority_waiter as has_priority_waiter,
-)
-from .api import (
-    is_queued_resume as is_queued_resume,
-)
-from .api import (
-    lane_step_defaults as lane_step_defaults,
-)
-from .api import (
-    last_run_per_loop as last_run_per_loop,
-)
-from .api import (
-    linked_runs as linked_runs,
-)
-from .api import (
-    list_runs as list_runs,
-)
-from .api import (
-    load_records as load_records,
-)
-from .api import (
-    load_runs as load_runs,
-)
-from .api import (
-    lock_key as lock_key,
-)
-from .api import (
-    loop_limits as loop_limits,
-)
-from .api import (
-    loop_lock_key as loop_lock_key,
-)
-from .api import (
-    loop_run_triggers as loop_run_triggers,
-)
-from .api import (
-    loop_running as loop_running,
-)
-from .api import (
-    mark_priority_waiter as mark_priority_waiter,
-)
-from .api import (
-    max_parallel_for as max_parallel_for,
-)
-from .api import (
-    parse_runs as parse_runs,
-)
-from .api import (
-    paused_dedupe_keys as paused_dedupe_keys,
-)
-from .api import (
-    pending_approval_runs as pending_approval_runs,
-)
-from .api import (
-    pending_approvals as pending_approvals,
-)
-from .api import (
-    queued_resumes as queued_resumes,
-)
-from .api import (
-    reap_orphaned_runs as reap_orphaned_runs,
-)
-from .api import (
-    run_log_exists as run_log_exists,
-)
-from .api import (
-    runs_dir_for as runs_dir_for,
-)
-from .api import (
-    select_pending_approvals as select_pending_approvals,
-)
-from .api import (
-    show_run as show_run,
-)
-from .api import (
-    slot_snapshot as slot_snapshot,
-)
-from .api import (
-    uses_system_lane as uses_system_lane,
-)
-from .api import (
-    uses_worktree as uses_worktree,
-)
-
 
 def __getattr__(name: str) -> Any:
-    """Resolve attributes that were formerly module globals of ``runs.py`` (e.g. ``config``)."""
+    """Resolve attributes that were formerly module globals of ``runs.py`` (e.g. ``config``).
+
+    Reads always come from :mod:`fabrikant.runs.api` so module-level rebinding inside the
+    implementation (for example ``_release_seq``) is observed here too."""
     api = sys.modules.get(f"{__name__}.api")
     if api is None:
         raise AttributeError(name)
@@ -255,17 +44,23 @@ class _RunsPackage(types.ModuleType):
 
     Callers and tests historically monkeypatched ``fabrikant.runs.<name>`` and expected the live
     implementation to see the patch. The implementation now lives in ``api.py``; setting an
-    attribute on this package therefore updates the same attribute on ``api`` as well.
+    attribute on this package therefore updates the same attribute on ``api`` as well without
+    keeping a stale copy in the package namespace.
     """
 
     def __setattr__(self, name: str, value: object) -> None:
-        api = sys.modules.get(f"{__name__}.api")
+        api = sys.modules.get(f"{__name__}.api") or globals().get("api")
         # Importing a sibling submodule sets its attribute on the package; do not let that
         # overwrite an identically named attribute (``log``) of the implementation module.
         is_submodule = isinstance(value, types.ModuleType) and value.__name__ == f"{__name__}.{name}"
         if api is not None and not name.startswith("__") and not is_submodule and hasattr(api, name):
             setattr(api, name, value)
+            return
         super().__setattr__(name, value)
 
 
 sys.modules[__name__].__class__ = _RunsPackage
+
+# Import eagerly: callers import this package during early startup (e.g. ``specs``), before
+# ``__getattr__`` would otherwise trigger a lazy import of the implementation module.
+from . import api as api  # noqa: E402
