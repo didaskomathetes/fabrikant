@@ -2,7 +2,9 @@
 
 Curated, documented loop templates for fabrikant (ADR 0067). A template
 is an [ADR 0047](../../../docs/adr/0047-spec-sources-vars-templates.md) file in this folder
-(`params:` + `loop:`) that a spec can instantiate with `use:`/`with:`.
+(`params:` + `loop:`, optionally `default_retry:`) that a spec can instantiate with `use:`/`with:`.
+`default_retry:` is the template's default retry policy (ADR 0036 amendment 2026-12-24); loop/project
+`retry:` blocks replace it, and it does not apply to cron-triggered or `insert:`/`steps:` loops.
 
 **Resolution order** (first hit wins): the user dir (`FABRIKANT_DATA/templates`)
 overrides the bundled dir (this folder) — same order as the engine.

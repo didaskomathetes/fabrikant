@@ -106,7 +106,7 @@ def test_no_partial_file_on_crash(tmp_path, monkeypatch):
     def _boom(*a, **k):
         raise ValueError("simulated crash")
 
-    monkeypatch.setattr(st.json, "dump", _boom)
+    monkeypatch.setattr(st.json, "dumps", _boom)
     with pytest.raises(ValueError):
         _step_state(ctx, {"type": "state", "action": "set", "key": "x", "value": "v"}, lambda _m: None)
     # no .tmp leftovers in state/

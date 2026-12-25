@@ -204,6 +204,10 @@ class Dispatcher:
             # variables here (on the dispatcher, never the server's scheduler/HTTP thread).
             prepared, reason = retry_attempts.prepare_queued_attempt(record)
             if prepared is None:
+                if retry_attempts.queued_attempt_deferred(record):
+                    if reason:
+                        _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=reason))
+                    return False
                 trigger = str(record.get("trigger") or "manual")
                 manual_retry = record.get("attempt", 0) == 0 and bool(record.get("retry_of"))
                 _log.info("%s", t("dispatch.start_blocked", run_id=run_id, reason=reason))

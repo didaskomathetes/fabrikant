@@ -17,9 +17,9 @@ Module layout:
   sandbox   ADR 0054 exchange (bundle in, checked result back) + Docker rendering
   execution/ sandbox runtime port + registry (where isolated executions run: docker, …)
   steps/    step implementations (shell, git, pr, agent, http, llm, notify)
-  engine    run_loop, step dispatch (re-exports the three slices below)
-  engine_intent / engine_checkpoint / engine_worker
-            intent formatting / checkpoint glue / worker pool + run starting
+  engine    run_loop, step dispatch (re-exports the four slices below)
+  engine_intent / engine_checkpoint / engine_worker / engine_gates
+            intent formatting / checkpoint glue / worker pool + run starting / gates + decisions
   scheduler cron + on_file + on_issue + on_pr
   chat      chat commands + LLM copilot
   server    HTTP API + UI

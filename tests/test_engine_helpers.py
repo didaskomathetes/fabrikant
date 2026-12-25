@@ -75,7 +75,9 @@ def test_run_record_omits_sandbox_when_loop_image_unresolved(runs_dir, projects_
     monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
     monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE", "base:1")
     spec = {"sandbox": {"image": "node"}, "loops": {"l": {"steps": []}}}
-    rec, run_id, _ = engine._init_record(spec, "p", {"steps": []}, "l", "manual", "", None, "r1", tmp_path)
+    from fabrikant.engine import RunStart
+
+    rec, run_id, _ = engine._init_record(spec, {"steps": []}, RunStart("p", "l", run_id="r1"), tmp_path)
     assert run_id == "r1" and "sandbox" not in rec
     assert "sandbox" not in stored_run("r1", "p")
 
@@ -126,3 +128,36 @@ def test_dispatch_legacy_claude_connection_without_auth_mode_fails_as_environmen
     text = json.dumps(res)
     assert "legacy-claude" in text and "auth_mode" in text and secret not in text
     assert secret not in caplog.text
+
+
+def test_run_start_defaults_and_hides_lease_token_from_repr():
+    """RunStart holds the run-start values with run_loop's defaults; the lease token stays out of its repr."""
+    import dataclasses
+
+    import pytest
+
+    from fabrikant.engine import RunStart
+
+    start = RunStart("project", "loop")
+    assert (start.trigger, start.note, start.resume_id, start.initial_vars, start.run_id) == (
+        "manual",
+        "",
+        None,
+        None,
+        None,
+    )
+    assert (start.held_scope, start.actor, start.attempt, start.retry_of, start.chain_key, start.replay_of) == (
+        None,
+        None,
+        0,
+        "",
+        "",
+        "",
+    )
+    assert (start.lease_token, start.record_claimed, start.claim_held, start.nested_under) == ("", False, False, "")
+
+    with_token = RunStart("project", "loop", lease_token="secret-token")
+    assert "secret-token" not in repr(with_token)
+    assert "lease_token" not in repr(with_token)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        start.trigger = "cron"  # type: ignore[misc]

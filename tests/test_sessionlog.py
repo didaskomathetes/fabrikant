@@ -69,7 +69,7 @@ def test_reap_orphaned_run_finishes_sessionlog():
 
 
 def test_serve_reaps_before_scheduler(monkeypatch):
-    from fabrikant import server
+    from fabrikant.server import handler as server
 
     order = []
 

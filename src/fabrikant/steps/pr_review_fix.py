@@ -132,16 +132,23 @@ def _fix_step(ctx: dict, step: dict) -> dict:
     """Step def of the fix round: builder backend/model/connection instead of reviewer (ADR 0010).
 
     ``step`` is the resolved reviewer step. Its connection fields stay only if the fix round runs on the reviewer's
-    backend and they are not another account's: a secret never reaches a backend it was not resolved for."""
+    backend and they are not another account's: a secret never reaches a backend it was not resolved for.
+    On another backend than the builder's (without one: the reviewer's), the builder's model and variant do not
+    apply: ``fix_model``/``fix_variant`` win, otherwise the backend's default connection supplies the model."""
     builder_backend = str(ctx.get("last_agent_backend") or "").strip()
     builder_connection = str(ctx.get(connections.BUILDER_CONNECTION_VAR) or "").strip()
     reviewer_backend = str(step.get("backend") or _pr().DEFAULT_REVIEW_BACKEND).strip()
     backend = str(
         step.get("fix_backend") or builder_backend or os.environ.get("FABRIKANT_AGENT_BACKEND") or reviewer_backend
     ).strip()
-    # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL.
-    model = step.get("fix_model") or ctx.get("last_agent_model") or ""
-    variant = step.get("fix_variant") or ctx.get("last_agent_variant") or ""
+    another_backend = backend != (builder_backend or reviewer_backend or backend)
+    if another_backend:
+        model = step.get("fix_model") or ""
+        variant = step.get("fix_variant") or ""
+    else:
+        # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL.
+        model = step.get("fix_model") or ctx.get("last_agent_model") or ""
+        variant = step.get("fix_variant") or ctx.get("last_agent_variant") or ""
     out = {
         **step,
         "backend": backend,
@@ -149,7 +156,7 @@ def _fix_step(ctx: dict, step: dict) -> dict:
         "variant": str(variant).strip(),
         "timeout": int(step.get("fix_timeout") or _pr().DEFAULT_FIX_TIMEOUT_S),
     }
-    if backend != (builder_backend or reviewer_backend or backend):
+    if another_backend:
         # Another backend than the builder's (without one: the reviewer's): that backend's default connection.
         return connections.apply_to_step(connections.without_connection(out))
     if builder_connection:

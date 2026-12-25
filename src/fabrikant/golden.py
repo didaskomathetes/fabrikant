@@ -16,17 +16,15 @@ not an error; only the stable-outcome comparison decides about a regression.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import os
 import re
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import config, replay, sandbox
+from .atomicfile import write_atomic
 from .filelock import locked
 from .i18n import t
 from .runmodel import TERMINAL_RUN_STATUSES, StepStatus
@@ -243,19 +241,12 @@ def save_golden(project: str, name: str, golden: dict) -> Path:
         data: dict[str, Any] = {"schema": GOLDEN_SCHEMA, "goldens": load_goldens(project)}
         previous = (data["goldens"].get(name) or {}).get("baseline_run", "")
         data["goldens"][name] = golden
-        fd = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed explicitly below
-            "w", encoding="utf-8", dir=p.parent, prefix=p.name + ".", suffix=".tmp", delete=False
+        write_atomic(
+            p,
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            mode=0o600,
+            fsync=True,
         )
-        try:
-            with fd:
-                fd.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-                fd.flush()
-                os.fsync(fd.fileno())
-            os.replace(fd.name, p)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(fd.name)
-            raise
         # Mark inside the lock so concurrent captures cannot leave the marks out of order.
         new_run = golden.get("baseline_run", "")
         if previous and previous != new_run:
