@@ -66,20 +66,26 @@ A built-in provider is convenience and hardening (no shell-out, known expiry sem
 
 ### 2. The minting identity lives only on the host side
 
-The provider runs in the process that dispatches the step: the server in `inprocess` mode, the run Job in
-`dispatcher` mode (ADR 0102). The server holds `FABRIKANT_SECRET_KEY` and so every stored connection secret. The run
-Job holds it only if the operator lists it in `dispatcher.runJobSecretKeys`; by default its pods carry only the
-database URL. The minting identity is a new capability for both: a stored secret can only be read, this identity can
-issue new credentials. A run Job uses a provider connection only if the operator gave its service account or its
-environment that identity; otherwise the mint fails as in section 5. The provider **never** runs in a step pod or a
-sandbox, and the sandbox never gets the long-lived or the minting credential.
+The provider runs in the process that dispatches the step: the server in `inprocess` mode, the run Job in `dispatcher`
+mode (ADR 0102). The server holds `FABRIKANT_SECRET_KEY` and so every stored connection secret. The run Job holds it
+only if the operator lists it in `dispatcher.runJobSecretKeys`; by default its pods carry only the database URL. The
+minting identity is a new capability for both: a stored secret can only be read, this identity can issue new
+credentials. (With `existingSecret`, the variables named in `FABRIKANT_AGENT_ENV_EXTRA` are forwarded to the run Job
+as well; that is the Bedrock route section 8 replaces.) A run Job uses a provider connection only if the operator gave
+its service account or its environment that identity; otherwise the mint fails as in section 5. The provider **never**
+runs in a step pod or a sandbox, and the sandbox never gets the long-lived or the minting credential.
 
-The sandbox gets at most the short-lived value, through the same path as a connection secret after #878: it takes
-the connection's secret slot (`password` in `apply_to_step`), travels in `ExecutionRequest.env` (Docker reads it
-from the docker CLI's environment, Kubernetes uploads it as the env file, never in argv or the pod spec), and the
-backend maps it to the CLI's variable. Which variable that is follows the connection's auth mode (#184); for
-Bedrock it is `AWS_BEARER_TOKEN_BEDROCK` next to `CLAUDE_CODE_USE_BEDROCK=1` (slice 3). This answers #721's
-question "env, a file, or the token channel": env, as for every other connection secret.
+The sandbox gets at most the short-lived value, through the same path as a connection secret after #878, with one
+difference. Today a secret is fixed once per dispatch: `apply_to_step` puts it into `password`, and `create_backend`
+takes it before the loop that starts the sessions. A minted value is needed per session (section 3), so the engine
+hands the backend a fresh value before each session, the way `_refresh_identity_env` does for the GitHub identity. The
+sandboxed `opencode` backend does not read `password`: its key is the secret of the LLM connection named in
+`<connection>/<model>`, resolved once and cached for the whole backend (`_resolved_target`). There the fresh value
+must replace the secret of that resolved target before each session. The value then travels in `ExecutionRequest.env`
+(Docker reads it from the docker CLI's environment, Kubernetes uploads it as the env file, never in argv or the pod
+spec), and the backend maps it to the CLI's variable. Which variable that is follows the connection's auth mode
+(#184); for Bedrock it is `AWS_BEARER_TOKEN_BEDROCK` next to `CLAUDE_CODE_USE_BEDROCK=1` (slice 3). This answers
+#721's question "env, a file, or the token channel": env, as for every other connection secret.
 
 **Blast radius, stated explicitly.** Moving the minting identity onto the host side trades two risks:
 
@@ -106,9 +112,10 @@ remove.
 - **When.** Before every agent session, after the connection is resolved and before the sandbox or CLI starts. One
   dispatch of a step is not enough: `_step_agent_backend` starts up to `retries + 1` sessions (default 3), each with
   the full `timeout`. The gate-fix session (`engine._run_fix_session`) and the fix round of `pr_review` start sessions
-  without going through `_dispatch_step`; they mint as well. An `llm` step and the chat mint before the call.
-  There is no background refresh loop: nothing can lapse between mints, and nothing runs when no step needs a
-  value. A paused run that resumes (approval gate, ADR 0099) is a new attempt and mints again.
+  without going through `_dispatch_step`; they mint as well, from the connection whose login that session uses (for a
+  fix round by the rules of the ADR 0052 amendment in #878), never from another one. An `llm` step and the chat mint
+  before the call. There is no background refresh loop: nothing can lapse between mints, and nothing runs when no step
+  needs a value. A paused run that resumes (approval gate, ADR 0099) is a new attempt and mints again.
 - **Lifetime asked for.** The session's budget: its timeout plus a margin (default 10 min), passed as
   `FABRIKANT_CREDENTIAL_TTL_S`. A provider that can set the expiry (the Bedrock token generator can) mints exactly
   that.
@@ -119,18 +126,19 @@ remove.
   the provider rejects it. In dispatcher mode each run Job is its own process, so nothing is shared across runs there.
   `shared` is for providers whose minting is slow or rate-limited; it widens who holds the same value
   and is therefore opt-in. Values are never written to the database, the run record, a checkpoint or a file.
-- **Sessions that outlive the value.** The environment of a running CLI cannot change, so there is no refresh during
-  a session. If even a fresh value expires before the session's budget (the provider's maximum, or the generating
-  cloud session, is shorter than the timeout), the session still starts with the fresh value; the engine records a
-  warning event and a note on the step record. An authentication failure after `expires_at` is reported as `auth`, the
-  class `main` uses for rejected agent credentials since #893, with the message "credential of connection X expired
-  mid-step (valid N min, step timeout M min)". For GitHub tokens `main` does the opposite since #895: it refuses a
-  sandboxed step whose token would expire during it, unless the token file is refreshed meanwhile. The difference is
-  intended here, because most sessions end long before their timeout; whether to keep it is open question 7.
-  The remedies are a longer session for the minting identity, a shorter step (relay tasks, ADR 0037) or #931.
-  The connection check (section 6) shows the lifetime the provider actually returns, so the mismatch is visible
-  before a run hits it. For Bedrock, note that a key generated from workload-identity session credentials lives
-  only as long as that session.
+- **Sessions that outlive the value.** The environment of a running CLI cannot change, so there is no refresh during a
+  session. If even a fresh value expires before the session's budget (the provider's maximum, or the generating cloud
+  session, is shorter than the timeout), the session still starts with the fresh value; the engine records a warning
+  event and a note on the step record. An authentication failure after `expires_at` is reported as `auth`, the class
+  `main` uses for rejected agent credentials since #893, with the message "credential of connection X expired mid-step
+  (valid N min, step timeout M min)". Some hosts answer an expired token with 403, which `classify_agent_error` maps
+  to `environment` today; after `expires_at`, a 403 counts as this authentication failure too. For GitHub tokens
+  `main` does the opposite since #895: it refuses a sandboxed step whose token would expire during it, unless the
+  token file is refreshed meanwhile. The difference is intended here, because most sessions end long before their
+  timeout; whether to keep it is open question 7. The remedies are a longer session for the minting identity, a
+  shorter step (relay tasks, ADR 0037) or #931. The connection check (section 6) shows the lifetime the provider
+  actually returns, so the mismatch is visible before a run hits it. For Bedrock, note that a key generated from
+  workload-identity session credentials lives only as long as that session.
 
 ### 4. Masking
 
@@ -140,12 +148,13 @@ be parsed, the value is unknown and cannot be redacted. Messages contain the exi
 stderr, redacted with the known secrets. A value too short for the masking (under 8 characters) is refused. The
 registration is removed some time after `expires_at`, so that a long-lived server does not collect values without end.
 
-### 5. Failure: before the agent starts, classified
+### 5. Failure: before the next session starts, classified
 
 A provider that fails (non-zero exit, timeout, unparseable output, empty value, an `expires_at` already in the
-past or shorter than the minimum useful lifetime of 1 min) fails the step before the agent starts, with a message
-that names the connection and the redacted reason: "credential provider of connection X failed: …". No agent
-session is started, so no cost and no half-done work.
+past or shorter than the minimum useful lifetime of 1 min) fails the step before the next session starts, with a message
+that names the connection and the redacted reason: "credential provider of connection X failed: …". Before the first
+session this means no cost and no half-done work. Before a restart or a fix round, an earlier session has already run:
+its usage stays on the step record, and its changes are handled as after any other failed session.
 
 The class follows ADR 0035 and the sysexits convention fabrikant's shell steps already use (`failures.py`):
 `environment` by default (a broken login or policy needs a human), `transient` when the command exits 75
@@ -153,17 +162,17 @@ The class follows ADR 0035 and the sysexits convention fabrikant's shell steps a
 
 ### 6. Visibility and audit
 
-- **Connection check** (Settings → Test, `connection_check.py`) runs the provider once, discards the value (after
-  registering it) and shows: provider kind, `ok`, the returned `expires_at` and lifetime, and the last refresh
-  (time, outcome, run and step). The API and UI never return the value. In dispatcher mode the check runs in the
-  server while real mints run in the run Job, under another service account and environment. The result then says
-  nothing certain about the runs, so it is shown as not fully verified (`CheckResult.verified`), next to the last
-  refresh a run Job recorded.
+- **Connection check** (Settings → Test, `connection_check.py`) runs the provider once, registers the value, uses it
+  for the check that a stored secret gets today (the request to the endpoint), then discards it and shows: provider
+  kind, `ok`, the returned `expires_at` and lifetime, and the last refresh (time, outcome, run and step). The API and
+  UI never return the value. In dispatcher mode the check runs in the server while real mints run in the run Job,
+  under another service account and environment. The result then says nothing certain about the runs, so it is shown
+  as not fully verified (`CheckResult.verified`), next to the last refresh a run Job recorded.
 - **State without values.** The engine records per connection the last refresh time, outcome, `expires_at` and the
   last error (redacted) in the store, so every process and the check see the same state. No value is stored.
-- **Audit.** Each mint is an event (ADR 0091): connection, provider kind, purpose (session or check), run, step,
-  session number, requested and returned lifetime, outcome, duration and a short hash of the value for correlation —
-  never the value. Failed mints are counted in `/api/metrics`.
+- **Audit.** Each mint is an event (ADR 0091): connection, provider kind, purpose (session, LLM call or check), run,
+  step, session number, requested and returned lifetime, outcome, duration and a short hash of the value for
+  correlation — never the value. Failed mints are counted in `/api/metrics`.
 
 ### 7. Laptop/Docker and Kubernetes
 
@@ -224,8 +233,9 @@ this replaces the route that `docs/backends.md` ("Amazon Bedrock") describes tod
 
 ## Consequences
 
-- (+) A run fails before the agent starts, with a clear `environment` or `transient` message, instead of with a late
-  authentication error; overnight runs work because every session gets a fresh value.
+- (+) A failed mint stops the step before the session that needs the value, with a clear `environment` or `transient`
+  message, instead of a late authentication error. Before the first session nothing has been spent yet; overnight runs
+  work because every session gets a fresh value.
 - (+) Every short-lived value is masked by value and audited without the value.
 - (+) No refresh loop to monitor; the connection check shows expiry and the last refresh.
 - (−) The engine process gains a minting identity or a command with its own credentials; it must be least-privilege,
@@ -241,20 +251,28 @@ this replaces the route that `docs/backends.md` ("Amazon Bedrock") describes tod
 
 - ADR 0052: a connection's secret is either stored or provided by a `credential_provider`; the connection check
   reports the provider's state.
+- ADR 0052, amendment of #878 (depends on #878 being merged; needed for slice 3): it allows exactly two login
+  variables for `claude_code` and keeps `CLAUDE_CODE_USE_*` and `AWS_BEARER_TOKEN_BEDROCK` out of the step when the
+  connection has a secret. A Bedrock mode changes both rules.
 
 ## Slices (to be filed after the decision)
 
-1. **Provider model and `command` kind:** connection columns (migration), API and validation (mutually exclusive
-   with `secret`, admin only), mint before every session with per-session or `shared` reuse, masking, failure
+1. **Provider model and `command` kind:** connection columns (migration), API and validation (mutually exclusive with
+   `secret`, admin only), mint before every session with per-session or `shared` reuse, masking, failure
    classification. Typed at the subprocess boundary: a provider configuration and a minted credential with value and
-   expiry, the value kept out of its `repr`. The slice says whether it shares ADR 0093's `StepCredential`.
+   expiry, the value kept out of its `repr`. The slice says whether it shares ADR 0093's `StepCredential`. A provider
+   connection has no secret when it is saved, so the auth mode that #878 checks together with a stored secret is
+   required there as well. A mint failure keeps the usage of earlier sessions. Tests cover at least: a mint failure
+   before the second session, both fix-round paths, malformed output that contains the value, concurrent `shared`
+   mints, and a listing that must not mint.
 2. **Visibility:** refresh state in the store, connection check and Settings UI (expiry, lifetime, last refresh),
    audit events and metrics.
 3. **Bedrock auth for `claude_code` connections** (builds on #878, part of #184): a connection in Bedrock mode
    puts its secret into `AWS_BEARER_TOKEN_BEDROCK` with `CLAUDE_CODE_USE_BEDROCK=1` and the region, and grants the
    Bedrock runtime endpoint for the region in the egress allowlist (ADR 0087). **Bedrock needs this slice before or
-   together with slice 1:** #878 sends every secret without the prefix `sk-ant-api` as `CLAUDE_CODE_OAUTH_TOKEN` and
-   drops the Bedrock variables, so a key minted by slice 1 alone would fail at the login.
+   together with slice 1:** #878 knows only the modes `api_key` (refuses a value without the prefix `sk-ant-api`) and
+   `subscription` (sends it as `CLAUDE_CODE_OAUTH_TOKEN`), and drops the server's Bedrock variables, so a key minted
+   by slice 1 alone would be refused or fail at the login.
 4. **Deployment docs and Helm:** workload identity on the server and run Job service accounts (never the steps'),
    a least-privilege policy example with the explicit denies, the laptop how-to, and the migration away from a
    helper spec.
