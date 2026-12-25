@@ -1,7 +1,7 @@
 # ADR 0109: Work item history — items in progress and their timelines, the flow map overlay as an option
 
 - Status: Proposed (pending the maintainer's decision)
-- Date: 2026-12-22, revised 2026-12-24 after review
+- Date: 2026-12-22, revised 2026-12-24 and 2026-12-25 after review
 - Issue: #726 (slice 1 of #624)
 - Builds on: ADR 0092 (flow map), ADR 0036 (trigger keys), ADR 0075 (spec snapshot per run), ADR 0076 (code host and
   issue host ports), ADR 0079 (project memory), ADR 0085 (spec versions)
@@ -68,8 +68,10 @@ A work item is identified by **(port, host, repository, kind, number)**:
   differ (ADR 0076 decision 1, `issues:` in the spec).
 - A run's host comes from the hosting configured in the run's own spec snapshot, never from the current spec. The
   repository is the one of the trigger that fired, which the engine records at run start (decision 4). For older runs
-  it comes from `trigger_key`, and only if the loop has a single trigger of that type. An older run without a
-  `trigger_key` takes it from the `github` field of its own spec snapshot; without one it is skipped.
+  it comes from `trigger_key`, and only if the loop has a single trigger of that type. For an older run without a
+  `trigger_key`, it is the `repo` of the loop's trigger for that item kind in the run's own spec snapshot, else the
+  snapshot's `github` field. This is the order `main` uses today (`_issue_repo`, `trigger_repo`). The run is skipped
+  if there is neither, or if such triggers name different repositories.
 
 The key is normalized by the hosting layer. The core never builds or parses a host URL to obtain it (ADR 0076
 decision 2).
@@ -124,10 +126,11 @@ link is shown with its source, so an operator sees why two items are joined.
 - **Runs of other triggers** (cron, webhook, alert, Slack, file): from the loop's `subject` declaration, described in
   the next point. Without one they have no `subject` row.
 - **Runs started by hand, through the CLI, the API or MCP:** the start request names the subject explicitly (kind and
-  number; the host and repository come from the project's hosting). Or the loop declares which of its start
-  variables holds its subject, as explicit spec config (for example `subject: {issue: issue_number}`). The bundled
-  templates get that declaration. A run without either has no `subject` row. It still appears in the histories of
-  the items its steps created or changed.
+  number). The host comes from the project's hosting. The repository follows the order of decision 1: the `repo` of
+  the loop's trigger for that item kind, else `github`; if such triggers name different repositories, the start
+  request must name one. Or the loop declares which of its start variables holds its subject, as explicit spec config
+  (for example `subject: {issue: issue_number}`). The bundled templates get that declaration. A run without either has
+  no `subject` row. It still appears in the histories of the items its steps created or changed.
 - **Producer steps** write their `created` and `changed` rows when they act, with the step index and the effect
   (labels added and removed, the state set), keyed by the item's normalized key.
 - **Backfill** for existing runs uses only facts the run record proves. The record does not keep the start variables
@@ -153,13 +156,14 @@ show a **progress bar** per item.
 The list answers "what is being worked on, and what needs me":
 
 - **Which items:** every item with an index row from a run in a configurable window (default 7 days) that is still
-  open. "Open" is the item's state as the hosting layer reports it, never inferred from labels. The filter and the
-  counts need the state of every item in the window, not only of one page, and today's `Provider` reads items one by
-  one or as paged lists. So the server reads the open items per repository, intersects them with the index and stores
-  the last seen state with its time (decision 6). The lists don't say why an item is no longer open: when a linked
-  change request drops out of them, the server reads it once (`get_pr`, `PullRequest.merged`) and stores "merged" or
-  "closed". If the host can't be reached, the list shows that stored state and its age. A change request linked to an
-  issue (decision 3) is shown under that issue; an unlinked change request is its own row.
+  open. An issue without a row of its own is also in the list when a change request linked to it has one. "Open" is
+  the item's state as the hosting layer reports it, never inferred from labels. The filter and the counts need the
+  state of every item in the window, not only of one page, and today's `Provider` reads items one by one or as paged
+  lists. So the server reads the open items per repository, intersects them with the index and stores the last seen
+  state with its time (decision 6). The lists don't say why an item is no longer open: when a change request in the
+  index drops out of them, linked or not, the server reads it once (`get_pr`, `PullRequest.merged`) and stores
+  "merged" or "closed". If the host can't be reached, the list shows that stored state and its age. A change request
+  linked to an issue (decision 3) is shown under that issue; an unlinked change request is its own row.
 - **Now:** derived from all runs that have the item, or a change request linked to it, as their `subject`. Runs that
   only created or changed the item don't count. The first matching state applies: *waiting* (a run waits at a gate,
   with a link to its decision request), *running* (a run is running, with its current step, or queued, or approved and
@@ -181,7 +185,7 @@ A fixed sequence of milestones, the same for every spec, each reached only by a 
 |---|---|
 | Change request opened | any change request is linked to the issue (decision 3), also one a person opened |
 | Merged | a `changed` row that merged a linked change request, or the code host reports it merged |
-| Done | the hosting layer reports the issue closed |
+| Done | the hosting layer reports the issue closed; for a change request without an issue: it is merged or closed |
 
 The current state from 5.1 (running, waiting, stopped) is drawn at the first milestone not yet reached. The bar has
 no per-loop stages and doesn't read loop or step names, so it means the same for every spec. Items that are change
@@ -221,9 +225,9 @@ and for specs whose loops trigger each other.
 
 - The index lives in the run store: one table for item rows and one for change-request-to-issue links, both keyed by
   the normalized item key of decision 1, with no host-specific columns. Every row references its run, so deleting a
-  run deletes its rows. A third table, keyed by the item, holds the last seen state of 5.1 with its time; its row goes
-  when the item's last index row goes. It must work on SQLite and PostgreSQL. The migration and the backfill are
-  phases 1 and 2 (decision 9).
+  run deletes its rows. A third table, keyed by the item, holds the last seen state of 5.1 with its time; phase 3
+  creates it. Its row goes when neither the item nor a change request linked to it has an index row left. It must work
+  on SQLite and PostgreSQL. The migration of the first two tables and the backfill are phases 1 and 2 (decision 9).
 - **Part of the index can't be rebuilt** from today's run records: `changed` rows, the trigger index, a subject named
   in the start request, `closing_reference` links and the operator's mapping. So the backfill command only adds
   missing rows; it never clears the index and never replaces a recorded row. Whether these facts are also stored with
@@ -282,8 +286,8 @@ records or shows. The slice issues of #624 are rescoped to match once this ADR i
 | Phase | Scope | Usable result | Issue |
 |---|---|---|---|
 | 1. Record | Index tables and migration; the snapshot hash as a column of the run; `subject` rows from the trigger that fired, from the start request and from a loop's `subject` declaration (declared in the bundled templates); `created` rows from the `pr` step and `created_issues`; `changed` rows from `pr_merge` and from a `pr` step that reuses an open change request; `opening_run` links; trigger index and trigger repository on runs. May be split into two PRs: recording, and the `subject` declaration | New runs are attributed; a CLI command prints an item's runs as plain text | #727 |
-| 2. Backfill | Command that adds missing rows, with the operator-given mapping for old manual runs | Retained runs appear under the item they were started for. Old runs have no change request row and no `opening_run` link, so an old issue's timeline ends at its develop run | #727 |
-| 3. Items in progress | Reading and storing the items' open state (5.1); list API with counts; Items view with "now", progress bar, run strip and filters (5.1, 5.2) | One place that shows what is being worked on and what waits for a decision | #728, #729 |
+| 2. Backfill | Command that adds missing rows, with the operator-given mapping for old manual runs | Retained runs appear under the item they were started for. Old runs have no `created` row for a change request and no `opening_run` link, so an old issue's timeline ends at its develop run; old review and merge runs appear only under the change request | #727 |
+| 3. Items in progress | The state table and its migration; reading and storing the items' open state (5.1); list API with counts; Items view with "now", progress bar, run strip and filters (5.1, 5.2) | One place that shows what is being worked on and what waits for a decision | #728, #729 |
 | 4. Timeline | Timeline API; item view with table and swimlanes, status, failing step, waiting gate and decision request link; "history of this item" links from the run view and item references | The timeline of 5.3, without spec marks and effects | #728, #729, #730 |
 | 5. Spec versions | Read endpoint for a run's spec snapshot and the diff of two; hash link, version id and change marks in the timeline | Spec changes visible and explained per entry | new slice |
 | 6. Effects and links | `changed` rows from all producer steps (pinned by a test per step type and action); effects shown per entry; optional closing-reference capability, first in the GitHub adapter (with a query of its own that also returns the repository; the helper `src/fabrikant/scripts/_pr_status_replies.py` keeps its copy until ADR 0076 stage 3 decides how it reaches the ports) | Labels, merges and closes visible; change requests opened by hand link to their issues where the host records it | new slice |
