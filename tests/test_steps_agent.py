@@ -1699,6 +1699,32 @@ def test_agent_sandbox_token_must_outlive_the_step_timeout(monkeypatch, tmp_path
     assert agent_step._sandbox_github_token_error("reviewer", 600, lambda _line: None) is None
 
 
+@pytest.mark.parametrize(("spec", "refused"), [({"hosting": "gitlab"}, False), ({"hosting": "github"}, True)])
+def test_agent_sandbox_token_expiry_applies_only_to_github(monkeypatch, spec, refused):
+    """An expired GitHub token present in the server env must not stop a GitLab sandboxed agent step."""
+    from fabrikant import sandbox
+    from fabrikant.hosting import spec_context
+
+    _set_identity_token(monkeypatch, "github-token-1234")
+    monkeypatch.setenv("GITHUB_REVIEWER_TOKEN_EXPIRES_AT", "2000-01-01T00:00:00Z")
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    monkeypatch.setattr(agent_step, "identity_env", lambda role: {"FABRIKANT_GITLAB_TOKEN": "gitlab-token-1234"})
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    done = {"status": "done", "text": "done", "tokens": {}, "cost": 0, "tools": []}
+    fake = _OneShotRetryFake([[done]])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    with spec_context(spec):
+        res = agent_step._step_agent(ctx, _identity_retry_step(), print)
+    if refused:
+        assert res["ok"] is False
+        assert res["reason"] == "github-token-expiry"
+        assert fake.attempt == 0
+    else:
+        assert res["ok"] is True
+        assert fake.attempt == 1
+
+
 def test_agent_sandbox_fresh_token_passes_preflight(monkeypatch):
     from fabrikant import sandbox
 

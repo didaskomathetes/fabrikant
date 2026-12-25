@@ -3,7 +3,7 @@
 Agent backend session execution lives in :mod:`fabrikant.steps.agent_session` and its
 observability in :mod:`fabrikant.steps.agent_observability`; every moved name is re-exported
 here as the identical object, and the imports below stay on this module so existing patch
-targets (``create_backend``, ``github_env``, ``OneShotCliBackend``, ``time`` …) keep working.
+targets (``create_backend``, ``identity_env``, ``OneShotCliBackend``, ``time`` …) keep working.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from ..failures import (
     is_github_auth_failure,
     is_strong_github_auth_failure,
 )
-from ..gitops import cleared_tokens, github_env, subprocess_env, token_expiry_problem, token_overrides
+from ..gitops import cleared_tokens, identity_env, subprocess_env, token_expiry_problem, token_overrides
 from ..i18n import t as _t
 from ..memory import gateway as memory_gateway
 from ..memory import run_proposals as memory_proposals
@@ -210,7 +210,7 @@ __all__ = [
     "_github_auth_evidence",
     "github_auth_excerpt",
     "_GITHUB_COMMAND",
-    "github_env",
+    "identity_env",
     "_GITHUB_TOOL",
     "_handle_failed_agent_session",
     "_has_model_output",

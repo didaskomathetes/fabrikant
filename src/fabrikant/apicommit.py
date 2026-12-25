@@ -47,7 +47,7 @@ from . import gitops, netretry, pushpolicy
 from .failures import GitError, GitPermissionRefused, classify_exception, exit_code, git_permission_refusal
 from .gitauth import remote_env
 from .gitenv import hardened_git_env
-from .hosting import GITHUB_HOST, HostingNotSupported, current_spec, repo_host
+from .hosting import HostingNotSupported, current_spec, is_github_host, repo_host
 from .hosting.select import HOSTING_KEY
 from .i18n import t
 from .secrets import _redact
@@ -57,7 +57,7 @@ MODE_FILE = "100644"
 MODE_SUBMODULE = "160000"
 HTTP_NOT_FOUND = 404
 HTTP_UNPROCESSABLE = 422
-_GITHUB_REMOTE = re.compile(r"github\.com[:/](?P<repo>[^/]+/[^/]+?)(?:\.git)?/?$")
+_GITHUB_REMOTE = re.compile(r"github\.com(?::\d+)?[:/](?P<repo>[^/]+/[^/]+?)(?:\.git)?/?$")
 # Wording as with `git push`, so logs/failure classes look the same.
 NON_FAST_FORWARD = "rejected (non-fast-forward)"
 
@@ -335,7 +335,7 @@ def push_branch(
     remote_url = repo or _git(root, "remote", "get-url", "origin")
     # Decide on the host before a provider (and its credentials) is built.
     host = repo_host(remote_url)
-    if host not in (None, GITHUB_HOST):
+    if host is not None and not is_github_host(host):
         raise HostingNotSupported(
             "commit_via: api is GitHub-specific (GitHub signs the API commits); "
             f"the repo host ({host}) is not GitHub — use commit_via: git (ADR 0062)"

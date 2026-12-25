@@ -24,6 +24,8 @@ from .i18n import t
 
 # The canonical GitHub host (provider selection, git authentication).
 GITHUB_HOST = "github.com"
+# GitHub's address for SSH through the HTTPS port.
+GITHUB_SSH_HOST = "ssh.github.com"
 
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -1084,8 +1086,25 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _H,
         "Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do",
     ),
-    EnvVar("FABRIKANT_GITLAB_HOST", _H, "GitLab host (the spec's `gitlab_host` wins)", "`gitlab.com`"),
-    EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token", secret=True),
+    EnvVar(
+        "FABRIKANT_GITLAB_HOST",
+        _H,
+        "GitLab host fallback (order: URL in the step's `repo`, `gitlab_host`, URL in `github`, this variable, `gitlab.com`)",
+        "`gitlab.com`",
+    ),
+    EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token (fallback for every role)", secret=True),
+    EnvVar(
+        "FABRIKANT_GITLAB_BUILDER_TOKEN",
+        _H,
+        "GitLab project access token for the builder (`dev`) role",
+        secret=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN",
+        _H,
+        "GitLab project access token for the reviewer (`reviewer`) role",
+        secret=True,
+    ),
     EnvVar("FABRIKANT_GITLAB_TOKEN_FILE", _H, "File holding the GitLab token", "`~/.config/gitlab/token`"),
     EnvVar(
         "FABRIKANT_HOSTING",

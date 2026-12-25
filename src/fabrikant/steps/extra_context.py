@@ -35,6 +35,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .. import hosting
 from ..context import _cap, _substitute, prompt_block, step_workdir, unresolved_issue_vars, untrusted_blocks
 from ..decisions.runlink import GATE_DECISIONS_CTX, HUMAN_ANSWER_CTX, HumanAnswer
 from ..failures import failed
@@ -104,7 +105,8 @@ class ContextSource:
             return _substitute(self.source, ctx)
         if self.kind == "file":
             return self._file(workdir).read_text(encoding="utf-8")
-        p = run_shell(_substitute(self.source, ctx), str(workdir), process_env(), self.timeout)
+        env = {**process_env(), **hosting.subprocess_env()}
+        p = run_shell(_substitute(self.source, ctx), str(workdir), env, self.timeout)
         if p.returncode != 0:
             tail = (p.stderr or p.stdout or "").strip().splitlines()[-1:] or [_t("steps.extra_context.no_output")]
             raise subprocess.SubprocessError(f"exit {p.returncode}: {_redact(tail[0])}")

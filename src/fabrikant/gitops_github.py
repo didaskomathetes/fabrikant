@@ -38,6 +38,7 @@ DEFAULT_ENV_FILE = config.DEFAULT_ENV_FILE
 GH_TOKEN_ENV = {"dev": "GITHUB_TOKEN", "reviewer": "GITHUB_REVIEWER_TOKEN"}
 GITHUB_API = "https://api.github.com"
 GH_CLI_TOKEN_VAR = "GH_TOKEN"  # `gh` prefers GH_TOKEN over GITHUB_TOKEN  # nosec B105 # env var name, not a secret
+GITHUB_TOKEN_VARS = (GH_CLI_TOKEN_VAR, *GH_TOKEN_ENV.values())
 ENV_FILE_VAR = "FABRIKANT_ENV_FILE"
 # Set by `github_env`: the identity of the agent env, so an isolated runtime can keep the token fresh (#573).
 GH_IDENTITY_VAR = "FABRIKANT_GH_IDENTITY"
@@ -127,18 +128,25 @@ def subprocess_env() -> dict[str, str]:
 
 
 def cleared_tokens() -> dict[str, str]:
-    """All GitHub token variables empty — subprocess without GitHub identity (`gh` ignores empty values)."""
-    return dict.fromkeys((GH_CLI_TOKEN_VAR, *GH_TOKEN_ENV.values()), "")
+    """All hosting token variables empty — subprocess without identity (`gh` ignores empty values).
+
+    Covers GitHub and GitLab (single + role tokens), so a token-less sandbox step
+    carries no code-host credential regardless of the project host."""
+    from .hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
+    from .hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
+
+    return dict.fromkeys((*GITHUB_TOKEN_VARS, GITLAB_TOKEN_ENV, *GITLAB_ROLE_TOKEN_ENV.values()), "")
 
 
 def token_overrides() -> dict[str, str]:
-    """Token variables a subprocess with a project token file gets (empty value: remove/clear).
+    """GitHub token overrides a subprocess with a project token file gets (empty value: remove/clear).
 
-    Empty without `github_env_file`. Otherwise: GH_TOKEN/GITHUB_TOKEN = the project's builder token, the rest
-    (GITHUB_REVIEWER_TOKEN) empty — inherited global values belong to a different identity."""
+    Empty without `github_env_file`. Otherwise only the GitHub variables are touched:
+    GH_TOKEN/GITHUB_TOKEN = the project's builder token, GITHUB_REVIEWER_TOKEN empty.
+    Other hosts' tokens (``FABRIKANT_GITLAB_TOKEN``) stay as they are."""
     if not _g()._current().env_file:
         return {}
-    overrides = cleared_tokens()
+    overrides = dict.fromkeys(GITHUB_TOKEN_VARS, "")
     dev = _g()._gh_token_safe("dev")
     if dev:
         overrides[GH_CLI_TOKEN_VAR] = overrides[GH_TOKEN_ENV["dev"]] = dev
@@ -150,17 +158,30 @@ def token_overrides() -> dict[str, str]:
 
 
 def process_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Complete env for a run's subprocess: `base` (default `os.environ`) + project.
+    """Complete env for a run's subprocess without an identity: `base` (default `os.environ`) + project.
 
-    With a project token file, inherited token variables are replaced: GH_TOKEN/GITHUB_TOKEN by
-    the project's builder token (for `gh` and scripts), GITHUB_REVIEWER_TOKEN is dropped
-    (fabrikant then reads it from the file) — global values belong to a different identity."""
+    GitLab role tokens never reach a host step without an identity, on any project. On a GitLab
+    project the GitHub token variables are dropped as well, also with a project token file: no
+    mixing of hosts (ADR 0062 amendment decision 6). The general ``FABRIKANT_GITLAB_TOKEN`` stays
+    available as before. On GitHub, with a project token file, inherited token variables are
+    replaced: GH_TOKEN/GITHUB_TOKEN by the project's builder token (for `gh` and scripts),
+    GITHUB_REVIEWER_TOKEN is dropped (fabrikant then reads it from the file) — global values
+    belong to a different identity."""
+    from .hosting import select as hosting_select
+    from .hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
+
     env = dict(os.environ if base is None else base)
-    for key, value in _g().token_overrides().items():
-        if value:
-            env[key] = value
-        else:
+    for key in GITLAB_ROLE_TOKEN_ENV.values():
+        env.pop(key, None)
+    if hosting_select.resolve_kind() == "gitlab":
+        for key in GITHUB_TOKEN_VARS:
             env.pop(key, None)
+    else:
+        for key, value in _g().token_overrides().items():
+            if value:
+                env[key] = value
+            else:
+                env.pop(key, None)
     env.update(_g()._current().env())
     return env
 
@@ -278,7 +299,12 @@ def token_expiry_problem(
 
     The token must outlive the step by ``margin_s``, so finished work never meets an expired one (#534). A token the
     token file carries only needs the margin: the sandbox runtimes deliver its rotations while the step runs (#573),
-    and a 1h installation token could never cover a longer step."""
+    and a 1h installation token could never cover a longer step. GitLab tokens are static project access tokens, not
+    GitHub installation tokens, so the check does not apply to GitLab projects (ADR 0062 amendment decision 6)."""
+    from .hosting import select as hosting_select
+
+    if hosting_select.resolve_kind() == "gitlab":
+        return None
     tok, expiry = _g()._token_and_expiry(role)
     if not tok or expiry is None:
         return None
@@ -358,6 +384,36 @@ def github_env(role: str) -> dict[str, str]:
     wrapper_dir = _g()._gh_wrapper_dir(role, path)
     if wrapper_dir:
         env["PATH"] = f"{wrapper_dir}{os.pathsep}{path}"
+    return env
+
+
+def identity_env(role: str) -> dict[str, str]:
+    """Process env under which a `github_identity:` step runs as identity ``role``.
+
+    GitHub: :func:`github_env` (`gh` as the role). GitLab (selected by
+    :func:`fabrikant.hosting.select.resolve_kind`): ``FABRIKANT_GITLAB_TOKEN`` set to
+    the role's project access token, every other code-host token variable cleared, no
+    GitHub identity marker (so sandbox runtimes do not deliver a GitHub token), and the
+    provider selection handed down so helpers pick the same host. RuntimeError if the
+    role's token is missing (the single-token fallback counts)."""
+    from .hosting import select as hosting_select
+    from .hosting.base import HostingError
+    from .hosting.gitlab import GITLAB_ROLE_TOKEN_ENV, TOKEN_ENV, gitlab_token
+
+    spec = hosting_select.current_spec()
+    kind = hosting_select.resolve_kind(None)
+    hosting_env = hosting_select.subprocess_env(spec)
+    if kind != "gitlab":
+        env = {**_g().github_env(role), **hosting_env}
+        for key in GITLAB_ROLE_TOKEN_ENV.values():
+            env[key] = ""
+        return env
+    try:
+        tok = gitlab_token(role)
+    except (HostingError, OSError) as e:  # surface as a step error, not a crash; never include a token
+        raise RuntimeError(f"no GitLab token for identity {role!r}: {e}") from e
+    env = {**_g().cleared_tokens(), **hosting_env, **_g().subprocess_env()}
+    env[TOKEN_ENV] = tok
     return env
 
 
