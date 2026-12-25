@@ -810,7 +810,9 @@ def _dispatch_run_request(
         return engine_worker.run_request(project_name, loop_name, **request)
     if not claim:
         if claim is None:
-            logging.getLogger(__name__).warning(_t("engine.run_loop_claim_default_changes", loop=loop_name))
+            logging.getLogger(__name__).warning(
+                _t("engine.run_loop_claim_default_changes", loop=loop_name, release=config.NEXT_DEFAULTS_RELEASE)
+            )
         return engine_worker.run_request(project_name, loop_name, **request)
     slot = claim_run(
         project_name,

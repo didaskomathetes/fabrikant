@@ -11,7 +11,7 @@ import threading
 import pytest
 from helpers import approve_gate
 
-from fabrikant import RunRefusedError, engine, engine_worker, runs
+from fabrikant import RunRefusedError, engine, engine_worker, replay, runs
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import service
 from fabrikant.failures import SetupError
@@ -393,3 +393,15 @@ def test_run_loop_without_claim_starts_at_a_full_limit(runs_dir, projects_dir, t
         held.release()
     assert rec["status"] == "pass"
     assert any("claim=True" in r.getMessage() for r in caplog.records) is (claim is None)
+
+
+def test_replay_takes_a_slot(runs_dir, projects_dir, tmp_path):
+    _write_spec(projects_dir, tmp_path, {"work": _work_loop(max_parallel=1)})
+    original = run_loop(PROJECT, "work", initial_vars={"pr_number": "7"})
+    held = runs.claim_run(PROJECT, "work", {"pr_number": "8"})
+    assert held is not None
+    try:
+        with pytest.raises(RunRefusedError):
+            replay.replay_run(original["id"], project=PROJECT)
+    finally:
+        held.release()

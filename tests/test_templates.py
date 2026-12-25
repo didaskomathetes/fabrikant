@@ -155,7 +155,15 @@ def test_hotfix_with_a_second_gate_for_critical_changes_still_warns(tmp_path):
         ({"use": "docs"}, {}, False),
         ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7"}]}, {}, True),
         ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7", "breaking_mismatch": "pr"}]}, {}, False),
-        ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7", "method": "rebase"}]}, {}, False),
+        ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7", "method": "rebase"}]}, {}, True),
+        ({"steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7", "method": "merge", "queue": "never"}]}, {}, False),
+        ({"use": "develop", "steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7"}]}, {}, True),
+        (
+            {"use": "develop", "steps": [{"type": "pr_merge", "repo": "o/r", "pr": "7", "breaking_mismatch": "ask"}]},
+            {},
+            False,
+        ),
+        ({"use": "develop", "steps": [{"type": "shell", "cmd": "true"}]}, {}, False),
     ],
 )
 def test_unset_breaking_mismatch_warns(tmp_path, monkeypatch, loop, spec_vars, warned):

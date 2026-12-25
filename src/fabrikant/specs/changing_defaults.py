@@ -9,13 +9,12 @@ from pathlib import Path
 
 import yaml
 
+from .. import config
 from ..i18n import t as _t
 from . import expand
 from .validation import _walk_steps
 from .yaml import load_yaml
 
-#: The release that changes the defaults this module announces.
-NEXT_DEFAULTS_RELEASE = "0.6.0"
 #: Key of the ``pr_merge`` step, and the parameter of the same name in the bundled templates.
 _MISMATCH = "breaking_mismatch"
 
@@ -66,23 +65,33 @@ def _hotfix_approval(spec: dict, raw: dict) -> list[str]:
 
 
 def _breaking_mismatch(spec: dict, raw: dict) -> list[str]:
-    """Squash merges that leave ``breaking_mismatch`` unset, on the step or as a parameter of the loop's template."""
+    """``pr_merge`` steps that leave ``breaking_mismatch`` unset, themselves or as a parameter of the loop's template."""
     found: list[str] = []
     for name, loop in (spec.get("loops") or {}).items():
         for where, step in _walk_steps(loop.get("steps") if isinstance(loop, dict) else None, f"loop {name} step"):
-            if step.get("type") == "pr_merge" and step.get("method", "squash") == "squash" and _MISMATCH not in step:
+            if step.get("type") == "pr_merge" and _MISMATCH not in step and _checks_breaking(step):
                 found.append(where)
     found += [f"loop {name}" for name in _loops_with_unset_param(spec, raw, _MISMATCH)]
     return [
-        _t("specs.breaking_mismatch_default_changes", where=where, release=NEXT_DEFAULTS_RELEASE) for where in found
+        _t("specs.breaking_mismatch_default_changes", where=where, release=config.NEXT_DEFAULTS_RELEASE)
+        for where in found
     ]
 
 
+def _checks_breaking(step: dict) -> bool:
+    """A direct squash checks for breaking commits, and so does every method that can reach a merge queue."""
+    method, queue = (
+        str(step.get(k) or default).strip().lower() for k, default in (("method", "squash"), ("queue", "auto"))
+    )
+    return method == "squash" or queue != "never"
+
+
 def _loops_with_unset_param(spec: dict, raw: dict, param: str) -> list[str]:
-    """Loops whose template declares ``param`` while neither ``with:`` nor ``vars:`` sets it."""
+    """Loops whose template declares ``param`` while neither ``with:`` nor ``vars:`` sets it. Own ``steps:``
+    replace those of the template, so its parameter has no effect there."""
     names: list[str] = []
     for name, declared in _template_loops(raw).items():
-        if param in (declared.get("with") or {}) or param in (raw.get("vars") or {}):
+        if "steps" in declared or param in (declared.get("with") or {}) or param in (raw.get("vars") or {}):
             continue
         try:
             template = expand.load_template(declared["use"], Path(spec["_path"]))

@@ -186,7 +186,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `commit_add` | `[":/"]` | repo root — workdir can be a subpath |
 | `review_rounds` | `2` | fix rounds after the reviewer requests changes |
 | `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
-| `breaking_mismatch` | `"pr"` | a commit marks a breaking change, the PR text does not: pr = merge, ask = a person decides, commits = mark the merge, fail; `ask` becomes the default in 0.6.0 |
+| `breaking_mismatch` | `"host"` | a commit marks a breaking change, the PR text does not: host = merge, the host writes the squash text; pr = merge with the PR text; ask = a person decides; commits = mark the merge; fail. `ask` becomes the default in 0.6.0 |
 | `fix_timeout` | `1800` | timeout per fix round of the PR review (builder session), s |
 | `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
 | `test_timeout` | `1800` | timeout of the test step and of each fix check of the PR review, in seconds |
@@ -267,7 +267,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
 | `review_rounds` | `1` | fix rounds after the reviewer requests changes |
 | `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
-| `breaking_mismatch` | `"pr"` | a commit marks a breaking change, the PR text does not: pr = merge, ask = a person decides, commits = mark the merge, fail; `ask` becomes the default in 0.6.0 |
+| `breaking_mismatch` | `"host"` | a commit marks a breaking change, the PR text does not: host = merge, the host writes the squash text; pr = merge with the PR text; ask = a person decides; commits = mark the merge; fail. `ask` becomes the default in 0.6.0 |
 | `fix_timeout` | `900` | timeout per fix round, in seconds |
 | `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
 | `poll` | `30` | seconds between two polls of the trigger |

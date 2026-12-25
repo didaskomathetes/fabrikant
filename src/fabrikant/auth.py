@@ -106,7 +106,12 @@ def cookie_name_warning() -> str | None:
     """Secure session cookies with the unset name: the default gets the ``__Host-`` prefix in 0.6.0."""
     if mode() == MODE_NONE or not _cookie_secure() or os.environ.get("FABRIKANT_COOKIE_NAME"):
         return None
-    return t("auth.cookie_name_default_changes", name=COOKIE_NAME, secure_name=HOST_COOKIE_PREFIX + COOKIE_NAME)
+    return t(
+        "auth.cookie_name_default_changes",
+        name=COOKIE_NAME,
+        secure_name=HOST_COOKIE_PREFIX + COOKIE_NAME,
+        release=config.NEXT_DEFAULTS_RELEASE,
+    )
 
 
 def session_ttl() -> int:

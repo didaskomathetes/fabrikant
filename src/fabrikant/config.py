@@ -270,6 +270,8 @@ HARNESS_DIR = ".fabrikant-session"
 HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"  # NOSONAR # loopback bind default
+#: The release that changes the defaults fabrikant announces with a warning today.
+NEXT_DEFAULTS_RELEASE = "0.6.0"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
 # Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).

@@ -84,8 +84,11 @@ All notable changes to fabrikant are documented here. The format follows
 - Three defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
   chooses either behaviour now:
   - `pr_merge`: when a commit marks a breaking change and the pull request text does not, `breaking_mismatch: ask`
-    lets a person decide before the merge. The default stays `pr`: merge, and list the commits in the run log. The
-    `develop` and `hotfix` templates take it as a parameter (#994).
+    lets a person decide before the merge. The default is `host`, the old behaviour: merge, list the commits in the
+    run log, and let the host write the squash text. With `pr`, `ask` and `commits` a direct squash merge uses the
+    title and body of the pull request as its text; if the repository takes the squash text from the commits, their
+    breaking markers no longer reach the base branch. The `develop` and `hotfix` templates take the setting as a
+    parameter (#994).
   - Session cookie: `FABRIKANT_COOKIE_NAME` sets the name, for example one per installation on the same host. With
     `FABRIKANT_COOKIE_SECURE=1`, `__Host-fabrikant_session` is recommended and becomes the default (#1126).
   - `run_loop` called from Python: `claim=True` takes a run slot for the call and raises `RunRefusedError` (exported

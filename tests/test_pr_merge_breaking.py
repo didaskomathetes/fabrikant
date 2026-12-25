@@ -265,7 +265,7 @@ def test_gitlab_merge_pr_passes_squash_commit_message(monkeypatch):
 
 def test_direct_squash_uses_pr_text_as_edited_at_merge_time(monkeypatch):
     host = _Host(prs=[_pr("feat: old", "old body"), _pr("feat: new", "new body")])
-    res = _run(monkeypatch, host)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "pr"})
     assert res["ok"] is True
     assert host.merged == [{"method": "squash", "sha": None, "commit_title": "feat: new", "commit_message": "new body"}]
     assert host.commit_reads == 1
@@ -273,15 +273,15 @@ def test_direct_squash_uses_pr_text_as_edited_at_merge_time(monkeypatch):
 
 def test_agreement_merges_pr_text_unchanged(monkeypatch):
     host = _Host(commits=[_commit(SHA1, "feat: x")])
-    res = _run(monkeypatch, host)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "pr"})
     assert res["ok"] is True
     assert host.merged[0]["commit_title"] == "feat: x"
     host2 = _Host(prs=[_pr("feat!: x", "BREAKING CHANGE: old")], commits=[_commit(SHA1, "feat!: x")])
-    res2 = _run(monkeypatch, host2)
+    res2 = _run(monkeypatch, host2, {"breaking_mismatch": "pr"})
     assert res2["ok"] is True
     assert host2.merged[0]["commit_title"] == "feat!: x"
     host3 = _Host(prs=[_pr("feat!: x", "BREAKING CHANGE: old")])
-    _run(monkeypatch, host3)
+    _run(monkeypatch, host3, {"breaking_mismatch": "pr"})
     assert host3.merged[0]["commit_title"] == "feat!: x"
 
 
@@ -346,7 +346,7 @@ def test_legacy_host_still_checks_but_merges_without_pr_text(monkeypatch):
 def test_unreadable_commits_skip_check_and_use_pr_text(monkeypatch):
     lines: list[str] = []
     host = _Host(prs=[_pr("fix: text", "body")], commits_exc=HostingNotSupported("gitlab: pr_commits"))
-    res = _run(monkeypatch, host, emit_lines=lines)
+    res = _run(monkeypatch, host, {"breaking_mismatch": "pr"}, emit_lines=lines)
     assert res["ok"] is True
     assert host.merged[0]["commit_title"] == "fix: text"
     assert any("breaking check skipped" in line for line in lines)
@@ -374,12 +374,12 @@ def test_unknown_breaking_mismatch_fails_at_runtime(monkeypatch):
     assert "breaking_mismatch" in res["summary"]
 
 
-def test_unset_mismatch_mode_merges_like_pr(monkeypatch):
+def test_unset_mismatch_mode_leaves_the_text_to_the_host(monkeypatch):
     lines: list[str] = []
     host = _Host(commits=[_commit(SHA1, "feat!: drop")])
     res = _run(monkeypatch, host, emit_lines=lines)
     assert res["ok"] is True and not res.get("needs_approval")
-    assert host.merged[0]["commit_title"] == "feat: x"
+    assert host.merged[0]["commit_title"] is None and host.merged[0]["commit_message"] is None
     assert any("ignored" in line for line in lines)
 
 
@@ -609,5 +609,7 @@ def test_spec_schema_validates_breaking_mismatch():
             {"loops": {"l": {"steps": [{"type": "pr_merge", "repo": "o/r", "breaking_mismatch": value}]}}}
         )
 
-    assert not errors("ask") and not errors("pr") and not errors("commits") and not errors("fail")
+    assert (
+        not errors("host") and not errors("ask") and not errors("pr") and not errors("commits") and not errors("fail")
+    )
     assert errors("bogus")

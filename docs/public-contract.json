@@ -555,7 +555,7 @@
   "spec/$defs/step/blocked_by": {"types": ["string"]},
   "spec/$defs/step/body": {"types": ["string"]},
   "spec/$defs/step/branch": {"types": ["string"]},
-  "spec/$defs/step/breaking_mismatch": {"types": ["string"], "values": ["\"ask\"", "\"commits\"", "\"fail\"", "\"pr\""]},
+  "spec/$defs/step/breaking_mismatch": {"types": ["string"], "values": ["\"ask\"", "\"commits\"", "\"fail\"", "\"host\"", "\"pr\""]},
   "spec/$defs/step/checks": {"types": ["array"]},
   "spec/$defs/step/checks/[]": {},
   "spec/$defs/step/ci_inputs": {"types": ["object"]},
