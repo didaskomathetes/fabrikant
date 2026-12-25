@@ -73,11 +73,14 @@ AUTH_OUTPUT_TAIL_CHARS = 500
 _CANCEL_DRAIN_JOIN_S = 2.0
 # Best-effort takeover of a timed-out sandbox session: signal only the agent, let the entrypoint
 # export the result bundle and wait for the client to deliver it — all bounded.
-SALVAGE_TIMEOUT_S = 15.0
+# The limit is generous: the entrypoint needs up to about 3 s to stop the agent, and staging, bundling and
+# copying out (on Kubernetes through the API server) grow with the change. It is only used up when the
+# result does not come back.
+SALVAGE_TIMEOUT_S = 60.0
 STOP_AGENT_TIMEOUT_S = 5.0
 # When stop_agent fails or times out, a client that finished on its own may still deliver its result:
-# wait this briefly (within the salvage deadline) before discarding.
-_SALVAGE_STOP_SETTLE_S = 0.2
+# wait this long (within the salvage deadline) before discarding, enough to copy a usual bundle out.
+_SALVAGE_STOP_SETTLE_S = 3.0
 log = logging.getLogger(__name__)
 TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 # Minimum effective staleness window for backends that can be silent while working

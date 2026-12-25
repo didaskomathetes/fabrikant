@@ -5,6 +5,7 @@ import logging
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import types
 from types import SimpleNamespace
@@ -1281,6 +1282,14 @@ class _SalvageExecution:
         return self._diagnostics
 
 
+@pytest.fixture(autouse=True)
+def _short_salvage_settle(monkeypatch):
+    """Failed stops with a client that keeps running wait only briefly in these tests."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "_SALVAGE_STOP_SETTLE_S", 0.2)
+
+
 def _salvage_session(tmp_path, execution, *, stop=None):
     from fabrikant import procs
     from fabrikant.backends._oneshot import _PipeDrain
@@ -1371,6 +1380,27 @@ def test_salvage_timeout_takes_over_result_when_client_exits_while_stop_fails(tm
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_salvage_timeout_waits_for_client_that_delivers_after_a_failed_stop(tmp_path, monkeypatch):
+    """The agent ended on its own and its result is still being copied out when the stop fails."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "_SALVAGE_STOP_SETTLE_S", 10.0)
+
+    def stop():
+        threading.Timer(0.5, proc.kill).start()
+        raise sandbox.SandboxError("exec failed")
+
+    execution = _SalvageExecution(stop=stop)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
 
 
 def test_salvage_timeout_exception_after_removal_discards_and_reraises(tmp_path):
