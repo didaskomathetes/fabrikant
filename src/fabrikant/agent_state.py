@@ -7,7 +7,8 @@ truth lives in `config.STATE_DIR/agent/<project>/`:
 - `seed`: copies the shared state into the worktree at run start (or resume).
 - `merge_back`: at run end (or on pause) transfers ONLY the run's changes
   into the shared state under lock — updates from parallel runs are not
-  lost (key-wise merge instead of overwrite).
+  lost (key-wise merge instead of overwrite). A successfully merged file's
+  local version becomes its snapshot; a failed merge keeps the old snapshot.
 
 `seed` also adds `<workdir>/state/` locally to `info/exclude`: projects that
 do not ignore the directory themselves would otherwise commit it via `git add :/`."""
@@ -83,13 +84,8 @@ def seed(project: str, workdir: Path) -> dict[str, dict]:
         baseline = stored.get(name, data) if has_stored_snapshot else data
         snapshot[name] = baseline if isinstance(baseline, dict) else data
         local = state_dir / name
-        if not has_stored_snapshot:
-            if data and not local.exists():
-                _write(local, data)
-        elif not local.exists() and data:
-            # A missing file on resume may be an intentional deletion.
-            # Do not recreate it from the current canonical state.
-            continue
+        if not has_stored_snapshot and data and not local.exists():
+            _write(local, data)
     if not has_stored_snapshot:
         _write(marker, snapshot)
     return snapshot
@@ -99,9 +95,13 @@ def merge_back(project: str, workdir: Path, snapshot: dict[str, dict] | None = N
     """Transfers the run's changes (local vs. snapshot) into the shared state under lock.
 
     The snapshot is persisted in the worktree by :func:`seed`, so resumes after
-    a process restart retain the baseline from before approval.
-    """
+    a process restart retain the baseline. After a file is merged successfully,
+    the run's local version becomes its snapshot (the merged shared state may
+    contain updates from other runs); a failed merge keeps the old snapshot
+    (ADR 0028, issue #50)."""
+    update_snapshot = snapshot is not None
     snapshot = snapshot or {}
+    marker = workdir / "state" / _SNAPSHOT_FILE
     for name in SHARED_FILES:
         local_file = workdir / "state" / name
         if not local_file.is_file():
@@ -120,3 +120,6 @@ def merge_back(project: str, workdir: Path, snapshot: dict[str, dict] | None = N
                 if merged.get(k) == base[k]:
                     merged.pop(k, None)
             _write(shared, merged)
+        snapshot[name] = local
+        if update_snapshot:
+            _write(marker, snapshot)

@@ -466,7 +466,8 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     """Run end or pause: clean up the workdir (ADR 0020/0028).
 
     Scratch workdir: always remove. Run worktree: merge agent state (also on
-    pause), remove except on `needs_approval` (resume keeps using it).
+    pause; before saving the pause artifacts so their snapshot is current),
+    remove except on `needs_approval` (resume keeps using it).
     Merge and cleanup are handled separately; errors land in the record and
     log, the run status stays untouched. On a merge error the worktree
     is kept — it contains the unmerged state. The worktree lease is always
@@ -475,14 +476,17 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     errors: dict[str, str] = {}
     try:
         pause_saved = False
-        if paused:
-            pause_saved = _eng()._save_pause_artifacts(rn)
         if not rn.worktree:
+            if paused:
+                pause_saved = _eng()._save_pause_artifacts(rn)
             errors["scratch_cleanup_error"] = _eng()._cleanup_scratch(rn.run_id, rn.emit) or ""
         else:
             errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
             if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
                 errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+            if paused:
+                # The merge updates the persisted snapshot first: the pause bundle saves state/ with it (issue #50).
+                pause_saved = _eng()._save_pause_artifacts(rn)
         _release_paused_branch(rn, pause_saved)
     finally:
         # Release the lease only after merge and cleanup: until then the run still works in the worktree.
