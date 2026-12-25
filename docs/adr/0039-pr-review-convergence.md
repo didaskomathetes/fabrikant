@@ -2,7 +2,8 @@
 
 > Originally written in German; translated to English 2026-11-30 (wording only, content unchanged).
 
-**Status:** Accepted (2026-12-02: implemented in `src/fabrikant/steps/pr_review.py`; proposed 2026-10-23); references fixed 2026-12-02
+**Status:** Accepted (2026-12-02: implemented in `src/fabrikant/steps/pr_review.py`; proposed 2026-10-23); references fixed 2026-12-02;
+amended 2026-12-25 (model and variant of a fix round on another backend, #1107)
 **Amends:** ADR 0010 (dual-identity PR pipeline, fix rounds), ADR 0003 (verdict contract).
 
 ## Context
@@ -52,7 +53,9 @@ flowchart TD
 4. **Fixes by the builder:** the fix round uses the backend/model of the last
    agent step (`ctx.last_agent_backend`/`last_agent_model`, tracked by the
    engine), overridable via `fix_backend`/`fix_model`. Without a builder step,
-   `FABRIKANT_AGENT_BACKEND`/`FABRIKANT_AGENT_MODEL` apply.
+   `FABRIKANT_AGENT_BACKEND`/`FABRIKANT_AGENT_MODEL` apply. If `fix_backend` names another backend than the
+   builder's, the builder's model and variant do not carry over: without `fix_model`/`fix_variant`, the backend's
+   default connection supplies the model, else the server's configuration, and no variant is set.
 
 ## Consequences
 
