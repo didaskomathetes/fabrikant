@@ -34,7 +34,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +80,7 @@ from .schema import (
     VarType,
     approval_permissions,
     approvals,
+    branch_artifacts,
     review_acceptance,
     review_findings,
     review_results,
@@ -944,6 +945,103 @@ class SqlRunStore(BaseRunStore):
                     )
                 )
         return len(matched)
+
+    def artifact_list_prefix(self, run_id: str, prefix: str) -> list[tuple[str, bytes]]:
+        """All artifacts of ``run_id`` whose kind starts with ``prefix``, as ``(kind, bytes)`` pairs."""
+        kind_col = run_artifact_chunks.c.kind
+        with self.read_tx() as conn:
+            kinds = sorted(
+                str(k)
+                for k in conn.execute(
+                    select(kind_col).where(run_artifact_chunks.c.run_id == run_id).distinct()
+                ).scalars()
+                if str(k).startswith(prefix)
+            )
+        found: list[tuple[str, bytes]] = []
+        for kind in kinds:
+            data = self.artifact_get(run_id, kind)
+            if data is not None:
+                found.append((kind, data))
+        return found
+
+    @staticmethod
+    def _lock_branch_writer(conn: Connection, project: str, branch: str, kind: str) -> None:
+        """Serialise writers of one branch-scoped artifact on PostgreSQL (no-op on SQLite)."""
+        if conn.dialect.name == "postgresql":
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:scope), hashtext(:kind))"),
+                {"scope": f"{len(project)}:{project}{branch}", "kind": kind},
+            )
+
+    @staticmethod
+    def _branch_time(value: str) -> datetime | None:
+        """Parse a branch artifact's ISO timestamp as aware UTC; ``None`` when corrupt."""
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+    def artifact_branch_put(
+        self, project: str, branch: str, kind: str, chunks: Sequence[bytes], created_at: str
+    ) -> None:
+        """Replace the branch-scoped artifact (project, branch, kind) unless the stored one is newer."""
+        where = and_(
+            branch_artifacts.c.project == project,
+            branch_artifacts.c.branch == branch,
+            branch_artifacts.c.kind == kind,
+        )
+        with self.write_tx() as conn:
+            self._lock_branch_writer(conn, project, branch, kind)
+            existing = conn.execute(select(branch_artifacts.c.created_at).where(where).limit(1)).scalar_one_or_none()
+            if existing is not None:
+                old_time, new_time = self._branch_time(str(existing)), self._branch_time(created_at)
+                if old_time is not None and new_time is not None and old_time > new_time:
+                    return
+            conn.execute(delete(branch_artifacts).where(where))
+            rows = [
+                {
+                    "project": project,
+                    "branch": branch,
+                    "kind": kind,
+                    "seq": seq,
+                    "created_at": created_at,
+                    "data": chunk,
+                }
+                for seq, chunk in enumerate(chunks)
+            ]
+            conn.execute(insert(branch_artifacts), rows)
+
+    def artifact_branch_get(self, project: str, branch: str, kind: str) -> tuple[bytes, str] | None:
+        """The branch-scoped artifact bytes and its ``created_at`` from one snapshot; ``None`` if absent."""
+        where = and_(
+            branch_artifacts.c.project == project,
+            branch_artifacts.c.branch == branch,
+            branch_artifacts.c.kind == kind,
+        )
+        with self.read_tx() as conn:
+            rows = conn.execute(
+                select(branch_artifacts.c.created_at, branch_artifacts.c.data)
+                .where(where)
+                .order_by(branch_artifacts.c.seq)
+            ).all()
+        if not rows:
+            return None
+        return b"".join(bytes(row.data) for row in rows), str(rows[0].created_at)
+
+    def artifact_branch_delete(self, project: str, branch: str, kind: str, created_at: str | None = None) -> None:
+        """Delete the branch-scoped artifact; with ``created_at`` only that observed version is deleted."""
+        clauses = [
+            branch_artifacts.c.project == project,
+            branch_artifacts.c.branch == branch,
+            branch_artifacts.c.kind == kind,
+        ]
+        if created_at is not None:
+            clauses.append(branch_artifacts.c.created_at == created_at)
+        where = and_(*clauses)
+        with self.write_tx() as conn:
+            self._lock_branch_writer(conn, project, branch, kind)
+            conn.execute(delete(branch_artifacts).where(where))
 
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
     def runlog_append(self, project: str, run_id: str, data: bytes, *, chunk_bytes: int, max_bytes: int) -> int:

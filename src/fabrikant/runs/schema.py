@@ -693,6 +693,24 @@ run_artifact_chunks = Table(
     CheckConstraint("seq >= 0", name="seq_non_negative"),
 )
 
+# Branch-scoped artifacts (issue #1128): the latest artifact per (project, branch, kind), not tied to one run
+# record. ``created_at`` is the producing run's start time (ISO UTC): a later producer wins over an earlier one, and
+# an entry older than the retention limit is dropped on read.
+branch_artifacts = Table(
+    "run_artifact_branch_chunks",
+    metadata,
+    Column("project", Text, primary_key=True),
+    Column("branch", Text, primary_key=True),
+    Column("kind", Text, primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("created_at", Text, nullable=False),
+    Column("data", LargeBinary, nullable=False),
+    CheckConstraint("project <> ''", name="project_not_empty"),
+    CheckConstraint("branch <> ''", name="branch_not_empty"),
+    CheckConstraint("kind <> ''", name="kind_not_empty"),
+    CheckConstraint("seq >= 0", name="seq_non_negative"),
+)
+
 # Run log in the store (ADR 0083, amending ADR 0034 decision 7; the ``database`` adapter of
 # :mod:`fabrikant.runs.log`): a run's raw log as ordered, coalesced ``BLOB``/``bytea`` chunks, each with its
 # byte ``start_offset`` so a read from an offset starts at the containing chunk. ``run_log_heads`` is the

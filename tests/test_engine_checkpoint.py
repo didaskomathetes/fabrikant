@@ -8,6 +8,7 @@ checkpoint module itself is tested in test_checkpoint.py; here only the glue (en
 from __future__ import annotations
 
 import subprocess
+from datetime import timedelta
 
 import pytest
 from test_engine_worktree import _setup
@@ -348,3 +349,150 @@ def test_pushed_workspace_target_ignores_an_applied_push_without_a_pushed_sha(mo
     monkeypatch.setattr(service, "get", unavailable)
     with pytest.raises(RuntimeError, match="decision store unavailable"):
         engine_checkpoint._pushed_workspace_target(rn)  # type: ignore[arg-type]
+
+
+_ART_PUSH_STEPS = (
+    """\
+- name: t
+  type: shell
+  cmd: 'echo cov > coverage.xml'
+  artifacts:
+    - {kind: coverage, path: coverage.xml}
+- {name: g, type: shell, cmd: 'true', approval: true}
+"""
+    + _SHIP
+)
+_ART_PUSH_COMPLETE = (
+    """\
+- name: t
+  type: shell
+  cmd: 'echo cov > coverage.xml'
+  artifacts:
+    - {kind: coverage, path: coverage.xml}
+"""
+    + _SHIP
+)
+
+
+def test_terminal_push_run_promotes_step_artifacts_to_branch_scope(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store
+):
+    name = _setup(projects_dir, tmp_path, monkeypatch, _ART_PUSH_COMPLETE, name="ckpt-promote")
+    rec = _run(name, "42")
+    kind = runartifacts.step_kind("coverage")
+    assert rec["status"] == "pass"
+    assert not store.exists(name, rec["id"], kind)
+    assert store.get_branch(name, "fix/42", kind)
+
+
+def test_reject_promotes_step_artifacts_to_branch_scope(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    from fabrikant.engine import reject_run
+
+    name = _setup(projects_dir, tmp_path, monkeypatch, _ART_PUSH_STEPS, name="ckpt-promote-rej")
+    paused = _run(name, "42")
+    kind = runartifacts.step_kind("coverage")
+    assert paused["status"] == "needs_approval"
+    assert store.exists(name, paused["id"], kind)  # paused keeps run scope, promotes nothing
+    assert not store.exists_branch(name, "fix/42", kind)
+    reject_run(name, get_run(paused["id"], name) or {}, "tester", lambda _: None, note="no")
+    assert not store.exists(name, paused["id"], kind)
+    assert store.get_branch(name, "fix/42", kind)
+
+
+def test_cancel_promotes_step_artifacts_to_branch_scope(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    from fabrikant import cancellation
+
+    name = _setup(projects_dir, tmp_path, monkeypatch, _ART_PUSH_STEPS, name="ckpt-promote-cancel")
+    paused = _run(name, "42")
+    kind = runartifacts.step_kind("coverage")
+    cancellation.request_cancel(name, paused["id"], actor="tester")
+    assert not store.exists(name, paused["id"], kind)
+    assert store.get_branch(name, "fix/42", kind)
+
+
+def test_failed_promotion_is_logged_and_run_copies_still_deleted(runs_dir, projects_dir, tmp_path, monkeypatch, store):
+    name = _setup(projects_dir, tmp_path, monkeypatch, _ART_PUSH_STEPS, name="ckpt-promote-fail")
+
+    def boom(self, project, branch, kind, data, created_at=None):
+        raise runartifacts.ArtifactStoreError("branch write failed")
+
+    monkeypatch.setattr(type(store), "put_branch", boom)
+    paused = _run(name, "42")
+    from fabrikant.engine import reject_run
+
+    lines: list[str] = []
+    reject_run(name, get_run(paused["id"], name) or {}, "tester", lines.append, note="no")
+    kind = runartifacts.step_kind("coverage")
+    assert not store.exists(name, paused["id"], kind)
+    assert any("branch write failed" in line for line in lines)
+
+
+def test_failed_promotion_on_cancel_is_logged_and_run_copies_still_deleted(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store, logs
+):
+    from fabrikant import cancellation
+
+    name = _setup(projects_dir, tmp_path, monkeypatch, _ART_PUSH_STEPS, name="ckpt-promote-cancel-fail")
+    paused = _run(name, "42")
+
+    def boom(self, project, branch, kind, data, created_at=None):
+        raise runartifacts.ArtifactStoreError("branch write failed")
+
+    monkeypatch.setattr(type(store), "put_branch", boom)
+    logs()
+    cancellation.request_cancel(name, paused["id"], actor="tester")
+    kind = runartifacts.step_kind("coverage")
+    assert not store.exists(name, paused["id"], kind)
+    assert "branch write failed" in logs()
+
+
+def test_orphan_sweep_promotes_step_artifacts_and_respects_producer_order(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store
+):
+    from helpers import put_run
+
+    from fabrikant.scheduler import Scheduler
+
+    project, run_id = "sweep-promote", "r-sweep-promote"
+    kind = runartifacts.step_kind("coverage")
+    now = runartifacts.config.utcnow()
+    put_run(
+        project,
+        {
+            "id": run_id,
+            "project": project,
+            "status": "pass",
+            "push_branch": "fix/7",
+            "started": (now - timedelta(hours=1)).isoformat(),
+        },
+    )
+    store.put(project, run_id, kind, b"older")
+    store.put_branch(project, "fix/7", kind, b"newer", created_at=now)
+    Scheduler._sweep_orphan_artifacts()
+    assert not store.exists(project, run_id, kind)
+    assert store.get_branch(project, "fix/7", kind) == b"newer"
+
+
+def test_orphan_sweep_promotes_step_artifacts_to_empty_branch_scope(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store
+):
+    from helpers import put_run
+
+    from fabrikant.scheduler import Scheduler
+
+    project, run_id = "sweep-promote-new", "r-sweep-promote-new"
+    kind = runartifacts.step_kind("coverage")
+    put_run(
+        project,
+        {
+            "id": run_id,
+            "project": project,
+            "status": "canceled",
+            "push_branch": "fix/8",
+            "started": runartifacts.config.utcnow().isoformat(),
+        },
+    )
+    store.put(project, run_id, kind, b"cov")
+    Scheduler._sweep_orphan_artifacts()
+    assert not store.exists(project, run_id, kind)
+    assert store.get_branch(project, "fix/8", kind) == b"cov"

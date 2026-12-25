@@ -418,6 +418,7 @@ MESSAGES: dict[str, str] = {
     "engine.pause_branch_release_failed": "⚠ lokaler Branch {branch} konnte beim Pausieren nicht freigegeben werden: {error}",
     "engine.worktree_lease_wait_timeout": "⚠ Worktree-Lease {lease} von Run {run_id} wurde nicht innerhalb von {timeout}s freigegeben — Resume zurückgestellt; er kann erneut versucht werden, sobald der pausierende Run sie freigegeben hat",
     "engine.step_artifacts_dropped": "Schritt-Artefakte von Run {run_id} gelöscht ({count} Arten)",
+    "engine.step_artifact_promote_failed": "⚠ Übernahme des Schritt-Artefakts von Run {run_id} ({kind}) fehlgeschlagen: {e}",
     "engine.step_artifacts_cleanup_failed": "⚠ Aufräumen der Schritt-Artefakte von Run {run_id} fehlgeschlagen: {e}",
     "engine.run_aborted": "✖ Run abgebrochen: {e}",
     "engine.run_canceled": "✖ Run von einem Menschen abgebrochen (ADR 0098)",

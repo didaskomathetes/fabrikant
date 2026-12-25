@@ -10,6 +10,7 @@ launcher can implement it by cancelling the job/pod instead.
 from __future__ import annotations
 
 import contextlib
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -26,7 +27,14 @@ CANCEL_RECORD_POLL_S = 0.02
 #: How long a cancel waits for a just-started run to write its run record (seconds).
 CANCEL_RECORD_WAIT_S = 30.0
 
+_logger = logging.getLogger(__name__)
+
 _CancelState = Literal["terminal", "requested", "open"]
+
+
+def _log_warning(message: str) -> None:
+    """Emit a cleanup warning through the module logger (no run log available on the cancel path)."""
+    _logger.warning("%s", message)
 
 
 def _cancel_state(record: dict | None) -> _CancelState:
@@ -275,9 +283,9 @@ def request_cancel(project: str, run_id: str, *, actor: str | None = None, note:
         with contextlib.suppress(Exception):
             from .engine_checkpoint import _CHECKPOINT_CLEARED, _drop_run_checkpoint, cleanup_rejected_run
 
-            if _drop_run_checkpoint(project, run_id, str(record.get("checkpoint_store") or ""), lambda _msg: None):
+            if _drop_run_checkpoint(project, run_id, str(record.get("checkpoint_store") or ""), _log_warning):
                 record = STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
-            errors = cleanup_rejected_run(project, run_id, lambda _msg: None, record)
+            errors = cleanup_rejected_run(project, run_id, _log_warning, record)
             if errors:
                 record = STORE.update_fields(project, run_id, errors)
     with contextlib.suppress(Exception):
