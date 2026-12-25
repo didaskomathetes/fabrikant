@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
 
 import pytest
-from helpers import not_none, put_run, stored_run
+from helpers import not_none, put_run, stored_run, wait_until
 
 from fabrikant import config, engine, runs
 
@@ -23,16 +22,6 @@ def limit(monkeypatch):
     monkeypatch.setattr(runs, "max_parallel_for", lambda _p: box["n"])
     yield box
     pool.shutdown()
-
-
-def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
-    """Poll `predicate` until it holds or `timeout` elapses, so tests wait for state instead of a fixed time."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.01)
-    return predicate()
 
 
 def test_claim_respects_limit(limit):
@@ -365,8 +354,7 @@ def test_safe_run_dedupes_queued_trigger(monkeypatch, limit):
         assert ran.count("on_pr:#1") == 1
         assert ("qp", "approval", "on_pr:#1") not in engine._queued_triggers  # free again after start
         engine._safe_run("qp", "approval", "on_pr:#1", {"pr_number": 1})  # can be queued again
-        assert _wait_until(lambda: ran.count("on_pr:#1") == 2)
-        assert ran.count("on_pr:#1") == 2
+        assert wait_until(lambda: ran.count("on_pr:#1") == 2)
     finally:
         gate.set()
         pool.shutdown()
@@ -669,13 +657,24 @@ def test_queued_run_waits_for_paused_group_mate(limit, monkeypatch):
         return result
 
     monkeypatch.setattr(runs._ClaimRequest, "paused_conflict", record_conflict)
+    real_free = runs._ClaimRequest.is_free
+    checks: list[bool] = []
+
+    def record_free(self):
+        result = real_free(self)
+        if self.blocking and self.key[0] == "pausegrq" and self.key[1] == "reply":
+            checks.append(result)
+        return result
+
+    monkeypatch.setattr(runs._ClaimRequest, "is_free", record_free)
     waiter.start()
-    assert _wait_until(lambda: runs.has_priority_waiter(scope))  # waiting for the running review
+    assert wait_until(lambda: bool(checks))  # the waiter has checked the running review …
+    assert not any(checks)  # … and was refused
     assert waiter.is_alive() and not got
     _paused("pausegrq", "review", {"pr_number": 5}, run_id="r1")  # review pauses for approval …
     review.release()  # … and releases its claim
-    assert _wait_until(lambda: not runs.has_priority_waiter(scope))  # waiter saw the pause, now uncounted
-    assert _wait_until(lambda: len(lookups) >= 3)  # several re-checks while the approval is still open
+    assert wait_until(lambda: not runs.has_priority_waiter(scope))  # waiter saw the pause, now uncounted
+    assert wait_until(lambda: len(lookups) >= 3)  # several re-checks while the approval is still open
     assert waiter.is_alive() and not got  # the approval gate still holds the PR
     # While it waits on the approval, it must not hold back trigger runs of the project (ADR 0015).
     trigger = not_none(runs.claim_run("pausegrq", "other", {"pr_number": 9}))
@@ -1253,11 +1252,10 @@ def test_queued_run_waiting_for_loop_slot_does_not_hold_back_other_loops(limit, 
     got: list = []
     waiter = _waiter("looplim5", "compose", {"pr_number": 2}, got)
     scope = runs.lock_key("looplim5", "compose")
-    assert _wait_until(
+    assert wait_until(
         lambda: runs.slot_snapshot()["loop_waiters"] == {"looplim5::compose": 1} and not runs.has_priority_waiter(scope)
     )  # waiter reached its loop-slot-only wait and is uncounted
     assert waiter.is_alive() and not got
-    assert runs.slot_snapshot()["loop_waiters"] == {"looplim5::compose": 1}
     other = runs.claim_run("looplim5", "other", {"pr_number": 9})
     assert other is not None
     other.release()
