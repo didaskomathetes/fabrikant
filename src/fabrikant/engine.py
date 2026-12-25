@@ -4,8 +4,11 @@ Stateless per run: all runtime data in the run record (run store, ADR 0034),
 no in-memory session state. This is the P2 prerequisite (stateless workers).
 Intent/approval formatting lives in :mod:`fabrikant.engine_intent`, checkpoint
 lifecycle glue in :mod:`fabrikant.engine_checkpoint`, the worker pool / run
-starting in :mod:`fabrikant.engine_worker` and gate/decision glue in
-:mod:`fabrikant.engine_gates`; this module re-exports them.
+starting in :mod:`fabrikant.engine_worker`, gate/decision glue in
+:mod:`fabrikant.engine_gates`, run setup/context construction in
+:mod:`fabrikant.engine_setup` and step execution/step records in
+:mod:`fabrikant.engine_step`; this module orchestrates them and re-exports every
+existing name.
 """
 
 from __future__ import annotations
@@ -108,6 +111,54 @@ from .engine_intent import (
     _pr_number_from_url,
     _step_intent,
     _trigger_link,
+)
+from .engine_setup import (
+    RunStart,
+    _build_ctx,
+    _check_run_env,
+    _init_record,
+    _load_resume_snapshot,
+    _PauseTransitionPending,
+    _persist,
+    _persist_vars,
+    _resolve_run_spec,
+    _resume_point,
+    _Run,
+    _scope_note,
+    _wait_for_pause_transition,
+)
+from .engine_step import (
+    _ABORT_STATUS,
+    _BASE_RECORD_FIELDS,
+    _BASE_RECORD_KEY,
+    _CONNECTION_KEY,
+    _EXISTING_EXTRAS_CTX,
+    _FAILED_STEP_STATUSES,
+    STEP_RESULT_FIELDS,
+    STEP_SKIPPED,
+    _apply_base_record,
+    _apply_extra_records,
+    _as_text,
+    _builtin_handlers,
+    _cancel_requested,
+    _copy_cancel_request_fields,
+    _dispatch_step,
+    _dispatch_step_with_extras,
+    _execute_step,
+    _executed_cmd,
+    _gate_fix_rounds,
+    _log_extra_record,
+    _log_extra_records,
+    _run_fix_session,
+    _set_step_record,
+    _skip_remaining,
+    _step_canceled,
+    _step_event_result,
+    _step_fail,
+    _step_pass,
+    _stored_base_record,
+    _timeout_failure_result,
+    _with_connection,
 )
 from .engine_worker import (
     EnqueueError,
@@ -416,904 +467,271 @@ __all__ = [
     "shutil",
     "slack",
     "threading",
+    "Any",
+    "Callable",
+    "DECISION_CTX",
+    "DECISION_VAR_PREFIX",
+    "EXTRA_RECORDS_KEY",
+    "ExtraRecord",
+    "FAILED_RUN_STATUSES",
+    "Failure",
+    "FailureKind",
+    "Level",
+    "Mapping",
+    "PENDING_FIX_CTX",
+    "Path",
+    "PreconditionError",
+    "RUNNING_STEP_CTX",
+    "RunStart",
+    "RunStatus",
+    "RunStoreError",
+    "RunningStep",
+    "STORE",
+    "SessionLog",
+    "SetupError",
+    "StepStatus",
+    "TERMINAL_RUN_STATUSES",
+    "WorktreeLease",
+    "_ABORT_STATUS",
+    "_BASE_RECORD_FIELDS",
+    "_BASE_RECORD_KEY",
+    "_CONNECTION_KEY",
+    "_EXISTING_EXTRAS_CTX",
+    "_FAILED_STEP_STATUSES",
+    "_PauseTransitionPending",
+    "_Run",
+    "_apply_base_record",
+    "_apply_extra_records",
+    "_as_text",
+    "_builtin_handlers",
+    "_cancel_requested",
+    "_cap",
+    "_check_run_env",
+    "_copy_cancel_request_fields",
+    "_dispatch_step_with_extras",
+    "_executed_cmd",
+    "_gate_fix_rounds",
+    "_load_resume_snapshot",
+    "_log_extra_record",
+    "_log_extra_records",
+    "_notify",
+    "_redact",
+    "_resolve_run_spec",
+    "_resume_point",
+    "_run_fix_session",
+    "_runtime_secrets",
+    "_scope_note",
+    "_set_step_record",
+    "_skip_remaining",
+    "_step_agent",
+    "_step_agent_backend",
+    "_step_alert_route",
+    "_step_canceled",
+    "_step_ci_run",
+    "_step_escalation",
+    "_step_event_result",
+    "_step_fail",
+    "_step_git",
+    "_step_http",
+    "_step_human_gate",
+    "_step_issue",
+    "_step_llm",
+    "_step_notify",
+    "_step_pass",
+    "_step_pr",
+    "_step_pr_merge",
+    "_step_pr_review",
+    "_step_review",
+    "_step_shell",
+    "_step_state",
+    "_step_verify",
+    "_stored_base_record",
+    "_substitute",
+    "_t",
+    "_timeout_failure_result",
+    "_wait_for_pause_transition",
+    "_with_connection",
+    "_worktree_sync_check",
+    "agent_backend_name",
+    "agent_state",
+    "alert_summary",
+    "append_extra",
+    "build_snapshot",
+    "cancellation",
+    "cap_output",
+    "checkpoint",
+    "classify_exception",
+    "config",
+    "connections",
+    "contextlib",
+    "dataclass",
+    "decisions",
+    "effective_status",
+    "effective_step",
+    "failed",
+    "failure_excerpt",
+    "field",
+    "fill_manual_issue_vars",
+    "from_result",
+    "gate_fix",
+    "hashlib",
+    "hosting",
+    "lane_step_defaults",
+    "lease_path",
+    "loop_lock_key",
+    "memory_gateway",
+    "memory_proposals",
+    "missing_env_message",
+    "missing_env_references",
+    "parse_kind",
+    "project_github",
+    "pushtarget",
+    "render_extra_context",
+    "restore_snapshot",
+    "retry_chains",
+    "run_env_names",
+    "run_failure",
+    "run_lease",
+    "run_worktree_path",
+    "runs_dir_for",
+    "sandbox",
+    "step_registry",
+    "step_run",
+    "subprocess",
+    "time",
+    "traceback",
+    "uses_worktree",
+    "wait_for_lease_release",
+    "with_default_repo",
+    "with_human_decision",
 ]
-
-
-def _persist_vars(record: dict, ctx: dict) -> None:
-    """Persist run variables into the record (`record['vars']`).
-
-    Resume is stateless: after an approval pause the in-memory ctx is gone,
-    the record is the ONLY source for {variables} ({issue_number}, {label},
-    LLM outputs, …). Only JSON-serializable values land in the record; `log`
-    (SessionLog) thereby drops out. `last_agent_output` is capped so
-    the record stays small (only consumer: review step)."""
-    from .runs import CLAIM_KEY_VAR
-
-    claim_key = (record.get("vars") or {}).get(CLAIM_KEY_VAR)
-    record["vars"] = {
-        k: (_cap(str(v)) if k == "last_agent_output" else v)
-        for k, v in ctx.items()
-        # `checkpoint*` are engine-only (a recovered checkpoint): a stale value in the record
-        # must not override a later git step's start point on resume.
-        if isinstance(v, (str, int, float, bool)) and k not in checkpoint.ENGINE_ONLY_VARS
-    }
-    if claim_key is not None:
-        record["vars"][CLAIM_KEY_VAR] = claim_key
-
-
-@dataclass(frozen=True, slots=True)
-class RunStart:
-    """The values a caller gives to start a run; defaults match :func:`run_loop`."""
-
-    project_name: str
-    loop_name: str
-    trigger: str = "manual"
-    note: str = ""
-    resume_id: str | None = None
-    initial_vars: dict[str, Any] | None = None
-    run_id: str | None = None
-    held_scope: str | None = None
-    actor: str | None = None
-    attempt: int = 0
-    retry_of: str = ""
-    chain_key: str = ""
-    replay_of: str = ""
-    lease_token: str = field(default="", repr=False)
-    record_claimed: bool = False
-    claim_held: bool = False
-    nested_under: str = ""
-
-
-@dataclass
-class _Run:
-    """Runtime bundle of a run_loop call (record, log, emit, paths)."""
-
-    spec: dict
-    project: str
-    trigger: str
-    run_id: str
-    run_dir: Path
-    record: dict
-    log: SessionLog
-    emit: Callable[..., None]  # (message, level=Level.INFO): warnings/errors reach the alert tail
-    ctx: dict = field(default_factory=dict)
-    worktree: bool = True  # False: scratch workdir instead of run worktree (ADR 0020)
-    base: Path | None = None  # workdir of the run, once created
-    state_snapshot: dict = field(default_factory=dict)  # agent state snapshot at start (ADR 0028)
-    aborted_by: int | None = None  # Index of the step that aborted the run (ADR 0035)
-    abort_failure: Failure | None = None  # Class of a run abort outside the steps
-    lease: WorktreeLease | None = None  # heartbeat of the worktree lease while the run is alive (ADR 0028)
-    checkpoints: bool = False  # durable checkpoints (ADR 0082): a repo worktree run of a loop that produces changes
-    checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
-    agent_sessions: list[str] = field(default_factory=list)  # agent session ids across a pause (ADR 0075, #141)
-    restored_checkpoints: dict[str, str] = field(default_factory=dict)  # checkpoint ctx vars restored on resume
-
-
-# Fields of a step result that are copied into the step's run-record entry (tracing building
-# blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
-STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
-_BASE_RECORD_KEY = "_base_record"  # step result: fields of the step's own (first) sub-execution record
-_CONNECTION_KEY = "_connection"  # agent step result: name of the connection the session ran on ("" = none)
-_BASE_RECORD_FIELDS = ("summary", "output", "duration_s", "usage")
-_EXISTING_EXTRAS_CTX = "_step_existing_extras"  # engine-internal ctx: stored extra records before this invocation
-
-
-def _log_extra_record(rn: _Run, extra: ExtraRecord) -> None:
-    """Emit and log one extra visible execution as its own step block in the run trace."""
-    rn.emit(f"▶ {extra.name} [{extra.type}]")
-    rn.log.event("step_start", step_name=extra.name, step_type=extra.type)
-    rn.emit(f"{'✔' if extra.status == 'pass' else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
-    data = {"usage": extra.usage} if extra.usage else {}
-    rn.log.event(
-        "step_done",
-        step_name=extra.name,
-        step_type=extra.type,
-        status=extra.status,
-        duration_s=extra.duration_s,
-        **data,
-    )
-
-
-def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
-    """Move a step result's declared extra records into ``step_record`` (append-only).
-
-    Generic ADR 0097 mechanism: the handler returns records in execution order under ``extra_records``;
-    the engine appends them (never overwriting stored ones, e.g. after a resume). Logging is deferred
-    to :func:`_log_extra_records` after the base record's trace block (or before pausing)."""
-    raw = res.pop(EXTRA_RECORDS_KEY, None)
-    records: list[ExtraRecord] = []
-    if not isinstance(raw, list):
-        return records
-    for item in raw:
-        if isinstance(item, Mapping):
-            extra = ExtraRecord.from_dict(item)
-            append_extra(step_record, extra)
-            records.append(extra)
-    return records
-
-
-def _log_extra_records(rn: _Run, records: list[ExtraRecord]) -> None:
-    for extra in records:
-        _log_extra_record(rn, extra)
-
-
-def _stored_base_record(step_record: dict, reused_waiting: bool) -> dict | None:
-    """The own-record fields captured before a pause (None for a fresh/gate-placeholder record)."""
-    if not reused_waiting or not any(key in step_record for key in _BASE_RECORD_FIELDS):
-        return None
-    return {key: step_record[key] for key in _BASE_RECORD_FIELDS if key in step_record}
-
-
-def _apply_base_record(step_record: dict, res: dict, *, stored_base: dict | None = None) -> None:
-    """Apply a handler's first-execution fields to its own record (kept as stored on resume)."""
-    base = res.pop(_BASE_RECORD_KEY, None)
-    if stored_base is not None:
-        for key in _BASE_RECORD_FIELDS:
-            step_record.pop(key, None)
-        step_record.update(stored_base)
-        return
-    if not isinstance(base, dict):
-        return
-    for key in _BASE_RECORD_FIELDS:
-        if key not in base:
-            continue
-        if key == "usage" and base[key] is None:
-            step_record.pop(key, None)
-        else:
-            step_record[key] = base[key]
-
-
-def _dispatch_step_with_extras(rn: _Run, eff: dict, step_record: dict) -> dict:
-    """Dispatch a step with its stored extra record kinds visible (for numbering after a resume) and with
-    :class:`RunningStep`, for a step whose output must be stored while it runs."""
-
-    def save_output(output: str) -> None:
-        step_record["output"] = output
-        STORE.update_fields(rn.project, rn.run_id, {"steps": rn.record["steps"]})
-
-    rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
-    rn.ctx[RUNNING_STEP_CTX] = RunningStep.last_of(rn.record["steps"], save_output)
-    try:
-        return _dispatch_step(rn.ctx, eff, rn.emit)
-    finally:
-        rn.ctx.pop(_EXISTING_EXTRAS_CTX, None)
-        rn.ctx.pop(RUNNING_STEP_CTX, None)
-
-
-def _step_event_result(res: dict, stored_base: dict | None, dur: float) -> tuple[dict, float]:
-    """The base ``step_done`` event shows the own (first) execution's usage/duration, not later extras'."""
-    base = stored_base if stored_base is not None else res.get(_BASE_RECORD_KEY)
-    if not isinstance(base, dict):
-        return res, dur
-    event_res = dict(res)
-    if "usage" in base:
-        if base["usage"] is None:
-            event_res.pop("usage", None)
-        else:
-            event_res["usage"] = base["usage"]
-    if isinstance(base.get("duration_s"), (int, float)):
-        dur = base["duration_s"]
-    return event_res, dur
-
-
-# record["status"] on gate abort, per step outcome
-_ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
-# Step status for steps behind a `done` step (run ended successfully early).
-STEP_SKIPPED = StepStatus.SKIPPED.value
-# Step results that make a run `fail` when the step had `gate: false` (skipped steps behind `done` do not).
-_FAILED_STEP_STATUSES = frozenset({StepStatus.FAIL, StepStatus.TIMEOUT, StepStatus.ERROR})
-
-
-def _persist(project: str, run_id: str, record: dict) -> None:
-    """Write the run record of a running run via the store (checkpoint, pause, end).
-
-    Precondition: on-disk status ``running`` (compare-and-set) and allowed transition per
-    ``RUN_TRANSITIONS``. If a reaper/stale check has meanwhile ended the run, the
-    store raises :class:`PreconditionError` — the engine does not overwrite its result."""
-    STORE.write(project, run_id, record, expect=RunStatus.RUNNING)
 
 
 #: The waker of this process (:func:`set_decision_waker`): the server's resumes in a worker, the CLI's in-process.
 _decision_waker: decisions.Waker | None = None
 
 
-def _init_record(
-    spec: dict,
-    loop: dict,
-    start: RunStart,
-    run_dir,
-    *,
-    spec_snapshot: dict | None = None,
-) -> tuple[dict, str, int]:
-    """Load the record (resume) or create a new one; returns (record, run_id, start_i).
-
-    ``start.record_claimed``: the dispatcher already moved the queued record to ``running`` (and
-    either handed its run lease to this process via the request's lease token or marked the
-    request as claimed for a remote orchestrator), so the fresh record write is expected to
-    replace exactly that claimed ``running`` record.
-
-    ``start.attempt``/``start.retry_of``/``trigger_key`` (ADR 0036) are set only on new
-    records; a resume already carries the values of the original run.
-    ``trigger_key`` is the canonical chain key: for retry attempts the key of
-    the claiming chain (``start.chain_key``), otherwise computed from the trigger string
-    — the run end books the chain via the record field, not via the (meanwhile
-    changed) spec.
-    ``start.replay_of`` (ADR 0061) links a replay run to the original.
-    ``spec_snapshot`` (a fresh run's per-run snapshot, ADR 0075 stage 2) is written with the new
-    record in the same store transaction, so the run never exists as ``running`` without it."""
-    project_name = start.project_name
-    loop_name = start.loop_name
-    trigger = start.trigger
-    note = start.note
-    resume_id = start.resume_id
-    run_id = start.run_id
-    initial_vars = start.initial_vars
-    actor = start.actor
-    attempt = start.attempt
-    retry_of = start.retry_of
-    chain_key = start.chain_key
-    replay_of = start.replay_of
-    record_claimed = start.record_claimed
-    start_i = 0
-    expected_status = RunStatus.NEEDS_APPROVAL
-    if resume_id:
-        record = get_run(resume_id, project_name)
-        if not record:
-            raise RuntimeError(_t("engine.resume_run_not_found", resume_id=resume_id))
-        if record_claimed and record["status"] == RunStatus.RUNNING.value:
-            # Dispatcher handoff: it already moved the approved resume to `running` and holds the lease.
-            expected_status = RunStatus.RUNNING
-        elif record["status"] != "needs_approval":
-            raise RuntimeError(_t("engine.resume_run_is_not_needs", v1=record["id"], v2=record["status"]))
-        run_id = record["id"]
-        record.setdefault("started_by", None)
-        record.setdefault("approved_by", None)
-        record.setdefault("rejected_by", None)
-        record["status"] = "running"
-        record["resumed"] = True
-        # The queued-approval marker belonged to this resume only; `approved_by` stays as audit.
-        record.pop("approval_queued", None)
-        start_i = _resume_point(record["steps"])
-        if record.get("waiting_step") == step_run.TIER_STEP:
-            start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
-    else:
-        run_id = run_id or config.new_run_id(loop_name)
-        spec_hash = ""
-        with contextlib.suppress(Exception):
-            spec_hash = hashlib.sha256(Path(spec["_path"]).read_bytes()).hexdigest()[:12]
-        run_sandbox = sandbox.SandboxEnvironment.for_loop_or_none(spec, loop)
-        record = {
-            "id": run_id,
-            "project": project_name,
-            "loop": loop_name,
-            "trigger": trigger,
-            "note": note,
-            "spec_hash": spec_hash,
-            "started": config.utcnow().isoformat(),
-            "status": "running",
-            "steps": [],
-            "started_by": actor,
-            "approved_by": None,
-            "rejected_by": None,
-            "attempt": attempt,
-            "retry_of": retry_of,
-            "replay_of": replay_of,
-            "trigger_key": chain_key or retry_chains.trigger_key(spec, loop_name, trigger) or "",
-        }
-        if run_sandbox is not None:
-            record["sandbox"] = run_sandbox.to_dict()
-        with contextlib.suppress(RunStoreError):
-            previous = STORE.get_record(run_id, project_name)
-            if previous and previous.get("cancel_requested_at"):
-                record["cancel_requested_at"] = previous["cancel_requested_at"]
-                if previous.get("cancel_requested_by"):
-                    record["cancel_requested_by"] = previous["cancel_requested_by"]
-                if previous.get("cancel_requested_note"):
-                    record["cancel_requested_note"] = previous["cancel_requested_note"]
-        if initial_vars:
-            # The start variables are part of the record from the start (not only at the first
-            # persist): a run that dies before it ends — a pod death — still carries its issue
-            # number, which is what the durable checkpoint (:mod:`fabrikant.checkpoint`) matches
-            # a retried run against.
-            # Engine-only keys (`decision_*`, `checkpoint*`) never come from a caller (see _build_ctx).
-            record["vars"] = {
-                k: str(v)
-                for k, v in initial_vars.items()
-                if not k.startswith(DECISION_VAR_PREFIX)
-                and k not in checkpoint.ENGINE_ONLY_VARS
-                and k != PENDING_FIX_CTX
-                and k != connections.BUILDER_CONNECTION_VAR
-            }
-    # New: the file may be missing or a queued placeholder (which the start overwrites);
-    # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
-    # wins, a concurrent reject rules it out).
-    if resume_id:
-        STORE.write(project_name, run_id, record, expect=expected_status)
-    elif record_claimed:
-        # Dispatcher handoff: it acquired the run lease and claimed the queued record
-        # (`queued → running`); this process runs under that lease and completes the record.
-        STORE.write(project_name, run_id, record, expect=RunStatus.RUNNING, spec_snapshot=spec_snapshot)
-    else:
-        STORE.write(
-            project_name, run_id, record, allow_missing=True, expect=RunStatus.QUEUED, spec_snapshot=spec_snapshot
-        )
-    return record, run_id, start_i
+_STEP_CONTINUE = object()  # sentinel: a gate check completed, continue with the step
+_MSG_RUN_CANCELED = "engine.run_canceled"
+_MSG_RUN_RECORD_NOT_WRITTEN = "engine.run_record_not_written"
+_MSG_RUN_RECORD_NOT_WRITTEN_RUN = "engine.run_record_not_written_run"
+_MSG_RUN_ABORTED = "engine.run_aborted"
+_MSG_MEMORY_FILING_FAILED = "memory_runtime.filing_failed"
 
 
-def _resume_point(steps: list[dict]) -> int:
-    """Index of the step a ``needs_approval`` run paused at: the one recorded ``waiting``.
-
-    The steps before it ran (passed, or failed with ``gate: false``) and are not executed again. A record
-    without a ``waiting`` step (written before the pause recorded one) resumes at its first step that did not
-    pass, as before."""
-    for i, s in enumerate(steps):
-        if s.get("status") == StepStatus.WAITING:
-            return i
-    return next((i for i, s in enumerate(steps) if effective_status(s) != StepStatus.PASS), 0)
+def _has_failed_steps(steps: list[dict]) -> bool:
+    """Whether any recorded step failed/timed out/errored (a ``gate: false`` step keeps the run going)."""
+    return any(effective_status(s) in _FAILED_STEP_STATUSES for s in steps)
 
 
-class _PauseTransitionPending(Exception):
-    """A resume met an in-process pause transition still holding the worktree lease (#709)."""
+def _mark_run_canceled(rn: _Run) -> None:
+    """Book the run as canceled (ADR 0098) and copy the stored cancel request audit fields."""
+    rn.record["status"] = RunStatus.CANCELED.value
+    _copy_cancel_request_fields(rn.project, rn.run_id, rn.record)
+    rn.emit(_t(_MSG_RUN_CANCELED))
 
 
-def _wait_for_pause_transition(rn: _Run, worktree_path: Path, *, resume: bool) -> None:
-    """Wait for an in-process pause transition to release ``worktree_path`` before a resume restores it (#709).
-
-    The pause writes ``needs_approval`` before releasing the branch and its worktree lease; a resume in the same
-    process must wait until that transition ended. The wait is bounded by ``config.WORKTREE_LEASE_TIMEOUT_S``.
-    On timeout the resume is deferred: emit a warning naming the run and raise :class:`_PauseTransitionPending`,
-    so the run returns to its gate with its worktree and pause artifacts kept for another try."""
-    if not resume:
-        return
-    timeout = config.WORKTREE_LEASE_TIMEOUT_S
-    if wait_for_lease_release(worktree_path, timeout=timeout):
-        return
-    message = _t(
-        "engine.worktree_lease_wait_timeout",
-        run_id=rn.run_id,
-        lease=lease_path(worktree_path),
-        timeout=f"{timeout:g}",
-    )
-    rn.emit(message, Level.WARNING)
-    raise _PauseTransitionPending(message)
-
-
-def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
-    """Build the variable context (worktree, resume vars, env, trigger vars)."""
-    spec = rn.spec
-    recovered: checkpoint.Recovery | None = None
-    if rn.worktree:
-        if spec.get("repo"):
-            # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
-            worktree_path = run_worktree_path(rn.project, rn.run_id)
-            _wait_for_pause_transition(rn, worktree_path, resume=resume)
-            rn.lease = WorktreeLease(worktree_path)
-            rn.lease.start()
-        base = ensure_worktree(spec, rn.run_id)
-        rn.base = base
-        if spec.get("repo"):
-            rn.checkpoints = _produces_changes(spec, loop_name)
-            # Durable checkpoint: a fresh run for an issue a failed run already worked on
-            # starts from that run's archived worktree state, not from scratch. Never on
-            # resume: the existing worktree (pre-approval work) stays untouched.
-            if not resume:
-                recovered = _recover_checkpoint(rn, loop_name, initial_vars)
-                if recovered is not None:
-                    _save_checkpoint(rn)  # this run holds the recovered work now; the source's is deleted
-    else:
-        # ADR 0020: no worktree → empty run workdir, no project lock.
-        base = config.SCRATCH_DIR / rn.run_id
-        if base.exists():
-            cleanup_error = _cleanup_scratch(rn.run_id, rn.emit)
-            if cleanup_error:
-                rn.record["scratch_cleanup_error"] = cleanup_error
-                rn.log.event("warning", data={"message": cleanup_error})
-        base.mkdir(parents=True, exist_ok=True)
-        rn.base = base
-    if resume:
-        # A paused run's worktree (or scratch workdir) is restored before continuing after the gate (ADR 0075).
-        _restore_pause_artifacts(rn)
-    if rn.worktree and spec.get("repo"):
-        rn.state_snapshot = agent_state.seed(rn.project, base)
-    # Resume: run variables from the record as base (stateless — the
-    # in-memory ctx from before the pause is gone). Freshly derived values
-    # (base keys, env, workdir, branch, head) deliberately win over it.
-    # `checkpoint*` are engine-only (a recovered checkpoint): never from the record — a stale
-    # value must not override a later git step's start point.
-    ctx: dict = (
-        {k: str(v) for k, v in (rn.record.get("vars") or {}).items() if k not in checkpoint.ENGINE_ONLY_VARS}
-        if resume
-        else {}
-    )
-    rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
-    ctx.update(
-        {
-            "project": rn.project,
-            "root": spec["root"],
-            "spec_path": spec.get("_path", ""),  # Base for spec-relative paths (prompt_file, ADR 0047)
-            "workdir": str(base),
-            "loop": loop_name,
-            "trigger": rn.trigger,
-            "note": note,
-            "run_id": rn.run_id,
-            # Installation home. An installed wheel has no helper scripts here (see `fabrikant_scripts`).
-            "fabrikant_home": str(config.FABRIKANT_HOME),
-            # Helper scripts shipped with this version (e.g. pr-status.py, lint.sh): specs and prompts of
-            # other projects call them from their own worktree, in a checkout as well as with an installed wheel.
-            "fabrikant_scripts": str(config.shipped_scripts_dir()),
-            "log": rn.log,
-        }
-    )
-    ctx.update({k: str(v) for k, v in (spec.get("env") or {}).items()})
-    for v in (spec.get("env") or {}).values():  # Register spec env values for masking
-        sv = str(v).strip()
-        if sv and len(sv) >= 8 and sv not in _runtime_secrets:
-            _runtime_secrets.append(sv)
-    ctx["root"] = str(spec["root"])
-    if initial_vars:
-        # `decision_*` are set by the engine only, from the store (_grant_decision, _grant_human_answer): a caller's
-        # start variables (manual, API, MCP, a queued run) cannot forge them. `checkpoint*` are engine-only too (a
-        # recovered checkpoint): a caller must not pick the start commit. Nor may it pick the stored connection of a fix
-        # round (BUILDER_CONNECTION_VAR).
-        ctx.update(
-            {
-                k: str(v)
-                for k, v in initial_vars.items()
-                if not k.startswith(DECISION_VAR_PREFIX)
-                and k not in checkpoint.ENGINE_ONLY_VARS
-                and k != PENDING_FIX_CTX
-                and k != connections.BUILDER_CONNECTION_VAR
-            }
-        )
-    if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
-        # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the
-        # record (engine-only), consumed by the next git step like a freshly recovered checkpoint.
-        ctx.update(restored_checkpoints)
-    if not resume:
-        fill_manual_issue_vars(ctx, spec, (spec.get("loops") or {}).get(loop_name) or {}, rn.trigger, rn.emit)
-    if recovered is not None:
-        # Set by the engine only (the recovered checkpoint): never from start variables. The first git step that
-        # starts a work branch consumes them (checkpoint.consume).
-        ctx.update(recovered.ctx_vars())
-    if spec.get("repo") and rn.worktree:
-        info = _worktree_sync_check(base, spec["repo"]["branch"])
-        ctx["branch"] = info["branch"]
-        ctx["head"] = info["head"]
-        rn.emit(f"worktree: {base} @ {info['branch']} ({info['head'][:10]})")
-    else:
-        ctx["branch"] = "-"
-        rn.emit(f"workdir: {base}")
-    # Engine-internal: the loop's steps, for a shell step's `fix_round.agent` name lookup (ADR 0097).
-    # A list is never persisted into the record (_persist_vars keeps scalars only) and wins over any
-    # same-named start variable set above.
-    ctx["_loop_steps"] = (spec.get("loops") or {}).get(loop_name, {}).get("steps") or []
-    return ctx
-
-
-def _set_step_record(record: dict, i: int, new: dict) -> dict:
-    """Set the step record at position i-1 (replace or append)."""
-    if i - 1 < len(record["steps"]):
-        record["steps"][i - 1] = new
-    else:
-        record["steps"].append(new)
-    return new
-
-
-def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: float) -> None:
-    """Record a successful step in the record/log."""
-    sname = step_record["name"]
-    step_record.update(status="pass", duration_s=dur, summary=res.get("summary", ""))
-    # Builder tracking for review steps (cross-model check, pr_review fix rounds):
-    # the last agent model + backend + its output as review target.
-    if step["type"] == "agent":
-        usage = res.get("usage") or {}
-        if usage.get("provider"):
-            # One unit: a step without a provider (legacy `cmd`, skipped) leaves the earlier builder as it is. The
-            # connection is only its name, never the secret; empty variant = model default.
-            rn.ctx.update(
-                {
-                    "last_agent_backend": usage["provider"],
-                    "last_agent_model": usage.get("model") or "",
-                    "last_agent_variant": str(step.get("variant") or "").strip(),
-                    connections.BUILDER_CONNECTION_VAR: res.get(_CONNECTION_KEY) or "",
-                }
-            )
-        rn.ctx["last_agent_output"] = res.get("output", "")
-    extra = {"usage": res["usage"]} if "usage" in res else {}
-    rn.log.event("step_done", step_name=sname, step_type=step["type"], status="pass", duration_s=dur, **extra)
-    rn.log.checkpoint(i - 1, sname, "pass", duration_s=dur, **extra)
-
-
-def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> None:
-    """Record a failed step (ok=False) in the record/log."""
-    sname = step_record["name"]
-    step_record.update(status="fail", duration_s=dur, summary=res.get("summary", ""), output=res.get("output", ""))
-    step_record.update(from_result(res).fields())
-    extra = {"usage": res["usage"]} if "usage" in res else {}  # Usage also on failure (cost/debugging)
-    rn.log.event("step_done", step_name=sname, step_type=step["type"], status="fail", duration_s=dur, **extra)
-    rn.emit(f"✖ {sname} failed (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}", Level.WARNING)
-    out = (res.get("output") or "").strip()
-    if out:
-        # Failure-aware excerpt into the log (markers + tail, cuts are stated): a plain tail showed only
-        # package lists instead of the cause for test steps. The full output is in the record.
-        rn.emit("  " + "\n  ".join(failure_excerpt(out).render().splitlines()))
-
-
-def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpired, ctx: Mapping[str, object]) -> dict:
-    """Failed step result of a step that hit its ``timeout`` (ADR 0101, proposed).
-
-    The class is the step's declared ``failure_kind`` (``unknown`` when none is declared, ADR 0035) —
-    a timeout does not invent a class of its own. The output read before the kill and the executed
-    command go with it, redacted like a normal shell failure's output and command: a gate-fix round
-    (ADR 0097) needs both for its prompt."""
-    summary = _t("engine.step_timeout", sname=sname, timeout=step.get("timeout", "?"))
-    partial = _as_text(exc.output).rstrip()
-    stderr = _as_text(exc.stderr).strip()
-    if stderr:
-        partial += ("\n" if partial else "") + "[stderr]\n" + _as_text(exc.stderr).rstrip()
-    return failed(
-        summary,
-        parse_kind(step.get("failure_kind")),
-        status="timeout",
-        output=cap_output(_redact(partial)),
-        command=_redact(_executed_cmd(exc, step, ctx)),
-    )
-
-
-def _executed_cmd(exc: subprocess.TimeoutExpired, step: dict, ctx: Mapping[str, object]) -> str:
-    """The command a timed-out step actually executed (gate-fix prompt, ADR 0097).
-
-    The host runtime runs the command as `sh -c <cmd>`, so the exception's argv carries the executed
-    command (script rewrites included). Any other runtime runs a container client whose argv holds
-    env values, never the shell command — there the substituted template stands in, like the command
-    of a normal shell failure."""
-    argv = exc.cmd
-    if isinstance(argv, (list, tuple)) and len(argv) >= 3 and tuple(argv[:2]) == ("sh", "-c"):
-        return str(argv[2])
-    return _substitute(str(step.get("cmd") or ""), ctx)
-
-
-def _as_text(value: object) -> str:
-    """``TimeoutExpired`` output arrives as bytes from ``communicate``; everything else as text."""
-    if isinstance(value, bytes):
-        return value.decode(errors="replace")
-    return str(value or "")
-
-
-def _step_canceled(
-    rn: _Run, sname: str, step_type: str, step_record: dict, exc: cancellation.RunCanceled, t0: float
-) -> str:
-    """Book a step canceled mid-execution (ADR 0098): the partial output at the cancel point
-    (ADR 0081) stays in the record and the run log. Returns the ``canceled`` outcome — the run
-    ends canceled, never retried."""
-    partial = (exc.output or "").rstrip()
-    if exc.stderr and exc.stderr.strip():
-        partial += ("\n" if partial else "") + "[stderr]\n" + exc.stderr.rstrip()
-    step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
-    # A cancel is no failure (ADR 0098): a step canceled after a recorded failure (gate-fix round,
-    # timeout) must not keep its class — the store allows `failure_kind` only on fail/timeout/error.
-    step_record.pop("failure_kind", None)
-    step_record.pop("retry_after", None)
-    step_record.pop("retry_blocked", None)
-    if partial:
-        step_record["output"] = cap_output(partial)
-        rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
-    rn.log.event("step_done", step_name=sname, step_type=step_type, status="canceled")
-    rn.emit(_t("engine.step_canceled", sname=sname))
-    return "canceled"
-
-
-def _execute_step(rn: _Run, step: dict, i: int) -> str:
-    """Execute a step and update record/log/emit.
-
-    Returns `pass|fail|timeout|error`, `waiting` if the step demanded
-    approval at runtime (the run is then already paused, record persisted),
-    or `done` if a successful step reports `done: True` (nothing left to
-    do, e.g. `pr` without commits — the remaining steps are dropped)."""
-    record = rn.record
+def _gate_before_step(rn: _Run, step: dict, i: int, resuming: bool, start_i: int) -> dict | None | object:
+    """Handle a step's static approval gate and decision grant; returns paused/refused record, None to stop, or
+    :data:`_STEP_CONTINUE` when the step may run."""
     sname = step.get("name", f"step-{i}")
-    rn.emit(f"▶ {sname} [{step['type']}]")
-    rn.log.event("step_start", step_name=sname, step_type=step["type"])
-    # On resume: reuse the waiting placeholder, do not duplicate. Name/type
-    # from the current spec — it may have changed during the pause (PR #302).
-    reused_waiting = i - 1 < len(record["steps"]) and record["steps"][i - 1].get("status") == "waiting"
-    if reused_waiting:
-        step_record = record["steps"][i - 1]
-    else:
-        step_record = {}
-        record["steps"].append(step_record)
-    stored_base = _stored_base_record(step_record, reused_waiting)
-    step_record.update(name=sname, type=step["type"], status="running")
-    t0 = time.time()
-    try:
-        eff = with_default_repo(rn.spec, step)
-        eff = effective_step(rn.spec, eff)
-        res = _dispatch_step_with_extras(rn, eff, step_record)
-        dur = round(time.time() - t0, 2)
-        extra_records = _apply_extra_records(step_record, res)
-        agent_session = res.get("agent_session")
-        if agent_session and str(agent_session) not in rn.agent_sessions:
-            rn.agent_sessions.append(str(agent_session))
-        # Dynamic gate (ADR 0010): the step decides at runtime
-        # that human approval is required (human_gate → critical).
-        if res.get("needs_approval"):
-            approval = _approval_context(rn.spec, rn.trigger, reason="gate", step=eff, run_ctx=rn.ctx)
-            approval = approval.merged(res.get("approval"))
-            approval = _resolve_gate_head(rn, approval)
-            if (reused := _reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
-                _apply_reused_approval(rn, reused, approval)
-                res = _dispatch_step_with_extras(rn, eff, step_record)
-                dur = round(time.time() - t0, 2)
-                extra_records += _apply_extra_records(step_record, res)
-                agent_session = res.get("agent_session")
-                if agent_session and str(agent_session) not in rn.agent_sessions:
-                    rn.agent_sessions.append(str(agent_session))
-            if res.get("needs_approval"):
-                _apply_base_record(step_record, res, stored_base=stored_base)
-                _log_extra_records(rn, extra_records)
-                step_record.update(status="waiting")
-                _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i)
-                return "waiting"
-        if (fixed := _gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
-            _log_extra_records(rn, extra_records)
-            return fixed
-        # Structured additional data from step results into the run record.
-        for extra in STEP_RESULT_FIELDS:
-            if extra in res:
-                step_record[extra] = res[extra]
-        ok = res.get("ok", True)
-        event_res, event_dur = _step_event_result(res, stored_base, dur)
-        if ok:
-            _step_pass(rn, step, step_record, i, event_res, event_dur)
+    # On resume the paused step is deliberately executed again — without another gate.
+    resumed_step = resuming and i == start_i + 1
+    condition = None if resumed_step else _approval_condition(step, rn.ctx)
+    if condition is not None:
+        # Gate: run pauses until someone approves (UI/chat/CLI), unless a retry reuses the earlier approval.
+        approval = _approval_context(
+            rn.spec,
+            rn.trigger,
+            reason="step",
+            step=with_default_repo(rn.spec, step),
+            run_ctx=rn.ctx,
+            condition=condition,
+        )
+        approval = _resolve_gate_head(rn, approval)
+        when = step.get("approval_when") if condition else None
+        if (reused := _reused_gate_approval(rn, approval, step_index=i, when=when)) is not None:
+            _apply_reused_approval(rn, reused, approval)
         else:
-            _step_fail(rn, step, step_record, event_res, event_dur)
-        _apply_base_record(step_record, res, stored_base=stored_base)
-        _log_extra_records(rn, extra_records)
-        if not ok and step.get("gate", True):
-            return "fail"
-        rn.emit(f"✔ {sname} ({dur}s) {res.get('summary', '')}")
-        if not ok:
-            return "fail"
-        return "done" if res.get("done") else "pass"
-    except cancellation.RunCanceled as exc:
-        return _step_canceled(rn, sname, step["type"], step_record, exc, t0)
-    except subprocess.TimeoutExpired as exc:
-        # A timed-out step keeps its declared failure_kind (ADR 0101, proposed); status stays `timeout`.
-        dur = round(time.time() - t0, 2)
-        res = _timeout_failure_result(step, sname, exc, rn.ctx)
-        step_record.update(
-            status="timeout",
-            duration_s=dur,
-            summary=res["summary"],
-            output=res["output"],
-            **Failure(parse_kind(step.get("failure_kind"))).fields(),
-        )
-        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout", duration_s=dur)
-        rn.emit(res["summary"], Level.WARNING)
-        # An `outcome` gate that opts into `fix_round` gets its fix rounds like any other outcome
-        # failure (ADR 0097, ADR 0101 proposed); the record above stays the gate's own.
-        try:
-            fixed = _gate_fix_rounds(rn, eff, step_record, res, dur, recorded=True)
-        except cancellation.RunCanceled as cancel_exc:
-            # A cancel during the fix rounds (ADR 0098) must still end the run as `canceled`:
-            # this call sits inside the timeout branch, the sibling `except` above cannot catch it.
-            return _step_canceled(rn, sname, step["type"], step_record, cancel_exc, t0)
-        return "timeout" if fixed is None else fixed
-    except Exception as e:
-        step_record.update(status="error", duration_s=round(time.time() - t0, 2), summary=str(e))
-        step_record.update(classify_exception(e).fields())
-        rn.log.event("step_done", step_name=sname, step_type=step["type"], status="error")
-        rn.emit(_t("engine.error", sname=sname, e=e), Level.ERROR)
-        # Traceback into the log: "Error: <msg>" alone does not say WHERE it hangs.
-        rn.emit(traceback.format_exc(limit=5), Level.ERROR)
-        return "error"
+            _set_step_record(rn.record, i, {"name": sname, "type": step["type"], "status": "waiting"})
+            return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
+    grant = _grant_decision(rn, sname, resumed=resumed_step)
+    if grant is not _Grant.GO:
+        return _not_granted(rn, sname, grant)
+    return _STEP_CONTINUE
 
 
-def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
-    """Write the steps after step done_i as `skipped` into the record (early run end)."""
-    by = loop["steps"][done_i - 1].get("name", f"step-{done_i}")
-    for j, step in enumerate(loop["steps"][done_i:], done_i + 1):
-        name = step.get("name", f"step-{j}")
-        _set_step_record(
-            rn.record,
-            j,
-            {
-                "name": name,
-                "type": step["type"],
-                "status": STEP_SKIPPED,
-                "summary": _t("engine.skipped_ended_the_run", by=by),
-            },
-        )
-        rn.log.event("step_done", step_name=name, step_type=step["type"], status=STEP_SKIPPED)
-    if done_i < len(loop["steps"]):
-        rn.emit(_t("engine.nothing_left_to_do_step", by=by, v2=len(loop["steps"]) - done_i))
-
-
-def _gate_fix_rounds(
-    rn: _Run, step: dict, step_record: dict, res: dict, dur: float, recorded: bool = False
-) -> str | None:
-    """Engine-driven gate-fix rounds (ADR 0097) for a failed gate that opts in; None if not applicable.
-
-    The gate's own record keeps its original failure (output never overwritten); each fix session
-    and gate re-run becomes an extra visible record (:mod:`fabrikant.steprecords`). Returns the
-    step outcome: ``pass``/``done`` if a re-run went green, else ``fail``. ``recorded``: the failing
-    result is already in the record (a timed-out gate, ADR 0101 proposed) — skip re-recording it."""
-    if res.get("ok", True) or gate_fix.parse_fix_round(step) is None or not gate_fix.applies(res):
-        return None
-    for extra in STEP_RESULT_FIELDS:
-        if extra in res:
-            step_record[extra] = res[extra]
-    if not recorded:
-        _step_fail(rn, step, step_record, res, dur)
-
-    def start(name: str, step_type: str) -> None:
-        rn.emit(f"▶ {name} [{step_type}]")
-        rn.log.event("step_start", step_name=name, step_type=step_type)
-
-    def record(extra: ExtraRecord) -> None:
-        append_extra(step_record, extra)
-        usage = {"usage": extra.usage} if extra.usage else {}
-        rn.log.event(
-            "step_done",
-            step_name=extra.name,
-            step_type=extra.type,
-            status=extra.status,
-            duration_s=extra.duration_s,
-            **usage,
-        )
-        rn.emit(f"{'✔' if extra.status == StepStatus.PASS else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
-
-    def rerun(gate_step: dict) -> dict:
-        try:
-            return _dispatch_step(rn.ctx, gate_step, rn.emit)
-        except subprocess.TimeoutExpired as exc:
-            # A re-run that hangs again fails with its declared kind (ADR 0101 proposed),
-            # like the gate's own timeout — the rounds continue with that result.
-            return _timeout_failure_result(gate_step, str(gate_step.get("name") or ""), exc, rn.ctx)
-
-    hooks = gate_fix.RoundHooks(
-        start=start,
-        run_fix=lambda agent_step, prompt: _run_fix_session(
-            rn.ctx, effective_step(rn.spec, agent_step), prompt, rn.emit
-        ),
-        rerun=rerun,
-        record=record,
-    )
-    final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
-    if final is None or not final.get("ok", True):
-        return "fail"
-    return "done" if final.get("done") else "pass"
-
-
-def _run_fix_session(ctx: dict, agent_step: dict, prompt: str, emit) -> dict:
-    """One gate-fix agent session (ADR 0097): the agent step resolved like any dispatched step
-    (named/default connection, image context). The gate-fix prompt (gate output: untrusted data) goes
-    through no placeholder substitution; the builder step's effective ``extra_context`` and the run's
-    human decisions are appended."""
-    agent_step, _, failure = _with_connection(agent_step)
-    if failure is not None:
-        return failure
-    backend = agent_backend_name(agent_step)
-    if not backend:
-        return failed(_t("gate_fix.no_backend", agent=agent_step.get("name", "")), FailureKind.ENVIRONMENT)
-    prompt = with_human_decision(prompt + render_extra_context(ctx, agent_step, emit), ctx)
-    with sandbox.step_image_context(agent_step):
-        return _step_agent_backend(ctx, agent_step, emit, backend, prompt)
-
-
-def _copy_cancel_request_fields(project: str, run_id: str, record: dict) -> None:
-    """Keep the cancel request audit fields from the stored record (ADR 0098): the running
-    record in memory may not have seen the read-modify-write request of another process."""
-    try:
-        stored = STORE.get_record(run_id, project)
-    except RunStoreError:
-        return
-    if not stored or not stored.get("cancel_requested_at"):
-        return
-    record["cancel_requested_at"] = stored["cancel_requested_at"]
-    if stored.get("cancel_requested_by"):
-        record["cancel_requested_by"] = stored["cancel_requested_by"]
-    if stored.get("cancel_requested_note"):
-        record["cancel_requested_note"] = stored["cancel_requested_note"]
-
-
-def _cancel_requested(rn: _Run) -> bool:
-    """Whether a human asked to cancel this run (ADR 0098): the stored record carries a
-    ``cancel_requested_at`` the orchestrator has not acted on yet. Best effort — a store error
-    must not fail the run, so it is treated as "no request"."""
-    token = cancellation.current(rn.project, rn.run_id)
-    if token is not None and token.check(force=True):
-        _copy_cancel_request_fields(rn.project, rn.run_id, rn.record)
-        return True
-    if token is not None:
-        return False
-    try:
-        rec = STORE.get_record(rn.run_id, rn.project)
-    except RunStoreError:
-        return False
-    if rec and rec.get("cancel_requested_at"):
-        _copy_cancel_request_fields(rn.project, rn.run_id, rn.record)
-        return True
-    return False
-
-
-def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
-    """Process steps from start_i. Returns the paused record or None (status set)."""
+def _execute_and_apply_outcome(rn: _Run, loop: dict, step: dict, i: int) -> tuple[str, bool]:
+    """Run one step, save checkpoints and book its outcome; returns ``(action, failed_with_gate_false)``."""
     record = rn.record
-    # A resumed run keeps the failures of the gate: false steps it ran before the pause (they are not run again).
-    any_failed = resuming and any(effective_status(s) in _FAILED_STEP_STATUSES for s in record["steps"][:start_i])
-    for i, step in enumerate(loop["steps"], 1):
-        if i <= start_i:
-            continue
-        # A cancel request (ADR 0098) is honoured between steps: the orchestrator books the run as
-        # canceled instead of running the next step (never retried, no alert, no failure class).
-        if _cancel_requested(rn):
-            record["status"] = RunStatus.CANCELED.value
-            _copy_cancel_request_fields(rn.project, rn.run_id, record)
-            rn.emit(_t("engine.run_canceled"))
-            return None
-        sname = step.get("name", f"step-{i}")
-        # On resume the paused step is deliberately executed again — without another gate.
-        condition = None if resuming and i == start_i + 1 else _approval_condition(step, rn.ctx)
-        if condition is not None:
-            # Gate: run pauses until someone approves (UI/chat/CLI), unless a retry reuses the earlier approval.
-            approval = _approval_context(
-                rn.spec,
-                rn.trigger,
-                reason="step",
-                step=with_default_repo(rn.spec, step),
-                run_ctx=rn.ctx,
-                condition=condition,
-            )
-            approval = _resolve_gate_head(rn, approval)
-            when = step.get("approval_when") if condition else None
-            if (reused := _reused_gate_approval(rn, approval, step_index=i, when=when)) is not None:
-                _apply_reused_approval(rn, reused, approval)
-            else:
-                _set_step_record(record, i, {"name": sname, "type": step["type"], "status": "waiting"})
-                return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
-        grant = _grant_decision(rn, sname, resumed=resuming and i == start_i + 1)
-        if grant is not _Grant.GO:
-            return _not_granted(rn, sname, grant)
-        try:
-            outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
-        finally:
-            rn.ctx.pop(DECISION_CTX, None)
-        if outcome == "canceled":
-            record["status"] = RunStatus.CANCELED.value
-            _copy_cancel_request_fields(rn.project, rn.run_id, record)
-            rn.emit(_t("engine.run_canceled"))
-            return None
-        if outcome in ("pass", "done", "waiting"):
-            # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
-            # after every step — a pod death loses at most the in-flight step.
-            _save_checkpoint(rn)
-        if outcome == "waiting":
-            return record
-        if outcome == "done":
-            # Early, successful end; the tier gate still applies (see below).
-            _skip_remaining(rn, loop, i)
-            break
-        if outcome != "pass":
-            any_failed = True
-            # gate (default true): a step error aborts the run. gate: false →
-            # the error is noted, the loop continues, the run ends as fail.
-            if step.get("gate", True):
-                record["status"] = _ABORT_STATUS[outcome]
-                rn.aborted_by = i - 1
-                return None
+    try:
+        outcome = _execute_step(rn, lane_step_defaults(loop, step), i)
+    finally:
+        rn.ctx.pop(DECISION_CTX, None)
+    if outcome == "canceled":
+        _mark_run_canceled(rn)
+        return "stop", False
+    if outcome in ("pass", "done", "waiting"):
+        # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
+        # after every step — a pod death loses at most the in-flight step.
+        _save_checkpoint(rn)
+    if outcome == "waiting":
+        return "paused", False
+    if outcome == "done":
+        # Early, successful end; the tier gate still applies (see below).
+        _skip_remaining(rn, loop, i)
+        return "break", False
+    if outcome == "pass":
+        return "continue", False
+    # gate (default true): a step error aborts the run. gate: false →
+    # the error is noted, the loop continues, the run ends as fail.
+    if step.get("gate", True):
+        record["status"] = _ABORT_STATUS[outcome]
+        rn.aborted_by = i - 1
+        return "stop", False
+    return "continue", True
+
+
+def _finish_steps(rn: _Run, loop: dict, any_failed: bool) -> dict | None:
+    """End the step loop: mark a failed or passing run, then check the tier gate and cancel request."""
+    record = rn.record
     if any_failed:
         record["status"] = "fail"  # at least one gate:false step failed
         return None
     paused = _tier_gate(rn, loop)
     if paused is None and record["status"] != RunStatus.REJECTED.value:  # a rejected tier gate ended the run
         if _cancel_requested(rn):
-            record["status"] = RunStatus.CANCELED.value
-            _copy_cancel_request_fields(rn.project, rn.run_id, record)
-            rn.emit(_t("engine.run_canceled"))
+            _mark_run_canceled(rn)
             return None
         record["status"] = "pass"
     return paused
+
+
+def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | None:
+    """Process steps from start_i. Returns the paused record or None (status set)."""
+    record = rn.record
+    # A resumed run keeps the failures of the gate: false steps it ran before the pause (they are not run again).
+    any_failed = resuming and _has_failed_steps(record["steps"][:start_i])
+    for i, step in enumerate(loop["steps"], 1):
+        if i <= start_i:
+            continue
+        # A cancel request (ADR 0098) is honoured between steps: the orchestrator books the run as
+        # canceled instead of running the next step (never retried, no alert, no failure class).
+        if _cancel_requested(rn):
+            _mark_run_canceled(rn)
+            return None
+        gate_result = _gate_before_step(rn, step, i, resuming, start_i)
+        if gate_result is not _STEP_CONTINUE:
+            return gate_result  # type: ignore[return-value]
+        action, gate_failed = _execute_and_apply_outcome(rn, loop, step, i)
+        any_failed = any_failed or gate_failed
+        if action == "stop":
+            return None
+        if action == "paused":
+            return record
+        if action == "break":
+            break
+    return _finish_steps(rn, loop, any_failed)
 
 
 def _abort_unwritten(rn: _Run, cause: RunStoreError) -> None:
@@ -1322,13 +740,13 @@ def _abort_unwritten(rn: _Run, cause: RunStoreError) -> None:
     Only the error fields go onto the last stored state, so whatever made the record unwritable is
     left out. Needs a human (``environment``). Best effort: if the store is unusable altogether, the
     reaper ends the run later."""
-    error = _t("engine.run_record_not_written", e=cause)
+    error = _t(_MSG_RUN_RECORD_NOT_WRITTEN, e=cause)
     failure = Failure(FailureKind.ENVIRONMENT)
     rn.record.update(status=RunStatus.ERROR.value, error=error, **failure.fields())
     try:
         STORE.abort(rn.project, rn.run_id, error=error, failure=failure)
     except RunStoreError as e:
-        rn.emit(_t("engine.run_record_not_written", e=e))
+        rn.emit(_t(_MSG_RUN_RECORD_NOT_WRITTEN, e=e))
 
 
 def _file_memory_proposals(rn: _Run) -> None:
@@ -1340,8 +758,8 @@ def _file_memory_proposals(rn: _Run) -> None:
     try:
         outcome = memory_proposals.file_run_proposals(rn.project, rn.run_id, rn.emit)
     except Exception as e:  # noqa: BLE001 — the run is over; its outcome stands
-        rn.emit(_t("memory_runtime.filing_failed", error=e), Level.WARNING)
-        summary, lines = _t("memory_runtime.filing_failed", error=e), []
+        rn.emit(_t(_MSG_MEMORY_FILING_FAILED, error=e), Level.WARNING)
+        summary, lines = _t(_MSG_MEMORY_FILING_FAILED, error=e), []
     else:
         if not outcome.any:
             return
@@ -1367,62 +785,6 @@ def _classify_run(rn: _Run) -> None:
     failure = rn.abort_failure or run_failure(record["steps"], rn.aborted_by)
     record.update(failure.fields())
     rn.emit(f"Failure class: {failure.kind.value}")
-
-
-def _scope_note(project: str, loop_name: str, loop: dict, held_scope: str | None) -> list[str]:
-    """Log note if the spec changed between claim and run (ADR 0020).
-
-    The run follows the spec snapshot. If the loop switches from
-    worktree-free to worktree meanwhile, it occupies no ``max_parallel`` slot —
-    deliberately tolerated (short config window, at most one run over the limit)."""
-    current = loop_lock_key(project, loop_name, loop)
-    if held_scope is None or held_scope == current:
-        return []
-    return [_t("engine.config_changed_scope_run_follows", held_scope=held_scope, current=current)]
-
-
-def _load_resume_snapshot(project_name: str, resume_id: str) -> dict | None:
-    """Restore the stored spec snapshot of ``resume_id``, or ``None`` when none was stored."""
-    stored = STORE.get_spec_snapshot(resume_id)
-    if stored is None:
-        return None
-    dest = runs_dir_for(project_name) / f"{resume_id}.spec-snapshot"
-    try:
-        return restore_snapshot(stored, dest)
-    except ValueError as e:
-        raise SetupError(str(e)) from e
-
-
-def _resolve_run_spec(project_name: str, loop_name: str, resume_id: str | None) -> tuple[dict, dict | None, bool]:
-    """Load the spec for a run: the stored snapshot for a resume, else the current spec (and snapshot it)."""
-    snapshot: dict | None = None
-    restored_snapshot = False
-    spec: dict | None = None
-    if resume_id:
-        spec = _load_resume_snapshot(project_name, resume_id)
-        restored_snapshot = spec is not None
-    if spec is None:
-        spec = load_projects().get(project_name)
-        if not spec:
-            raise SetupError(_t("engine.unknown_project", project_name=project_name))
-        if spec.get("_error"):
-            raise SetupError(_t("engine.broken_spec", error=spec["_error"]))
-        if not resume_id:
-            try:
-                # Only this loop's references must be snapshotable here: load already refused a missing
-                # prompt in any loop (the _error check above), so the loop scoping covers a file that
-                # disappeared between load and snapshot (the rest is snapshotted best effort).
-                snapshot = build_snapshot(spec, loop_name=loop_name)
-            except ValueError as e:
-                raise SetupError(str(e)) from e
-    return spec, snapshot, restored_snapshot
-
-
-def _check_run_env(spec: dict, loop_name: str) -> None:
-    """Refuse a run whose loop references env vars the in-process run env does not provide."""
-    missing_env = missing_env_references(spec, run_env_names(spec=spec), loop_name=loop_name)
-    if missing_env:
-        raise SetupError(missing_env_message(missing_env))
 
 
 def _dispatch_run_request(
@@ -1588,6 +950,177 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
         )
 
 
+def _existing_run_result(project_name: str, run_id: str) -> dict | None:
+    """An already-ended or cancel-requested record for ``run_id`` that this call must return as-is."""
+    with contextlib.suppress(RunStoreError):
+        existing = STORE.get_record(run_id, project_name)
+        if existing and existing.get("status") == RunStatus.CANCELED.value:
+            return existing
+        if (
+            existing
+            and existing.get("cancel_requested_at")
+            and existing.get("status")
+            in (
+                RunStatus.QUEUED.value,
+                RunStatus.RUNNING.value,
+                RunStatus.NEEDS_APPROVAL.value,
+            )
+        ):
+            return STORE.book_canceled(project_name, run_id)
+    return None
+
+
+def _run_log(project_name: str, loop_name: str, trigger: str, run_id: str, record: dict):
+    """Build the one observability pipeline / session log and its ``emit`` function (ADR 0091)."""
+    from .observability import Correlation, EventPipeline, RunLogSink, log_event
+    from .observability_live import live_sinks
+
+    events = EventPipeline(live_sinks([RunLogSink(project_name, run_id)]))
+    correlation = Correlation(project=project_name, run_id=run_id)
+    log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""), pipeline=events)
+    log.start()  # INSERT OR IGNORE — on resume the session already exists
+
+    def emit(msg: str, level: Level = Level.INFO):
+        events.emit(log_event(msg, correlation, level))
+
+    return log, emit
+
+
+def _stored_run_outcome(project_name: str, run_id: str, loop_name: str, record: dict, log: SessionLog, emit) -> dict:
+    """Return the stored record's outcome when this run's final write lost a race (reaper/stale check)."""
+    current = get_run(run_id, project_name) or record
+    log.finish(current["status"])
+    emit(f"■ {str(current['status']).upper()} — {loop_name}")
+    return current
+
+
+def _execute_run(
+    rn: _Run,
+    spec: dict,
+    loop: dict,
+    start: RunStart,
+    start_i: int,
+    record: dict,
+    log: SessionLog,
+    emit,
+) -> dict | None:
+    """Run setup/context, cancellation context and the step loop; returns a paused/finished record or None."""
+    project_name = start.project_name
+    loop_name = start.loop_name
+    try:
+        _build_ctx(rn, loop_name, start.note, bool(start.resume_id), start.initial_vars)
+        _grant_human_answer(rn)
+        _grant_earlier_rejection(rn)
+        # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
+        # on resume, whose ctx holds step/LLM/agent outputs.
+        target = pushtarget.start(project_name, rn.run_id, record, loop, rn.ctx, resuming=bool(start.resume_id))
+        launcher = _get_launcher()
+
+        def _stop_launcher() -> None:
+            launcher.stop(rn.run_id)
+
+        with (
+            cancellation.active(
+                project_name,
+                rn.run_id,
+                on_stop=_stop_launcher,
+                launcher=launcher,
+            ),
+            pushtarget.run_context(target),
+            memory_gateway.loop_policy(loop),
+        ):
+            paused = _run_steps(rn, loop, start_i, bool(start.resume_id))
+        if paused is not None:
+            _finish_workdir(rn, paused=True)
+            _wake_if_decided(rn, paused)
+            return paused
+        return None
+    except _PauseTransitionPending:
+        # The resume raced the pausing run's worktree lease past its timeout (#709). Return the run to its
+        # gate and keep the worktree and pause artifacts — the resume can be retried once the lease is free.
+        record["status"] = RunStatus.NEEDS_APPROVAL.value
+        try:
+            _persist(project_name, rn.run_id, record)
+        except PreconditionError as e:
+            emit(_t(_MSG_RUN_RECORD_NOT_WRITTEN_RUN, e=e))
+            return _stored_run_outcome(project_name, rn.run_id, loop_name, record, log, emit)
+        return record
+    except Exception as e:
+        record["status"] = "error"
+        record["error"] = str(e)
+        rn.abort_failure = classify_exception(e)
+        emit(_t(_MSG_RUN_ABORTED, e=e), Level.ERROR)
+        emit(traceback.format_exc(limit=3), Level.ERROR)
+        return None
+
+
+def _persist_final_record(
+    rn: _Run,
+    project_name: str,
+    run_id: str,
+    loop_name: str,
+    record: dict,
+    log: SessionLog,
+    emit,
+) -> dict | None:
+    """Persist the final record; returns the stored record on a precondition race, else None."""
+    try:
+        _persist(project_name, run_id, record)
+    except PreconditionError as e:
+        # A reaper/stale check has meanwhile ended the run (running → error) and already
+        # booked the retry chain and alerts: its record applies, the engine books nothing.
+        emit(_t(_MSG_RUN_RECORD_NOT_WRITTEN_RUN, e=e))
+        return _stored_run_outcome(project_name, run_id, loop_name, record, log, emit)
+    except RunStoreError as e:
+        # Unwritable record / corrupt on-disk state / I/O error: log finish, retry chain and alerts still run.
+        emit(_t(_MSG_RUN_RECORD_NOT_WRITTEN, e=e))
+        _abort_unwritten(rn, e)
+    log.finish(record["status"])
+    return None
+
+
+def _announce_run_end(spec: dict, project_name: str, loop_name: str, record: dict, emit) -> None:
+    """Update the retry chain (ADR 0036), emit alerts and the final status line."""
+    # The state controls alert damping (run_failed is suppressed while the chain is pending; run_exhausted
+    # fires exactly once when the budget is used up). Best effort: a store error (full file system) must
+    # not skip the alert.
+    chain_info = retry_chains.on_run_finished_safe(spec, project_name, loop_name, record)
+    sent = _notify(spec, record, retry_state=chain_info.get("state"))
+    if sent:
+        emit(alert_summary(sent))
+    emit(f"■ {record['status'].upper()} — {loop_name}")
+
+
+def _complete_run(
+    rn: _Run,
+    spec: dict,
+    project_name: str,
+    loop_name: str,
+    record: dict,
+    log: SessionLog,
+    emit,
+) -> dict:
+    """File proposals, end checkpoints/workdir, persist/classify the record and announce the run end."""
+    _file_memory_proposals(rn)
+    # Always persist variables (not only at approval gates): the record
+    # is the only source for {variables} on stateless resume and for
+    # forensics — also on pass/error.
+    # Durable checkpoint (ADR 0082): BEFORE the workdir cleanup.
+    status = str(record["status"])
+    _end_checkpoint(rn, status)
+    if status in TERMINAL_RUN_STATUSES:
+        _drop_step_artifacts(rn.project, rn.run_id, rn.emit)
+    _finish_workdir(rn, paused=False)
+    _persist_vars(record, rn.ctx)
+    _classify_run(rn)
+    record["finished"] = config.utcnow().isoformat()
+    current = _persist_final_record(rn, project_name, rn.run_id, loop_name, record, log, emit)
+    if current is not None:
+        return current
+    _announce_run_end(spec, project_name, loop_name, record, emit)
+    return record
+
+
 def _run_loop(
     spec: dict,
     loop: dict,
@@ -1602,209 +1135,24 @@ def _run_loop(
     :mod:`fabrikant.spec_snapshot`)."""
     project_name = start.project_name
     loop_name = start.loop_name
-    trigger = start.trigger
-    note = start.note
-    resume_id = start.resume_id
-    initial_vars = start.initial_vars
-    run_id = start.run_id
     run_dir = runs_dir_for(project_name)
-    if run_id:
-        with contextlib.suppress(RunStoreError):
-            existing = STORE.get_record(run_id, project_name)
-            if existing and existing.get("status") == RunStatus.CANCELED.value:
-                return existing
-            if (
-                existing
-                and existing.get("cancel_requested_at")
-                and existing.get("status")
-                in (
-                    RunStatus.QUEUED.value,
-                    RunStatus.RUNNING.value,
-                    RunStatus.NEEDS_APPROVAL.value,
-                )
-            ):
-                return STORE.book_canceled(project_name, run_id)
+    if start.run_id and (existing := _existing_run_result(project_name, start.run_id)) is not None:
+        return existing
     record, run_id, start_i = _init_record(spec, loop, start, run_dir, spec_snapshot=snapshot)
-    if not resume_id:
+    if not start.resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
 
-        record.setdefault("vars", {})[CLAIM_KEY_VAR] = dedupe_key(initial_vars)
-    # One observability pipeline (ADR 0091): a run-log line becomes a `log` event, redacted once at emit, and
-    # the run-log sink renders it through the run log port (ADR 0083) — byte-identical to before; at the
-    # size cap the sink goes quiet and the run is never failed over its log. The session log is a sink of
-    # the same stream (stage 2); so are the live sinks — Prometheus counters, alert tail, live run view (stage 3).
-    from .observability import Correlation, EventPipeline, RunLogSink, log_event
-    from .observability_live import live_sinks
-
-    events = EventPipeline(live_sinks([RunLogSink(project_name, run_id)]))
-    correlation = Correlation(project=project_name, run_id=run_id)
-    log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""), pipeline=events)
-    log.start()  # INSERT OR IGNORE — on resume the session already exists
-
-    def emit(msg: str, level: Level = Level.INFO):
-        events.emit(log_event(msg, correlation, level))
-
+        record.setdefault("vars", {})[CLAIM_KEY_VAR] = dedupe_key(start.initial_vars)
+    log, emit = _run_log(project_name, loop_name, start.trigger, run_id, record)
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.
-    rn = _Run(spec, project_name, trigger, run_id, run_dir, record, log, emit, worktree=with_worktree)
+    rn = _Run(spec, project_name, start.trigger, run_id, run_dir, record, log, emit, worktree=with_worktree)
     for line in notes:
         emit(line)
-    try:
-        _build_ctx(rn, loop_name, note, bool(resume_id), initial_vars)
-        _grant_human_answer(rn)
-        _grant_earlier_rejection(rn)
-        # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never
-        # on resume, whose ctx holds step/LLM/agent outputs.
-        target = pushtarget.start(project_name, run_id, record, loop, rn.ctx, resuming=bool(resume_id))
-        launcher = _get_launcher()
-
-        def _stop_launcher() -> None:
-            launcher.stop(run_id)
-
-        with (
-            cancellation.active(
-                project_name,
-                run_id,
-                on_stop=_stop_launcher,
-                launcher=launcher,
-            ),
-            pushtarget.run_context(target),
-            memory_gateway.loop_policy(loop),
-        ):
-            paused = _run_steps(rn, loop, start_i, bool(resume_id))
-        if paused is not None:
-            _finish_workdir(rn, paused=True)
-            _wake_if_decided(rn, paused)
-            return paused
-    except _PauseTransitionPending:
-        # The resume raced the pausing run's worktree lease past its timeout (#709). Return the run to its
-        # gate and keep the worktree and pause artifacts — the resume can be retried once the lease is free.
-        record["status"] = RunStatus.NEEDS_APPROVAL.value
-        try:
-            _persist(project_name, run_id, record)
-        except PreconditionError as e:
-            emit(_t("engine.run_record_not_written_run", e=e))
-            current = get_run(run_id, project_name) or record
-            log.finish(current["status"])
-            emit(f"■ {str(current['status']).upper()} — {loop_name}")
-            return current
-        return record
-    except Exception as e:
-        record["status"] = "error"
-        record["error"] = str(e)
-        rn.abort_failure = classify_exception(e)
-        emit(_t("engine.run_aborted", e=e), Level.ERROR)
-        emit(traceback.format_exc(limit=3), Level.ERROR)
-
-    _file_memory_proposals(rn)
-    # Always persist variables (not only at approval gates): the record
-    # is the only source for {variables} on stateless resume and for
-    # forensics — also on pass/error.
-    # Durable checkpoint (ADR 0082): BEFORE the workdir cleanup.
-    status = str(record["status"])
-    _end_checkpoint(rn, status)
-    if status in TERMINAL_RUN_STATUSES:
-        _drop_step_artifacts(rn.project, rn.run_id, rn.emit)
-    _finish_workdir(rn, paused=False)
-    _persist_vars(record, rn.ctx)
-    _classify_run(rn)
-    record["finished"] = config.utcnow().isoformat()
-    try:
-        _persist(project_name, run_id, record)
-    except PreconditionError as e:
-        # A reaper/stale check has meanwhile ended the run (running → error) and already
-        # booked the retry chain and alerts: its record applies, the engine books nothing.
-        emit(_t("engine.run_record_not_written_run", e=e))
-        current = get_run(run_id, project_name) or record
-        log.finish(current["status"])
-        emit(f"■ {str(current['status']).upper()} — {loop_name}")
-        return current
-    except RunStoreError as e:
-        # Unwritable record / corrupt on-disk state / I/O error: log finish, retry chain and alerts still run.
-        emit(_t("engine.run_record_not_written", e=e))
-        _abort_unwritten(rn, e)
-    log.finish(record["status"])
-    # Update the retry chain (ADR 0036): the state controls alert damping
-    # (run_failed is suppressed while the chain is pending; run_exhausted
-    # fires exactly once when the budget is used up). Best effort: a
-    # store error (full file system) must not skip the alert.
-    chain_info = retry_chains.on_run_finished_safe(spec, project_name, loop_name, record)
-    sent = _notify(spec, record, retry_state=chain_info.get("state"))
-    if sent:
-        emit(alert_summary(sent))
-    emit(f"■ {record['status'].upper()} — {loop_name}")
-    return record
-
-
-def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]], dict]]:
-    """Built-in step type → handler with the uniform ``(ctx, step, emit)`` signature.
-
-    Resolved per call from this module's globals (tests patch ``engine._step_*``). `report` is inline
-    in :func:`_dispatch_step`; third-party types live in :mod:`fabrikant.steps.registry`."""
-    return {
-        "shell": _step_shell,
-        "git": lambda ctx, step, _emit: _step_git(ctx, step),
-        "pr": lambda ctx, step, _emit: _step_pr(ctx, step),
-        "agent": _step_agent,
-        "review": _step_review,
-        "pr_review": _step_pr_review,
-        "pr_merge": _step_pr_merge,
-        "issue": lambda ctx, step, _emit: _step_issue(ctx, step),
-        "human_gate": _step_human_gate,
-        "escalation": _step_escalation,
-        "http": _step_http,
-        "llm": _step_llm,
-        "notify": _step_notify,
-        "state": _step_state,
-        "verify": _step_verify,
-        "alert_route": _step_alert_route,
-        "ci_run": _step_ci_run,
-    }
-
-
-def _with_connection(step: dict) -> tuple[dict, str, dict | None]:
-    """(step with its named/default connection applied (ADR 0052), connection name, environment failure or None)."""
-    try:
-        applied, name = connections.resolve_step(step)
-    except connections.InvalidConnection as e:
-        return step, "", failed(str(e), FailureKind.ENVIRONMENT)
-    return applied, name, None
-
-
-def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
-    t = step["type"]
-    step, connection, failure = _with_connection(step)
-    if failure is not None:
-        return failure
-    builtin = _builtin_handlers().get(t)
-    if builtin is not None:
-        with sandbox.step_image_context(step):  # the step's `image:` name for its executions (#163)
-            res = builtin(ctx, step, emit)
-        return {**res, _CONNECTION_KEY: connection} if t == "agent" else res
-    if t == "report":
-        text = _substitute(step.get("text", ""), ctx)
-        w = step.get("write")
-        if w:
-            p = Path(_substitute(w, ctx))
-            if not p.is_absolute():
-                p = Path(ctx.get("root", ".")) / p
-            p = p.resolve()
-            root_res = Path(ctx.get("root", ".")).resolve()
-            if root_res not in p.parents:
-                return {
-                    "ok": False,
-                    "summary": _t("engine.blocked_report_path_is_outside", p=p, root_res=root_res),
-                }
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text + "\n", encoding="utf-8")
-            emit(f"ℹ Report written: {p}")
-            return {"ok": True, "summary": f"Report: {p}"}
-        emit(f"ℹ {text}")
-        return {"ok": True, "summary": text}
-    plugin = step_registry.get_step(t)
-    if plugin is not None:
-        return plugin.handler(ctx, step, emit)
-    raise ValueError(_t("engine.unknown_step_type", step_type=t))
+    paused = _execute_run(rn, spec, loop, start, start_i, record, log, emit)
+    if paused is not None:
+        return paused
+    return _complete_run(rn, spec, project_name, loop_name, record, log, emit)
 
 
 # ---------------------------------------------------------------- Worker-Pool
