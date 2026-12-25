@@ -211,6 +211,10 @@ SPEC_GLOBS = ("*.fabrikant.yaml", "*.fabrikant.json")
 TARGET_SPEC_RELPATHS = (TARGET_SPEC_RELPATH,)
 REGISTRY_FILE = DATA_DIR / "state" / "registered-projects.json"
 TEMPLATE_SUFFIX = ".loop.yaml"
+#: Optional bundled-template field carrying its default retry policy (ADR 0036 amendment 2026-12-24).
+TEMPLATE_RETRY_DEFAULT_KEY = "default_retry"
+#: Internal expanded-spec map `loop name -> default policy`; survives expansion, not a user field.
+TEMPLATE_RETRY_DEFAULTS_KEY = "_retry_defaults"
 # Worktree lease (ADR 0028): a live lease must never expire while its run is running.
 # Invariant: WORKTREE_LEASE_TIMEOUT_S > heartbeat interval + buffer.
 # The cleanup holds the project-wide lock (`<project>.lock`) only for the short

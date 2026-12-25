@@ -41,9 +41,10 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, TypedDict, cast
 
-from .. import egress, procs, sandbox
+from .. import cancellation, egress, procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
 from ..execution.port import (
@@ -79,9 +80,14 @@ _CANCEL_DRAIN_JOIN_S = 2.0
 # result does not come back.
 SALVAGE_TIMEOUT_S = 60.0
 STOP_AGENT_TIMEOUT_S = 5.0
-# When stop_agent fails or times out, a client that finished on its own may still deliver its result:
-# wait this long (within the salvage deadline) before discarding, enough to copy a usual bundle out.
+# When stop_agent fails with an error, a client that finished on its own may still deliver its result:
+# wait this short while (within the salvage deadline) before discarding, enough to copy a usual bundle out.
+# A stop that only timed out may still have signalled the agent, so the client gets the whole takeover limit.
 _SALVAGE_STOP_SETTLE_S = 3.0
+# Tick of the takeover waits (client exit, sandbox finish, bounded calls); cancellation is read at the
+# normal polling rate of the run store, not on every tick.
+_WAIT_POLL_S = 0.05
+_SALVAGE_METHODS = ("stop_agent", "finish_sandbox", "finish_host")
 log = logging.getLogger(__name__)
 TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 # Minimum effective staleness window for backends that can be silent while working
@@ -101,6 +107,24 @@ class PartialOutput(TypedDict, total=False):
 
 class _SalvageCanceled(Exception):
     """A cancel request arrived before the host apply: discard the exchange instead of applying it."""
+
+
+@dataclass(frozen=True)
+class _StopResult:
+    """Outcome of stopping the sandbox agent: warning reason (None on success) and whether it timed out."""
+
+    warning: str | None
+    timed_out: bool = False
+
+
+@dataclass(frozen=True)
+class _BoundedResult:
+    """Outcome of a bounded call whose wait may end early on a cancel request."""
+
+    finished: bool
+    value: Any = None
+    error: BaseException | None = None
+    canceled: bool = False
 
 
 def _pod_diagnostics_from_stderr(err: str) -> str:
@@ -786,8 +810,37 @@ class OneShotCliBackend:
         return snap
 
     @staticmethod
-    def _bounded_call(fn: Callable[[], Any], timeout: float) -> tuple[bool, Any, BaseException | None]:
-        """Run ``fn`` in a daemon thread and wait at most ``timeout``: (finished, value, error)."""
+    def _wait_until(
+        done: Callable[[], bool],
+        deadline: float,
+        cancel_requested: Callable[[], bool] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> bool:
+        """Wait until ``done()`` is true or ``deadline`` passes; True when a cancel request ended it.
+
+        ``cancel_requested`` is read at the normal cancellation polling rate; ``sleep`` waits between
+        checks, bounded by the poll tick and the remaining time before ``deadline``."""
+        next_cancel_check = time.monotonic() + _WAIT_POLL_S
+        while not done() and time.monotonic() < deadline:
+            now = time.monotonic()
+            if cancel_requested is not None and now >= next_cancel_check:
+                if cancel_requested():
+                    return True
+                next_cancel_check = now + cancellation.POLL_INTERVAL_S
+            sleep(min(_WAIT_POLL_S, max(0.0, deadline - now)))
+        return False
+
+    @classmethod
+    def _bounded_call(
+        cls,
+        fn: Callable[[], Any],
+        timeout: float,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> _BoundedResult:
+        """Run ``fn`` in a daemon thread and wait at most ``timeout``.
+
+        A cancel request observed while waiting ends the wait early (``canceled=True``); the store is
+        read at the normal cancellation polling rate."""
         values: list[Any] = []
         errors: list[BaseException] = []
 
@@ -799,54 +852,86 @@ class OneShotCliBackend:
 
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
-        worker.join(max(0.0, timeout))
+        canceled = cls._wait_until(
+            lambda: not worker.is_alive(),
+            time.monotonic() + max(0.0, timeout),
+            cancel_requested,
+            sleep=worker.join,
+        )
+        if canceled:
+            return _BoundedResult(finished=False, canceled=True)
         if worker.is_alive():
-            return False, None, None
+            return _BoundedResult(finished=False)
         if errors:
-            return True, None, errors[0]
-        return True, values[0] if values else None, None
+            return _BoundedResult(finished=True, error=errors[0])
+        return _BoundedResult(finished=True, value=values[0] if values else None)
+
+    @staticmethod
+    def _is_salvageable(execution: Execution | None) -> bool:
+        """Whether the isolated execution offers the whole takeover capability (all three methods)."""
+        if execution is None or not isinstance(execution, SalvageableExecution):
+            return False
+        return all(callable(getattr(execution, name, None)) for name in _SALVAGE_METHODS)
 
     @classmethod
-    def _stop_sandbox_agent(cls, execution: Execution) -> str | None:
-        """Signal the sandbox entrypoint to stop the agent, bounded; warning reason or None."""
-        if isinstance(execution, SalvageableExecution):
-            stop: Any = execution.stop_agent
-        else:
-            # Older/incomplete executions may still offer only stop_agent; finish reports the missing part.
-            stop = getattr(execution, "stop_agent", None)
-        if not callable(stop):
-            return t("backends._oneshot.sandbox_result_missing")
-        finished, _, error = cls._bounded_call(lambda: stop(STOP_AGENT_TIMEOUT_S), STOP_AGENT_TIMEOUT_S)
-        if not finished:
-            return t("backends._oneshot.sandbox_stop_agent_timeout")
-        if error is not None:
-            return t("backends._oneshot.sandbox_stop_agent_failed", error=error)
-        return None
+    def _stop_sandbox_agent(
+        cls,
+        execution: SalvageableExecution,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> _StopResult:
+        """Signal the sandbox entrypoint to stop the agent, bounded; warning reason or None.
+
+        An error raised at or after the stop limit is how the adapters report their own timeout, so it
+        counts as a timeout too. Raises ``_SalvageCanceled`` when a cancel request ends the wait."""
+        started = time.monotonic()
+        result = cls._bounded_call(
+            lambda: execution.stop_agent(STOP_AGENT_TIMEOUT_S), STOP_AGENT_TIMEOUT_S, cancel_requested
+        )
+        if result.canceled:
+            raise _SalvageCanceled
+        timed_out = not result.finished or (
+            result.error is not None and time.monotonic() - started >= STOP_AGENT_TIMEOUT_S
+        )
+        if timed_out:
+            return _StopResult(t("backends._oneshot.sandbox_stop_agent_timeout"), timed_out=True)
+        if result.error is not None:
+            return _StopResult(t("backends._oneshot.sandbox_stop_agent_failed", error=result.error))
+        return _StopResult(None)
 
     @classmethod
-    def _salvage_stop_and_wait(cls, execution: Execution, proc: object, deadline: float) -> str | None:
+    def _salvage_stop_and_wait(
+        cls,
+        execution: SalvageableExecution,
+        proc: object,
+        deadline: float,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> str | None:
         """Stop the sandbox agent unless the client already finished, then wait for the client.
 
         A client that exited on its own has its result ready: skip ``stop_agent`` and take it over.
-        When stopping fails or times out, wait briefly within the salvage deadline for a client that
-        exits anyway. Returns the warning reason, or None when the client delivered its result."""
+        When stopping fails with an error, wait briefly within the salvage deadline for a client that
+        exits anyway; after a stop that timed out the client gets the whole salvage deadline. A cancel
+        request during the stop or wait ends it at once by raising ``_SalvageCanceled``. Returns the
+        warning reason, or None when the client delivered its result."""
         if proc is None:
-            return cls._stop_sandbox_agent(execution)
+            return cls._stop_sandbox_agent(execution, cancel_requested).warning
         client = cast(subprocess.Popen, proc)
         if client.poll() is not None:
             return None
-        failure = cls._stop_sandbox_agent(execution)
-        wait_until = deadline if failure is None else min(deadline, time.monotonic() + _SALVAGE_STOP_SETTLE_S)
-        while client.poll() is None and time.monotonic() < wait_until:
-            time.sleep(0.05)
+        stop = cls._stop_sandbox_agent(execution, cancel_requested)
+        wait_until = deadline
+        if stop.warning is not None and not stop.timed_out:
+            wait_until = min(deadline, time.monotonic() + _SALVAGE_STOP_SETTLE_S)
+        if cls._wait_until(lambda: client.poll() is not None, wait_until, cancel_requested):
+            raise _SalvageCanceled
         if client.poll() is None:
-            return failure or t("backends._oneshot.sandbox_result_timeout")
+            return stop.warning or t("backends._oneshot.sandbox_result_timeout")
         return None
 
     @classmethod
     def _salvage_finish(
         cls,
-        execution: Execution,
+        execution: SalvageableExecution,
         timeout: float,
         cancel_requested: Callable[[], bool] | None = None,
     ) -> str | None:
@@ -854,18 +939,16 @@ class OneShotCliBackend:
 
         The host's check and apply (``finish_host``) run without a time limit once the sandbox part
         (``finish_sandbox``) succeeded, so a started apply is never abandoned halfway (which would
-        race the fallback discard). A cancel request seen before the host apply discards the exchange
-        instead (raises ``_SalvageCanceled``). Warning reason or None on success."""
-        if not isinstance(execution, SalvageableExecution) or not callable(execution.finish_sandbox):
-            return t("backends._oneshot.sandbox_result_missing")
-        if not callable(execution.finish_host):
-            return t("backends._oneshot.sandbox_result_missing")
-        finished, has_result, error = cls._bounded_call(execution.finish_sandbox, timeout)
-        if not finished:
+        race the fallback discard). A cancel request seen while waiting for or before the host apply
+        discards the exchange instead (raises ``_SalvageCanceled``). Warning reason or None on success."""
+        result = cls._bounded_call(execution.finish_sandbox, timeout, cancel_requested)
+        if result.canceled:
+            raise _SalvageCanceled
+        if not result.finished:
             return t("backends._oneshot.sandbox_result_timeout")
-        if error is not None:
-            return str(error)
-        if not has_result:
+        if result.error is not None:
+            return str(result.error)
+        if not result.value:
             return t("backends._oneshot.sandbox_result_missing")
         if cancel_requested is not None and cancel_requested():
             raise _SalvageCanceled
@@ -884,11 +967,11 @@ class OneShotCliBackend:
             procs.untrack(cast(subprocess.Popen, proc))
         if drain is not None:
             cast("_PipeDrain", drain).join(timeout=_CANCEL_DRAIN_JOIN_S)
-        finished, _, error = cls._bounded_call(execution.discard, STOP_AGENT_TIMEOUT_S)
-        if not finished:
+        result = cls._bounded_call(execution.discard, STOP_AGENT_TIMEOUT_S)
+        if not result.finished:
             log.warning(t("backends._oneshot.sandbox_discard_timeout"))
-        elif error is not None:
-            log.warning(t("backends._oneshot.sandbox_discard_failed", error=error))
+        elif result.error is not None:
+            log.warning(t("backends._oneshot.sandbox_discard_failed", error=result.error))
 
     @classmethod
     def _salvage_diagnostics(cls, execution: Execution, drain: object) -> str:
@@ -933,12 +1016,17 @@ class OneShotCliBackend:
             if drain is not None:
                 session["partial"] = cast("_PipeDrain", drain).snapshot()
             deadline = time.monotonic() + SALVAGE_TIMEOUT_S
-            failure = cls._salvage_stop_and_wait(execution, proc, deadline)
-            diagnostics = cls._salvage_diagnostics(execution, drain)
+            salvage = cast(SalvageableExecution, execution)
+            failure: str | None = None
             canceled = False
-            if failure is None:
+            try:
+                failure = cls._salvage_stop_and_wait(salvage, proc, deadline, cancel_requested)
+            except _SalvageCanceled:
+                canceled = True
+            diagnostics = cls._salvage_diagnostics(execution, drain)
+            if failure is None and not canceled:
                 try:
-                    failure = cls._salvage_finish(execution, deadline - time.monotonic(), cancel_requested)
+                    failure = cls._salvage_finish(salvage, deadline - time.monotonic(), cancel_requested)
                 except _SalvageCanceled:
                     canceled = True
             discarded = failure is not None or canceled
@@ -960,14 +1048,15 @@ class OneShotCliBackend:
         Unlike :meth:`cancel` (a cancelled run or a session restarted within the step, which discards
         the exchange), an isolated agent session has its entrypoint stop the agent and its process
         tree, export the result bundle as after a normal end, and the result is taken over with the
-        regular checks before the container or pod is removed. A cancel request seen before
-        ``finish_host`` discards the exchange without applying it. Returns a warning line for the run
-        log when the work could not be taken over (failures or timeouts end as before: discarded)."""
+        regular checks before the container or pod is removed. A cancel request seen during the stop
+        or wait or before ``finish_host`` discards the exchange without applying it. Returns a warning
+        line for the run log when the work could not be taken over (failures or timeouts end as
+        before: discarded)."""
         s = self._sessions.get(session_id)
         if not s:
             return None
         execution: Execution | None = s.get("execution")
-        if not s.get("isolated") or execution is None or not callable(getattr(execution, "stop_agent", None)):
+        if not s.get("isolated") or execution is None or not self._is_salvageable(execution):
             self.cancel(session_id, directory)
             return None
         # From here poll() must no longer take over the result.

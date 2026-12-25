@@ -17,6 +17,7 @@ from helpers import http_error, not_none, put_run
 from fabrikant import config, pause, retry_chains, specs
 from fabrikant.hosting import Issue, PullRequest
 from fabrikant.retry import RetryPolicy
+from fabrikant.retry.triggers import trigger_labels_hold, trigger_skips_blocked
 from fabrikant.retry_chains import (
     BACKFILL_STAGGER,
     CHAIN_TRANSITIONS,
@@ -28,6 +29,7 @@ from fabrikant.retry_chains import (
     RetryChain,
     RunEnd,
     _attempt_vars,
+    _AttemptVars,
     _decide_outcome,
     _load_item,
     _trigger_for_key,
@@ -436,6 +438,84 @@ def test_policy_for_tolerant_parse_of_bad_block():
     policy = policy_for(spec, "l")
     assert policy is not None
     assert policy.max == 3  # Default
+
+
+_TEMPLATE_RETRY_DEFAULT = {
+    "max": 3,
+    "backoff": ["5m", "30m", "2h"],
+    "on": ["interrupted", "transient"],
+    "max_wait": "24h",
+}
+
+
+def _with_template_default(spec, default=None):
+    spec[config.TEMPLATE_RETRY_DEFAULTS_KEY] = {"l": default or _TEMPLATE_RETRY_DEFAULT}
+    return spec
+
+
+def test_policy_for_bundled_template_default():
+    policy = policy_for(_with_template_default(_spec()), "l")
+    assert policy == RetryPolicy(
+        max=3,
+        backoff=(timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2)),
+        on=frozenset({FailureKind.INTERRUPTED, FailureKind.TRANSIENT}),
+        max_wait=timedelta(hours=24),
+    )
+
+
+def test_policy_for_loop_block_replaces_template_default_without_field_merge():
+    policy = policy_for(_with_template_default(_spec(loop_retry={"max": 1})), "l")
+    assert policy == RetryPolicy(max=1)
+
+
+def test_policy_for_project_block_replaces_template_default():
+    spec = _with_template_default(_spec(project_retry={"max": 2, "backoff": ["7m"]}))
+    policy = policy_for(spec, "l")
+    assert policy is not None
+    assert policy.max == 2 and policy.backoff == (timedelta(minutes=7),)
+
+
+@pytest.mark.parametrize("project_retry", [{"max": 0}, {"max": 5}])
+def test_policy_for_loop_max_zero_disables_template_default(project_retry):
+    spec = _with_template_default(_spec(project_retry=project_retry, loop_retry={"max": 0}))
+    assert policy_for(spec, "l") is None
+
+
+def test_policy_for_project_max_zero_disables_template_default():
+    spec = _with_template_default(_spec(project_retry={"max": 0}))
+    assert policy_for(spec, "l") is None
+
+
+def test_policy_for_cron_suppresses_template_default_but_not_loop_retry():
+    spec = _with_template_default(_spec(trigger_type="on_issue"))
+    spec["loops"]["l"]["triggers"].append({"type": "cron", "cron": "*/5 * * * *"})
+    assert policy_for(spec, "l") is None
+    spec["loops"]["l"]["retry"] = {"max": 2}
+    policy = policy_for(spec, "l")
+    assert policy is not None and policy.max == 2
+
+
+def test_trigger_condition_helpers_defaults():
+    spec = _spec(trigger_type="on_issue")
+    spec["loops"]["l"]["triggers"] = []
+    assert trigger_labels_hold(spec, "l", "on_issue", []) is True
+    assert trigger_skips_blocked(spec, "l") is False
+
+
+def test_trigger_conditions_any_matching_trigger_of_the_repo():
+    spec = _spec(trigger_type="on_issue")
+    spec["loops"]["l"]["triggers"] = [
+        {"type": "on_issue", "repo": "other/one", "labels": ["x"], "skip_blocked": True},
+        {"type": "on_issue", "repo": "owner/repo", "labels": ["ready"], "skip_blocked": True},
+        {"type": "on_issue", "repo": "owner/repo", "labels": ["other"], "skip_blocked": False},
+    ]
+    assert trigger_labels_hold(spec, "l", "on_issue", ["ready"], repo="owner/repo") is True
+    assert trigger_labels_hold(spec, "l", "on_issue", ["other"], repo="owner/repo") is True
+    assert trigger_labels_hold(spec, "l", "on_issue", [], repo="owner/repo") is False
+    assert trigger_labels_hold(spec, "l", "on_issue", ["x"], repo="owner/repo") is False
+    assert trigger_skips_blocked(spec, "l", repo="owner/repo", labels=["ready"]) is True
+    assert trigger_skips_blocked(spec, "l", repo="owner/repo", labels=["other"]) is False
+    assert trigger_skips_blocked(spec, "l", repo="owner/repo", labels=["x"]) is False
 
 
 # ---------------------------------------------------------------- trigger_key
@@ -1086,20 +1166,27 @@ def test_attempt_vars_issue_uses_repo_from_key(monkeypatch):
         return Issue(42, "t", "b", "open", [], ""), False
 
     monkeypatch.setattr(retry_chains, "_load_item", fake_get)
-    vars, api_error = _attempt_vars("issue:org/other#42")
-    assert api_error is False
-    assert vars == {"issue_number": 42, "issue_title": "t", "issue_body": "b", "issue_commit_type": "chore"}
+    result = _attempt_vars("issue:org/other#42")
+    assert result.reason == "" and result.dismissed is False and result.blocked is False
+    assert result.vars == {"issue_number": 42, "issue_title": "t", "issue_body": "b", "issue_commit_type": "chore"}
     assert seen == [("org/other", "issue", 42)]
 
 
 def test_attempt_vars_issue_gone(monkeypatch):
     monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (None, False))
-    assert _attempt_vars(ISSUE_KEY) == (None, False)
+    result = _attempt_vars(ISSUE_KEY)
+    assert (result.vars, result.dismissed) == (None, True)
+    assert result.reason == retry_chains._t("retry_chains.trigger_no_longer_exists")
 
 
 def test_attempt_vars_issue_api_error(monkeypatch):
     monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (None, True))
-    assert _attempt_vars(ISSUE_KEY) == (None, True)
+    result = _attempt_vars(ISSUE_KEY)
+    assert (result.vars, result.dismissed, result.reason) == (
+        None,
+        False,
+        retry_chains._t("retry_chains.github_not_reachable"),
+    )
 
 
 def _pr(*, from_fork: bool = False, author: str = "") -> PullRequest:
@@ -1108,26 +1195,27 @@ def _pr(*, from_fork: bool = False, author: str = "") -> PullRequest:
 
 def test_attempt_vars_pr_found(monkeypatch):
     monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_pr(), False))
-    vars, api_error = _attempt_vars(PR_KEY)
-    assert api_error is False
-    assert vars["pr_number"] == 7
-    assert vars["pr_head_sha"] == "s"
-    assert vars["pr_author"] == ""
+    result = _attempt_vars(PR_KEY)
+    assert result.reason == "" and result.dismissed is False
+    assert result.vars["pr_number"] == 7
+    assert result.vars["pr_head_sha"] == "s"
+    assert result.vars["pr_author"] == ""
 
 
 def test_attempt_vars_pr_carries_author(monkeypatch):
     monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_pr(author="alice"), False))
-    vars, api_error = _attempt_vars(PR_KEY)
-    assert api_error is False
-    assert vars["pr_author"] == "alice"
+    result = _attempt_vars(PR_KEY)
+    assert result.reason == ""
+    assert result.vars["pr_author"] == "alice"
 
 
 def test_attempt_vars_fork_pr_is_gone(monkeypatch):
     """A retry must not hand a fork's text to the loop when its trigger skips forks."""
     monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_pr(from_fork=True), False))
-    assert _attempt_vars(PR_KEY) == (None, False)
-    vars, api_error = _attempt_vars(PR_KEY, accept_forks=True)
-    assert (vars["pr_number"], api_error) == (7, False)
+    gone = _attempt_vars(PR_KEY)
+    assert (gone.vars, gone.dismissed) == (None, True)
+    result = _attempt_vars(PR_KEY, accept_forks=True)
+    assert result.vars["pr_number"] == 7 and gone.dismissed
 
 
 @pytest.mark.parametrize(("forks", "expected"), [(None, False), (False, False), ("true", False), (True, True)])
@@ -1140,7 +1228,96 @@ def test_pr_accepts_forks(forks, expected):
 
 
 def test_attempt_vars_cron_is_empty():
-    assert _attempt_vars(CRON_KEY) == ({}, False)
+    assert _attempt_vars(CRON_KEY) == _AttemptVars({})
+
+
+def _issue_spec(**trigger):
+    spec = _spec(trigger_type="on_issue")
+    spec["loops"]["l"]["triggers"][0].update(trigger)
+    return spec
+
+
+def _issue_found():
+    return Issue(42, "t", "b", "open", [], "")
+
+
+@pytest.mark.parametrize("kind", ["issue", "pr"])
+@pytest.mark.parametrize(
+    ("labels", "applies"),
+    [(["ready"], True), ([], False), (["ready", "hold"], False), (["other"], False)],
+)
+def test_attempt_vars_rechecks_trigger_labels(monkeypatch, kind, labels, applies):
+    key = ISSUE_KEY if kind == "issue" else PR_KEY
+    ttype = "on_issue" if kind == "issue" else "on_pr"
+    spec = _spec(trigger_type=ttype)
+    spec["loops"]["l"]["triggers"][0].update(labels=["ready"], exclude_labels=["hold"])
+    item = (
+        Issue(42, "t", "b", "open", labels, "")
+        if kind == "issue"
+        else PullRequest(7, "t", "", "open", labels, "u", "b", "s", "main", from_fork=False)
+    )
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (item, False))
+    result = _attempt_vars(key, spec, loop_name="l")
+    assert (result.vars is not None) is applies
+    assert result.dismissed is (not applies)
+    assert result.reason == ("" if applies else retry_chains._t("retry_chains.trigger_labels_changed"))
+
+
+def test_attempt_vars_labels_checked_before_blockers(monkeypatch):
+    spec = _issue_spec(skip_blocked=True, labels=["ready"])
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(
+        "fabrikant.scheduler._unresolved_blockers",
+        lambda *a: pytest.fail("blockers must not be checked when labels no longer match"),
+    )
+    result = _attempt_vars(ISSUE_KEY, spec, loop_name="l")
+    assert result.vars is None and result.dismissed is True
+    assert result.reason == retry_chains._t("retry_chains.trigger_labels_changed")
+
+
+def test_attempt_vars_blocked_issue_waits_without_consuming_budget(monkeypatch):
+    spec = _issue_spec(skip_blocked=True)
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+    seen = []
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: seen.append(a) or ["#9"])
+    blocked = _attempt_vars(ISSUE_KEY, spec, loop_name="l")
+    assert (blocked.vars, blocked.reason, blocked.dismissed, blocked.blocked) == (
+        None,
+        retry_chains._t("retry_chains.issue_blocked", blockers="#9"),
+        False,
+        True,
+    )
+    assert seen
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: [])
+    result = _attempt_vars(ISSUE_KEY, spec, loop_name="l")
+    assert result.reason == "" and result.vars is not None and result.vars["issue_number"] == 42
+
+
+def test_attempt_vars_blocker_api_error_waits(monkeypatch, logs):
+    spec = _issue_spec(skip_blocked=True)
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+
+    def boom(*a):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", boom)
+    result = _attempt_vars(ISSUE_KEY, spec, loop_name="l")
+    assert result.vars is None and result.dismissed is False and result.blocked is False
+    assert result.reason == retry_chains._t("retry_chains.blockers_unavailable")
+    assert "blockers" in logs()
+
+
+def test_attempt_vars_skips_blocker_check_without_skip_blocked(monkeypatch):
+    spec = _issue_spec()
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(
+        "fabrikant.scheduler._unresolved_blockers",
+        lambda *a: pytest.fail("blockers must not be checked without skip_blocked"),
+    )
+    result = _attempt_vars(ISSUE_KEY, spec, loop_name="l")
+    assert result.reason == "" and result.vars is not None and result.vars["issue_number"] == 42
 
 
 # ---------------------------------------------------------------- on_run_finished: claim ownership
@@ -1325,12 +1502,52 @@ def test_retry_now_cannot_start_shelves_chain_and_records_error(manual_env, monk
 def test_retry_now_trigger_gone_dismisses_and_records_error(manual_env, monkeypatch):
     from fabrikant.runs import get_run
 
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (None, False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars(None, dismissed=True))
     _write_chain(manual_env["store"], key=ISSUE_KEY, state=ChainState.EXHAUSTED, last_run_id="r0")
     run_id = not_none(retry_now("p", "l", ISSUE_KEY))
     manual_env["run"]()
     assert manual_env["store"].get("p", "l", ISSUE_KEY).state is ChainState.DISMISSED
     assert get_run(run_id, "p")["status"] == "error"
+
+
+def test_retry_now_labels_changed_reports_reason(manual_env, monkeypatch):
+    from fabrikant.runs import get_run
+
+    spec = _issue_spec(labels=["ready"])
+    spec["loops"]["l"]["retry"] = {"max": 3}
+    monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": spec})
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    _write_chain(manual_env["store"], key=ISSUE_KEY, state=ChainState.EXHAUSTED, last_run_id="r0")
+    run_id = not_none(retry_now("p", "l", ISSUE_KEY))
+    manual_env["run"]()
+    assert manual_env["store"].get("p", "l", ISSUE_KEY).state is ChainState.DISMISSED
+    rec = get_run(run_id, "p")
+    assert rec["status"] == "error"
+    assert rec["error"] == retry_chains._t(
+        "retry_chains.retry_not_started", reason=retry_chains._t("retry_chains.trigger_labels_changed")
+    )
+
+
+def test_retry_now_blocked_issue_reports_blockers(manual_env, monkeypatch):
+    from fabrikant.runs import get_run
+
+    spec = _issue_spec(skip_blocked=True)
+    spec["loops"]["l"]["retry"] = {"max": 3}
+    monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": spec})
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: ["#9"])
+    _write_chain(manual_env["store"], key=ISSUE_KEY, state=ChainState.EXHAUSTED, last_run_id="r0")
+    run_id = not_none(retry_now("p", "l", ISSUE_KEY))
+    manual_env["run"]()
+    chain = manual_env["store"].get("p", "l", ISSUE_KEY)
+    assert (chain.state, chain.claimed_run_id) == (ChainState.EXHAUSTED, "")
+    rec = get_run(run_id, "p")
+    assert rec["status"] == "error"
+    assert rec["error"] == retry_chains._t(
+        "retry_chains.retry_not_started",
+        reason=retry_chains._t("retry_chains.issue_blocked", blockers="#9"),
+    )
 
 
 def test_retry_now_worker_start_failure(manual_env, monkeypatch):
@@ -1531,7 +1748,7 @@ def test_start_due_attempts_skips_paused_loop(due_env, monkeypatch):
 
 def test_attempt_dismisses_gone_trigger(due_env, monkeypatch):
     store = due_env["store"]
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (None, False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars(None, dismissed=True))
     _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST)
     start_due_attempts()
     due_env["submitted"][0]()
@@ -1542,7 +1759,7 @@ def test_attempt_dismisses_gone_trigger(due_env, monkeypatch):
 def test_start_due_attempts_makes_no_github_calls(due_env, monkeypatch):
     """The scheduler tick (2 s) does not block on GitHub — the fetch runs in the worker."""
     fetches = []
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: fetches.append(key) or ({}, False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: fetches.append(key) or _AttemptVars({}))
     _write_chain(due_env["store"], key=ISSUE_KEY, next_attempt_at=_PAST)
     assert len(start_due_attempts()) == 1
     assert fetches == []
@@ -1570,7 +1787,7 @@ def test_attempt_keeps_pending_on_api_error(due_env, monkeypatch):
     """Transient API error: the chain stays pending but is deferred by ATTEMPT_START_DEFER
     — no claim storm (GitHub GET) every 2 s."""
     store = due_env["store"]
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (None, True))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars(None, "unreachable"))
     _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST)
     start_due_attempts()
     due_env["submitted"][0]()
@@ -1578,6 +1795,35 @@ def test_attempt_keeps_pending_on_api_error(due_env, monkeypatch):
     assert chain.state is ChainState.PENDING
     assert chain.next_attempt_at == (NOW + retry_chains.ATTEMPT_START_DEFER).isoformat()
     assert start_due_attempts() == []  # next tick: not due
+
+
+def test_attempt_passes_loop_name_and_dismisses_changed_labels(due_env, monkeypatch):
+    spec = _issue_spec(labels=["ready"])
+    spec["loops"]["l"]["retry"] = {"max": 3}
+    due_env["projects"]["p"] = spec
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    store = due_env["store"]
+    _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST)
+    start_due_attempts()
+    due_env["submitted"][0]()
+    chain = store.get("p", "l", ISSUE_KEY)
+    assert (chain.state, chain.claimed_run_id) == (ChainState.DISMISSED, "")
+
+
+def test_attempt_waits_pending_when_issue_blocked(due_env, monkeypatch):
+    spec = _issue_spec(skip_blocked=True)
+    spec["loops"]["l"]["retry"] = {"max": 3}
+    due_env["projects"]["p"] = spec
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: ["#9"])
+    store = due_env["store"]
+    _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST)
+    start_due_attempts()
+    due_env["submitted"][0]()
+    chain = store.get("p", "l", ISSUE_KEY)
+    assert chain.state is ChainState.PENDING and chain.claimed_run_id == ""
+    assert chain.next_attempt_at == (NOW + retry_chains.BLOCKED_START_DEFER).isoformat()
 
 
 def test_start_due_attempts_exhausts_when_retry_disabled(due_env):
@@ -1634,7 +1880,7 @@ def test_start_due_attempts_fetches_github_once(due_env, monkeypatch):
     store = due_env["store"]
     fetches, runs = [], []
     monkeypatch.setattr(
-        retry_chains, "_attempt_vars", lambda key, *a, **kw: fetches.append(key) or ({"issue_number": 42}, False)
+        retry_chains, "_attempt_vars", lambda key, *a, **kw: fetches.append(key) or _AttemptVars({"issue_number": 42})
     )
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
     monkeypatch.setattr("fabrikant.engine.run_loop", lambda *a, **k: runs.append(k) or {})
@@ -1652,7 +1898,7 @@ def test_start_due_attempts_pr_trigger_has_head_sha(due_env, monkeypatch):
     store = due_env["store"]
     runs = []
     monkeypatch.setattr(
-        retry_chains, "_attempt_vars", lambda key, *a, **kw: ({"pr_number": 7, "pr_head_sha": "abc123"}, False)
+        retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars({"pr_number": 7, "pr_head_sha": "abc123"})
     )
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
     monkeypatch.setattr("fabrikant.engine.run_loop", lambda *a, **k: runs.append(k) or {})
@@ -1676,7 +1922,7 @@ def test_start_due_attempts_pr_trigger_keeps_run_key_form(due_env, monkeypatch, 
     store = due_env["store"]
     runs = []
     v = {"pr_number": 7, "pr_head_sha": "abc123", "pr_updated_at": "2026-11-13T15:00:00Z"}
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (dict(v), False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars(dict(v)))
     last = None if last_trigger is None else {"id": "r1", "trigger": last_trigger}
     monkeypatch.setattr(retry_chains, "get_run", lambda rid, proj: last if rid == "r1" else None)
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
@@ -2076,7 +2322,7 @@ def test_backfill_multiple_old_runs_get_full_budget(due_env, runs_dir, monkeypat
     store = due_env["store"]
     started = []
     monkeypatch.setattr(retry_chains, "get_run", get_run)  # really read legacy runs
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: ({"issue_number": 42}, False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars({"issue_number": 42}))
     monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
     monkeypatch.setattr("fabrikant.engine.run_loop", lambda *a, **k: started.append(k) or {})
     _write_run(
@@ -2116,7 +2362,9 @@ def test_backfill_pending_chain_for_gone_trigger_dismisses_on_first_tick(due_env
     creates a `pending` chain (it does not query GitHub), but the first tick's
     attempt files it as `dismissed`."""
     store = due_env["store"]
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: (None, False))  # issue closed
+    monkeypatch.setattr(
+        retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars(None, dismissed=True)
+    )  # issue closed
     _write_run(
         runs_dir,
         {

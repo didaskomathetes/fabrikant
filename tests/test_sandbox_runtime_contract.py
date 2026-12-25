@@ -311,6 +311,31 @@ def test_agent_cancel_stops_the_execution(target, repo):
     assert _poll_until_done(be, sid, repo)["status"] != "running"
 
 
+def test_agent_stop_takes_over_work_on_a_real_sandbox(target, repo):
+    """Stopping only the agent in a real container/pod lets the entrypoint export its changes."""
+    if target.name not in ("docker", "kubernetes"):
+        pytest.skip("only the real isolated runtimes can stop the agent alone")
+
+    class _Stoppable(_CatBackend):
+        def _build_cmd(self) -> list[str]:
+            return ["sh", "-c", f"cat >/dev/null; echo kept > kept.txt; echo ready; {_SLEEP_LONG}"]
+
+    be = _Stoppable()
+    sid = be.create_task(str(repo), "t")
+    be.send_prompt(sid, "x", str(repo))
+    deadline = time.monotonic() + target.startup_s + 60
+    while "ready" not in str(be.partial_output(sid).get("stdout_tail") or "") and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert "ready" in str(be.partial_output(sid).get("stdout_tail") or ""), "agent did not start"
+    try:
+        assert be.salvage_timeout(sid, str(repo)) is None
+        assert (repo / "kept.txt").read_text() == "kept\n"
+        assert _no_exchange_left(repo)
+    finally:
+        be.cancel(sid, str(repo))
+    _assert_stopped(target, sid)
+
+
 # ── isolated runtimes only: the exchange ──
 
 

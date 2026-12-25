@@ -58,6 +58,16 @@ All notable changes to fabrikant are documented here. The format follows
 - `on_slack` reads a message's blocks and attachments as alert text, not only its `text`: integration bots that
   post with an empty `text` now start runs, and `pattern` matches e.g. an attachment title (#933).
 
+### Changed
+
+- Bundled loop templates now carry default retry policies: `develop` and `hotfix` retry failed runs up to 3 more
+  times (`backoff: [5m, 30m, 2h]`), `docs` and `dogfood` once (`[5m]`), for `interrupted`/`transient` failures with
+  `max_wait: 24h`; `review-pr`, `bugfix-hitm` and `escalation` keep no retry. Existing specs using these templates
+  start retrying after the upgrade (each retry can cost additional model usage), and `fabrikant retry-backfill`
+  now also covers their failed triggers; set `retry: {max: 0}` on a loop or project to switch it off. A loop or
+  project `retry:` block replaces the template default as a whole, cron-triggered loops get no default, and
+  attempts re-check trigger label conditions and blockers (#68; [docs/templates.md](docs/templates.md#default-retry-policy)).
+
 ### Fixed
 
 - `pr_review` fix rounds run on the connection the last `agent` step used, no longer on the reviewer's endpoint and
