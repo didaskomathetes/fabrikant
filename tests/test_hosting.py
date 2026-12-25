@@ -2668,5 +2668,6 @@ def test_unreadable_host_error_carries_no_part_of_the_url(password):
     """Also not in the traceback: urlsplit's own error quotes the "port", here a part of the password."""
     with pytest.raises(hosting_base.HostingConfigError) as exc:
         hosting_base.repo_host(f"https://bot:{password}@gitlab.example.org/g/p")
-    assert exc.value.__cause__ is None and exc.value.__suppress_context__
+    assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None or exc.value.__suppress_context__
     assert "sec" not in str(exc.value)
