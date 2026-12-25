@@ -16,7 +16,7 @@ from types import ModuleType
 
 from .. import gitops
 from ..failures import Failure, GitError, classify_http, failed
-from ..gitauth import origin_url
+from ..gitops.auth import origin_url
 from ..hosting import HostingNotSupported, Provider, PullRequest, current_spec
 from ..hosting.base import Commit, HostingRefused
 from ..i18n import t

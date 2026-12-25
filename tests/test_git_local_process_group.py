@@ -14,7 +14,7 @@ import pytest
 
 from fabrikant import config, gitops, procs
 from fabrikant.failures import GitError
-from fabrikant.gitenv import GIT_CONFIG_COUNT, GIT_CONFIG_KEY, GIT_CONFIG_VALUE, HOOKS_PATH, NO_HOOKS
+from fabrikant.gitops.env import GIT_CONFIG_COUNT, GIT_CONFIG_KEY, GIT_CONFIG_VALUE, HOOKS_PATH, NO_HOOKS
 from fabrikant.steps import git as git_step
 
 

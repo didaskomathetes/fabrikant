@@ -26,9 +26,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from . import config, egress, gitstage
+from . import config, egress
 from .config import FABRIKANT_HOME, HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
-from .gitenv import hardened_git_env
+from .gitops import stage as gitstage
+from .gitops.env import hardened_git_env
 from .i18n import t
 from .sandbox_config import (
     _CONTAINER_PREFIX,

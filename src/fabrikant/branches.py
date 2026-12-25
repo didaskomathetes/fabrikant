@@ -17,7 +17,7 @@ import threading
 from pathlib import Path
 
 from . import config
-from .gitenv import hardened_git_env
+from .gitops.env import hardened_git_env
 from .legacy_import import import_legacy_files
 from .runstore import STORE
 

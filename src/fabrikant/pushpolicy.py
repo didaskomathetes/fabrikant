@@ -54,8 +54,8 @@ from pathlib import Path
 
 from . import branchprotection, gitops
 from .failures import GitError
-from .gitauth import origin_url
-from .gitenv import hardened_git_env
+from .gitops.auth import origin_url
+from .gitops.env import hardened_git_env
 from .i18n import t
 from .pathglob import can_match, covered
 from .secrets import _redact, redact_text, secret_shapes
