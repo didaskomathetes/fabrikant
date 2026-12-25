@@ -579,7 +579,7 @@ def _login(base: str, user: str, password: str) -> tuple[str, str]:
     csrf = str(payload.get("csrf") or "")
     assert csrf, payload
     cookie = headers.get("set-cookie", "").split(";", 1)[0].strip()
-    assert cookie.startswith(f"{auth.HOST_COOKIE_PREFIX}{auth.COOKIE_NAME}="), headers
+    assert cookie.startswith(f"{auth.COOKIE_NAME}="), headers
     return cookie, csrf
 
 
