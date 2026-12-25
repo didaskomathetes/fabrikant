@@ -12,6 +12,7 @@
   "login.password": "Password",
   "login.submit": "login",
   "login.error": "Invalid credentials",
+  "session.changedReload": "The session has changed — please reload the page.",
   "placeholder.selectProject": "Select a project",
   "run.close": "close (Esc)",
   "run.tab.overview": "Overview",

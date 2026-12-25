@@ -12,6 +12,7 @@
   "login.password": "Passwort",
   "login.submit": "anmelden",
   "login.error": "Zugangsdaten ungültig",
+  "session.changedReload": "Die Sitzung hat sich geändert — bitte laden Sie die Seite neu.",
   "placeholder.selectProject": "Projekt wählen",
   "run.close": "schließen (Esc)",
   "run.tab.overview": "Übersicht",
