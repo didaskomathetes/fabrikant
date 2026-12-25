@@ -1058,6 +1058,24 @@ def test_agent_context_exhausted_is_not_retried(monkeypatch):
     assert any("Kontextfenster erschöpft" in line for line in emits)
 
 
+def test_agent_lost_sandbox_with_context_like_text_still_restarts(monkeypatch):
+    """#1092: a lost sandbox whose text mentions the context window is still a sandbox loss and
+    restarts instead of being treated as context exhaustion."""
+    lost = {
+        "status": "failed",
+        "retryable": True,
+        "text": "Prompt is too long",
+        "exit_code": 75,
+        "sandbox_lost": True,
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    res, fake, emits = _run_retry(monkeypatch, _RetryFakeBackend([[lost], [_done_session()]]))
+    assert res["ok"] is True and fake.attempt == 2
+    assert not any("Kontextfenster" in line for line in emits)
+
+
 def test_agent_retries_prose_failure_then_succeeds(monkeypatch):
     """A session that failed only because the model ended with prose restarts (the worktree keeps
     the work) — like the pr_review verdict retry (#287), but here for the builder changes step."""
@@ -1183,12 +1201,12 @@ def _done_session() -> dict:
 
 
 def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
-    """#595/#1012: the agent may have pushed or replied; neither a session restart nor a run retry
-    (`retry.on: [transient]`) may repeat that because of the exit code alone."""
+    """#595/#1012: the agent may have pushed or replied; the failure keeps its transient class but
+    blocks retries (`retry_blocked`), so neither a session restart nor a run retry repeats that."""
     _set_identity_token(monkeypatch)
     fake = _OneShotRetryFake([[_LOST_SANDBOX]] * 3)
     res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
-    assert res["ok"] is False and res["failure_kind"] == "unknown"
+    assert res["ok"] is False and res["failure_kind"] == "transient" and res["retry_blocked"] is True
     assert fake.attempt == 1
 
 
@@ -1250,14 +1268,16 @@ def test_session_failure_never_started_overrides_github_identity():
 
 def test_session_failure_lost_sandbox_setting_allows_transient_with_github_identity():
     last = {"text": "x", "exit_code": 75}
-    assert agent_step._session_failure(last, acts_on_github=True).kind == "unknown"
-    assert agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True).kind == "transient"
-    assert (
-        agent_step._session_failure(
-            {"text": "x", "exit_code": 126}, acts_on_github=True, restart_on_lost_sandbox=True
-        ).kind
-        == "environment"
+    blocked = agent_step._session_failure(last, acts_on_github=True)
+    assert blocked.kind == "transient" and blocked.retry_blocked is True
+    assert agent_step._restart_reason(last, blocked) is None
+    unblocked = agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True)
+    assert unblocked.kind == "transient" and unblocked.retry_blocked is False
+    assert agent_step._restart_reason(last, unblocked) == "transient"
+    env = agent_step._session_failure(
+        {"text": "x", "exit_code": 126}, acts_on_github=True, restart_on_lost_sandbox=True
     )
+    assert env.kind == "environment" and env.retry_blocked is False
 
 
 def test_session_failed_puts_a_lost_sandbox_and_its_reason_before_agent_output(monkeypatch):
@@ -1279,20 +1299,58 @@ def test_session_failed_puts_a_lost_sandbox_and_its_reason_before_agent_output(m
     assert res["failure_kind"] == "transient"
 
 
-def test_session_failed_lost_sandbox_without_reason_is_unknown_reason_not_unknown_kind(monkeypatch):
+@pytest.mark.parametrize(
+    "diagnostics",
+    [
+        "fab-exec-x:\nphase=Running",
+        "fab-exec-x: pod not found",
+        "",
+    ],
+)
+def test_session_failed_lost_sandbox_without_reason_is_unknown_reason_not_unknown_kind(monkeypatch, diagnostics):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     last = {
         "status": "failed",
         "text": "agent failed first",
         "exit_code": 75,
         "sandbox_lost": True,
-        "execution_diagnostics": "fab-exec-x:\nphase=Running",
+        "execution_diagnostics": diagnostics,
     }
     res = agent_step._session_failed(last, "s1", {}, lambda _line: None)
     assert res["summary"].startswith(
         "agent session failed (exit 75): sandbox lost for an unknown reason — agent output: agent failed first"
     )
     assert res["failure_kind"] == "transient"
+
+
+def test_session_failed_lost_sandbox_ignores_init_container_termination(monkeypatch):
+    """Only the execution container's terminated state names the loss; an init container's
+    `isolation-gate ... reason=Completed` is not the sandbox's reason."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    last = {
+        "status": "failed",
+        "text": "",
+        "exit_code": 75,
+        "sandbox_lost": True,
+        "execution_diagnostics": (
+            "fab-exec-x:\n"
+            "phase=Failed\n"
+            "isolation-gate: restartCount=0; state.terminated reason=Completed exitCode=0\n"
+            "sandbox: restartCount=0; state.running"
+        ),
+    }
+    res = agent_step._session_failed(last, "s1", {}, lambda _line: None)
+    assert res["summary"] == "agent session failed (exit 75): sandbox lost for an unknown reason (session s1)"
+
+
+def test_session_failed_lost_sandbox_does_not_warn_about_context(monkeypatch):
+    """The context-exhaustion guard must ignore a lost sandbox's text."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    lines: list[str] = []
+    last = {"status": "failed", "text": "Prompt is too long", "exit_code": 75, "sandbox_lost": True}
+    res = agent_step._session_failed(last, "s1", {}, lines.append)
+    assert not any("Kontextfenster" in line for line in lines)
+    assert "sandbox lost" in res["summary"]
 
 
 def test_session_failed_lost_sandbox_uses_terminated_container_reason(monkeypatch):
@@ -1312,8 +1370,10 @@ def test_session_failed_lost_sandbox_uses_terminated_container_reason(monkeypatc
 
 def test_session_failed_lost_sandbox_keeps_github_identity_classification():
     last = {"status": "failed", "text": "model not found", "exit_code": 75, "sandbox_lost": True}
-    assert agent_step._session_failure(last, acts_on_github=True).kind == "unknown"
-    assert agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True).kind == "transient"
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "environment"
+    assert agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True).kind == "environment"
+    res = agent_step._session_failed(last, "s1", {}, lambda _line: None, acts_on_github=True)
+    assert res["failure_kind"] == "environment" and "retry_blocked" not in res
 
 
 def test_session_failed_passes_never_started_and_lost_sandbox_settings():
@@ -1323,15 +1383,12 @@ def test_session_failed_passes_never_started_and_lost_sandbox_settings():
         agent_step._session_failed(never_started, "s1", {}, lambda _line: None, acts_on_github=True)["failure_kind"]
         == "transient"
     )
-    assert (
-        agent_step._session_failed(
-            last, "s1", {}, lambda _line: None, acts_on_github=True, restart_on_lost_sandbox=True
-        )["failure_kind"]
-        == "transient"
+    opted_in = agent_step._session_failed(
+        last, "s1", {}, lambda _line: None, acts_on_github=True, restart_on_lost_sandbox=True
     )
-    assert (
-        agent_step._session_failed(last, "s1", {}, lambda _line: None, acts_on_github=True)["failure_kind"] == "unknown"
-    )
+    assert opted_in["failure_kind"] == "transient" and "retry_blocked" not in opted_in
+    lost = agent_step._session_failed(last, "s1", {}, lambda _line: None, acts_on_github=True)
+    assert lost["failure_kind"] == "transient" and lost["retry_blocked"] is True
 
 
 @pytest.mark.parametrize(
@@ -1358,11 +1415,16 @@ def test_session_failure_uses_the_exit_code_last(last, kind, restart):
 
 
 def test_session_failure_exit_code_for_an_agent_acting_on_github():
-    """Only the temporary class is withheld; a text-classified transient error restarts as before."""
-    assert agent_step._session_failure({"text": "x", "exit_code": 75}, acts_on_github=True).kind == "unknown"
-    assert agent_step._session_failure({"text": "x", "exit_code": 126}, acts_on_github=True).kind == "environment"
+    """An exit-code-derived transient keeps its class but blocks retries; a text-classified
+    transient error restarts as before."""
+    blocked = agent_step._session_failure({"text": "x", "exit_code": 75}, acts_on_github=True)
+    assert blocked.kind == "transient" and blocked.retry_blocked is True
+    env = agent_step._session_failure({"text": "x", "exit_code": 126}, acts_on_github=True)
+    assert env.kind == "environment" and env.retry_blocked is False
     last = {"text": "connection reset", "exit_code": 75}
-    assert agent_step._session_failure(last, acts_on_github=True).kind == "transient"
+    transient = agent_step._session_failure(last, acts_on_github=True)
+    assert transient.kind == "transient" and transient.retry_blocked is False
+    assert agent_step._restart_reason(last, transient) == "transient"
 
 
 def _identity_retry_step(role="reviewer"):
@@ -1518,10 +1580,12 @@ def test_restart_reason_prefers_prose_then_transient():
     """The restart-cause helper keeps the message choice deterministic (prose before transient)."""
     trans = agent_step.Failure(agent_step.FailureKind.TRANSIENT)
     outcome = agent_step.Failure(agent_step.FailureKind.OUTCOME)
+    blocked = agent_step.Failure(agent_step.FailureKind.TRANSIENT, retry_blocked=True)
     assert agent_step._restart_reason({"prose_failure": True, "retryable": True}, trans) == "prose"
     assert agent_step._restart_reason({"retryable": True}, outcome) == "transient"
     assert agent_step._restart_reason({}, trans) == "transient"
     assert agent_step._restart_reason({}, outcome) is None
+    assert agent_step._restart_reason({"prose_failure": True, "retryable": True}, blocked) is None
 
 
 # ---------------------------------------------------------------- Transport errors (ADR 0012)

@@ -1204,6 +1204,7 @@ def _step_canceled(
     # timeout) must not keep its class — the store allows `failure_kind` only on fail/timeout/error.
     step_record.pop("failure_kind", None)
     step_record.pop("retry_after", None)
+    step_record.pop("retry_blocked", None)
     if partial:
         step_record["output"] = cap_output(partial)
         rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))

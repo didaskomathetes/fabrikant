@@ -139,6 +139,7 @@ class RunEnd:
     retry_of: str = ""
     finished: datetime | None = None
     retry_after: datetime | None = None
+    retry_blocked: bool = False
 
     @classmethod
     def from_record(cls, record: dict, now: datetime) -> RunEnd:
@@ -150,6 +151,7 @@ class RunEnd:
             retry_of=str(record.get("retry_of") or ""),
             finished=_parse_iso(str(record.get("finished") or "")) or now,
             retry_after=parse_retry_after(record.get("retry_after")),
+            retry_blocked=record.get("retry_blocked") is True,
         )
 
     def belongs_to(self, chain: RetryChain | None) -> bool:
@@ -241,7 +243,7 @@ def _decide_outcome(chain: RetryChain | None, policy: RetryPolicy | None, run: R
         return ChainDecision(ChainAction.NONE, attempt=run.attempt)  # discarded/resolved: no alert
     if chain is not None and chain.state is ChainState.PENDING and not belongs:
         return _NOT_IN_CHAIN
-    if policy is None or not policy.allows(run.kind) or run.attempt >= policy.max:
+    if policy is None or not policy.allows(run.kind) or run.attempt >= policy.max or run.retry_blocked:
         if belongs:
             return ChainDecision(ChainAction.TRANSITION, ChainState.EXHAUSTED, None, run.run_id, attempt=run.attempt)
         return _NOT_IN_CHAIN
@@ -474,7 +476,7 @@ def backfill_chains(
                 # Effective policy of the loop (not the global retry classes):
                 # an `on` subset must not be widened in the reconciliation.
                 kind = parse_kind(last.get("failure_kind"))
-                if policy.allows(kind):
+                if policy.allows(kind) and last.get("retry_blocked") is not True:
                     finished = _parse_iso(str(last.get("finished") or "")) or now
                     due = policy.next_attempt_at(1, finished, parse_retry_after(last.get("retry_after")))
                     pending.append((due, key, str(last.get("id") or ""), kind))

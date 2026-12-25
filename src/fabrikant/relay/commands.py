@@ -209,7 +209,12 @@ def _outcome(run: Run) -> RunOutcome:
     published = any(s.name in PUBLISH_STEPS and s.status is StepStatus.PASS for s in run.steps)
     # Parse tolerantly (invalid → None): a broken record must not stop the dispatcher.
     return RunOutcome(
-        run.id, published, run.failure_kind, parse_retry_after(run.finished), parse_retry_after(run.retry_after)
+        run.id,
+        published,
+        run.failure_kind,
+        parse_retry_after(run.finished),
+        parse_retry_after(run.retry_after),
+        run.retry_blocked,
     )
 
 

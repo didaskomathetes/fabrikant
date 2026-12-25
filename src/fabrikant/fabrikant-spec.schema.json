@@ -543,7 +543,7 @@
         "restart_on_lost_sandbox": {
           "x-types": ["agent"],
           "type": "boolean",
-          "description": "agent: opt in to restarting the session after a sandbox lost midway (e.g. exit 75, a lost exec session) even when the step has `github_identity` (#1016). Without it such a failure stays `unknown` so a restart or run retry cannot repeat the agent's GitHub actions (pushes, comments, reviews, replies). A sandbox proven never-started restarts regardless of this setting. When a restarted session follows one that may have acted on GitHub, its prompt warns that the earlier session was interrupted and to check remote branches, comments and replies before repeating actions."
+          "description": "agent: opt in to restarting the session after a sandbox lost midway (e.g. exit 75, a lost exec session) even when the step has `github_identity` (#1016). Without it such a failure keeps its runtime class (e.g. `transient`) but is marked `retry_blocked`, so a restart or run retry cannot repeat the agent's GitHub actions (pushes, comments, reviews, replies). A sandbox proven never-started restarts regardless of this setting. When a restarted session follows one that may have acted on GitHub, its prompt warns that the earlier session was interrupted and to check remote branches, comments and replies before repeating actions."
         },
         "allow_agent_token": {
           "x-types": ["agent", "shell"],

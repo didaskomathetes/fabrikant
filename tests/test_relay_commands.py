@@ -1039,11 +1039,15 @@ def test_main_reports_failure_class_as_exit_code(monkeypatch, capsys, exc, code)
     assert relay_main.main(["dispatch", "--project", "demo"]) == code
 
 
-def run_record(rid, issue, status="fail", published=False, loop=LOOP_SESSION, kind=None, finished=None):
+def run_record(
+    rid, issue, status="fail", published=False, loop=LOOP_SESSION, kind=None, finished=None, retry_blocked=False
+):
     steps = [{"name": "session", "status": "fail"}, {"name": "publish", "status": "pass" if published else "fail"}]
     rec = {"id": rid, "loop": loop, "status": status, "vars": {"issue_number": str(issue)}, "steps": steps}
     if kind:
         rec["failure_kind"] = kind
+    if retry_blocked:
+        rec["retry_blocked"] = True
     if finished:
         rec["finished"] = finished
     return rec
@@ -1051,7 +1055,15 @@ def run_record(rid, issue, status="fail", published=False, loop=LOOP_SESSION, ki
 
 def test_recent_outcomes_groups_finished_relay_runs_by_issue(monkeypatch):
     records = [
-        run_record("r5", 7, status="fail", published=True, kind="transient", finished="2026-10-21T10:00:00+00:00"),
+        run_record(
+            "r5",
+            7,
+            status="fail",
+            published=True,
+            kind="transient",
+            finished="2026-10-21T10:00:00+00:00",
+            retry_blocked=True,
+        ),
         run_record("r4", 7, status="error"),
         run_record("r3", 7, status="running"),  # not finished
         run_record("r2", 8, loop="develop"),  # no relay loop
@@ -1062,7 +1074,7 @@ def test_recent_outcomes_groups_finished_relay_runs_by_issue(monkeypatch):
     got = commands.recent_outcomes(commands.relay_runs("demo"))
     assert got == {
         7: [
-            commands.RunOutcome("r5", True, FailureKind.TRANSIENT, datetime(2026, 10, 21, 10, tzinfo=UTC)),
+            commands.RunOutcome("r5", True, FailureKind.TRANSIENT, datetime(2026, 10, 21, 10, tzinfo=UTC), None, True),
             commands.RunOutcome("r4", False, FailureKind.UNKNOWN),  # legacy stock without a class
         ],
         9: [commands.RunOutcome("r0", True, None)],
