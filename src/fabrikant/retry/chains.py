@@ -48,8 +48,11 @@ from ..runstore import attempt_of
 from ..specs import load_projects
 from .attempts import (
     ATTEMPT_START_DEFER,
+    BLOCKED_START_DEFER,
     _Attempt,
+    _AttemptVars,
     _spawn_manual,
+    queued_attempt_deferred,
     release_stale_claims,
     start_due_attempts,
 )
@@ -95,6 +98,7 @@ BACKFILL_STAGGER = timedelta(seconds=60)
 
 __all__ = [
     "ATTEMPT_START_DEFER",
+    "BLOCKED_START_DEFER",
     "CHAIN_TRANSITIONS",
     "BackfillSummary",
     "ChainAction",
@@ -117,6 +121,7 @@ __all__ = [
     "pr_accepts_closed",
     "pr_accepts_forks",
     "pr_reconciles_per_head",
+    "queued_attempt_deferred",
     "record_run_end",
     "release_stale_claims",
     "retry_now",
@@ -333,6 +338,23 @@ def record_run_end(project: str, record: dict, projects: Mapping[str, dict] | No
 # ---------------------------------------------------------------- Starting attempts
 
 
+def _blocked_attempt_vars(repo: str, spec: dict, loop_name: str, item: Issue) -> _AttemptVars | None:
+    """Wait result if ``item`` has unresolved blockers under the matching ``skip_blocked`` trigger."""
+    from ..scheduler import _unresolved_blockers  # local: scheduler imports engine (cycle)
+
+    if not trigger_skips_blocked(spec, loop_name, repo=repo, labels=item.labels):
+        return None
+    try:
+        provider = get_provider(repo, spec=spec)
+        blockers = _unresolved_blockers(repo, provider, item)
+    except Exception as e:
+        log.warning(_t("retry_chains.fabrikant_retry_could_not_be", label=f"{repo} issue #{item.number} blockers", e=e))
+        return _AttemptVars(None, _t("retry_chains.blockers_unavailable"))
+    if not blockers:
+        return None
+    return _AttemptVars(None, _t("retry_chains.issue_blocked", blockers=", ".join(blockers)), blocked=True)
+
+
 def _attempt_vars(
     trigger_key: str,
     spec: dict | None = None,
@@ -340,48 +362,47 @@ def _attempt_vars(
     accept_closed: bool = False,
     accept_forks: bool = False,
     loop_name: str = "",
-) -> tuple[dict | None, bool]:
+) -> _AttemptVars:
     """Fresh trigger variables for an attempt (issue/PR content may have
     changed; an attempt passes through all gates again, ADR 0036 no. 5).
 
-    Returns ``(vars, api_error)``: ``vars=None`` means the trigger no longer
-    applies (issue/PR gone or closed) — except ``api_error=True``
-    (transient, chain stays pending). ``accept_closed`` (:func:`pr_accepts_closed`):
-    a closed PR still counts. A PR from a fork counts as gone unless ``accept_forks``
-    (:func:`pr_accepts_forks`). Cron triggers have no variables:
-    ``({}, False)``.
+    Returns :class:`_AttemptVars`: ``vars`` set means the trigger still applies.
+    ``dismissed``: issue/PR gone or closed, fork skipped, or trigger labels no
+    longer match. ``blocked``: unresolved blockers (wait without consuming
+    budget). Otherwise a transient code-host/API wait. ``accept_closed``
+    (:func:`pr_accepts_closed`): a closed PR still counts. A PR from a fork
+    counts as gone unless ``accept_forks`` (:func:`pr_accepts_forks`). Cron
+    triggers have no variables: ``vars={}``.
 
     With ``spec`` and ``loop_name`` the loop's trigger conditions are re-checked:
-    labels no longer matching → ``(None, False)`` (dismiss); an issue with
-    unresolved blockers under ``skip_blocked: true`` → ``(None, True)`` (wait
-    without consuming budget); a blocker-API error likewise."""
-    from ..scheduler import _unresolved_blockers, issue_vars, pr_vars, unknown_origin_message  # local
+    labels no longer matching → dismissed; an issue with unresolved blockers
+    under ``skip_blocked: true`` → blocked."""
+    from ..scheduler import issue_vars, pr_vars, unknown_origin_message  # local
 
     m = _GH_KEY_RE.match(trigger_key)
     if not m:
-        return {}, False
+        return _AttemptVars({})
     kind, repo, num = m.groups()
     item, api_error = _load_item(spec or {}, repo, kind, int(num), accept_closed=accept_closed and kind == "pr")
     if item is None:
-        return None, api_error
+        if api_error:
+            return _AttemptVars(None, _t("retry_chains.github_not_reachable"))
+        return _AttemptVars(None, _t("retry_chains.trigger_no_longer_exists"), dismissed=True)
     if spec and loop_name:
         ttype = "on_issue" if kind == "issue" else "on_pr"
-        if not trigger_labels_hold(spec, loop_name, ttype, item.labels):
-            return None, False
-        if kind == "issue" and isinstance(item, Issue) and trigger_skips_blocked(spec, loop_name):
-            try:
-                provider = get_provider(repo, spec=spec)
-                if _unresolved_blockers(repo, provider, item):
-                    return None, True
-            except Exception:
-                return None, True
+        if not trigger_labels_hold(spec, loop_name, ttype, item.labels, repo=repo):
+            return _AttemptVars(None, _t("retry_chains.trigger_labels_changed"), dismissed=True)
+        if kind == "issue" and isinstance(item, Issue):
+            blocked = _blocked_attempt_vars(repo, spec, loop_name, item)
+            if blocked is not None:
+                return blocked
     if isinstance(item, Issue):
-        return issue_vars(item), False
+        return _AttemptVars(issue_vars(item))
     if not item.same_repository and not accept_forks:
         if item.from_fork is None:
             log.info("%s", unknown_origin_message(get_provider(repo, spec=spec or {}), repo, int(num)))
-        return None, False
-    return pr_vars(item), False
+        return _AttemptVars(None, _t("retry_chains.trigger_no_longer_exists"), dismissed=True)
+    return _AttemptVars(pr_vars(item))
 
 
 def _load_item(

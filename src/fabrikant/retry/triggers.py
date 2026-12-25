@@ -91,22 +91,36 @@ def _loop_triggers(spec: dict, loop_name: str, ttype: str) -> list[dict]:
     return [t for t in loop.get("triggers") or [] if isinstance(t, dict) and t.get("type") == ttype]
 
 
-def trigger_labels_hold(spec: dict, loop_name: str, ttype: str, labels: list[str]) -> bool:
-    """Label conditions of the first ``ttype`` trigger (``labels`` all present, no
-    ``exclude_labels``) still hold for an item's labels (ADR 0036, attempt re-check)."""
-    trigs = _loop_triggers(spec, loop_name, ttype)
-    if not trigs:
-        return True
-    trig = trigs[0]
+def _labels_match(trig: dict, present: set[str]) -> bool:
+    """All required labels of ``trig`` are present and no excluded label is."""
     required = {str(x) for x in (trig.get("labels") or [])}
     excluded = {str(x) for x in (trig.get("exclude_labels") or [])}
-    present = set(labels)
     return required <= present and not (excluded & present)
 
 
-def trigger_skips_blocked(spec: dict, loop_name: str) -> bool:
-    """Does the first ``on_issue`` trigger opt into waiting for unresolved blockers?"""
-    trigs = _loop_triggers(spec, loop_name, "on_issue")
+def _triggers_for_repo(spec: dict, loop_name: str, ttype: str, repo: str) -> list[dict]:
+    """Triggers of ``ttype`` that fire for ``repo`` (all triggers when ``repo`` is unknown)."""
+    trigs = _loop_triggers(spec, loop_name, ttype)
+    if not repo:
+        return trigs
+    project_repo = str(spec.get("github") or "")
+    return [t for t in trigs if str(t.get("repo") or project_repo) == repo]
+
+
+def trigger_labels_hold(spec: dict, loop_name: str, ttype: str, labels: list[str], *, repo: str = "") -> bool:
+    """Label conditions of any ``ttype`` trigger for ``repo`` hold for an item's labels
+    (``labels`` all present, no ``exclude_labels``; ADR 0036, attempt re-check)."""
+    trigs = _triggers_for_repo(spec, loop_name, ttype, repo)
+    present = set(labels)
+    return not trigs or any(_labels_match(t, present) for t in trigs)
+
+
+def trigger_skips_blocked(spec: dict, loop_name: str, repo: str = "", labels: list[str] | None = None) -> bool:
+    """Does the matching ``on_issue`` trigger for ``repo`` opt into waiting for unresolved blockers?"""
+    trigs = _triggers_for_repo(spec, loop_name, "on_issue", repo)
+    if labels is not None:
+        present = set(labels)
+        trigs = [t for t in trigs if _labels_match(t, present)]
     return bool(trigs) and trigs[0].get("skip_blocked") is True
 
 

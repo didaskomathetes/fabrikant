@@ -229,29 +229,35 @@ def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None)
     return _expand_loop(lname, ldef, spec_vars, spec_path)[0]
 
 
+def _expand_loops(loops: dict, spec_vars: dict, spec_path: Path | None) -> tuple[dict, dict[str, object]]:
+    """Expand all `use:` loops and collect their bundled-template retry defaults."""
+    expanded: dict = {}
+    defaults: dict[str, object] = {}
+    for lname, ldef in loops.items():
+        if isinstance(ldef, dict) and "use" in ldef:
+            loop, default = _expand_loop(lname, ldef, spec_vars, spec_path)
+            expanded[lname] = loop
+            if default is not None:
+                defaults[lname] = default
+        else:
+            expanded[lname] = ldef
+    return expanded, defaults
+
+
 def expand_spec(data: dict, spec_path: Path | None = None) -> dict:
     """Expand templates, then insert `vars` everywhere. Returns a new spec."""
     errs = _check_vars(data.get("vars"))
     if errs:
         raise ValueError(t("spec_expand.spec_invalid") + "\n  ".join(errs))
     spec_vars = resolve_vars(data.get("vars") or {})
-    loops = data.get("loops")
     out = dict(data)
     out.pop(config.TEMPLATE_RETRY_DEFAULTS_KEY, None)
-    defaults: dict[str, object] = {}
+    loops = data.get("loops")
     if isinstance(loops, dict):
-        expanded_loops = {}
-        for ln, ld in loops.items():
-            if isinstance(ld, dict) and "use" in ld:
-                loop, default = _expand_loop(ln, ld, spec_vars, spec_path)
-                expanded_loops[ln] = loop
-                if default is not None:
-                    defaults[ln] = default
-            else:
-                expanded_loops[ln] = ld
-        out["loops"] = expanded_loops
-    if defaults:
-        out[config.TEMPLATE_RETRY_DEFAULTS_KEY] = defaults
+        expanded, defaults = _expand_loops(loops, spec_vars, spec_path)
+        out["loops"] = expanded
+        if defaults:
+            out[config.TEMPLATE_RETRY_DEFAULTS_KEY] = defaults
     if spec_vars:
         out = {k: (v if k == "vars" else substitute(v, spec_vars)) for k, v in out.items()}
     return out

@@ -127,10 +127,15 @@ def test_issue_trigger_and_retry(provider, repo, fired):
         "issue_commit_type": "fix",
     }
     key = f"issue:{repo}#{wanted.number}"
-    assert retry_chains._attempt_vars(key) == (fired[0][1], False)
+    assert retry_chains._attempt_vars(key).vars == fired[0][1]
     provider.edit_issue(repo, wanted.number, state="closed")
-    assert retry_chains._attempt_vars(key) == (None, False)
-    assert retry_chains._attempt_vars(f"issue:{repo}#999999") == (None, False)
+    gone = retry_chains._attempt_vars(key)
+    assert (gone.vars, gone.dismissed, gone.reason) == (
+        None,
+        True,
+        retry_chains._t("retry_chains.trigger_no_longer_exists"),
+    )
+    assert retry_chains._attempt_vars(f"issue:{repo}#999999").vars is None
 
 
 def test_issue_comments_and_labels(provider, repo):
@@ -172,8 +177,9 @@ def test_merge_request_trigger_skips_forks(instance, provider, project, repo, fi
     values = next(v for _, v in fired if v["pr_number"] == own.number)
     assert (values["pr_title"], values["pr_body"], values["pr_head_ref"]) == ("Own", "mine", "own")
     assert len(values["pr_head_sha"]) == 40 and values["pr_url"] and values["pr_updated_at"]
-    assert retry_chains._attempt_vars(f"pr:{repo}#{own.number}")[0]["pr_head_sha"] == values["pr_head_sha"]
-    assert retry_chains._attempt_vars(f"pr:{repo}#{foreign['iid']}") == (None, False)  # retries skip forks too
+    assert retry_chains._attempt_vars(f"pr:{repo}#{own.number}").vars["pr_head_sha"] == values["pr_head_sha"]
+    fork_result = retry_chains._attempt_vars(f"pr:{repo}#{foreign['iid']}")
+    assert (fork_result.vars, fork_result.dismissed) == (None, True)  # retries skip forks too
 
 
 def test_merge_request_lifecycle(instance, provider, project, repo):
