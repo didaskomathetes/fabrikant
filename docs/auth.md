@@ -33,6 +33,11 @@ fabrikant user passwd anna
 fabrikant user role anna admin
 ```
 
+**Stale CSRF token.** The UI keeps the CSRF token from `/api/session` in memory. If a write is answered with
+`403` for an invalid CSRF token (e.g. the session changed in another tab or installation), the UI refreshes the
+session once and retries the request if the session still belongs to the same user; if the user changed or is
+signed out, or the retry fails again, it asks the user to reload the page.
+
 Run records contain `started_by`, `approved_by`, `rejected_by`.
 
 **The chat copilot's tools need a login** (ADR 0078 "Chat copilot", ADR 0064 "Profiles"): only a session user's

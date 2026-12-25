@@ -122,21 +122,75 @@ function toggleLang() {
   setLang(i18n.lang === "de" ? "en" : "de");
 }
 
+// Attach the cached CSRF token to a write request (headers of the caller preserved).
+function withCsrf(opts) {
+  if (!auth.csrf) return opts;
+  const headers = new Headers(opts.headers);
+  headers.set("X-CSRF-Token", auth.csrf);
+  return { ...opts, headers };
+}
+
+// Server reason (`{"error": …}`) of a failed response, "" when there is none.
+async function errorDetail(r) {
+  return r.json().then((b) => (b && typeof b.error === "string" ? b.error : ""), () => "");
+}
+
+// The server's CSRF rejection is localized (ADR 0049); both catalogs name the CSRF token.
+function isCsrfInvalid(detail) {
+  return detail.toLowerCase().includes("csrf");
+}
+
+function apiError(path, status, detail) {
+  const err = new Error(detail ? `${path} → ${status}: ${detail}` : `${path} → ${status}`);
+  err.status = status; // e.g. 409 = optimistic lock (spec changed externally)
+  err.detail = detail;
+  return err;
+}
+
+// The session changed under the open page: the write cannot be retried safely; ask for a reload.
+function sessionChangedError() {
+  const msg = t("session.changedReload");
+  const err = new Error(msg);
+  err.status = 403;
+  err.detail = msg;
+  return err;
+}
+
+// Refresh the cached session after a stale CSRF token; null when it cannot be fetched.
+async function refreshSession() {
+  try {
+    const r = await fetch("/api/session");
+    if (!r.ok) return null;
+    const s = await r.json();
+    if (!s || typeof s !== "object") return null;
+    applySession(s);
+    return s;
+  } catch (e) {
+    return null;
+  }
+}
+
 async function api(path, opts = {}) {
   const method = (opts.method || "GET").toUpperCase();
-  if (auth.csrf && method !== "GET") {
-    opts = { ...opts, headers: { ...opts.headers, "X-CSRF-Token": auth.csrf } };
+  const write = method !== "GET";
+  const before = auth.user; // user on whose behalf the request is sent
+  let r = await fetch(path, write ? withCsrf(opts) : opts);
+  if (write && r.status === 403) {
+    const detail = await errorDetail(r);
+    if (!isCsrfInvalid(detail)) throw apiError(path, r.status, detail);
+    // A stale CSRF token (e.g. after a re-login in another tab): refresh the session and
+    // retry once if it still belongs to the same user.
+    const session = await refreshSession();
+    if (!session || !before || session.user !== before) throw sessionChangedError();
+    r = await fetch(path, withCsrf(opts));
+    if (r.status === 403) {
+      const retryDetail = await errorDetail(r);
+      if (isCsrfInvalid(retryDetail)) throw sessionChangedError();
+      throw apiError(path, r.status, retryDetail);
+    }
   }
-  const r = await fetch(path, opts);
   if (r.status === 401 && auth.mode !== "none") showLogin();
-  if (!r.ok) {
-    // Carry over the server's reason (`{"error": …}`) so messages can display it.
-    const detail = await r.json().then((b) => (b && typeof b.error === "string" ? b.error : ""), () => "");
-    const err = new Error(detail ? `${path} → ${r.status}: ${detail}` : `${path} → ${r.status}`);
-    err.status = r.status; // e.g. 409 = optimistic lock (spec changed externally)
-    err.detail = detail;
-    throw err;
-  }
+  if (!r.ok) throw apiError(path, r.status, await errorDetail(r));
   return r.json();
 }
 
