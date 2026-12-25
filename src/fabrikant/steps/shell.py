@@ -483,6 +483,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     finally:
         if progress is not None:
             progress.stop()
+            progress.finish()
         artifacts.cleanup()
     out = _ShellOutput.parse(p.stdout or "", p.stderr or "", done_marker=step.get("done_marker") is True)
     if out.created_issues:  # also when the step failed: the issues were created before the failure

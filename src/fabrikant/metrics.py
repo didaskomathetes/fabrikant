@@ -252,6 +252,12 @@ class Gauge:
         with self._lock:
             return self._values.get(key)
 
+    def remove(self, **labels: str) -> None:
+        """Remove a label combination's series (for example when a step finishes)."""
+        key = tuple(str(labels.get(name, "")) for name in self.labels)
+        with self._lock:
+            self._values.pop(key, None)
+
     def render(self) -> str:
         """This gauge as Prometheus text format (HELP/TYPE + samples)."""
         with self._lock:
@@ -263,6 +269,7 @@ _counters: list[Counter] = []
 _histograms: list[Histogram] = []
 _gauges: list[Gauge] = []
 _counters_guard = threading.Lock()
+_DUPLICATE_METRIC_KEY = "metrics.counter_is_already_registered"
 
 
 def register(counter: Counter) -> Counter:
@@ -273,7 +280,7 @@ def register(counter: Counter) -> Counter:
     """
     with _counters_guard:
         if any(c.name == counter.name for c in _counters) or any(h.name == counter.name for h in _histograms):
-            raise ValueError(t("metrics.counter_is_already_registered", v1=counter.name))
+            raise ValueError(t(_DUPLICATE_METRIC_KEY, v1=counter.name))
         _counters.append(counter)
     return counter
 
@@ -286,7 +293,7 @@ def register_gauge(gauge: Gauge) -> Gauge:
             or any(c.name == gauge.name for c in _counters)
             or any(h.name == gauge.name for h in _histograms)
         ):
-            raise ValueError(t("metrics.counter_is_already_registered", v1=gauge.name))
+            raise ValueError(t(_DUPLICATE_METRIC_KEY, v1=gauge.name))
         _gauges.append(gauge)
     return gauge
 
@@ -299,7 +306,7 @@ def register_histogram(histogram: Histogram) -> Histogram:
             or any(c.name == histogram.name for c in _counters)
             or any(g.name == histogram.name for g in _gauges)
         ):
-            raise ValueError(t("metrics.counter_is_already_registered", v1=histogram.name))
+            raise ValueError(t(_DUPLICATE_METRIC_KEY, v1=histogram.name))
         _histograms.append(histogram)
     return histogram
 

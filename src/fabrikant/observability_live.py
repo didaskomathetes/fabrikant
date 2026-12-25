@@ -27,6 +27,7 @@ be added as producers on that pipeline; a shared path that keeps this loop out i
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
@@ -87,7 +88,8 @@ class StepProgressSink:
     """Live step-progress series derived from ``step.progress`` events (ADR 0088, issue #673).
 
     Updates the per-step last-output-age and CPU-rate gauges; other event kinds are ignored. An unknown
-    value (e.g. a runner without a CPU source) is not set, never recorded as zero.
+    value (e.g. a runner without a CPU source) removes that series, never recorded as zero. A final
+    event with ``finished: true`` removes both series of the step.
     """
 
     def __init__(
@@ -107,12 +109,24 @@ class StepProgressSink:
             "run_id": event.correlation.run_id,
             "step": event.correlation.step,
         }
-        age = event.attributes.get("last_output_age_s")
-        if isinstance(age, int | float) and age >= 0:
-            self._output_age.set(float(age), **labels)
-        rate = event.attributes.get("cpu_rate")
-        if isinstance(rate, int | float) and rate >= 0:
-            self._cpu_rate.set(float(rate), **labels)
+        if event.attributes.get("finished"):
+            self._output_age.remove(**labels)
+            self._cpu_rate.remove(**labels)
+            return
+        self._apply(self._output_age, event.attributes.get("last_output_age_s"), labels)
+        self._apply(self._cpu_rate, event.attributes.get("cpu_rate"), labels)
+
+    @staticmethod
+    def _apply(gauge: Gauge, raw: Any, labels: dict[str, str]) -> None:
+        value = (
+            float(raw)
+            if isinstance(raw, int | float) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0
+            else None
+        )
+        if value is None:
+            gauge.remove(**labels)
+        else:
+            gauge.set(value, **labels)
 
 
 class AlertTailSink:

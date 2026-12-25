@@ -43,8 +43,10 @@ class CpuSource(Protocol):
 class ProcessTreeCpuSource:
     """CPU seconds of a host process group, summed from ``/proc/<pid>/stat`` (all group members).
 
-    The group id is the pid of the session leader started by :func:`fabrikant.procs.run_group`. A
-    missing/unreadable ``/proc`` entry means the source cannot tell and returns ``None``.
+    Includes the reaped-children fields ``cutime``/``cstime`` so short-lived compiler or test workers
+    do not disappear from the total once they exit. The group id is the pid of the session leader
+    started by :func:`fabrikant.procs.run_group`. A missing/unreadable ``/proc`` entry means the
+    source cannot tell and returns ``None``.
     """
 
     def __init__(self, pid: int | None = None, *, proc_root: str = "/proc", ticks: int = _PROC_TICKS):
@@ -60,39 +62,46 @@ class ProcessTreeCpuSource:
         """Summed user+system CPU seconds of the process group, or ``None`` when unavailable."""
         if not self.pid:
             return None
-        pgid = self.pid
         total = 0
         found = False
-        try:
-            entries = os.listdir(self._proc_root)
-        except OSError:
-            return None
-        for entry in entries:
-            if not entry.isdigit():
-                continue
-            try:
-                with open(os.path.join(self._proc_root, entry, "stat"), encoding="ascii", errors="replace") as f:
-                    raw = f.read()
-            except OSError:
-                continue
-            # /proc/<pid>/stat: pid (comm) state ppid pgrp ... utime stime ...
-            # comm may contain spaces/parentheses, so split after the last ')'.
-            _, sep, rest = raw.rpartition(")")
-            if not sep:
-                continue
-            fields = rest.split()
-            if len(fields) < 13:
-                continue
-            try:
-                if int(fields[2]) != pgid:
-                    continue
-                total += int(fields[11]) + int(fields[12])
+        for entry in self._proc_entries():
+            value = self._entry_group_ticks(entry, self.pid)
+            if value is not None:
+                total += value
                 found = True
-            except ValueError:
-                continue
         if not found or self._ticks <= 0:
             return None
         return total / self._ticks
+
+    def _proc_entries(self) -> list[str]:
+        try:
+            return os.listdir(self._proc_root)
+        except OSError:
+            return []
+
+    def _entry_group_ticks(self, entry: str, pgid: int) -> int | None:
+        """CPU ticks of ``/proc/<entry>/stat`` when it belongs to ``pgid``; ``None`` otherwise."""
+        if not entry.isdigit():
+            return None
+        try:
+            with open(os.path.join(self._proc_root, entry, "stat"), encoding="ascii", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            return None
+        # /proc/<pid>/stat: pid (comm) state ppid pgrp ... utime stime cutime cstime ...
+        # comm may contain spaces/parentheses, so split after the last ')'.
+        _, sep, rest = raw.rpartition(")")
+        if not sep:
+            return None
+        fields = rest.split()
+        if len(fields) < 15:
+            return None
+        try:
+            if int(fields[2]) != pgid:
+                return None
+            return sum(int(value) for value in fields[11:15])
+        except ValueError:
+            return None
 
 
 def parse_cpu_stat(text: str | None) -> float | None:
@@ -165,8 +174,10 @@ class StepProgressSampler:
         self._clock = clock
         self._cpu_source = cpu_source
         self._lock = threading.Lock()
+        self._emit_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._finished = False
         self._stdout_bytes = 0
         self._stderr_bytes = 0
         self._last_output_at: float | None = None
@@ -202,15 +213,24 @@ class StepProgressSampler:
                 self._stdout_bytes += nbytes
             self._last_output_at = now
 
+    def _snapshot(self) -> tuple[int, int, float | None, float | None, float | None]:
+        with self._lock:
+            return (
+                self._stdout_bytes,
+                self._stderr_bytes,
+                self._last_output_at,
+                self._last_cpu,
+                self._last_cpu_at,
+            )
+
+    @staticmethod
+    def _age(now: float, last_output_at: float | None) -> float | None:
+        return None if last_output_at is None else max(0.0, now - last_output_at)
+
     def sample(self) -> dict[str, Any]:
         """Take one sample, emit it and return its attributes."""
         now = self._clock()
-        with self._lock:
-            stdout_bytes = self._stdout_bytes
-            stderr_bytes = self._stderr_bytes
-            last_output_at = self._last_output_at
-            last_cpu = self._last_cpu
-            last_cpu_at = self._last_cpu_at
+        stdout_bytes, stderr_bytes, last_output_at, last_cpu, last_cpu_at = self._snapshot()
         cpu = self._cpu_snapshot()
         cpu_rate: float | None = None
         if cpu is not None:
@@ -221,21 +241,50 @@ class StepProgressSampler:
             with self._lock:
                 self._last_cpu = cpu
                 self._last_cpu_at = now
-        age = None if last_output_at is None else max(0.0, now - last_output_at)
         attributes: dict[str, Any] = {
             "output_bytes": stdout_bytes + stderr_bytes,
             "stdout_bytes": stdout_bytes,
             "stderr_bytes": stderr_bytes,
-            "last_output_age_s": age,
+            "last_output_age_s": self._age(now, last_output_at),
             "cpu_seconds": cpu,
             "cpu_rate": cpu_rate,
             "cpu_known": cpu is not None,
         }
+        # Check and emit under the lock shared with stop(): a sample whose CPU read outlived
+        # stop()'s join must not emit after the step has ended.
+        with self._emit_lock:
+            if self._stop.is_set():
+                return attributes
+            self._emit_safely(attributes)
+        return attributes
+
+    def _emit_safely(self, attributes: dict[str, Any]) -> None:
         try:
             self._emit(attributes)
         except Exception:  # noqa: BLE001 - a broken sink must never fail the step
             _logger.warning("step progress emit failed", exc_info=True)
-        return attributes
+
+    def finish(self) -> None:
+        """Emit the final ``step.progress`` marker (``finished: true``) after :meth:`stop`."""
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+        now = self._clock()
+        stdout_bytes, stderr_bytes, last_output_at, last_cpu, _ = self._snapshot()
+        with self._emit_lock:
+            self._emit_safely(
+                {
+                    "output_bytes": stdout_bytes + stderr_bytes,
+                    "stdout_bytes": stdout_bytes,
+                    "stderr_bytes": stderr_bytes,
+                    "last_output_age_s": self._age(now, last_output_at),
+                    "cpu_seconds": last_cpu,
+                    "cpu_rate": None,
+                    "cpu_known": last_cpu is not None,
+                    "finished": True,
+                }
+            )
 
     def _cpu_snapshot(self) -> float | None:
         if self._cpu_source is None:
@@ -252,7 +301,9 @@ class StepProgressSampler:
         """Start background sampling every :attr:`interval` seconds."""
         if self._thread is not None and self._thread.is_alive():
             return
-        self._stop.clear()
+        with self._emit_lock:
+            self._stop.clear()
+            self._finished = False
         self._thread = threading.Thread(target=self._run, name="step-progress", daemon=True)
         self._thread.start()
 
@@ -262,7 +313,8 @@ class StepProgressSampler:
 
     def stop(self) -> None:
         """Stop sampling and wait for the sampler thread; no event is emitted afterwards."""
-        self._stop.set()
+        with self._emit_lock:
+            self._stop.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=self.interval + 1.0)

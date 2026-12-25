@@ -19,6 +19,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import os
+import select
 import signal
 import subprocess
 import threading
@@ -123,32 +124,12 @@ def run_group(
                 activity.started(proc.pid)
                 out, err = _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text)
             else:
-                while True:
-                    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-                    step = _CANCEL_POLL_S if remaining is None else min(_CANCEL_POLL_S, remaining)
-                    try:
-                        out, err = proc.communicate(timeout=step)
-                        break
-                    except subprocess.TimeoutExpired as exc:
-                        if cancel is not None and cancel():
-                            raise RunCanceled() from exc
-                        if deadline is not None and time.monotonic() >= deadline:
-                            raise
+                out, err = _run_with_communicate(proc, deadline, cancel)
         except BaseException as exc:
             # Timeout, cancel, KeyboardInterrupt: leave no orphans behind. A cancel carries the
             # partial output read so far (ADR 0081) — kill the group, then collect what the pipes held.
             if activity is None:
-                kill_group(proc)
-                if isinstance(exc, RunCanceled):
-                    try:
-                        out, err = proc.communicate(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        out, err = proc.communicate()
-                    exc.output = out if isinstance(out, str) else (out or b"").decode(errors="replace")
-                    exc.stderr = err if isinstance(err, str) else (err or b"").decode(errors="replace")
-                else:
-                    proc.wait()
+                _collect_failed(proc, exc)
             raise
         finally:
             untrack(proc)
@@ -158,55 +139,126 @@ def run_group(
     )
 
 
+def _run_with_communicate(proc: subprocess.Popen, deadline: float | None, cancel: Callable[[], bool] | None):
+    """Wait through ``communicate`` with deadline and cancel checks (no activity sampler)."""
+    while True:
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        step = _CANCEL_POLL_S if remaining is None else min(_CANCEL_POLL_S, remaining)
+        try:
+            return proc.communicate(timeout=step)
+        except subprocess.TimeoutExpired as exc:
+            if cancel is not None and cancel():
+                raise RunCanceled() from exc
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
+
+
+def _collect_failed(proc: subprocess.Popen, exc: BaseException) -> None:
+    """Kill the process group after a failure; a cancel carries the partial output read so far."""
+    kill_group(proc)
+    if isinstance(exc, RunCanceled):
+        try:
+            out, err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+        exc.output = out if isinstance(out, str) else (out or b"").decode(errors="replace")
+        exc.stderr = err if isinstance(err, str) else (err or b"").decode(errors="replace")
+    else:
+        proc.wait()
+
+
+_PUMP_POLL_S = 0.05
+_READER_JOIN_S = 0.5
+
+
 def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text):
     """Stream the pipes while the process runs, feeding ``activity`` and preserving partial output."""
-    chunks: dict[str, list] = {"stdout": [], "stderr": []}
-
-    def pump(stream, key: str) -> None:
-        fd = stream.fileno()
-        while True:
-            try:
-                data = os.read(fd, 4096)
-            except OSError:
-                break
-            if not data:
-                break
-            chunk = data.decode(errors="replace") if text else data
-            chunks[key].append(chunk)
-            activity.record_output(key, len(data))
-
+    chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
+    stop_readers = threading.Event()
     readers = [
-        threading.Thread(target=pump, args=(proc.stdout, "stdout"), daemon=True),
-        threading.Thread(target=pump, args=(proc.stderr, "stderr"), daemon=True),
+        threading.Thread(
+            target=_pump_stream, args=(proc.stdout, "stdout", chunks, activity, stop_readers), daemon=True
+        ),
+        threading.Thread(
+            target=_pump_stream, args=(proc.stderr, "stderr", chunks, activity, stop_readers), daemon=True
+        ),
     ]
     for reader in readers:
         reader.start()
-
-    def collect():
-        for reader in readers:
-            reader.join(timeout=5)
-        if text:
-            return "".join(chunks["stdout"]), "".join(chunks["stderr"])
-        return b"".join(chunks["stdout"]), b"".join(chunks["stderr"])
-
     try:
         while proc.poll() is None:
-            if cancel is not None and cancel():
-                raise RunCanceled()
-            if deadline is not None and time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(argv, timeout)
-            time.sleep(min(0.05, _CANCEL_POLL_S))
+            _check_cancel_or_deadline(argv, timeout, deadline, cancel)
+            time.sleep(_PUMP_POLL_S)
+        # The process exited (or closed its pipes only after its children did): wait for EOF
+        # under the same deadline/cancel checks, like communicate() does.
+        while any(reader.is_alive() for reader in readers):
+            _check_cancel_or_deadline(argv, timeout, deadline, cancel)
+            for reader in readers:
+                reader.join(timeout=_PUMP_POLL_S)
     except BaseException as exc:
         kill_group(proc)
-        out, err = collect()
-        partial_out = out if isinstance(out, str) else (out or b"").decode(errors="replace")
-        partial_err = err if isinstance(err, str) else (err or b"").decode(errors="replace")
-        if isinstance(exc, RunCanceled):
-            exc.output, exc.stderr = partial_out, partial_err
-        elif isinstance(exc, subprocess.TimeoutExpired):
-            exc.output, exc.stderr = out, cast(bytes | None, err)
+        _stop_readers(readers, stop_readers)
+        _attach_partial_output(exc, *_collect(chunks, text))
         raise
-    return collect()
+    _stop_readers(readers, stop_readers)
+    return _collect(chunks, text)
+
+
+def _check_cancel_or_deadline(argv, timeout, deadline: float | None, cancel) -> None:
+    if cancel is not None and cancel():
+        raise RunCanceled()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+
+def _pump_stream(stream, key: str, chunks: dict[str, list[bytes]], activity, stop_readers: threading.Event) -> None:
+    """Read raw bytes from ``stream`` until EOF or ``stop_readers``; decode happens once in ``_collect``."""
+    fd = stream.fileno()
+    while not stop_readers.is_set():
+        try:
+            ready, _, _ = select.select([fd], [], [], _PUMP_POLL_S)
+        except (OSError, ValueError):
+            break
+        if not ready:
+            continue
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks[key].append(data)
+        activity.record_output(key, len(data))
+
+
+def _stop_readers(readers: list[threading.Thread], stop_readers: threading.Event) -> None:
+    """Give the readers a moment to drain EOF after a kill, then stop and join them before the fds close."""
+    for reader in readers:
+        reader.join(timeout=_READER_JOIN_S)
+    stop_readers.set()
+    for reader in readers:
+        reader.join(timeout=_READER_JOIN_S)
+
+
+def _decode_text(data: bytes) -> str:
+    return data.decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _collect(chunks: dict[str, list[bytes]], text: bool):
+    out = b"".join(chunks["stdout"])
+    err = b"".join(chunks["stderr"])
+    if text:
+        return _decode_text(out), _decode_text(err)
+    return out, err
+
+
+def _attach_partial_output(exc: BaseException, out, err) -> None:
+    if isinstance(exc, RunCanceled):
+        exc.output = out if isinstance(out, str) else (out or b"").decode(errors="replace")
+        exc.stderr = err if isinstance(err, str) else (err or b"").decode(errors="replace")
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        exc.output, exc.stderr = out, err
 
 
 atexit.register(kill_all)

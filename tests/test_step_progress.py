@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import sys
+import threading
 import time
 from typing import Any, cast
 
@@ -123,6 +125,32 @@ def test_sampler_starts_and_stops_with_context_and_never_emits_after_stop():
         assert ctx is not None
 
 
+def test_sampler_stop_discards_in_flight_sample_after_slow_cpu_read():
+    started, release = threading.Event(), threading.Event()
+    events = []
+
+    class BlockingCpu:
+        def cpu_seconds(self):
+            started.set()
+            release.wait(5)
+            return 1.0
+
+    sampler = step_progress.StepProgressSampler(
+        events.append, interval=0.01, clock=time.monotonic, cpu_source=BlockingCpu()
+    )
+    sampler.start()
+    try:
+        assert started.wait(2)
+        sampler.stop()
+        assert events == []
+        count = len(events)
+    finally:
+        release.set()
+    time.sleep(0.05)
+    assert len(events) == count
+    assert events == []
+
+
 def test_parse_cpu_stat():
     assert step_progress.parse_cpu_stat("usage_usec 2500000\nuser_usec 1\n") == 2.5
     assert step_progress.parse_cpu_stat("usage_usec 0\n") == 0.0
@@ -151,9 +179,25 @@ def test_command_cgroup_cpu_source():
     assert missing.cpu_seconds() is None
 
 
-def _stat_line(pid: int, comm: str, pgrp: int, utime: int, stime: int) -> str:
-    # state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
-    fields = ["S", "1", str(pgrp), str(pgrp), "0", "0", "0", "0", "0", "0", "0", str(utime), str(stime)]
+def _stat_line(pid: int, comm: str, pgrp: int, utime: int, stime: int, cutime: int = 0, cstime: int = 0) -> str:
+    # state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime
+    fields = [
+        "S",
+        "1",
+        str(pgrp),
+        str(pgrp),
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        "0",
+        str(utime),
+        str(stime),
+        str(cutime),
+        str(cstime),
+    ]
     return f"{pid} ({comm}) " + " ".join(fields) + "\n"
 
 
@@ -178,6 +222,35 @@ def test_process_tree_cpu_source_sums_process_group(tmp_path):
     assert source.cpu_seconds() == pytest.approx((15 + 25) / 10)
     source.set_pid(9999)
     assert source.cpu_seconds() is None
+
+
+def test_process_tree_cpu_source_keeps_reaped_child_cpu_time(tmp_path):
+    proc = tmp_path / "proc"
+    parent = proc / "100"
+    child = proc / "101"
+    for directory in (parent, child):
+        directory.mkdir(parents=True)
+    (parent / "stat").write_text(_stat_line(100, "sh", 100, 10, 5))
+    (child / "stat").write_text(_stat_line(101, "worker", 100, 20, 5))
+    source = step_progress.ProcessTreeCpuSource(100, proc_root=str(proc), ticks=10)
+    before = source.cpu_seconds()
+    assert before == pytest.approx((15 + 25) / 10)
+    # The worker exited; its time moved to the parent's cutime/cstime.
+    (child / "stat").unlink()
+    child.rmdir()
+    (parent / "stat").write_text(_stat_line(100, "sh", 100, 10, 5, cutime=20, cstime=5))
+    after = source.cpu_seconds()
+    assert before is not None and after is not None
+    assert after == pytest.approx(before)
+    assert after >= before
+
+
+def test_process_tree_cpu_source_rejects_short_stat_lines(tmp_path):
+    proc = tmp_path / "proc"
+    (proc / "5").mkdir(parents=True)
+    # Fewer than 15 fields (no cutime/cstime): ignored as unreadable/incomplete.
+    (proc / "5" / "stat").write_text("5 (x) S 1 5 5 0 0 0 0 0 0 0 1 1\n")
+    assert step_progress.ProcessTreeCpuSource(5, proc_root=str(proc), ticks=10).cpu_seconds() is None
 
 
 def test_process_tree_cpu_source_edge_cases(tmp_path):
@@ -225,6 +298,38 @@ def test_gauge_and_step_progress_live_series():
     assert "TYPE t_rate gauge" in rate.render()
 
 
+def test_step_progress_sink_removes_unknown_cpu_and_finished_series():
+    age = metrics.Gauge("t_clear_age", "test", ["project", "run_id", "step"])
+    rate = metrics.Gauge("t_clear_rate", "test", ["project", "run_id", "step"])
+    sink = live.StepProgressSink(output_age=age, cpu_rate=rate)
+    labels = {"project": "p", "run_id": "r", "step": "s"}
+
+    def emit(**attributes):
+        sink.handle(
+            Event(
+                kind=step_progress.STEP_PROGRESS_KIND,
+                correlation=Correlation(project="p", run_id="r", step="s"),
+                attributes=attributes,
+            )
+        )
+
+    emit(last_output_age_s=2.0, cpu_rate=0.5)
+    assert age.value(**labels) == 2.0 and rate.value(**labels) == 0.5
+    emit(last_output_age_s=3.0, cpu_rate=None)
+    assert age.value(**labels) == 3.0 and rate.value(**labels) is None
+    emit(last_output_age_s=4.0, cpu_rate=1.0)
+    assert rate.value(**labels) == 1.0
+    emit(finished=True)
+    assert age.value(**labels) is None and rate.value(**labels) is None
+    assert "t_clear_age{" not in age.render() and "t_clear_rate{" not in rate.render()
+
+    gauge = metrics.Gauge("t_remove", "test", ["x"])
+    gauge.set(1.0, x="a")
+    gauge.remove(x="a")
+    assert gauge.value(x="a") is None
+    gauge.remove(x="missing")  # idempotent
+
+
 def test_gauge_rejects_non_finite_and_live_sinks_include_series():
     gauge = metrics.Gauge("t_gauge_invalid", "test", ["x"])
     with pytest.raises(ValueError):
@@ -266,6 +371,28 @@ def test_run_group_with_activity_streams_output_and_records_bytes():
     assert "".join(s for s, _ in activity.outputs).count("stdout") == 1
     assert sum(n for s, n in activity.outputs if s == "stdout") == 3
     assert sum(n for s, n in activity.outputs if s == "stderr") == 3
+
+
+def test_run_group_with_activity_preserves_utf8_and_universal_newlines():
+    activity = _Activity()
+    p = procs.run_group(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write('ü✔\\r\\n'.encode() * 3000)"],
+        timeout=10,
+        activity=activity,
+    )
+    assert p.returncode == 0
+    assert p.stdout == "ü✔\n" * 3000
+    assert "\ufffd" not in p.stdout
+    assert sum(n for stream, n in activity.outputs if stream == "stdout") == len("ü✔\r\n".encode()) * 3000
+
+
+def test_run_group_with_activity_waits_for_background_pipe_until_deadline():
+    activity = _Activity()
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        procs.run_group(["sh", "-c", "sleep 0.6 & printf out"], timeout=0.2, activity=activity)
+    assert time.monotonic() - started >= 0.15
+    assert exc.value.output == "out"
 
 
 def test_run_group_with_activity_bytes_mode_and_timeout_and_cancel():
@@ -326,6 +453,7 @@ def test_shell_step_emits_step_progress_events_and_stops_sampling(monkeypatch, t
     assert events[0][1]["output_bytes"] == 5 and events[0][1]["stdout_bytes"] == 5
     assert events[0][2] == "lint"
     assert events[0][1]["cpu_seconds"] is None and events[0][1]["cpu_known"] is False
+    assert events[-1][1]["finished"] is True
     assert instances and instances[0]._thread is None
 
 
