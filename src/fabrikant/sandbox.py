@@ -196,6 +196,9 @@ _ENTRYPOINT_GIT = f"git -c user.name={_GIT_NAME} -c user.email={_GIT_EMAIL}"
 # normal end). The entrypoint records its PID in `/out` at start.
 ENTRYPOINT_PID_PATH = f"{OUT_DIR}/{ENTRYPOINT_PID_NAME}"
 STOP_AGENT_SCRIPT = f'p=$(cat {shlex.quote(ENTRYPOINT_PID_PATH)}) || exit 1; kill -TERM "$p"'
+# Name of the per-run marker on the agent's environment (name=unique value). Descendants inherit it
+# even after reparenting or a new session; the entrypoint itself and its helpers never carry it.
+AGENT_MARKER_VAR = "FABRIKANT_SANDBOX_AGENT_ID"
 
 
 def entrypoint_script(
@@ -254,37 +257,41 @@ stage_carry() {{
 }}
 agent_pid=""
 stop_requested=0
-pid_tree() {{
-  awk -v root="$1" '
-    {{ pid=$1; sub(/^[^)]*\\) /, ""); split($0, a, " "); kids[a[2]]=kids[a[2]] " " pid }}
-    END {{ n=1; q[1]=root; for (h=1; h<=n; h++) {{ p=q[h]; m=split(kids[p], c, " ");
-      for (i=1; i<=m; i++) if (c[i] != "") {{ print c[i]; q[++n]=c[i] }} }} }}
-  ' /proc/[0-9]*/stat 2>/dev/null
+nonce=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')
+[ -n "$nonce" ] || nonce="$$-$(date +%s)"
+agent_marker="{AGENT_MARKER_VAR}=$nonce"
+agent_pids() {{
+  for proc in /proc/[0-9]*; do
+    [ -r "$proc/environ" ] || continue
+    if tr '\\0' '\\n' <"$proc/environ" 2>/dev/null | grep -Fqx "$agent_marker"; then
+      printf '%s\\n' "${{proc#/proc/}}"
+    fi
+  done
 }}
 stop_agent() {{
   stop_requested=1
-  [ -n "${{agent_pid:-}}" ] || return 0
-  pids="$agent_pid $(pid_tree "$agent_pid")"
+  pids=$(agent_pids)
+  [ -n "$pids" ] || return 0
   kill -TERM $pids 2>/dev/null || true
   i=0
-  while [ "$i" -lt 20 ]; do
-    alive=""
-    for p in $pids; do
-      if [ -d "/proc/$p" ]; then alive="$alive $p"; fi
-    done
-    [ -z "$alive" ] && break
+  while [ "$i" -lt 10 ]; do
     sleep 0.1
+    pids=$(agent_pids)
+    [ -z "$pids" ] && return 0
     i=$((i+1))
   done
-  pids="$pids $(pid_tree "$agent_pid")"
-  for p in $pids; do
-    if [ -d "/proc/$p" ]; then kill -KILL "$p" 2>/dev/null || true; fi
+  while [ "$i" -lt 30 ]; do
+    pids=$(agent_pids)
+    [ -z "$pids" ] && return 0
+    kill -KILL $pids 2>/dev/null || true
+    sleep 0.1
+    i=$((i+1))
   done
 }}
 trap 'stop_agent' TERM INT
 printf '%s\n' "$$" > {out_dir}/{ENTRYPOINT_PID_NAME} || true
 exec 3<&0
-"$@" <&3 &
+{AGENT_MARKER_VAR}="$nonce" "$@" <&3 &
 agent_pid=$!
 if [ "$stop_requested" = 1 ]; then stop_agent; fi
 exec 3<&-
@@ -292,15 +299,17 @@ wait "$agent_pid"; rc=$?
 if [ "$stop_requested" = 1 ]; then
   wait "$agent_pid" 2>/dev/null || true
 fi
+commit_failed=0
 export_result() {{
   {{ stage_all && git {unstage} {dirs} \\
     && carried=$(mktemp) && stage_carry \\
     && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
     && {_ENTRYPOINT_GIT} \\
-      commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result"; }} >&2 || true
+      commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result"; }} >&2 || commit_failed=1
   git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD
 }}
 export_result >&2 || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
+[ "$commit_failed" = 0 ] || [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}
 exit "$rc"
 """
 

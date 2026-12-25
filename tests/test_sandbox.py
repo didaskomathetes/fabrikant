@@ -1659,7 +1659,8 @@ def test_timeout_stop_keeps_commits_and_uncommitted_changes_and_kills_children(r
 
 
 def test_result_falls_back_to_latest_commit_when_uncommitted_cannot_be_committed(repo, tmp_path):
-    """A leftover git lock makes the result commit fail; the bundle still carries the agent's commits."""
+    """A leftover git lock makes the result commit fail on a normal end: the bundle still carries the
+    agent's commits, but the failed export is an exchange failure (EX_EXCHANGE)."""
     ex = sandbox.prepare_exchange("sid-lock", str(repo))
     agent = (
         "echo committed > committed.txt && git add committed.txt && "
@@ -1667,8 +1668,80 @@ def test_result_falls_back_to_latest_commit_when_uncommitted_cannot_be_committed
         ": > .git/index.lock && echo uncommitted > b.txt"
     )
     p = _run_container(ex, tmp_path, agent)
-    assert p.returncode == 0, p.stderr
+    assert p.returncode == sandbox.EX_EXCHANGE, p.stderr
     assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
     assert sandbox.finish_exchange(ex, str(repo)) is None
     assert (repo / "committed.txt").read_text() == "committed\n"
     assert not (repo / "b.txt").exists()
+
+
+def test_timeout_stop_result_falls_back_to_latest_commit_when_uncommitted_cannot_be_committed(repo, tmp_path):
+    """For a stopped agent a failed result commit is not an exchange error: the bundle still carries
+    its commits and the host applies them."""
+    ex = sandbox.prepare_exchange("sid-lock-stop", str(repo))
+    started = tmp_path / "lock-started"
+    agent = (
+        "echo committed > committed.txt && git add committed.txt && "
+        "git -c user.name=a -c user.email=a@a commit -q -m agent && "
+        f": > .git/index.lock && echo uncommitted > b.txt && : > {started} && sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert started.exists()
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (repo / "committed.txt").read_text() == "committed\n"
+        assert not (repo / "b.txt").exists()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_timeout_stop_kills_reparented_and_term_ignoring_processes(repo, tmp_path):
+    """The stop finds agent processes by their inherited run marker, including processes whose parent
+    already exited, and escalates to KILL for a process that ignores TERM."""
+    ex = sandbox.prepare_exchange("sid-orphan", str(repo))
+    started = tmp_path / "stop-started"
+    orphan_pidfile = tmp_path / "orphan.pid"
+    stubborn_pidfile = tmp_path / "stubborn.pid"
+    agent = (
+        f"( sh -c 'echo $$ > {orphan_pidfile}; sleep 30' & )\n"
+        f"( sh -c 'echo $$ > {stubborn_pidfile}; trap \"\" TERM; sleep 30' & )\n"
+        f": > {started}\n"
+        "sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while (
+            not (started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists())
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        assert started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists()
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        for pidfile in (orphan_pidfile, stubborn_pidfile):
+            pid = int(pidfile.read_text())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail(f"agent process {pid} is still alive after the stop")
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
