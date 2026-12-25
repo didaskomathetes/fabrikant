@@ -221,10 +221,8 @@ def test_sandboxed_agent_without_identity_gets_no_token(files, monkeypatch):
         "GITHUB_TOKEN": "",
         "GITHUB_REVIEWER_TOKEN": "",
         "FABRIKANT_GITLAB_TOKEN": "",
-        "FABRIKANT_BUILDER_TOKEN": "",
-        "FABRIKANT_REVIEWER_TOKEN": "",
-        "FABRIKANT_PUSHER_TOKEN": "",
-        "FABRIKANT_READER_TOKEN": "",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "",
     }
     with gitops.project_github({gitops.SPEC_ENV_FILE_KEY: str(proj)}):
         assert _apply_github_identity(be, {"github_identity": "dev"}) is None

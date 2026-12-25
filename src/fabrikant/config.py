@@ -1082,10 +1082,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
     ),
     EnvVar("FABRIKANT_GITLAB_HOST", _H, "GitLab host (the spec's `gitlab_host` wins)", "`gitlab.com`"),
     EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token (fallback for every role)", secret=True),
-    EnvVar("FABRIKANT_BUILDER_TOKEN", _H, "GitLab project access token for the builder (`dev`) role", secret=True),
-    EnvVar("FABRIKANT_REVIEWER_TOKEN", _H, "GitLab project access token for the reviewer role", secret=True),
-    EnvVar("FABRIKANT_PUSHER_TOKEN", _H, "GitLab project access token for the pusher role (Maintainer)", secret=True),
-    EnvVar("FABRIKANT_READER_TOKEN", _H, "GitLab project access token for the read-only role", secret=True),
+    EnvVar(
+        "FABRIKANT_GITLAB_BUILDER_TOKEN",
+        _H,
+        "GitLab project access token for the builder (`dev`) role",
+        secret=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN",
+        _H,
+        "GitLab project access token for the reviewer (`reviewer`) role",
+        secret=True,
+    ),
     EnvVar("FABRIKANT_GITLAB_TOKEN_FILE", _H, "File holding the GitLab token", "`~/.config/gitlab/token`"),
     EnvVar(
         "FABRIKANT_HOSTING",

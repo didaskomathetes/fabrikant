@@ -14,8 +14,8 @@ Selection order (first match wins):
 The name is resolved to a factory via the :mod:`fabrikant.hosting.registry`; the factory
 builds the adapter. Credential resolution lives in the adapters: GitHub reads
 ``GITHUB_TOKEN`` / ``GITHUB_REVIEWER_TOKEN`` (env or token file, ADR 0010); GitLab
-resolves a per-role project access token (``FABRIKANT_BUILDER_TOKEN`` /
-``FABRIKANT_REVIEWER_TOKEN`` / …) and falls back to ``FABRIKANT_GITLAB_TOKEN``
+resolves a per-role project access token (``FABRIKANT_GITLAB_BUILDER_TOKEN`` /
+``FABRIKANT_GITLAB_REVIEWER_TOKEN``) and falls back to ``FABRIKANT_GITLAB_TOKEN``
 (env) or ``~/.config/gitlab/token`` (see
 :func:`fabrikant.hosting.gitlab.gitlab_token`).
 """

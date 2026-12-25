@@ -2,10 +2,11 @@
 
 Implements the :class:`~fabrikant.hosting.base.Provider` contract over the GitLab
 REST API v4 (``https://<host>/api/v4``). Auth is a ``PRIVATE-TOKEN`` header; the
-token is resolved per call by role (ADR 0010, see ``GITLAB_ROLE_TOKEN_ENV``):
-a role-specific env var (a project access token) wins, then the single
-``FABRIKANT_GITLAB_TOKEN`` (env) or the token file ``~/.config/gitlab/token``
-(overridable via ``FABRIKANT_GITLAB_TOKEN_FILE``).
+token is resolved per call by role (ADR 0010, ADR 0062 amendment 2026-12-24, see
+``GITLAB_ROLE_TOKEN_ENV``): a role-specific project access token env var
+(``FABRIKANT_GITLAB_BUILDER_TOKEN`` for ``dev``, ``FABRIKANT_GITLAB_REVIEWER_TOKEN``
+for ``reviewer``) wins, then the single ``FABRIKANT_GITLAB_TOKEN`` (env) or the token
+file ``~/.config/gitlab/token`` (overridable via ``FABRIKANT_GITLAB_TOKEN_FILE``).
 
 The host's version and capabilities are registered once from ``GET /version``
 (see :meth:`GitLabProvider.capabilities` / :class:`GitLabCapabilities`). Endpoints
@@ -72,15 +73,14 @@ TOKEN_ENV = "FABRIKANT_GITLAB_TOKEN"  # nosec B105 # token path or env var name,
 TOKEN_FILE_ENV = "FABRIKANT_GITLAB_TOKEN_FILE"  # nosec B105 # token path or env var name, not a secret
 # Role -> env var holding that role's project access token. GitLab has no GitHub Apps;
 # per-project access tokens (selectable role + scopes, one bot user each) are the
-# scoped analogue. `dev` is the builder (push), `reviewer` posts reviews without
-# `write_repository`, `pusher` (Maintainer) is reserved for SignedPush, `reader` is
-# read-only. Every write still needs the indivisible `api` scope.
-GITLAB_ROLES = ("dev", "reviewer", "pusher", "reader")
+# scoped analogue. `dev` is the builder (Developer, pushes), `reviewer` posts reviews
+# without `write_repository` (Developer). Every write still needs the indivisible
+# `api` scope. Only roles with an actual caller have a token here (ADR 0062 amendment
+# 2026-12-24, decision 3).
+GITLAB_ROLES = ("dev", "reviewer")
 GITLAB_ROLE_TOKEN_ENV = {  # nosec B105 # env var names, not secrets
-    "dev": "FABRIKANT_BUILDER_TOKEN",
-    "reviewer": "FABRIKANT_REVIEWER_TOKEN",
-    "pusher": "FABRIKANT_PUSHER_TOKEN",
-    "reader": "FABRIKANT_READER_TOKEN",
+    "dev": "FABRIKANT_GITLAB_BUILDER_TOKEN",
+    "reviewer": "FABRIKANT_GITLAB_REVIEWER_TOKEN",
 }
 
 # Host / base-URL resolution for the registry factory (ADR 0063).

@@ -237,6 +237,13 @@ class TestGetProvider:
 
 
 class TestGitLabToken:
+    @pytest.fixture(autouse=True)
+    def _clean_gitlab_env(self, monkeypatch, tmp_path):
+        monkeypatch.delenv(gitlab_mod.TOKEN_ENV, raising=False)
+        for key in gitlab_mod.GITLAB_ROLE_TOKEN_ENV.values():
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv(gitlab_mod.TOKEN_FILE_ENV, str(tmp_path / "absent"))
+
     def test_env_wins(self, monkeypatch, tmp_path):
         monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "env-token")
         monkeypatch.setenv(gitlab_mod.TOKEN_FILE_ENV, str(tmp_path / "nope"))
@@ -285,6 +292,87 @@ class TestGitLabToken:
         provider = get_provider("https://gitlab.example.com/o/n", spec={"hosting": "gitlab"}, role="reviewer")
         assert isinstance(provider, GitLabProvider)
         assert provider._role == "reviewer"
+
+    def test_only_builder_and_reviewer_roles_exist(self):
+        assert gitlab_mod.GITLAB_ROLES == ("dev", "reviewer")
+        assert set(gitlab_mod.GITLAB_ROLE_TOKEN_ENV) == {"dev", "reviewer"}
+
+    @pytest.mark.parametrize("role", sorted(gitlab_mod.GITLAB_ROLE_TOKEN_ENV))
+    def test_api_request_sends_the_role_token(self, monkeypatch, role):
+        import io
+
+        token = f"{role}-secret-token"
+        monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV[role], token)
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "general-token")
+        seen: dict[str, str | None] = {}
+
+        def fake_urlopen(req, timeout):
+            seen["private_token"] = req.get_header("Private-token")
+            return io.BytesIO(b'{"default_branch": "main"}')
+
+        monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", fake_urlopen)
+        assert GitLabProvider(role=role).default_branch("o/n") == "main"
+        assert seen["private_token"] == token
+
+    @pytest.mark.parametrize("role", sorted(gitlab_mod.GITLAB_ROLE_TOKEN_ENV))
+    def test_git_http_header_uses_the_role_token(self, monkeypatch, role):
+        import base64
+
+        token = f"{role}-secret-token"
+        monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV[role], token)
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "general-token")
+        expected = "Basic " + base64.b64encode(f"oauth2:{token}".encode()).decode()
+        assert GitLabProvider(role=role).git_http_headers("https://gitlab.com/o/r.git") == {"Authorization": expected}
+
+    @pytest.mark.parametrize("role", sorted(gitlab_mod.GITLAB_ROLE_TOKEN_ENV))
+    def test_role_falls_back_to_single_token_then_file(self, monkeypatch, tmp_path, role):
+        monkeypatch.setenv(gitlab_mod.TOKEN_ENV, "general-token")
+        assert gitlab_mod.gitlab_token(role) == "general-token"
+        monkeypatch.delenv(gitlab_mod.TOKEN_ENV)
+        token_file = tmp_path / "token"
+        token_file.write_text("file-token\n")
+        monkeypatch.setenv(gitlab_mod.TOKEN_FILE_ENV, str(token_file))
+        assert gitlab_mod.gitlab_token(role) == "file-token"
+
+    def test_reviewer_never_gets_the_builder_token(self, monkeypatch):
+        builder_token = "builder-secret-token"
+        monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["dev"], builder_token)
+        with pytest.raises(HostingError) as exc:
+            gitlab_mod.gitlab_token("reviewer")
+        assert builder_token not in str(exc.value)
+        assert GitLabProvider(role="reviewer").has_credentials() is False
+        assert GitLabProvider(role="reviewer").git_http_headers("https://gitlab.com/o/r.git") == {}
+
+    @pytest.mark.parametrize("role", ["pusher", "reader"])
+    def test_removed_roles_are_refused_as_unknown(self, role):
+        with pytest.raises(HostingConfigError, match="unknown GitLab role"):
+            gitlab_mod.gitlab_token(role)
+        with pytest.raises(HostingConfigError, match="unknown GitLab role"):
+            GitLabProvider(role=role)
+
+    @pytest.mark.parametrize("role", sorted(gitlab_mod.GITLAB_ROLE_TOKEN_ENV))
+    def test_api_failure_message_does_not_contain_the_token(self, monkeypatch, role):
+        import http.client
+        import io
+        import urllib.error
+
+        token = f"{role}-secret-token"
+        monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV[role], token)
+
+        def reject(req, timeout):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                401,
+                "Unauthorized",
+                http.client.HTTPMessage(),
+                io.BytesIO(b'{"message": "bad credentials"}'),
+            )
+
+        monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", reject)
+        with pytest.raises(HostingError) as exc:
+            GitLabProvider(role=role).default_branch("o/n")
+        assert token not in str(exc.value)
+        assert token not in repr(exc.value)
 
 
 # --------------------------------------------------------------------------- GitLab behaviour (mocked I/O)
