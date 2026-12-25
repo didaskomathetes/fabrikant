@@ -276,6 +276,8 @@ MESSAGES: dict[str, str] = {
     "apicommit.ref_not_set_http_422": "{v1}: Ref {branch} nicht gesetzt (HTTP 422)",
     "auth.fabrikant_auth_unknown_allowed": "FABRIKANT_AUTH={value!r} unbekannt (erlaubt: {v2})",
     "auth.bind_to_refused_non_loopback": "Bind auf {host} verweigert: Nicht-Loopback braucht FABRIKANT_AUTH=local|oidc (Benutzer anlegen: `fabrikant user add <name>`).",
+    "auth.cookie_name_invalid": "FABRIKANT_COOKIE_NAME={name!r} ist kein gültiger Cookie-Name (erlaubt sind nur Buchstaben, Ziffern und !#$%&'*+-.^_`|~)",
+    "auth.cookie_name_host_prefix_needs_secure": "FABRIKANT_COOKIE_NAME={name!r} nutzt das Präfix `{prefix}`; dafür ist FABRIKANT_COOKIE_SECURE=1 nötig",
     "auth.role_unknown_allowed": "Rolle '{role}' unbekannt (erlaubt: {v2})",
     "auth.password_too_short_at_least": "Passwort zu kurz (mindestens {v1} Zeichen)",  # NOSONAR # i18n message text, not a credential
     "auth.invalid_username_empty_spaces_and": "Benutzername ungültig (leer, Leerzeichen, ':' und '/' verboten)",
