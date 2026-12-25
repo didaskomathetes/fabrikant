@@ -259,3 +259,78 @@ def test_drop_step_artifacts_store_error_is_logged(monkeypatch):
     logs: list[str] = []
     _drop_step_artifacts("proj", "run-1", logs.append)
     assert any("boom" in line for line in logs)
+
+
+def test_agent_loop_saves_and_recovers_checkpoint_by_pr_head_branch(
+    runs_dir, projects_dir, tmp_path, monkeypatch, store
+):
+    """An agent-push loop with a git branch target checkpoints like a pushing loop; a fresh run for the same PR
+    head branch consumes the recovered checkpoint through its git step, while another PR branch of the same issue
+    does not recover it."""
+    steps = """\
+- {name: prep, type: git, branch: '{pr_head_branch}'}
+- {name: w, type: shell, cmd: 'echo dirty > dirty.txt'}
+- {name: f, type: shell, cmd: 'exit 1', failure_kind: outcome}
+- {name: reply, type: agent, prompt: x}
+"""
+    name = _setup(projects_dir, tmp_path, monkeypatch, steps, name="ckpt-agent")
+    branch = "fabrikant/k8s/573"
+    first = run_loop(name, "s", initial_vars={"pr_head_branch": branch, "issue_number": "42"})
+    assert first["status"] == "fail"
+    stored = get_run(first["id"], name) or {}
+    assert stored["checkpoint_store"] == store.name.value
+    assert stored["checkpoint_sha"] and store.exists(name, first["id"], _KIND)
+
+    retry_steps = """\
+- {name: prep, type: git, branch: '{pr_head_branch}'}
+- {name: check, type: shell, cmd: 'test -f dirty.txt'}
+- {name: f, type: shell, cmd: 'exit 1', failure_kind: outcome}
+- {name: reply, type: agent, prompt: x}
+"""
+    spec = projects_dir / f"{name}.fabrikant.yaml"
+    body = "\n".join("      " + ln for ln in retry_steps.strip().splitlines())
+    spec.write_text(spec.read_text().split("    steps:\n")[0] + f"    steps:\n{body}\n")
+
+    second = run_loop(name, "s", initial_vars={"pr_head_branch": branch, "issue_number": "42"})
+    assert "wiederhergestellt" in _log(runs_dir, name, second)
+    assert not store.exists(name, first["id"], _KIND)
+    assert store.exists(name, second["id"], _KIND)
+    second_steps = {s["name"]: s for s in (get_run(second["id"], name) or {})["steps"]}
+    assert "from checkpoint" in second_steps["prep"]["summary"]
+    assert "uncommitted changes restored" in second_steps["prep"]["summary"]
+    assert second_steps["check"]["status"] == "pass"  # the recovered file is in the recovery run
+
+    third = run_loop(name, "s", initial_vars={"pr_head_branch": "fabrikant/k8s/other", "issue_number": "42"})
+    assert "wiederhergestellt" not in _log(runs_dir, name, third)
+    third_steps = {s["name"]: s for s in (get_run(third["id"], name) or {})["steps"]}
+    assert third_steps["check"]["status"] == "fail"  # another PR branch of the same issue starts fresh
+
+
+def test_pushed_workspace_target_ignores_an_applied_push_without_a_pushed_sha(monkeypatch):
+    """An applied ``git_push`` without the server-set pushed SHA is not a reconciliation target (#339)."""
+    from types import SimpleNamespace
+
+    from fabrikant import engine_checkpoint
+    from fabrikant.decisions import git_push, service
+    from fabrikant.runmodel import DecisionStatus
+
+    rn = SimpleNamespace(record={"approval": {"decision_request": "dr_test"}})
+    req = SimpleNamespace(
+        kind=git_push.KIND,
+        status=DecisionStatus.APPLIED,
+        subject={"branch": "work"},
+        context={},
+    )
+    monkeypatch.setattr(service, "get", lambda request_id: req)
+
+    assert engine_checkpoint._pushed_workspace_target(rn) is None  # type: ignore[arg-type]
+
+    req.context[git_push.PUSHED_SHA_CONTEXT] = "abc123"
+    assert engine_checkpoint._pushed_workspace_target(rn) == ("work", "abc123", "")  # type: ignore[arg-type]
+
+    def unavailable(_request_id):
+        raise RuntimeError("decision store unavailable")
+
+    monkeypatch.setattr(service, "get", unavailable)
+    with pytest.raises(RuntimeError, match="decision store unavailable"):
+        engine_checkpoint._pushed_workspace_target(rn)  # type: ignore[arg-type]

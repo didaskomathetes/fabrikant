@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
@@ -398,6 +399,18 @@ def test_sandboxed_producer_with_empty_stage_ignores_host_file(repo, monkeypatch
     assert res["ok"] is True
     assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("coverage"))
     assert any(t("steps.shell.artifact_missing", kind="coverage", path="coverage.xml") in line for line in logs)
+
+
+def test_tree_hash_ignores_nested_repo_without_commits(repo, caplog):
+    """A nested `git init` without commit is skipped and reported (#66)."""
+    base = step_artifacts.tree_hash(str(repo))
+    nested = repo / "scratch"
+    nested.mkdir()
+    _git(nested, "init", "-q")
+    (nested / "x.txt").write_text("x\n")
+    with caplog.at_level(logging.WARNING):
+        assert step_artifacts.tree_hash(str(repo)) == base
+    assert "scratch" in caplog.text
 
 
 def test_tree_hash_ignores_harness_and_step_exchange_dirs(repo):

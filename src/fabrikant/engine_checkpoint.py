@@ -18,7 +18,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from . import agent_state, checkpoint, config, gitops, pauseartifacts, pushtarget, retry_chains, runartifacts
-from .decisions.model import DecisionRequest
+from .approval import ApprovalRequest
+from .decisions.model import DecisionRequest, RequestNotFound
 from .decisions.runlink import run_vars
 from .failures import GitError
 from .gitops import run_worktree_path
@@ -40,16 +41,18 @@ def _eng() -> Any:
 
 
 def _produces_changes(spec: dict, loop_name: str) -> bool:
-    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step
-    (:func:`fabrikant.pushtarget.pushing_steps`). A read-only loop (review, scan) has no work of its own to lose."""
-    return bool(pushtarget.pushing_steps((spec.get("loops") or {}).get(loop_name) or {}))
+    """Whether runs of ``loop_name`` take part in durable checkpoints (ADR 0082): the loop has a pushing step, or
+    an agent step and a push target (:func:`fabrikant.pushtarget.produces_changes`). A read-only loop (review,
+    scan) has no work of its own to lose."""
+    return pushtarget.produces_changes((spec.get("loops") or {}).get(loop_name) or {})
 
 
 def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> checkpoint.Recovery | None:
-    """The recovered worktree state of the last failed (or killed) run for this issue; ``None`` = start fresh.
+    """The recovered worktree state of the last failed (or killed) run for this issue or PR head branch; ``None`` =
+    start fresh.
 
     Durable checkpoint (ADR 0082, best effort): every step's worktree state goes to the run-artifact store, and the
-    run record names the store and the commit — a fresh run for the same project/loop/issue resumes from the last
+    run record names the store and the commit — a fresh run for the same project/loop/target resumes from the last
     one. A discarded checkpoint (protected paths, secret scan, sha mismatch, conflict, …) is logged as a warning, and
     the run starts from scratch.
 
@@ -58,10 +61,18 @@ def _recover_checkpoint(rn: _Run, loop_name: str, initial_vars: dict | None) -> 
     baselines."""
     if not rn.checkpoints or rn.record.get("replay_of"):
         return None  # read-only loop; replay / eval: pinned inputs start from the original base, not a checkpoint
-    issue = str((initial_vars or {}).get("issue_number") or "")
-    if not issue or rn.base is None:
+    loop = (rn.spec.get("loops") or {}).get(loop_name) or {}
+    key = checkpoint.target_key(initial_vars or {}, prefer_pr=pushtarget.is_pr_head_loop(loop))
+    if key is None or rn.base is None:
         return None
-    restore = checkpoint.restore_previous(rn.project, loop_name, issue, rn.base, PushPolicy.from_spec(rn.spec))
+    restore = checkpoint.restore_previous(
+        rn.project,
+        loop_name,
+        key,
+        rn.base,
+        PushPolicy.from_spec(rn.spec),
+        target_branch=key.value if key.is_pr else None,
+    )
     source = restore.source
     if restore.recovery is not None and source is not None:
         rn.checkpoint_source = source
@@ -201,9 +212,32 @@ def _save_pause_artifacts(rn: _Run) -> bool:
     return saved and recorded
 
 
+def _pushed_workspace_target(rn: _Run) -> tuple[str, str, str] | None:
+    """The approved push whose commit the resumed workspace reconciles to: ``(branch, pushed_sha, run_head)``.
+
+    Only an ``applied`` ``git_push`` request with the pushed SHA in its server-set context qualifies; a rejected,
+    failed or still-pending request changes nothing in the workspace (#339)."""
+    approval = ApprovalRequest.from_dict((getattr(rn, "record", None) or {}).get("approval"))
+    if not approval.decision_request:
+        return None
+    from .decisions import git_push, service
+
+    try:
+        req = service.get(approval.decision_request)
+    except RequestNotFound:
+        return None
+    if req.kind != git_push.KIND or req.status is not DecisionStatus.APPLIED:
+        return None
+    sha = str(req.context.get(git_push.PUSHED_SHA_CONTEXT) or "")
+    branch = str(req.subject.get("branch") or "")
+    if not sha:
+        return None
+    return branch, sha, str(req.context.get("head_sha") or "")
+
+
 def _restore_pause_artifacts(rn: _Run) -> bool:
     """Restore the paused run's workspace and agent state from the run-artifact store (ADR 0075, #141); best
-    effort."""
+    effort. An approved ``git_push`` reconciles the restored workspace to the pushed commit first (#339)."""
     if rn.base is None:
         return False
     record = getattr(rn, "record", None) or {}
@@ -216,13 +250,29 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     workspace_digest = str(record.get(pauseartifacts.DIGEST_FIELD) or "")
     agent_digest = str(record.get(pauseartifacts.AGENT_DIGEST_FIELD) or "")
     restored = False
+    target = _pushed_workspace_target(rn)
+    pushed_branch, pushed_sha, run_head = target if target else ("", "", "")
     if _owns_workspace(rn):
         try:
             restored = pauseartifacts.restore_workspace(
-                rn.project, rn.run_id, rn.base, store, expected_digest=workspace_digest, emit=rn.emit
+                rn.project,
+                rn.run_id,
+                rn.base,
+                store,
+                expected_digest=workspace_digest,
+                emit=rn.emit,
+                pushed_sha=pushed_sha,
+                pushed_branch=pushed_branch,
+                run_head=run_head,
             )
+        except pauseartifacts.WorkspaceReconcileError:
+            raise  # a pushed tree mismatch stops the resume; never continue on a stale base
         except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
             rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+        if target and not restored:
+            pauseartifacts.reconcile_pushed_workspace(
+                rn.project, rn.run_id, rn.base, pushed_branch, pushed_sha, run_head=run_head
+            )
     state = None
     try:
         state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store, expected_digest=agent_digest)
@@ -231,7 +281,7 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     if state is not None:
         rn.agent_sessions = list(state.session_ids)
         rn.restored_checkpoints = pauseartifacts.checkpoint_vars(state.checkpoints)
-    if restored or state is not None:
+    if restored or state is not None or target:
         rn.emit(_t("engine.pause_artifacts_restored", run_id=rn.run_id))
     return restored
 
@@ -406,11 +456,25 @@ def _release_paused_branch(rn: _Run, pause_saved: bool) -> None:
         rn.emit(_t("engine.pause_branch_release_failed", branch=branch or "-", error=e), Level.WARNING)
 
 
+def _finish_worktree(rn: _Run, paused: bool) -> tuple[dict[str, str], bool]:
+    """Merge the run worktree's agent state and clean it up or save its pause; returns (errors, pause_saved)."""
+    errors: dict[str, str] = {}
+    errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
+    if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
+        errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+    pause_saved = False
+    if paused:
+        # The merge updates the persisted snapshot first: the pause bundle saves state/ with it (issue #50).
+        pause_saved = _eng()._save_pause_artifacts(rn)
+    return errors, pause_saved
+
+
 def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     """Run end or pause: clean up the workdir (ADR 0020/0028).
 
     Scratch workdir: always remove. Run worktree: merge agent state (also on
-    pause), remove except on `needs_approval` (resume keeps using it).
+    pause; before saving the pause artifacts so their snapshot is current),
+    remove except on `needs_approval` (resume keeps using it).
     Merge and cleanup are handled separately; errors land in the record and
     log, the run status stays untouched. On a merge error the worktree
     is kept — it contains the unmerged state. The worktree lease is always
@@ -419,14 +483,12 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     errors: dict[str, str] = {}
     try:
         pause_saved = False
-        if paused:
-            pause_saved = _eng()._save_pause_artifacts(rn)
         if not rn.worktree:
+            if paused:
+                pause_saved = _eng()._save_pause_artifacts(rn)
             errors["scratch_cleanup_error"] = _eng()._cleanup_scratch(rn.run_id, rn.emit) or ""
         else:
-            errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
-            if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
-                errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+            errors, pause_saved = _finish_worktree(rn, paused)
         _release_paused_branch(rn, pause_saved)
     finally:
         # Release the lease only after merge and cleanup: until then the run still works in the worktree.

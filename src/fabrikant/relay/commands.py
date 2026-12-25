@@ -20,8 +20,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from .. import httpsafe, runs, sandbox
+from .. import httpsafe, procs, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
+from ..gitops import ENV_FILE_VAR, GH_IDENTITY_VAR, PROJECT_ENV_FILE_VAR, cleared_tokens, process_env
+from ..hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
+from ..hosting.gitlab import TOKEN_FILE_ENV as GITLAB_TOKEN_FILE_ENV
 from ..i18n import t
 from ..runmodel import FailureKind, Run, RunStatus, StepStatus
 from ..secrets import _redact
@@ -369,15 +372,34 @@ def checkout(ctx: RelayContext, issue: int) -> str:
     return f"relay #{issue} s{plan.session}/{plan.max_sessions}: Checkout ({detail}) · end {plan.hard_deadline}"
 
 
+def _verify_host_env() -> dict[str, str]:
+    """Host env for verify: `process_env()` without hosting tokens or token-file variables.
+
+    `cleared_tokens()` covers GitHub only, so the GitLab token is named here.
+    """
+    drop = {
+        *cleared_tokens(),
+        GH_IDENTITY_VAR,
+        ENV_FILE_VAR,
+        PROJECT_ENV_FILE_VAR,
+        GITLAB_TOKEN_ENV,
+        GITLAB_TOKEN_FILE_ENV,
+    }
+    return {k: v for k, v in process_env().items() if k not in drop}
+
+
 def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
     """Run the verify command where the agent ran: it executes files the session just changed.
 
     With the sandbox on (ADR 0054) it runs in the agent container with the agent env and without a
-    GitHub token; otherwise on the host, like the agent itself."""
+    hosting token; otherwise on the host, with `PATH`, `HOME` and the hosting selection but no
+    GitHub/GitLab token and no token-file variable (also not the project's `github_env_file`).
+    The host path runs in its own process group (`procs.run_group`), so a timeout kills the whole
+    command tree."""
     if sandbox.sandbox_enabled():
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
-    return subprocess.run(["sh", "-c", command], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout, env=_verify_host_env())
 
 
 def run_verify(command: str, cwd: Path, timeout: int) -> str:

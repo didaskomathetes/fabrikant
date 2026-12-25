@@ -485,7 +485,7 @@ function memoryChangeReviewHtml(rv) {
        <div class="inboxdim">${esc(t("memoryChange.similarHint"))}</div>`
     : `<span class="inboxdim">${esc(rv.similar_error || t("memoryChange.noSimilar"))}</span>`;
   const base = rv.op === "update" && rv.base
-    ? `<div class="mcbase"><div class="appr-k">${esc(t("memoryChange.current", { n: rv.base.version }))}</div>${memoryContentHtml(rv.base)}</div>` : "";
+    ? `<div class="mcbase"><div class="appr-k">${esc(t("memoryChange.current", { n: rv.base.version }))}</div>${memoryContentHtml(rv.base, rv.project)}</div>` : "";
   return `<div class="runapproval mcmeta">
       ${apprRow(t("memoryChange.op"), badge(t(`memoryChange.op.${rv.op}`), `mcop ${esc(rv.op)}`))}
       ${apprRow(t("memoryChange.memory"), link)}
@@ -494,7 +494,7 @@ function memoryChangeReviewHtml(rv) {
       ${rv.source_run_id ? apprRow(t("memoryChange.sourceRun"), `<code>${esc(rv.source_run_id)}</code>`) : ""}
     </div>
     <div class="mcgrid">
-      <div class="mcnew"><div class="appr-k">${esc(t(rv.op === "expire" ? "memoryChange.expiring" : "memoryChange.proposed"))}</div>${memoryContentHtml(shown)}</div>
+      <div class="mcnew"><div class="appr-k">${esc(t(rv.op === "expire" ? "memoryChange.expiring" : "memoryChange.proposed"))}</div>${memoryContentHtml(shown, rv.project)}</div>
       ${base}
     </div>
     ${rv.op === "update" && (rv.body_diff || []).length ? `<div class="mcdiff"><div class="appr-k">${esc(t("memoryChange.bodyDiff"))}</div>${diffHtml(rv.body_diff)}</div>` : ""}

@@ -62,6 +62,18 @@ def test_playwright_installed_with_deps_before_browser_tests():
     assert install < browser
 
 
+def test_postgres_service_has_enough_shared_memory():
+    """Parallel test workers exhaust Docker's 64 MB /dev/shm; health check options stay unchanged."""
+    options = _load()["jobs"]["postgres"]["services"]["postgres"]["options"]
+    shm = re.search(r"--shm-size\s+(\d+)([mg])", options)
+    assert shm is not None, f"--shm-size missing from options: {options}"
+    size_mb = int(shm.group(1)) * (1024 if shm.group(2) == "g" else 1)
+    assert size_mb >= 512
+    assert (
+        '--health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10' in options
+    )
+
+
 def test_default_job_excludes_browser_tests():
     assert any('-m "not browser' in s.get("run", "") for s in _steps(_load()))
 

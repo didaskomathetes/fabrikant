@@ -95,6 +95,8 @@ Each installation has one egress allowlist value (ADR 0051, amendment 2026-12-10
   as the proxy does not start without it either.
 - **Docker:** `FABRIKANT_EGRESS_ALLOWLIST` (or `FABRIKANT_EGRESS_ALLOWLIST_FILE`; `FABRIKANT_CHAT_EGRESS_ALLOWLIST`
   for the chat proxy) in the server's env. Run `fabrikant egress start` to replace the proxy with the new filter.
+  `fabrikant egress status` reports the filter of the running proxy (its mounted filter file) and calls out when
+  it differs from the current configuration.
   The same variable feeds the endpoint-host check, so a missing host fails when the connection is resolved
   (`… is not on the egress allowlist`).
 

@@ -188,9 +188,9 @@ API and MCP cannot create one.
 
 - **What is decided** is the request's subject: the run, loop, step and its position, why the run waits (`gate`:
   `approval`, `approval_when` with the configured expression and the values that matched it, `dynamic`, `human_gate`
-  with its critical reasons, `tier`), the step's `approval_reason` and permissions, the tier, the trigger and the
-  run's issue/PR. The run's approval record holds only a reference: `{reason, step, decision_request}`; the run view
-  shows the request's summary and links it.
+  (critical reasons, or that the loop always asks), `tier`), the step's `approval_reason` and permissions, the tier,
+  the trigger and the run's issue/PR. The run's approval record holds only a reference:
+  `{reason, step, decision_request}`; the run view shows the request's summary and links it.
 - **Deciding:** on the request's page in the inbox (approve, or reject with a note), `fabrikant approve <run>
   [--note …]` / `fabrikant reject <run> --note …`, `fabrikant requests approve|reject <id>`, or `POST /api/approve`
   / `/api/reject` `{project, run_id, note}`. Only a human operator decides; `FABRIKANT_TOKEN`, agents, MCP and the
@@ -382,10 +382,13 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on
   Kubernetes) as coalesced 64 KiB `BLOB`/`bytea` chunks with byte offsets in `run_log_heads`/
   `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port.
-- durable run checkpoints (ADR 0082): the run record names a checkpoint's store and sha
-  (`checkpoint_store`, `checkpoint_sha`); with `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes)
-  the bundle itself lies in `run_artifact_chunks` (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default
-  elsewhere) next to the run log as `runs/<project>/<id>.checkpoint`.
+- durable run checkpoints (ADR 0082): loops that can produce changes (a pushing step, or an agent step in a loop with
+  a push target — a git branch or `on_pr`) leave a checkpoint; a fresh run for the same target (`issue_number`, or the
+  PR head branch — `pr_head_branch`/`pr_head_ref` — for PR-branch loops) recovers it. The run record names a
+  checkpoint's store and sha (`checkpoint_store`, `checkpoint_sha`); with
+  `FABRIKANT_CHECKPOINT_STORE=database` (the default on Kubernetes) the bundle itself lies in `run_artifact_chunks`
+  (1 MiB `BLOB`/`bytea` chunks), with `directory` (the default elsewhere) next to the run log as
+  `runs/<project>/<id>.checkpoint`.
 
 The former JSON backend (`runs/<project>/<id>.json` plus the session log file `sessionlog.db`) was deprecated in
 0.2.0 and removed in 0.3.0. A leftover `FABRIKANT_RUN_STORE` or `FABRIKANT_SESSIONLOG` is rejected at startup

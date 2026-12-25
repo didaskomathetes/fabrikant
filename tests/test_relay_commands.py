@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,6 +16,7 @@ from helpers import http_error, not_none
 from fabrikant import runs, sandbox
 from fabrikant.config import HARNESS_LOCAL_FILE
 from fabrikant.failures import EX_CONFIG, EX_TEMPFAIL, ConfigError
+from fabrikant.gitops import process_env, project_github
 from fabrikant.relay import __main__ as relay_main
 from fabrikant.relay import commands
 from fabrikant.relay import workspace as workspace_mod
@@ -1190,3 +1192,69 @@ def test_verify_never_falls_back_to_the_host_when_the_sandbox_fails(monkeypatch,
 
     assert "no docker" in result
     assert not (tmp_path / "host-marker").exists()
+
+
+@pytest.mark.parametrize("hosting", ["github", "gitlab"])
+def test_verify_on_host_gets_no_hosting_credentials_also_with_github_env_file(tmp_path, monkeypatch, hosting):
+    """The host path stays credential-free like the sandbox on both hosts, even with a project token file, and keeps PATH/HOME."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    token_file = tmp_path / "project-tokens.env"
+    token_file.write_text("GITHUB_TOKEN=project-token-1234\n")
+    dropped = {
+        "GH_TOKEN": "cli-token-1234",
+        "GITHUB_TOKEN": "dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "gitlab-token-1234",
+        "FABRIKANT_ENV_FILE": str(tmp_path / "global.env"),
+        "FABRIKANT_PROJECT_ENV_FILE": str(token_file),
+        "FABRIKANT_GITLAB_TOKEN_FILE": str(tmp_path / "gitlab.token"),
+        "FABRIKANT_GH_IDENTITY": "dev",
+    }
+    for name, value in dropped.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PATH", "/test/bin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FABRIKANT_HOSTING", hosting)
+    captured: list[dict[str, str]] = []
+
+    def fake_run_group(argv, *, timeout: int, cwd: Path, env=None, **kwargs):
+        captured.append(dict(os.environ if env is None else env))
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    with project_github({"github_env_file": str(token_file)}):
+        if hosting == "github":
+            assert process_env()["GITHUB_TOKEN"] == "project-token-1234"
+        assert commands._execute_verify("echo ok", tmp_path, 5).returncode == 0
+
+    [env] = captured
+    assert not set(dropped) & set(env)
+    assert env["PATH"] == "/test/bin"
+    assert env["HOME"] == str(tmp_path)
+    assert env["FABRIKANT_HOSTING"] == hosting
+
+
+def test_verify_host_timeout_kills_grandchildren(tmp_path):
+    """The host verify path kills the whole process group, not just the shell."""
+    pidfile = tmp_path / "pid"
+    command = f"sleep 30 & echo $! > '{pidfile}'; wait"
+    started = time.time()
+
+    assert commands.run_verify(command, tmp_path, 1) == "timeout after 1s"
+    assert time.time() - started < 3
+
+    deadline = time.time() + 3
+    while not (pidfile.is_file() and pidfile.read_text().strip()):
+        assert time.time() < deadline, "grandchild wrote no PID"
+        time.sleep(0.02)
+    pid = int(pidfile.read_text())
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"grandchild {pid} survived the timeout")

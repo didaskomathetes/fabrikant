@@ -53,7 +53,7 @@ import contextlib
 import re
 import urllib.error
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 
 from ..context import _cond_matches, _substitute
 from ..failures import ConfigError, Failure, classify_http, failed
@@ -61,7 +61,7 @@ from ..hosting import Provider, get_provider
 from ..hosting.base import HostingRefused
 from ..i18n import t
 from ..runmodel import FailureKind, register_created_issues
-from .pr import normalize_labels
+from .pr import normalize_labels, parse_labels
 
 ACTIONS = ("create", "edit", "label", "close", "list", "block")
 _NUMBERLESS = ("create", "list")  # actions without a required `number`
@@ -83,14 +83,7 @@ def _labels(value: object, ctx: Mapping[str, object]) -> list[str]:
 
     Scalars (e.g. `labels: 42`) count as one label instead of crashing.
     """
-    if value is None:
-        return []
-    if isinstance(value, str):
-        items: Iterable[object] = value.split(",")
-    elif isinstance(value, Iterable) and not isinstance(value, Mapping):
-        items = value
-    else:
-        items = [value]
+    items = parse_labels(value)
     return normalize_labels(_substitute(str(i), ctx) for i in items)
 
 

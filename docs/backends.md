@@ -144,7 +144,7 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
 
 ## codex (OpenAI Codex CLI)
 
-One-shot: `send_prompt` starts `codex exec --json --sandbox … [--model …]` in the workdir, prompt via stdin (no
+One-shot: `send_prompt` starts `codex exec --json -c approval_policy="never" --sandbox … [--model …]` in the workdir (the approval policy is fixed to `never` so unattended runs never wait for or reject an approval request), prompt via stdin (no
 argument limits, no shell interpolation). `poll` waits for the exit — exit 0 = `done` (the last agent message of the
 JSONL events as text), otherwise `failed` with the error event's message, else the `ERROR:` lines of stderr as the
 failure text (deduplicated; codex prints banners, warnings and the prompt before them), else stderr. `cancel` kills the process group (killpg) — no orphans.
@@ -279,7 +279,11 @@ Can be enabled individually; see the ADRs.
   (runtime unavailable) and the summary names the pod's termination reason and kubelet message (e.g. `Evicted` and
   the EmptyDir limit) when the pod status is readable. When the command exits, processes it left in the pod are ended (as Docker's `--init` does). Orphaned
   pods of the installation (`FABRIKANT_K8S_INSTALLATION`, required and unique among the servers sharing the
-  namespace) are removed at server start; a pod that no client claims ends by itself. The execution environment
+  namespace) are removed at server start; a pod that no client claims ends by itself. At server start the
+  runtime logs the API endpoint and namespace before its first API call, checks pod-list access with short
+  connect/read timeouts (5 s), and exits non-zero naming the endpoint and likely causes (NetworkPolicy, missing
+  service account token, RBAC) when the API is unreachable instead of hanging silently until the startup probe
+  restarts the container. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
   server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec` and

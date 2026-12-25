@@ -535,6 +535,7 @@
   "memory.col.updated": "since",
   "memory.scopes": "scopes",
   "memory.wholeProject": "the whole project",
+  "memory.everyProject": "every project (global)",
   "memory.tags": "tags",
   "memory.validUntil": "valid until",
   "memory.back": "all memories",
