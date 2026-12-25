@@ -182,6 +182,7 @@ One step of a loop. `type` selects the step kind; the per-type fields are listed
 | `keywords` | list of string | optional | human_gate: keywords that make the gate critical (default: GDPR/data-loss/migration terms). |
 | `adr_paths` | list of string | optional | human_gate: paths whose touch always makes the gate critical (default: docs/adr). |
 | `llm` | boolean | optional | human_gate: use an LLM critique in addition to the heuristics. |
+| `always` | boolean | optional | human_gate: always pause for approval after running the check, even when it finds nothing critical (the request names critical reasons if there are any, otherwise that the loop always asks). |
 | `routes` | object | optional | alert_route: alert category -> target loop (or none) (ADR 0045). Required; targets must be loops of this project and the route graph must be acyclic. |
 | `fallback` | string | optional | alert_route: target loop for unknown categories. |
 | `item` | string | optional | escalation: the item to escalate (issue/PR reference, template allowed). |

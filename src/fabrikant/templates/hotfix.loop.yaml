@@ -1,5 +1,5 @@
 # Loop template `hotfix` (ADR 0067): issue with a hotfix label → fast fix branch →
-# lint/test → PR on a release branch → one review round → human gate → merge.
+# lint/test → PR on a release branch → one review round → human gate (always) → merge.
 # Unlike `develop`: single review round, tight timeouts, `skip_blocked: false`
 # (a hotfix cuts ahead of dependency gates), and the base is a release branch.
 # Usage (ADR 0047):  hotfix: {use: hotfix, with: {repo: ..., prompt_file: ..., base: release/1.0, ...}}
@@ -29,7 +29,8 @@ params:
   poll: 30  # seconds between two polls of the trigger
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
-  tier: 2
+  # Tier 1: the human_gate always asks before the merge; a tier-2 gate would add a redundant pause after it.
+  tier: 1
   triggers:
     - type: on_issue
       repo: "{repo}"
@@ -103,6 +104,7 @@ loop:
       repo: "{repo}"
       provider: "{gate_provider}"
       adr_paths: "{adr_paths}"
+      always: true  # a person approves every hotfix merge (ADR 0067)
     - name: merge
       type: pr_merge
       repo: "{repo}"

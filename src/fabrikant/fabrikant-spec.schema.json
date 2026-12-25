@@ -694,6 +694,7 @@
         "keywords": { "x-types": ["human_gate"], "type": "array", "items": { "type": "string" }, "description": "human_gate: keywords that make the gate critical (default: GDPR/data-loss/migration terms)." },
         "adr_paths": { "x-types": ["human_gate"], "type": "array", "items": { "type": "string" }, "description": "human_gate: paths whose touch always makes the gate critical (default: docs/adr)." },
         "llm": { "x-types": ["human_gate"], "type": "boolean", "description": "human_gate: use an LLM critique in addition to the heuristics." },
+        "always": { "x-types": ["human_gate"], "type": "boolean", "description": "human_gate: always pause for approval after running the check, even when it finds nothing critical (the request names critical reasons if there are any, otherwise that the loop always asks)." },
         "routes": {
           "x-types": ["alert_route"],
           "type": "object",
