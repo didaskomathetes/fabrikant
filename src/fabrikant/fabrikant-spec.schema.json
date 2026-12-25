@@ -289,6 +289,7 @@
         "reviewer": { "$ref": "#/$defs/agent_role" },
         "max_session_minutes": { "$ref": "#/$defs/numeric", "description": "Session length cap from the brief (integer >= 1, default 35)." },
         "verify_timeout": { "$ref": "#/$defs/numeric", "description": "Verify timeout in seconds (integer >= 1, default 300)." },
+        "verify_host_tokens": { "type": "boolean", "description": "Without the sandbox: true = the verify command gets the host environment including the general hosting tokens, false = no GitHub/GitLab token and no token-file variable. Default false." },
         "audit_timeout": { "$ref": "#/$defs/numeric", "description": "Audit agent timeout in seconds (integer >= 1, default 1200)." },
         "audit": { "type": "boolean", "description": "Enable the audit loop (default true)." },
         "retry": { "$ref": "#/$defs/retry" },

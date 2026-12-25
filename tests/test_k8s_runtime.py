@@ -19,6 +19,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any, cast
@@ -346,8 +347,10 @@ def test_diagnose_lists_pods_in_the_namespace(monkeypatch):
     assert "403" in (runtime.KubernetesRuntime(SETTINGS).diagnose() or "")
 
 
-def test_diagnose_logs_the_endpoint_first_and_fails_on_timeout(monkeypatch, logs):
+@pytest.mark.parametrize("required", [False, True])
+def test_unreachable_api_at_start_fails_only_when_required(monkeypatch, logs, required):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
+    deleted: list[str] = []
 
     class _Unreachable:
         endpoint = "https://10.96.0.1:443"
@@ -355,14 +358,33 @@ def test_diagnose_logs_the_endpoint_first_and_fails_on_timeout(monkeypatch, logs
         def can_list_pods(self):
             raise MaxRetryError(None, "/api", ConnectTimeoutError(None, "timed out"))  # type: ignore[arg-type]
 
+        def delete_pods(self, selector):
+            deleted.append(selector)
+            return 1
+
     monkeypatch.setattr(runtime, "runtime_api", lambda s: _Unreachable())
-    with pytest.raises(sandbox.SandboxError) as exc:
-        runtime.KubernetesRuntime(SETTINGS).diagnose()
-    text = str(exc.value)
+    rt = runtime.KubernetesRuntime(replace(SETTINGS, api_required=required))
+    if required:
+        with pytest.raises(sandbox.SandboxError) as exc:
+            rt.diagnose()
+        text = str(exc.value)
+    else:
+        text = rt.diagnose() or ""
+        assert rt.sweep() == 0 and deleted == []  # does not wait for the unreachable API a second time
     assert "https://10.96.0.1:443" in text and "ns" in text
     assert "NetworkPolicy" in text and "service account token" in text and "RBAC" in text
     out = logs()
     assert "https://10.96.0.1:443" in out and "ns" in out
+
+
+@pytest.mark.parametrize(("value", "expected"), [("", True), ("true", True), ("False", False)])
+def test_api_required_setting(value, expected):
+    assert K8sSettings.from_env({**_BASE_ENV, "FABRIKANT_K8S_API_REQUIRED": value}).api_required is expected
+
+
+def test_api_required_rejects_other_values():
+    with pytest.raises(SettingsError, match="FABRIKANT_K8S_API_REQUIRED"):
+        K8sSettings.from_env({**_BASE_ENV, "FABRIKANT_K8S_API_REQUIRED": "maybe"})
 
 
 def test_is_unreachable_inspects_the_whole_error_chain():
