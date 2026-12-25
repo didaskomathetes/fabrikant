@@ -45,7 +45,10 @@ class ConnectionEndpointsMixin(HandlerBase):
     def _connection_put(self, name: str) -> None:
         """PUT /api/connections/<name>: create/change. A missing ``secret`` keeps the stored one,
         ``clear_secret: true`` deletes it. A missing ``models`` keeps the stored model list (a
-        client that does not send models must not wipe them)."""
+        client that does not send models must not wipe them). A ``claude_code`` connection with a
+        secret requires ``auth_mode`` (``api_key`` or ``subscription``); an update keeping the stored
+        secret must send it again. Changing the driver cannot keep a stored secret — enter a new
+        secret or clear the old one."""
         payload = self._read_json()
         if payload is None:
             return

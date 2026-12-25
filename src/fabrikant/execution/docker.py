@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import subprocess
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -111,6 +112,27 @@ class DockerRuntime:
 
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
         return sandbox.docker_cli_env(env)
+
+    def stop_agent(self, session_id: str, timeout: float) -> None:
+        """Signal the entrypoint inside the container to stop the agent and still export the result."""
+        try:
+            p = subprocess.run(
+                [
+                    DOCKER_CLI,
+                    "exec",
+                    sandbox.container_name(session_id),
+                    "sh",
+                    "-c",
+                    sandbox.STOP_AGENT_SCRIPT,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            raise sandbox.SandboxError(str(e)) from e
+        if p.returncode != 0:
+            raise sandbox.SandboxError((p.stderr or p.stdout or f"docker exec exit {p.returncode}").strip())
 
     def stop(self, session_id: str) -> None:
         with _LOCK:

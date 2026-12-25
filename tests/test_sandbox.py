@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -1153,6 +1155,44 @@ def test_finish_exchange_reports_oserror_instead_of_raising(repo, monkeypatch):
     assert not ex.tmpdir.exists()
 
 
+def test_stop_exchange_without_session_and_stop_errors(repo, tmp_path):
+    no_session = sandbox.Exchange(tmpdir=tmp_path / "no-session", base="", ref="refs/x")
+    assert sandbox.stop_exchange(no_session) is None
+    ex = sandbox.Exchange(tmpdir=tmp_path / "stop-err", base="", ref="refs/y", session_id="sid")
+    error = sandbox.stop_exchange(ex, lambda sid: (_ for _ in ()).throw(OSError("down")))
+    assert isinstance(error, sandbox.SandboxError) and "down" in str(error)
+    rejected = sandbox.stop_exchange(ex, lambda sid: (_ for _ in ()).throw(sandbox.SandboxError("refused")))
+    assert isinstance(rejected, sandbox.SandboxError) and "refused" in str(rejected)
+
+
+def test_finish_exchange_unexpected_stop_error_still_discards(repo):
+    ex = sandbox.prepare_exchange("sid-stop-boom", str(repo))
+    with pytest.raises(RuntimeError, match="boom"):
+        sandbox.finish_exchange(ex, str(repo), stop=lambda sid: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert not ex.tmpdir.exists()
+
+
+def test_apply_result_apply_failure_leaves_worktree_and_merge_state_unchanged(repo, tmp_path):
+    """A host apply that fails (conflict with a local change) rolls back the pending merge state and
+    leaves the worktree exactly as before the takeover; the exchange is dropped by finish_host."""
+    ex = sandbox.prepare_exchange("sid-apply-fail", str(repo))
+    clone = _container_clone(ex, repo, tmp_path)
+    (clone / "a.txt").write_text("agent\n")
+    _bundle_container_result(ex, clone)
+    for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"):
+        (repo / ".git" / name).write_text("stale\n", encoding="ascii")
+    (repo / "a.txt").write_text("local\n")  # conflicts with the result patch (base: one)
+    before = _sh(repo, "git", "status", "--porcelain")
+    error = sandbox.finish_host(ex, str(repo))
+    assert isinstance(error, sandbox.SandboxError)
+    assert (repo / "a.txt").read_text() == "local\n"
+    assert _sh(repo, "git", "status", "--porcelain") == before
+    for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"):
+        assert (repo / ".git" / name).read_text(encoding="ascii") == "stale\n"
+    assert not ex.tmpdir.exists()
+    assert _sh(repo, "git", "for-each-ref", "refs/fabrikant") == ""
+
+
 def test_result_with_symlink_is_rejected(repo):
     ex = sandbox.prepare_exchange("sid-link", str(repo))
     _forge_result_head(ex, repo, f"120000 blob {_blob(repo, '/root/.config/fabrikant/fabrikant.env')}\tlink\n", ex.base)
@@ -1201,6 +1241,56 @@ def _local_container(monkeypatch, tmp_path: Path) -> None:
 
     monkeypatch.setattr(sandbox, "render_docker_cmd", render)
     monkeypatch.setattr(sandbox, "docker_cli_env", lambda env: {**os.environ, **env, "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+def test_entrypoint_restores_sigint_and_sigquit_for_the_agent(repo, tmp_path):
+    """A background command in a non-interactive shell inherits SIG_IGN for INT/QUIT; the agent must
+    see the default handlers instead so Ctrl+C-style signals and `kill -INT` work inside the sandbox."""
+    ex = sandbox.prepare_exchange("sid-signals", str(repo))
+    agent = (
+        "python3 -c 'import signal; "
+        "print(signal.getsignal(signal.SIGINT) is signal.default_int_handler, "
+        "signal.getsignal(signal.SIGQUIT) is signal.SIG_DFL)'"
+    )
+    try:
+        p = _run_container(ex, tmp_path, agent)
+        assert p.returncode == 0, p.stderr
+        assert p.stdout.strip() == b"True True"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_entrypoint_starts_agent_without_default_signal_when_env_lacks_it(repo, tmp_path):
+    """Images with an older env (no --default-signal) still run the command and keep its exit code."""
+    real_env = shutil.which("env")
+    assert real_env is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_env = bin_dir / "env"
+    fake_env.write_text(
+        f'#!/bin/sh\ncase "$1" in --default-signal=*) exit 125 ;; esac\nexec {shlex.quote(real_env)} "$@"\n'
+    )
+    fake_env.chmod(0o755)
+    ex = sandbox.prepare_exchange("sid-old-env", str(repo))
+    script = sandbox.entrypoint_script(
+        work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    try:
+        p = subprocess.run(
+            ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", "printf 'ran'; exit 7"],
+            env=env,
+            capture_output=True,
+        )
+        assert p.returncode == 7, p.stderr
+        assert p.stdout == b"ran"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
 
 
 def test_entrypoint_ref_writing_commands_carry_an_identity():
@@ -1558,3 +1648,186 @@ def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_p
             assert (gh_dir / "token").read_text() == "tok-1"
         finally:
             ref.stop()
+
+
+# --- agent timeout: stop only the agent, keep its work (issue #1077) -------------------------------
+
+
+def _start_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> tuple[subprocess.Popen[bytes], Path]:
+    script = sandbox.entrypoint_script(
+        work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
+    )
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    p = subprocess.Popen(
+        ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", agent],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    pidfile = ex.out_dir / sandbox.ENTRYPOINT_PID_NAME
+    deadline = time.monotonic() + 10
+    while not pidfile.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert pidfile.exists()
+    return p, pidfile
+
+
+def test_timeout_stop_keeps_commits_and_uncommitted_changes_and_kills_children(repo, tmp_path):
+    """A timeout signals only the agent: its process tree stops, the entrypoint still exports the
+    result bundle (own commits + uncommitted changes) and the host applies it."""
+    ex = sandbox.prepare_exchange("sid-stop", str(repo))
+    child = tmp_path / "after-stop"
+    agent = (
+        "echo committed > committed.txt && git add committed.txt && "
+        "git -c user.name=a -c user.email=a@a commit -q -m agent; "
+        f"(sleep 0.4; echo late > {child}) & "
+        "printf '\\nuncommitted\\n' >> a.txt; echo ready; sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "container-work" / "repo" / "committed.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        deadline = time.monotonic() + 10
+        while (
+            "uncommitted" not in (tmp_path / "container-work" / "repo" / "a.txt").read_text()
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        time.sleep(0.6)
+        assert not child.exists(), "a child of the agent wrote after the stop"
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (repo / "committed.txt").read_text() == "committed\n"
+        assert "uncommitted" in (repo / "a.txt").read_text()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_result_falls_back_to_latest_commit_when_uncommitted_cannot_be_committed(repo, tmp_path):
+    """A leftover git lock makes the result commit fail on a normal end: the bundle still carries the
+    agent's commits, but the failed export is an exchange failure (EX_EXCHANGE)."""
+    ex = sandbox.prepare_exchange("sid-lock", str(repo))
+    agent = (
+        "echo committed > committed.txt && git add committed.txt && "
+        "git -c user.name=a -c user.email=a@a commit -q -m agent && "
+        ": > .git/index.lock && echo uncommitted > b.txt"
+    )
+    p = _run_container(ex, tmp_path, agent)
+    assert p.returncode == sandbox.EX_EXCHANGE, p.stderr
+    assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+    assert sandbox.finish_exchange(ex, str(repo)) is None
+    assert (repo / "committed.txt").read_text() == "committed\n"
+    assert not (repo / "b.txt").exists()
+
+
+def test_timeout_stop_result_falls_back_to_latest_commit_when_uncommitted_cannot_be_committed(repo, tmp_path):
+    """For a stopped agent a failed result commit is not an exchange error: the bundle still carries
+    its commits and the host applies them."""
+    ex = sandbox.prepare_exchange("sid-lock-stop", str(repo))
+    started = tmp_path / "lock-started"
+    agent = (
+        "echo committed > committed.txt && git add committed.txt && "
+        "git -c user.name=a -c user.email=a@a commit -q -m agent && "
+        f": > .git/index.lock && echo uncommitted > b.txt && : > {started} && sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert started.exists()
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (repo / "committed.txt").read_text() == "committed\n"
+        assert not (repo / "b.txt").exists()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_timeout_stop_kills_the_agent_pid_when_no_process_carries_the_marker(repo, tmp_path):
+    """Between fork and exec the agent has no marker yet: the running agent pid itself still stops."""
+    ex = sandbox.prepare_exchange("sid-no-marker", str(repo))
+    started = tmp_path / "no-marker-started"
+    agent_pidfile = tmp_path / "no-marker.pid"
+    agent = (
+        f"exec env -u {sandbox.AGENT_MARKER_VAR} sh -c "
+        f"'echo $$ > {shlex.quote(str(agent_pidfile))}; : > {shlex.quote(str(started))}; exec sleep 30'"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not (started.exists() and agent_pidfile.exists()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert started.exists() and agent_pidfile.exists()
+        agent_pid = int(agent_pidfile.read_text())
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(agent_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail(f"agent process {agent_pid} is still alive after the stop")
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_timeout_stop_kills_reparented_and_term_ignoring_processes(repo, tmp_path):
+    """The stop finds agent processes by their inherited run marker, including processes whose parent
+    already exited, and escalates to KILL for a process that ignores TERM."""
+    ex = sandbox.prepare_exchange("sid-orphan", str(repo))
+    started = tmp_path / "stop-started"
+    orphan_pidfile = tmp_path / "orphan.pid"
+    stubborn_pidfile = tmp_path / "stubborn.pid"
+    agent = (
+        f"( sh -c 'echo $$ > {orphan_pidfile}; sleep 30' & )\n"
+        f"( sh -c 'echo $$ > {stubborn_pidfile}; trap \"\" TERM; sleep 30' & )\n"
+        f": > {started}\n"
+        "sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while (
+            not (started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists())
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        assert started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists()
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        for pidfile in (orphan_pidfile, stubborn_pidfile):
+            pid = int(pidfile.read_text())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail(f"agent process {pid} is still alive after the stop")
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()

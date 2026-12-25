@@ -1401,7 +1401,7 @@ class _FakeCluster(cluster.Cluster):
         self.uploads.append(data)
         self.calls.append(("upload", then))
 
-    def run(self, command, sinks, limit):
+    def run(self, command, sinks, limit, *, timeout=None):
         self.calls.append(("run", command[-1]))
         for ch, data in self.output:
             sinks[ch].write(data)
@@ -2129,3 +2129,61 @@ def test_fake_pod_waits_for_its_token_and_ignores_the_wrapper_upload():
     finally:
         uploader.join()
     assert pod.tokens() == [b"tok-1"]
+
+
+def test_stop_agent_signals_the_entrypoint_in_the_pod(monkeypatch):
+    from fabrikant import sandbox as sb
+
+    runs: list[tuple[list[str], int, float | None]] = []
+
+    class _Pod:
+        def run(self, cmd, sinks, limit, *, timeout=None):
+            runs.append((cmd, limit, timeout))
+            return 0
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(pod=lambda name, container: _Pod()))
+    runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)
+    assert runs == [(["sh", "-c", sb.STOP_AGENT_SCRIPT], 4096, 5.0)]
+
+
+def test_stop_agent_uses_private_client_and_passes_the_timeout(monkeypatch):
+    """The stop exec never touches the shared cached client and bounds connect and pump by timeout."""
+    shared = k8s_client.ApiClient(k8s_client.Configuration(host="https://fake"))
+    shared.call_api = object()  # type: ignore[method-assign]
+    seen: dict[str, Any] = {}
+    pump_deadlines: list[float | None] = []
+
+    def fake_stream(api_method, name, namespace, **kwargs):
+        seen["client"] = api_method.__self__.api_client
+        seen["connect_timeout"] = getattr(cluster._EXEC_CONNECT_TIMEOUT_S, "seconds", None)
+        return _FakeExec(b"")
+
+    original_pump = cluster._pump
+
+    def fake_pump(resp, handle, deadline=None, wait=cluster.READ_TIMEOUT_S):
+        pump_deadlines.append(deadline)
+        return original_pump(resp, handle, deadline, wait)
+
+    monkeypatch.setattr(cluster, "ExecStream", lambda resp: resp)
+    monkeypatch.setattr(cluster, "stream", fake_stream)
+    monkeypatch.setattr(cluster, "_pump", fake_pump)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(NS(api_client=shared), s.namespace))
+
+    before = time.monotonic()
+    runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 1.5)
+    after = time.monotonic()
+    assert seen["client"] is not shared
+    assert seen["connect_timeout"] == 1.5
+    assert getattr(cluster._EXEC_CONNECT_TIMEOUT_S, "seconds", None) is None
+    assert pump_deadlines and pump_deadlines[0] is not None
+    assert before + 1.5 <= pump_deadlines[0] <= after + 1.5
+
+
+def test_stop_agent_failure_raises_sandbox_error(monkeypatch):
+    monkeypatch.setattr(
+        runtime,
+        "runtime_api",
+        lambda s: NS(pod=lambda name, container: NS(run=lambda cmd, sinks, limit, *, timeout=None: 1)),
+    )
+    with pytest.raises(sandbox.SandboxError):
+        runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)

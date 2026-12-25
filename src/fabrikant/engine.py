@@ -441,6 +441,7 @@ class _Run:
 # blocks, e.g. LLM usage for cost exporters). The run store must accept every one of them.
 STEP_RESULT_FIELDS = ("usage", "verify", "review", "verdict")
 _BASE_RECORD_KEY = "_base_record"  # step result: fields of the step's own (first) sub-execution record
+_CONNECTION_KEY = "_connection"  # agent step result: name of the connection the session ran on ("" = none)
 _BASE_RECORD_FIELDS = ("summary", "output", "duration_s", "usage")
 _EXISTING_EXTRAS_CTX = "_step_existing_extras"  # engine-internal ctx: stored extra records before this invocation
 
@@ -940,6 +941,7 @@ def _init_record(
                 if not k.startswith(DECISION_VAR_PREFIX)
                 and k not in checkpoint.ENGINE_ONLY_VARS
                 and k != PENDING_FIX_CTX
+                and k != connections.BUILDER_CONNECTION_VAR
             }
     # New: the file may be missing or a queued placeholder (which the start overwrites);
     # resume: on-disk status must be needs_approval (compare-and-set → exactly one resume
@@ -1070,7 +1072,8 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     if initial_vars:
         # `decision_*` are set by the engine only, from the store (_grant_decision, _grant_human_answer): a caller's
         # start variables (manual, API, MCP, a queued run) cannot forge them. `checkpoint*` are engine-only too (a
-        # recovered checkpoint): a caller must not pick the start commit.
+        # recovered checkpoint): a caller must not pick the start commit. Nor may it pick the stored connection of a fix
+        # round (BUILDER_CONNECTION_VAR).
         ctx.update(
             {
                 k: str(v)
@@ -1078,6 +1081,7 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
                 if not k.startswith(DECISION_VAR_PREFIX)
                 and k not in checkpoint.ENGINE_ONLY_VARS
                 and k != PENDING_FIX_CTX
+                and k != connections.BUILDER_CONNECTION_VAR
             }
         )
     if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
@@ -1122,12 +1126,17 @@ def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: 
     # the last agent model + backend + its output as review target.
     if step["type"] == "agent":
         usage = res.get("usage") or {}
-        if usage.get("model"):
-            rn.ctx["last_agent_model"] = usage["model"]
         if usage.get("provider"):
-            rn.ctx["last_agent_backend"] = usage["provider"]
-        # Pass on the variant (reasoning effort) like model/backend; empty = model default.
-        rn.ctx["last_agent_variant"] = str(step.get("variant") or "").strip()
+            # One unit: a step without a provider (legacy `cmd`, skipped) leaves the earlier builder as it is. The
+            # connection is only its name, never the secret; empty variant = model default.
+            rn.ctx.update(
+                {
+                    "last_agent_backend": usage["provider"],
+                    "last_agent_model": usage.get("model") or "",
+                    "last_agent_variant": str(step.get("variant") or "").strip(),
+                    connections.BUILDER_CONNECTION_VAR: res.get(_CONNECTION_KEY) or "",
+                }
+            )
         rn.ctx["last_agent_output"] = res.get("output", "")
     extra = {"usage": res["usage"]} if "usage" in res else {}
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="pass", duration_s=dur, **extra)
@@ -1574,7 +1583,7 @@ def _run_fix_session(ctx: dict, agent_step: dict, prompt: str, emit) -> dict:
     (named/default connection, image context). The gate-fix prompt (gate output: untrusted data) goes
     through no placeholder substitution; the builder step's effective ``extra_context`` and the run's
     human decisions are appended."""
-    agent_step, failure = _with_connection(agent_step)
+    agent_step, _, failure = _with_connection(agent_step)
     if failure is not None:
         return failure
     backend = agent_backend_name(agent_step)
@@ -2161,23 +2170,25 @@ def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]
     }
 
 
-def _with_connection(step: dict) -> tuple[dict, dict | None]:
-    """The step with its named/default connection applied (ADR 0052), or (step, environment failure)."""
+def _with_connection(step: dict) -> tuple[dict, str, dict | None]:
+    """(step with its named/default connection applied (ADR 0052), connection name, environment failure or None)."""
     try:
-        return connections.apply_to_step(step), None
+        applied, name = connections.resolve_step(step)
     except connections.InvalidConnection as e:
-        return step, failed(str(e), FailureKind.ENVIRONMENT)
+        return step, "", failed(str(e), FailureKind.ENVIRONMENT)
+    return applied, name, None
 
 
 def _dispatch_step(ctx: dict, step: dict, emit) -> dict:
     t = step["type"]
-    step, failure = _with_connection(step)
+    step, connection, failure = _with_connection(step)
     if failure is not None:
         return failure
     builtin = _builtin_handlers().get(t)
     if builtin is not None:
         with sandbox.step_image_context(step):  # the step's `image:` name for its executions (#163)
-            return builtin(ctx, step, emit)
+            res = builtin(ctx, step, emit)
+        return {**res, _CONNECTION_KEY: connection} if t == "agent" else res
     if t == "report":
         text = _substitute(step.get("text", ""), ctx)
         w = step.get("write")

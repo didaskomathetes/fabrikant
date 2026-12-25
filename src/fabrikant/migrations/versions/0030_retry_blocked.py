@@ -4,8 +4,8 @@ Adds nullable ``retry_blocked`` flags to ``runs`` and ``steps``: a known failure
 (typically ``transient``) whose automatic retries are nevertheless withheld, e.g. a lost sandbox
 for an agent with a ``github_identity`` that may already have pushed or replied.
 
-Revision ID: 0029
-Revises: 0028
+Revision ID: 0030
+Revises: 0029
 Create Date: 2026-12-25
 """
 
@@ -14,8 +14,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0029"
-down_revision = "0028"
+revision = "0030"
+down_revision = "0029"
 branch_labels = None
 depends_on = None
 

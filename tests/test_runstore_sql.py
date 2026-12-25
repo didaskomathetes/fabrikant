@@ -88,7 +88,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0029"
+    assert version == "0030"
 
 
 @sqlite_only
@@ -555,6 +555,24 @@ def test_no_module_outside_the_store_reads_run_json():
         if re.search(pattern, path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
+
+
+def test_migration_0029_adds_an_empty_auth_mode_to_existing_connections(tmp_path):
+    """0028 → 0029 adds connections.auth_mode; existing rows stay empty (unset) and keep their secret."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'auth_mode.db'}")
+    migrate(engine, "0028")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO connections"
+                " (name, kind, driver, endpoint, model, models, username, secret, is_default, updated_at)"
+                " VALUES ('legacy', 'agent', 'claude_code', '', 'sonnet', '[]', '', 'encrypted-secret', 0, '')"
+            )
+        )
+    migrate(engine)
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT secret, auth_mode FROM connections WHERE name = 'legacy'")).one()
+    assert (row.secret, row.auth_mode) == ("encrypted-secret", "")
 
 
 def test_migration_0028_backfills_extra_record_kinds_for_round_counts(tmp_path):
