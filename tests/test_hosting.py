@@ -1802,7 +1802,7 @@ def test_subprocess_env_hands_the_provider_selection_on(monkeypatch):
     }
     assert subprocess_env({"hosting": "gitlab", "gitlab_base_url": "http://127.0.0.1:8929/api/v4"}) == {
         "FABRIKANT_HOSTING": "gitlab",
-        "FABRIKANT_GITLAB_HOST": "gitlab.com",
+        "FABRIKANT_GITLAB_HOST": "127.0.0.1:8929",
         "FABRIKANT_GITLAB_BASE_URL": "http://127.0.0.1:8929/api/v4",
     }
     assert subprocess_env(
@@ -1817,6 +1817,23 @@ def test_subprocess_env_hands_the_provider_selection_on(monkeypatch):
         "FABRIKANT_GITLAB_HOST": "gitlab.example.org",
     }
     assert subprocess_env({}) == {}
+
+
+@pytest.mark.parametrize(
+    ("base_url", "github", "host"),
+    [
+        ("http://gitlab.example.org/api/v4", "g/r", "gitlab.example.org"),
+        ("https://example.org/gitlab/api/v4", "g/r", "example.org"),
+        ("https://gitlab.example.org:8443/api/v4", "git@gitlab.example.org:g/r.git", "gitlab.example.org:8443"),
+    ],
+)
+def test_subprocess_env_takes_the_host_from_the_base_url(monkeypatch, base_url, github, host):
+    """A step holding the project's token must not be told another host than the one the API calls use."""
+    from fabrikant.hosting import subprocess_env
+
+    monkeypatch.setenv(gitlab_mod.GITLAB_HOST_ENV, "other.example")
+    env = subprocess_env({"hosting": "gitlab", "gitlab_base_url": base_url, "github": github})
+    assert env["FABRIKANT_GITLAB_HOST"] == host
 
 
 def test_subprocess_env_exports_host_inferred_from_the_github_url(monkeypatch):

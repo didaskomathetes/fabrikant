@@ -12,8 +12,9 @@ triggers call `gitops._gh_api` / `_gh_token` / `_gh_diff` / `_gh_dependencies` w
 `api.github.com` URLs (`pr`, `issue`, `pr_merge`, `human_gate`, `notify`, `scheduler`,
 `retry_chains`, `apicommit`, `relay`). That is correct for GitHub, but:
 
-1. **No self-hosted GitLab.** A self-hosted GitLab (e.g. `gitlab.opencode.de`) cannot be used as a
-   host — every call site would have to be rewritten by hand.
+1. **Before this ADR, no self-hosted GitLab.** A self-hosted GitLab (e.g. `gitlab.opencode.de`) could not be used
+   as a host: every call site would have had to be rewritten by hand. This ADR changes that: gitlab.com and
+   self-hosted instances are both supported.
 2. **Provider-specific JSON in the core.** Steps read GitHub fields (`head.sha`, `mergeable`,
    `labels[].name`, …) straight from the API response. That is fragile and not portable.
 3. **No shared contract.** There is no single place defining the operations steps/triggers need
@@ -79,7 +80,8 @@ classDiagram
    - `GitHubProvider` is a thin wrapper around the existing `gitops` helpers — the GitHub path
      stays byte-for-byte the previous one (no behavioural regression).
    - `GitLabProvider` implements the contract over the GitLab REST API v4
-     (`https://<host>/api/v4`, `PRIVATE-TOKEN`).
+     (`https://<host>/api/v4`, or the spec's `gitlab_base_url` for an instance on plain http or under a URL path;
+     `PRIVATE-TOKEN`).
 4. **Selection + credentials (`fabrikant/hosting/select.py`).** `get_provider(repo, spec, role)`
    picks the adapter: explicit `hosting:` spec field → repo-URL host (`github.com` → GitHub,
    otherwise GitLab) → `github:` field → default GitHub (backwards compatible). GitHub identity
