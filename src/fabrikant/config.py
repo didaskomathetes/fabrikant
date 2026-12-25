@@ -603,7 +603,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_WORKTREES", _G, "Root of the run worktrees", "`$XDG_STATE_HOME/fabrikant/worktrees/<installation>`"
     ),
-    EnvVar("FABRIKANT_LANG", _G, "Language of CLI and server messages: `en` or `de`", "`en`"),
+    EnvVar(
+        "FABRIKANT_LANG",
+        _G,
+        "Language of user-facing CLI and server messages: `en` or `de` "
+        "(model prompts, system prompts and MCP instructions stay English)",
+        "`en`",
+    ),
     EnvVar("FABRIKANT_PROFILE", _G, "Deployment profile: `homelab` or `cloud` (`--profile` wins)", "`homelab`"),
     EnvVar(
         "FABRIKANT_LOG_LEVEL", _G, "Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`)", "`INFO`"
@@ -978,6 +984,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_RUN_REQUEST",
         _X,
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_SANDBOX_AGENT_ID",
+        _X,
+        "Marker of one sandbox run on the agent's processes, used to stop all of them",
         internal=True,
     ),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),

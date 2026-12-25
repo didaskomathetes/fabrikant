@@ -10,6 +10,7 @@ import shlex
 import sys
 import time
 import urllib.error
+from collections.abc import Callable
 from email.message import Message
 from pathlib import Path
 from types import ModuleType
@@ -39,6 +40,13 @@ def stored_run(run_id: str, project: str | None = None) -> dict:
 
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+
+
+def escalation_warnings(spec: dict) -> list[str]:
+    """``identity_warnings`` caused by ``escalate_on_fix_failure`` without a matching escalation loop."""
+    from fabrikant import specs
+
+    return [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
 
 
 def load_script(filename: str, name: str, directory: Path = SCRIPTS_DIR) -> ModuleType:
@@ -167,3 +175,13 @@ class ProcessTreeProbe:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"background child survived {event}: FIFO still has a writer")
             time.sleep(0.02)
+
+
+def wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> bool:
+    """Poll `predicate` until it holds or `timeout` elapses, so tests wait for state instead of a fixed time."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()

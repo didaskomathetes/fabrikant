@@ -1,5 +1,5 @@
 # Loop template `hotfix` (ADR 0067): issue with a hotfix label → fast fix branch →
-# lint/test → PR on a release branch → one review round → human gate → merge.
+# lint/test → PR on a release branch → one review round → human gate (always) → merge.
 # Unlike `develop`: single review round, tight timeouts, `skip_blocked: false`
 # (a hotfix cuts ahead of dependency gates), and the base is a release branch.
 # Usage (ADR 0047):  hotfix: {use: hotfix, with: {repo: ..., prompt_file: ..., base: release/1.0, ...}}
@@ -24,12 +24,14 @@ params:
   adr_paths: [docs/adr]  # repo-relative (monorepo: subdirectory prefix)
   commit_add: [":/"]  # repo root — workdir may be a subpath
   review_rounds: 1  # fix rounds after the reviewer requests changes
+  escalate_on_fix_failure: false  # opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs
   fix_timeout: 900  # timeout per fix round, in seconds
   builder_timeout: 1800  # timeout of the builder agent step, in seconds
   poll: 30  # seconds between two polls of the trigger
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
-  tier: 2
+  # Tier 1: the human_gate always asks before the merge; a tier-2 gate would add a redundant pause after it.
+  tier: 1
   triggers:
     - type: on_issue
       repo: "{repo}"
@@ -98,11 +100,13 @@ loop:
       # Fix rounds commit after lint/test of `ship` — same checks before every fix push.
       fix_checks: ["{autofix_cmd}", "{lint_cmd}", "{test_cmd}"]
       fix_checks_sandboxed: true  # runs repo code the fix agent changed (ADR 0054)
+      escalate_on_fix_failure: "{escalate_on_fix_failure}"  # ADR 0059: red fix check → `exhausted` marker + label
     - name: gate
       type: human_gate
       repo: "{repo}"
       provider: "{gate_provider}"
       adr_paths: "{adr_paths}"
+      always: true  # a person approves every hotfix merge (ADR 0067)
     - name: merge
       type: pr_merge
       repo: "{repo}"

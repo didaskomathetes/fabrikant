@@ -174,6 +174,7 @@ def test_the_stored_push_branch_cannot_change(host, projects_dir):
     with pytest.raises(PreconditionError, match="push branch"):
         STORE.update_fields("dp", run_id, {"push_branch": "main"})
     record = STORE.get_record(run_id, "dp")
+    assert record is not None
     with pytest.raises(PreconditionError, match="push branch"):
         STORE.write("dp", run_id, {**record, "push_branch": "other"})
     STORE.update_fields("dp", run_id, {"push_branch": "feat", "note": "same is fine"})

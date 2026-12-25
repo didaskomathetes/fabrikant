@@ -33,10 +33,18 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
-from ..agentenv import CLAUDE_AUTH_VARS, passthrough
+from ..agentenv import CLAUDE_AUTH_VARS, claude_auth_env, is_claude_routing_var, passthrough
 from ..billing import Billing, from_auth
+from ..connections import (
+    CLAUDE_CODE_DRIVER,
+    AuthMode,
+    InvalidConnection,
+    claude_connection_subject,
+    claude_step_subject,
+    validate_claude_auth,
+)
 from ..failures import classify_agent_output
 from ..i18n import t
 from ..runmodel import FailureKind
@@ -172,30 +180,63 @@ class ClaudeCodeBackend(OneShotCliBackend):
         stale_after: int = 900,
         tools: str | None = None,
         allowed_tools: str | None = None,
+        secret: str | None = None,
+        auth_mode: str | AuthMode | None = None,
+        auth_subject: str | None = None,
     ):
         # opencode uses `provider/model`; `claude --model` wants only the model.
         super().__init__(endpoint, model.removeprefix("anthropic/"), stale_after)
         # None = key omitted (backend default); "" = explicitly empty (no tools / no pre-approvals).
         self.tools = None if tools is None else tools.strip()
         self.allowed_tools = None if allowed_tools is None else allowed_tools.strip()
+        # The agent connection's own Claude credential (API key or OAuth token); None = the server's auth.
+        self._secret = (secret or "").strip() or None
+        self._auth_subject = auth_subject or claude_step_subject(CLAUDE_CODE_DRIVER)
+        # Explicit authentication mode (ADR 0052 amendment): never derived from the secret's shape.
+        self._auth_mode: AuthMode | None = (
+            validate_claude_auth(self._secret, auth_mode, subject=self._auth_subject) if self._secret else None
+        )
 
     @classmethod
     def create(cls, step: dict, endpoint: str, model: str, stale_after: int) -> ClaudeCodeBackend:
+        connection = str(step.get("connection") or "").strip()
+        if connection:
+            auth_subject = claude_connection_subject(connection)
+        else:
+            step_name = str(step.get("name") or step.get("type") or CLAUDE_CODE_DRIVER).strip() or CLAUDE_CODE_DRIVER
+            auth_subject = claude_step_subject(step_name)
         return cls(
             endpoint,
             model,
             stale_after=stale_after,
             tools=_opt_csv(step.get("tools")),
             allowed_tools=_opt_csv(step.get("allowed_tools")),
+            secret=str(step.get("password") or ""),
+            auth_mode=step.get("auth_mode"),
+            auth_subject=auth_subject,
         )
 
     # ------------------------------------------------------------------ Hooks
     def _env(self) -> dict:
-        """Explicitly pass through the Claude Code CLI's own auth (ADR 0050)."""
+        """The Claude Code CLI's auth (ADR 0050): the connection's secret if it has one, otherwise the
+        server's own auth variables passed through explicitly."""
+        if self._secret:
+            if self._auth_mode is None:
+                raise InvalidConnection(t("connections.claude_code_auth_mode_required", subject=self._auth_subject))
+            return claude_auth_env(self._auth_mode.value, self._secret)
         return passthrough(CLAUDE_AUTH_VARS)
 
+    def _env_drop(self) -> Callable[[str], bool] | None:
+        """With a connection secret, the server-wide Claude routing (other auth variable, `ANTHROPIC_*`,
+        `CLAUDE_CODE_USE_*` provider switches, Bedrock key) stays out of the step's env."""
+        return is_claude_routing_var if self._secret else None
+
     def billing(self) -> Billing:
-        """API key → ``api`` (always wins in ``-p`` mode), subscription OAuth token → ``subscription``."""
+        """The connection's explicit mode decides: ``api_key`` → ``api``, ``subscription`` → ``subscription``.
+        Without a connection secret, the server's own auth variables are detected as before (API key wins in
+        ``-p`` mode)."""
+        if self._secret:
+            return Billing.API if self._auth_mode is AuthMode.API_KEY else Billing.SUBSCRIPTION
         return from_auth(
             self._env(), api=("ANTHROPIC_API_KEY",), subscription=("CLAUDE_CODE_OAUTH_TOKEN",), api_wins=True
         )
@@ -261,6 +302,15 @@ class ClaudeCodeBackend(OneShotCliBackend):
         failure = classify_agent_output(text)
         if failure.kind is FailureKind.AUTH or result.get("api_error_status") == 401:
             detail = str(result.get("result") or text).strip()[:300]
+            if self._secret:
+                message = t("backends.claude_code.connection_auth_failed", detail=detail)
+                return {
+                    **base,
+                    "status": "failed",
+                    "text": message,
+                    "failure_kind": FailureKind.AUTH.value,
+                    "connection_auth": True,
+                }
             return {
                 **base,
                 "status": "failed",

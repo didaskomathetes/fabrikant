@@ -7,6 +7,7 @@ remaining validation error paths, so every branch of _validate_spec is covered.
 import logging
 
 import pytest
+from helpers import escalation_warnings
 
 from fabrikant import config, specs
 from fabrikant.backends import known_backends
@@ -311,6 +312,91 @@ def test_validate_escalate_on_fix_failure(tmp_path):
             specs._validate_spec(_step(_valid_spec(str(tmp_path)), bad))
 
 
+def _escalation_loop(*, step=None, **trigger):
+    return {
+        "triggers": [{"type": "on_pr", "repo": "o/r", "labels": ["bug", config.HUMAN_LABEL], **trigger}],
+        "steps": [{"type": "escalation", "repo": "o/r", **(step or {})}],
+    }
+
+
+def _fix_escalation_spec(tmp_path, *escalation_loops, steps=None, triggers=None, escalate=True):
+    """A project whose loop ``l1`` opens (or, with ``triggers``, reviews) pull requests with failing fix rounds."""
+    spec = _valid_spec(str(tmp_path))
+    review = {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": escalate}
+    opens = [] if triggers else [{"type": "pr", "repo": "o/r", "labels": ["bug"]}]
+    spec["loops"]["l1"]["steps"] = [*(opens if steps is None else steps), review]
+    if triggers:
+        spec["loops"]["l1"]["triggers"] = triggers
+    for i, loop in enumerate(escalation_loops):
+        spec["loops"][f"esc{i}"] = loop
+    return spec
+
+
+HUMAN = config.HUMAN_LABEL
+
+
+@pytest.mark.parametrize(
+    "loops",
+    [
+        [],
+        [_escalation_loop(labels=["other", HUMAN])],
+        [_escalation_loop(labels=["bug", "other", HUMAN])],  # wants a label the PR does not have
+        [_escalation_loop(labels=["bug"])],  # already ran for this head when the PR was opened
+        [_escalation_loop(labels=[])],
+        [_escalation_loop(exclude_labels=["bug"])],
+        [_escalation_loop(states=["closed"])],
+        [_escalation_loop(repo="o/other", step={"repo": "o/other"})],
+        [_escalation_loop(step={"repo": "o/other"})],
+        [_escalation_loop(labels=["other", HUMAN]), _escalation_loop(step={"label": "ask me"})],
+        [
+            _escalation_loop(labels=["other", HUMAN]),
+            _escalation_loop(labels=["bug", "ask me"], step={"label": "ask me"}),
+        ],
+    ],
+)
+def test_escalate_on_fix_failure_warns_when_no_escalation_loop_starts(tmp_path, loops):
+    (warning,) = escalation_warnings(_fix_escalation_spec(tmp_path, *loops))
+    assert "loop l1 step 1" in warning and "'bug', 'needs human'" in warning and "o/r" in warning
+
+
+@pytest.mark.parametrize(
+    "loop",
+    [
+        _escalation_loop(),
+        _escalation_loop(labels=[HUMAN]),  # accepts the escalated PRs of every loop
+        _escalation_loop(repo="O/R"),
+        _escalation_loop(states=["open", "closed"], exclude_labels=["wip"]),
+    ],
+)
+def test_escalate_on_fix_failure_accepts_a_loop_that_starts(tmp_path, loop):
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, loop)) == []
+
+
+def test_escalate_on_fix_failure_off_does_not_warn(tmp_path):
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, escalate=False)) == []
+
+
+@pytest.mark.parametrize("labels", [["bug", "p1"], "bug,p1"])
+def test_escalate_on_fix_failure_with_two_pr_labels(tmp_path, labels):
+    steps = [{"type": "pr", "repo": "o/r", "labels": labels}]
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, _escalation_loop(), steps=steps)) == []
+    (warning,) = escalation_warnings(_fix_escalation_spec(tmp_path, steps=steps))
+    assert "'bug', 'needs human', 'p1'" in warning
+
+
+def test_escalate_on_fix_failure_checks_every_on_pr_trigger_of_a_review_loop(tmp_path):
+    triggers = [{"type": "on_pr", "repo": "o/r", "labels": [label]} for label in ("bug", "docs")]
+    assert escalation_warnings(_fix_escalation_spec(tmp_path, _escalation_loop(), triggers=triggers[:1])) == []
+    (warning,) = escalation_warnings(_fix_escalation_spec(tmp_path, _escalation_loop(), triggers=triggers))
+    assert "'docs', 'needs human'" in warning
+
+
+def test_escalate_on_fix_failure_counts_labels_an_issue_step_adds(tmp_path):
+    steps = [{"type": "issue", "action": "label", "repo": "o/r", "number": "{pr_number}", "labels": ["bug"]}]
+    spec = _fix_escalation_spec(tmp_path, _escalation_loop(), steps=steps)
+    assert escalation_warnings(spec) == []
+
+
 @pytest.mark.parametrize("review_type", ["review", "pr_review"])
 def test_same_builder_and_review_model_warns(tmp_path, review_type):
     spec = _step(_valid_spec(str(tmp_path)), {"type": "agent", "prompt": "x", "model": " m1 "})
@@ -380,17 +466,6 @@ def test_nested_review_in_verify_checks_uses_builder_model(tmp_path):
     specs._validate_spec(spec)
     (warning,) = specs._review_model_warnings(spec)
     assert "loop l1 step 1: verify-Check 0" in warning
-
-
-def test_escalate_on_fix_failure_warns_without_escalation_step(tmp_path):
-    spec = _step(
-        _valid_spec(str(tmp_path)),
-        {"type": "pr_review", "repo": "o/r", "model": "m", "escalate_on_fix_failure": True},
-    )
-    warnings = [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
-    assert len(warnings) == 1 and "escalation" in warnings[0]
-    spec["loops"]["l1"]["steps"].append({"type": "escalation", "repo": "o/r"})
-    assert not [w for w in specs.identity_warnings(spec, check_push=False) if "escalate_on_fix_failure" in w]
 
 
 @pytest.mark.parametrize("key", ["tools", "allowed_tools"])

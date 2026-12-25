@@ -403,12 +403,15 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
     (:func:`fabrikant.sources.script_drift_warnings`); a push identity whose installation does not reach the
     project repository with the permissions it needs (:func:`push_identity_warnings`); a ``pr_review``
-    ``escalate_on_fix_failure`` without any ``escalation`` step in the project
-    (:func:`_fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same known model as the last
-    ``agent`` step before it (:func:`_review_model_warnings`). Warnings only, never validation errors.
+    ``escalate_on_fix_failure`` without an escalation loop that starts for the pull request
+    (:func:`fabrikant.specs.fix_escalation.fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same
+    known model as the last ``agent`` step before it (:func:`_review_model_warnings`). Warnings only, never
+    validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
+    from .fix_escalation import fix_escalation_warnings  # local: that module needs this one
+
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
         if isinstance(ldef, dict):
@@ -425,7 +428,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         found += sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
-    return found + _host_image_warnings(spec) + _fix_escalation_warnings(spec) + _review_model_warnings(spec)
+    return found + _host_image_warnings(spec) + fix_escalation_warnings(spec) + _review_model_warnings(spec)
 
 
 def _review_model_warnings(spec: dict) -> list[str]:
@@ -457,19 +460,6 @@ def _review_model_warnings(spec: dict) -> list[str]:
                         _t("specs.review_model_equals_builder_model_warning", where=where, model=model.strip())
                     )
     return found
-
-
-def _fix_escalation_warnings(spec: dict) -> list[str]:
-    """pr_review steps with ``escalate_on_fix_failure`` when the project has no ``escalation`` step: the marker
-    would have no escalation run to turn it into a ``human_input`` request (warning only, never an error)."""
-    steps = list(_walk_spec_steps(spec))
-    if any(st.get("type") == "escalation" for _, st in steps):
-        return []
-    return [
-        _t("specs.escalate_on_fix_failure_needs_escalation", where=where)
-        for where, st in steps
-        if st.get("type") == "pr_review" and st.get("escalate_on_fix_failure") is True
-    ]
 
 
 def _host_image_warnings(spec: dict) -> list[str]:

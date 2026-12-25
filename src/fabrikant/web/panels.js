@@ -68,10 +68,17 @@ const connNote = (id, key, text) =>
 
 function connForm(c) {
   const isNew = !c || c.source === "env";
-  const cur = c || { name: "", kind: "agent", driver: "", endpoint: "", model: "", models: [], username: "", secret_set: false, is_default: false };
+  const cur = c || { name: "", kind: "agent", driver: "", endpoint: "", model: "", models: [], username: "", secret_set: false, auth_mode: "", is_default: false };
   connFormBase = cur.models || []; // the stored entries: an unchanged id keeps its pricing fields
   const kindOpts = ["agent", "llm"].map((k) =>
     `<option value="${k}"${cur.kind === k ? " selected" : ""}>${esc(t(`settings.kind.${k}`))}</option>`).join("");
+  const authMode = cur.auth_mode || "";
+  const authModeOpts = [
+    ["", t("settings.authMode.unset")],
+    ["api_key", t("settings.authMode.api_key")],
+    ["subscription", t("settings.authMode.subscription")],
+  ].map(([value, label]) =>
+    `<option value="${value}"${authMode === value ? " selected" : ""}>${esc(label)}</option>`).join("");
   const field = (id, label, val, extra = "") =>
     `<label for="cf-${id}">${esc(label)}</label><input id="cf-${id}" type="text" value="${esc(val)}" autocomplete="off" ${extra}>`;
   $("#connformbox").innerHTML =
@@ -80,6 +87,9 @@ function connForm(c) {
     (isNew ? connNote("cf-name-hint", "settings.nameHint", t("settings.nameHint")) : "") +
     `<label for="cf-kind">${esc(t("settings.kind"))}</label><select id="cf-kind">${kindOpts}</select>` +
     `<label for="cf-driver">${esc(t("settings.driver"))}</label><select id="cf-driver"></select>` +
+    `<span id="cf-auth-mode-row" style="display:contents">` +
+    `<label for="cf-auth-mode">${esc(t("settings.authMode"))}</label><select id="cf-auth-mode">${authModeOpts}</select>` +
+    `</span>` +
     field("endpoint", t("settings.endpoint"), cur.endpoint, 'aria-describedby="cf-endpoint-hint"') +
     connNote("cf-endpoint-hint", "settings.endpointHint", t("settings.endpointHint")) +
     // Agent connections keep the free-text model field; LLM connections edit the model list below
@@ -107,7 +117,7 @@ function connForm(c) {
   syncConnDriver(cur.driver);
   connInitModelRows(cur);
   $("#cf-secret").addEventListener("input", syncSecretHint);
-  $("#cf-driver").addEventListener("change", syncEndpointHint);
+  $("#cf-driver").addEventListener("change", () => { syncEndpointHint(); syncAuthModeRow(); });
 }
 
 // Short secrets are not masked by log masking (secrets.MIN_SECRET_LEN) — hint about that while typing.
@@ -193,6 +203,13 @@ function syncConnDriver(selected) {
   $("#cf-model-row").style.display = kind === "agent" ? "contents" : "none";
   $("#cf-models-row").style.display = kind === "llm" ? "contents" : "none";
   syncEndpointHint();
+  syncAuthModeRow();
+}
+
+// Only claude_code agent connections use an explicit authentication mode for their secret.
+function syncAuthModeRow() {
+  const isClaude = $("#cf-kind").value === "agent" && $("#cf-driver").value === "claude_code";
+  $("#cf-auth-mode-row").style.display = isClaude ? "contents" : "none";
 }
 
 // Only the HTTP LLM driver expects the full chat completions URL.
@@ -220,6 +237,7 @@ async function saveConnection(e) {
     Object.assign(body, connModelsPayload());
   } else {
     body.model = val("model");
+    if (body.driver === "claude_code") body.auth_mode = $("#cf-auth-mode").value;
   }
   try {
     await api(`/api/connections/${encodeURIComponent(val("name"))}`, {

@@ -108,10 +108,13 @@ def current(project: str, run_id: str) -> CancelToken | None:
         return _tokens.get((project, run_id))
 
 
-def requested(project: str, run_id: str) -> bool:
-    """Whether the run's cancellation was requested (False when no token is active)."""
+def requested(project: str, run_id: str, *, force: bool = False) -> bool:
+    """Whether the run's cancellation was requested (False when no token is active).
+
+    Polls the run store at most every :data:`POLL_INTERVAL_S`; ``force`` reads it fresh, for
+    checks that must observe a request shortly before or after an irreversible action."""
     token = current(project, run_id)
-    return bool(token and token.check())
+    return bool(token and token.check(force=force))
 
 
 def _requested_now(project: str, run_id: str) -> bool:
@@ -257,7 +260,8 @@ def request_cancel(project: str, run_id: str, *, actor: str | None = None, note:
     if status not in (RunStatus.QUEUED.value, RunStatus.NEEDS_APPROVAL.value):
         return record
     if status == RunStatus.NEEDS_APPROVAL.value:
-        approval = record.get("approval") if isinstance(record.get("approval"), dict) else {}
+        raw_approval = record.get("approval")
+        approval = raw_approval if isinstance(raw_approval, dict) else {}
         request_id = str(approval.get("decision_request") or "")
         if request_id:
             with contextlib.suppress(Exception):

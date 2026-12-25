@@ -6,7 +6,7 @@ import pytest
 from helpers import not_none
 
 from fabrikant import config, connections, llm, secrets
-from fabrikant.connections import Connection, ConnectionKind, InvalidConnection, ModelSpec, Source
+from fabrikant.connections import AuthMode, Connection, ConnectionKind, InvalidConnection, ModelSpec, Source
 from fabrikant.tokens import TokenCounts
 
 AGENT = ConnectionKind.AGENT
@@ -21,6 +21,11 @@ def _agent(name="oc", **kw) -> Connection:
 def _llm(name="local", **kw) -> Connection:
     base = {"driver": "http", "endpoint": "http://x/v1/chat/completions", "model": "m", "secret": "key-secret-123"}
     return Connection(name=name, kind=LLM, **{**base, **kw})
+
+
+def _claude(name="cc", **kw) -> Connection:
+    base = {"driver": "claude_code", "model": "sonnet", "secret": "sk-ant-api03-connection", "auth_mode": "api_key"}
+    return Connection(name=name, kind=AGENT, **{**base, **kw})
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +56,8 @@ def test_validate_rejects(conn):
 
 def test_validate_accepts_cli_and_oneshot_backend():
     _llm(name="c", driver="claude", endpoint="", secret="").validate()
-    _agent(name="cc", driver="claude_code", endpoint="", model="m").validate()
+    _agent(name="cc", driver="claude_code", endpoint="", model="m", secret="").validate()
+    _claude().validate()
     # built-in opencode provider: no endpoint needed, only a model
     _llm(name="oc", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free", secret="").validate()
 
@@ -78,6 +84,172 @@ def test_builtin_opencode_connection_is_an_opencode_cli_provider():
         "key": "",
         "models": [],
     }
+
+
+def test_from_payload_rejects_unknown_auth_mode():
+    with pytest.raises(InvalidConnection) as exc:
+        Connection.from_payload(
+            "cc",
+            "agent",
+            {
+                "driver": "claude_code",
+                "model": "m",
+                "secret": "sk-ant-oat01-test",
+                "auth_mode": "bogus",
+            },
+        )
+    assert "auth_mode" in str(exc.value) and "bogus" not in str(exc.value)
+
+
+def test_invalid_auth_mode_error_never_echoes_the_submitted_value():
+    conn = _claude(secret="", auth_mode="sk-ant-api03-pasted-into-the-wrong-field")
+    with pytest.raises(InvalidConnection) as exc:
+        conn.validate()
+    message = str(exc.value)
+    assert "auth_mode" in message and "pasted-into-the-wrong-field" not in message
+
+
+def test_claude_code_secret_requires_an_explicit_auth_mode():
+    conn = _claude(secret="sk-ant-oat01-test", auth_mode=None)
+    with pytest.raises(InvalidConnection) as exc:
+        conn.validate()
+    message = str(exc.value)
+    assert conn.name in message and "auth_mode" in message
+    assert "sk-ant-oat01-test" not in message
+
+
+def test_claude_code_auth_mode_checks_the_secret_prefix():
+    _claude(secret="sk-ant-api03-key", auth_mode="api_key").validate()
+    _claude(secret="sk-ant-oat01-token", auth_mode="subscription").validate()
+    for conn in (
+        _claude(secret="sk-ant-oat01-token", auth_mode="api_key"),
+        _claude(secret="sk-ant-api03-key", auth_mode="subscription"),
+    ):
+        with pytest.raises(InvalidConnection) as exc:
+            conn.validate()
+        message = str(exc.value)
+        assert conn.name in message and "sk-ant-api" in message
+        assert conn.secret not in message
+
+
+@pytest.mark.parametrize("conn", [_agent(auth_mode="api_key"), _llm(auth_mode="subscription")])
+def test_auth_mode_is_refused_for_non_claude_code_connections(conn):
+    with pytest.raises(InvalidConnection) as exc:
+        conn.validate()
+    assert conn.name in str(exc.value) and "auth_mode" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("mode", "secret"),
+    [("api_key", "sk-ant-api03-persist"), ("subscription", "sk-ant-oat01-persist")],
+)
+def test_save_persists_auth_mode_without_exposing_the_secret(mode, secret):
+    connections.save_connection(_claude(name="cc", secret=secret, auth_mode=mode))
+    saved = connections.get_connection("cc", AGENT)
+    assert saved is not None and saved.auth_mode == mode
+    pub = saved.public()
+    assert pub["auth_mode"] == mode and secret not in str(pub)
+
+
+def test_public_auth_mode_is_empty_when_unset():
+    assert _agent().public()["auth_mode"] == ""
+
+
+def test_empty_string_auth_mode_is_normalized_to_unset():
+    agent = _agent(auth_mode="")
+    agent.validate()
+    assert agent.auth_mode is None and agent.public()["auth_mode"] == ""
+    claude = _claude(auth_mode="")
+    assert claude.auth_mode is None
+    with pytest.raises(InvalidConnection) as exc:
+        claude.validate()
+    assert claude.name in str(exc.value) and "auth_mode" in str(exc.value)
+
+
+def test_update_keeping_a_claude_secret_validates_it_against_the_submitted_mode():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-kept", auth_mode="subscription"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(_claude(name="cc", secret="", auth_mode="api_key"), keep_secret=True)
+    assert "sk-ant-api" in str(exc.value)
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(_claude(name="cc", secret="", auth_mode=None), keep_secret=True)
+    assert "auth_mode" in str(exc.value)
+    saved = connections.save_connection(
+        _claude(name="cc", secret="", auth_mode="subscription", model="opus"), keep_secret=True
+    )
+    assert saved.auth_mode == "subscription" and saved.model == "opus"
+    assert saved.secret == "sk-ant-oat01-kept"
+
+
+def test_clear_secret_allows_saving_a_claude_connection_without_auth_mode():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-old", auth_mode="subscription"))
+    saved = connections.save_connection(_claude(name="cc", secret="", auth_mode=None))
+    assert saved.secret == "" and saved.auth_mode is None
+
+
+def test_changing_the_driver_cannot_keep_a_stored_secret():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-kept", auth_mode="subscription"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(
+            _agent(name="cc", endpoint="http://127.0.0.1:4096", model="p/m", secret=""), keep_secret=True
+        )
+    message = str(exc.value)
+    assert "cc" in message and "secret" in message.lower() and "sk-ant-oat01-kept" not in message
+    # Clearing the old secret works.
+    saved = connections.save_connection(_agent(name="cc", endpoint="http://127.0.0.1:4096", model="p/m", secret=""))
+    assert saved.driver == "opencode" and saved.secret == ""
+
+
+def test_changing_an_llm_driver_cannot_keep_a_stored_secret():
+    connections.save_connection(_llm(name="llm", secret="key-secret-123"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(_llm(name="llm", driver="claude", endpoint="", secret=""), keep_secret=True)
+    message = str(exc.value)
+    assert "llm" in message and "secret" in message.lower() and "key-secret-123" not in message
+
+
+def test_changing_the_driver_to_claude_code_cannot_keep_an_opencode_password():
+    connections.save_connection(_agent(name="oc"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.save_connection(
+            Connection(
+                "oc",
+                AGENT,
+                driver="claude_code",
+                model="sonnet",
+                secret="",
+                auth_mode=AuthMode.SUBSCRIPTION,
+            ),
+            keep_secret=True,
+        )
+    message = str(exc.value)
+    assert "oc" in message and "secret" in message.lower() and "pw-secret-123" not in message
+    # Entering a new secret works.
+    saved = connections.save_connection(_claude(name="oc", secret="sk-ant-api03-new", auth_mode="api_key"))
+    assert saved.driver == "claude_code" and saved.secret == "sk-ant-api03-new"
+
+
+def test_resolve_step_carries_auth_mode_next_to_the_password():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-step", auth_mode="api_key"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc"})
+    assert name == "cc" and step["backend"] == "claude_code"
+    assert step["auth_mode"] == "api_key" and step["password"] == "sk-ant-api03-step"
+
+
+def test_resolve_step_refuses_a_claude_connection_secret_without_auth_mode():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode="subscription"))
+    with connections._store().write_tx() as db:
+        db.execute(
+            connections.update(connections.connections_table)
+            .where(connections.connections_table.c.name == "cc")
+            .values(auth_mode="")
+        )
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step({"type": "agent", "connection": "cc"})
+    message = str(exc.value)
+    assert "cc" in message and "auth_mode" in message and "sk-ant-oat01-legacy" not in message
+    display, _ = connections.resolve_step({"type": "agent", "connection": "cc"}, with_secret=False)
+    assert "password" not in display
 
 
 def test_from_payload_rejects_unknown_kind():
@@ -506,6 +678,152 @@ def test_apply_default_connection_only_when_backend_matches():
 def test_apply_without_any_connection_is_noop():
     step = {"type": "agent", "prompt": "x"}
     assert connections.apply_to_step(step) is step
+
+
+def test_env_agent_password_is_the_opencode_connection_secret(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    monkeypatch.setenv("FABRIKANT_AGENT_PASSWORD", "opencode-server-password")
+    env = next(c for c in connections.env_connections() if c.name == "env")
+    assert env.secret == "opencode-server-password"
+    assert connections.apply_to_step({"type": "agent"})["password"] == "opencode-server-password"
+
+
+def test_env_agent_password_is_not_a_claude_code_connection_secret(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "claude_code")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "sonnet")
+    monkeypatch.setenv("FABRIKANT_AGENT_PASSWORD", "opencode-server-password")
+    env = next(c for c in connections.env_connections() if c.name == "env")
+    assert env.driver == "claude_code" and env.secret == ""
+    step = connections.apply_to_step({"type": "agent"})
+    assert step["backend"] == "claude_code" and "password" not in step
+
+
+def test_resolve_step_names_the_connection_the_step_runs_on(monkeypatch):
+    connections.save_connection(_agent(name="oc", driver="opencode", secret="pw"))
+    connections.save_connection(
+        _agent(
+            name="cc-default",
+            driver="claude_code",
+            model="sonnet",
+            secret="sk-ant-oat01-default",
+            auth_mode="subscription",
+            is_default=True,
+        )
+    )
+
+    def name(**step):
+        return connections.resolve_step({"type": "agent", **step})[1]
+
+    assert name(connection="oc") == "oc"
+    assert name() == "cc-default"
+    assert name(backend="opencode") == ""  # the default connection has another driver
+    assert connections.resolve_step({"type": "shell"}) == ({"type": "shell"}, "")
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    monkeypatch.setenv("FABRIKANT_AGENT_ENDPOINT", "http://e:1")
+    monkeypatch.setenv("FABRIKANT_AGENT_MODEL", "p/m")
+    monkeypatch.setattr(connections, "db_connections", lambda *a, **k: [])
+    assert name() == "env"
+
+
+@pytest.mark.parametrize("own", [{"endpoint": "http://own:1"}, {"username": "me"}, {"password": "own-password"}])
+def test_resolve_step_names_no_connection_when_the_step_overrides_its_target(own):
+    connections.save_connection(_agent(name="oc", driver="opencode", secret="pw"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "oc", **own})
+    assert name == ""
+    assert own.items() <= step.items()
+
+
+@pytest.mark.parametrize("leftover", [{"endpoint": "http://leftover:1"}, {"username": "leftover"}])
+def test_resolve_step_claude_code_leftover_endpoint_and_username_are_not_own_targets(leftover):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc", **leftover})
+    assert name == "cc"
+    assert step["password"] == "sk-ant-api03-conn" and step["auth_mode"] == "api_key"
+
+
+def test_resolve_step_claude_code_step_password_wins_over_the_connection():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    step, name = connections.resolve_step(
+        {"type": "agent", "connection": "cc", "password": "sk-ant-oat01-own", "auth_mode": "subscription"}
+    )
+    assert name == ""
+    assert step["password"] == "sk-ant-oat01-own" and step["auth_mode"] == "subscription"
+
+
+def test_resolve_step_claude_code_step_password_without_auth_mode_names_the_step():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step({"type": "agent", "name": "build", "connection": "cc", "password": "sk-ant-oat01-own"})
+    message = str(exc.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "connection" not in message.lower() and "verbindung" not in message.lower()
+    assert "cc" not in message and "sk-ant-oat01-own" not in message
+
+
+@pytest.mark.parametrize(
+    ("mode", "secret"),
+    [("api_key", "sk-ant-oat01-own"), ("subscription", "sk-ant-api03-own")],
+)
+def test_resolve_step_claude_code_step_password_prefix_error_names_the_step(mode, secret):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step(
+            {"type": "agent", "name": "build", "connection": "cc", "password": secret, "auth_mode": mode}
+        )
+    message = str(exc.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'cc'" not in message and "Verbindung 'cc'" not in message
+    assert secret not in message
+
+
+def test_resolve_step_claude_code_step_password_invalid_auth_mode_names_the_step_without_echo():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    wrong_mode = "sk-ant-api03-pasted-into-auth_mode"
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step(
+            {
+                "type": "agent",
+                "name": "build",
+                "connection": "cc",
+                "password": "sk-ant-oat01-own",
+                "auth_mode": wrong_mode,
+            }
+        )
+    message = str(exc.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'cc'" not in message and "Verbindung 'cc'" not in message
+    assert wrong_mode not in message and "sk-ant-oat01-own" not in message
+
+
+def test_resolve_step_auth_mode_is_not_an_own_target_and_connection_mode_wins():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-sub", auth_mode="subscription"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc", "auth_mode": "api_key"})
+    assert name == "cc"
+    assert step["auth_mode"] == "subscription" and step["password"] == "sk-ant-oat01-sub"
+
+
+def test_resolve_step_connection_without_mode_refuses_a_step_auth_mode():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode="subscription"))
+    with connections._store().write_tx() as db:
+        db.execute(
+            connections.update(connections.connections_table)
+            .where(connections.connections_table.c.name == "cc")
+            .values(auth_mode="")
+        )
+    with pytest.raises(InvalidConnection) as exc:
+        connections.resolve_step({"type": "agent", "connection": "cc", "auth_mode": "subscription"})
+    message = str(exc.value)
+    assert "cc" in message and "auth_mode" in message and "sk-ant-oat01-legacy" not in message
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_resolve_step_blank_password_counts_as_not_set(blank):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    step, name = connections.resolve_step({"type": "agent", "connection": "cc", "password": blank})
+    assert name == "cc"
+    assert step["password"] == "sk-ant-api03-conn" and step["auth_mode"] == "api_key"
 
 
 def test_env_agent_connection_is_selectable_by_name(monkeypatch):

@@ -7,7 +7,7 @@ from urllib import parse
 
 import pytest
 
-from fabrikant import gitops
+from fabrikant import gitops, secrets
 from fabrikant.hosting import get_provider
 from fabrikant.steps import notify
 from fabrikant.steps.notify import ChannelResult
@@ -385,6 +385,50 @@ def test_alert_fingerprint_stale_run_without_failed_step() -> None:
     rec2 = {**rec, "id": "r2"}
     assert notify._alert_fingerprint(rec) == notify._alert_fingerprint(rec2)
     assert notify._failure_reason(rec)[0] == "run"
+
+
+def test_alert_redaction_failure_withholds_text_and_keeps_dedup(
+    runs_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Redaction failure: original log tail and error text never reach any channel; the fixed
+    withheld text is sent and a second failing run still comments on the open issue (ADR 0026)."""
+    d = runs_dir / "fabrikant"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "r1.log").write_text("password=supersecret\n")
+    (d / "r2.log").write_text("password=anothersecret\n")
+
+    def _boom(text: str) -> str:
+        raise ValueError(f"broken: {text}")
+
+    monkeypatch.setattr(secrets, "redact_text", _boom)
+    fake = _FakeGitHub()
+    _patch_gh(monkeypatch, fake)
+    posted: list[dict] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: posted.append(payload) or (200, "ok"))
+    spec = {
+        **_gh_spec(),
+        "notify": {
+            **_gh_spec()["notify"],
+            "webhooks": [{"name": "w", "url": "https://x"}],
+        },
+    }
+    secret_summary = "failed with secret-alpha"
+    with caplog.at_level("WARNING", logger="fabrikant.secrets"):
+        first = notify._notify(spec, _failed("r1", summary=secret_summary))
+        second = notify._notify(spec, _failed("r2", summary=secret_summary))
+    assert first == [ChannelResult("w:200", ok=True), ChannelResult("issue#100", ok=True)]
+    assert second == [ChannelResult("w:200", ok=True), ChannelResult("issue#100(+)", ok=True)]
+    (_, _, issue_payload) = fake.posts("/issues")[0]
+    assert issue_payload is not None
+    issue_text = issue_payload["title"] + issue_payload["body"]
+    for secret in ("supersecret", "secret-alpha"):
+        assert secret not in issue_text
+        assert secret not in posted[0]["log_tail"]
+        assert secret not in caplog.text
+    (_, _, comment_payload) = fake.posts("/issues/100/comments")[0]
+    assert comment_payload is not None
+    assert "anothersecret" not in comment_payload["body"]
+    assert secrets.t("secrets.alert_text_withheld") in issue_text
 
 
 def test_alert_dedup_comments_on_open_issue(monkeypatch: pytest.MonkeyPatch) -> None:

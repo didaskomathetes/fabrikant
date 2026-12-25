@@ -143,9 +143,11 @@ the state; the `needs human` label and a comment on the item are its notificatio
   fresh manual question ("label set by hand"), not the old one. Only such a request (fabrikant marks it in its `context`; a creator
   cannot) gets the label and the comments: a `human_input` request made over the API or MCP never touches the code
   host, and its `repo` must be one of the project's repositories (`github`, trigger or escalation step `repo`). The
-  label is the one the project's escalation step configures. The run that asks does not wait: it is a script inside a step, may work
+  label is the one the project's first escalation step for the repository in spec order configures (several escalation
+  loops must share the same `human_label`). The run that asks does not wait: it is a script inside a step, may work
   on several items, and is often not the one that uses the answer (the reviewer detects a stall, the builder acts). A
-  `pr_review` step with `escalate_on_fix_failure: true` (default off) asks on the host side when a fix round's
+  `pr_review` step with `escalate_on_fix_failure: true` (default off; also the opt-in parameter of the `develop` and
+  `hotfix` templates, default `false`) asks on the host side when a fix round's
   `fix_checks` fail with a red `outcome` check (nothing committed or pushed): it posts one `fabrikant-escalate
   kind=exhausted` marker comment naming the check, its summary and the round's findings, and sets the project's
   escalation label (no duplicate when the PR is already labelled). The run still ends `outcome`; environment or
@@ -194,9 +196,9 @@ API and MCP cannot create one.
 
 - **What is decided** is the request's subject: the run, loop, step and its position, why the run waits (`gate`:
   `approval`, `approval_when` with the configured expression and the values that matched it, `dynamic`, `human_gate`
-  with its critical reasons, `tier`), the step's `approval_reason` and permissions, the tier, the trigger and the
-  run's issue/PR. The run's approval record holds only a reference: `{reason, step, decision_request}`; the run view
-  shows the request's summary and links it.
+  (critical reasons, or that the loop always asks), `tier`), the step's `approval_reason` and permissions, the tier,
+  the trigger and the run's issue/PR. The run's approval record holds only a reference:
+  `{reason, step, decision_request}`; the run view shows the request's summary and links it.
 - **Deciding:** on the request's page in the inbox (approve, or reject with a note), `fabrikant approve <run>
   [--note …]` / `fabrikant reject <run> --note …`, `fabrikant requests approve|reject <id>`, or `POST /api/approve`
   / `/api/reject` `{project, run_id, note}`. Only a human operator decides; `FABRIKANT_TOKEN`, agents, MCP and the

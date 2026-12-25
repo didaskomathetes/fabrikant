@@ -6,12 +6,14 @@ what the session was waiting for.
 """
 
 import json
+import time
 
 import pytest
 
 from fabrikant import secrets
 from fabrikant.runmodel import FailureKind
 from fabrikant.steps import agent as agent_step
+from fabrikant.steps import agent_session
 
 
 @pytest.fixture(autouse=True)
@@ -69,7 +71,7 @@ class _FakeBackend:
         self.cancelled = True
 
 
-def _run(monkeypatch, polls, timeout=1, transcript=None):
+def _run(monkeypatch, polls, timeout=1, transcript=None, emits=None):
     fake = _FakeBackend(polls, transcript=transcript)
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
@@ -91,7 +93,7 @@ def _run(monkeypatch, polls, timeout=1, transcript=None):
         "model": "ollama/m",
         "timeout": timeout,
     }
-    res = agent_step._step_agent(ctx, step, lambda m: None)
+    res = agent_step._step_agent(ctx, step, emits.append if emits is not None else lambda m: None)
     return res, fake
 
 
@@ -242,6 +244,33 @@ def test_agent_silent_timeout_emits_zero_byte_liveness(monkeypatch):
     assert "partial output 0 bytes (idle 1000s)" in res["summary"]
     assert "partial output: 0 bytes, idle 1000s" in res["output"]
     assert "idle_s" not in res and "output_bytes" not in res
+
+
+def test_agent_claude_code_secret_without_auth_mode_fails_before_any_session(monkeypatch):
+    """A direct claude_code password without auth_mode fails as environment before health or a session."""
+    from fabrikant.backends.claude_code import ClaudeCodeBackend
+
+    called = []
+    monkeypatch.setattr(ClaudeCodeBackend, "health", lambda self: called.append("health") or True)
+    monkeypatch.setattr(ClaudeCodeBackend, "create_task", lambda self, *a, **k: called.append("session") or "sid")
+    secret = "sk-ant-oat01-direct-secret"
+    emits = []
+    res = agent_step._step_agent(
+        {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"},
+        {
+            "name": "claude-direct",
+            "backend": "claude_code",
+            "prompt": "hello",
+            "model": "sonnet",
+            "password": secret,
+            "timeout": 900,
+        },
+        emits.append,
+    )
+    assert called == []
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.ENVIRONMENT.value
+    assert "claude-direct" in res["summary"] and "auth_mode" in res["summary"]
+    assert secret not in res["summary"] and secret not in "\n".join(emits)
 
 
 def test_agent_silent_timeout_respects_staleness_opt_out(monkeypatch):
@@ -488,6 +517,98 @@ def test_agent_done_with_github_auth_failure_fails_as_environment(monkeypatch):
     assert res["usage"]["total_tokens"] == 8
 
 
+_GH_LOGIN_MESSAGE = "To get started with GitHub CLI, please run:  gh auth login"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {
+            "tool": "bash",
+            "input": {"command": "timeout 15 gh issue view 1077 2>&1 | head -100"},
+            "status": "completed",
+            "exit_code": 0,
+            "output_tail": _GH_LOGIN_MESSAGE,
+        },
+        {
+            "tool": "bash",
+            "input": {"command": "gh issue view 1077"},
+            "status": "error",
+            "exit_code": 1,
+            "output_tail": _GH_LOGIN_MESSAGE,
+        },
+    ],
+)
+def test_agent_done_sandbox_without_identity_ignores_github_login_attempt(monkeypatch, call):
+    """#1082: a sandbox without a GitHub credential notes an unimportant gh call and lets the run go on."""
+    from fabrikant import sandbox
+
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [call],
+    }
+    emits: list[str] = []
+    res, _ = _run(monkeypatch, [done], emits=emits)
+    assert res["ok"] is True
+    from fabrikant.i18n import t
+
+    prefix = t("steps.agent.agent_tried_github_without_login", sid="ses_fake", text="").rstrip()
+    assert any(prefix in line and _GH_LOGIN_MESSAGE in line for line in emits)
+
+
+@pytest.mark.parametrize("runtime", ["docker", "kubernetes"])
+def test_agent_done_sandbox_without_identity_login_ignored_on_each_runtime(monkeypatch, runtime):
+    """#1082: both sandbox runtimes use the same rule for a finished session without an identity."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", runtime)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "gh issue view 1077"},
+                "status": "error",
+                "exit_code": 1,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    emits: list[str] = []
+    res, _ = _run(monkeypatch, [done], emits=emits)
+    assert res["ok"] is True
+    assert any("ses_fake" in line and _GH_LOGIN_MESSAGE in line for line in emits)
+
+
+def test_agent_done_sandbox_without_identity_ignores_github_login_in_final_answer(monkeypatch):
+    """#1082: the same applies when the final answer itself mentions the blocked push or reply."""
+    from fabrikant import sandbox
+
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    done = {
+        "status": "done",
+        "text": "Blocked — push failed: 401 Unauthorized",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    emits: list[str] = []
+    res, _ = _run(monkeypatch, [done], emits=emits)
+    assert res["ok"] is True
+    from fabrikant.i18n import t
+
+    prefix = t("steps.agent.agent_tried_github_without_login", sid="ses_fake", text="").rstrip()
+    assert any(prefix in line and done["text"] in line for line in emits)
+
+
 def test_agent_done_mentions_auth_words_in_normal_prose_still_passes(monkeypatch):
     done = {
         "status": "done",
@@ -631,6 +752,86 @@ def test_agent_done_stderr_auth_failure_fails(monkeypatch):
     assert res["ok"] is False
     assert res["failure_kind"] == FailureKind.ENVIRONMENT
     assert "401 Unauthorized" in res["output"]
+
+
+def test_agent_done_sandbox_with_identity_still_fails_on_github_login_attempt(monkeypatch):
+    """#1082: a sandboxed step with `github_identity` still fails as transient when its token is rejected."""
+    from fabrikant import sandbox
+
+    _set_identity_token(monkeypatch)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "gh issue view 1077"},
+                "status": "error",
+                "exit_code": 1,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    res, fake, _ = _run_retry(monkeypatch, _OneShotRetryFake([[done]]), _identity_retry_step() | {"retries": 0})
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.TRANSIENT
+    assert fake.attempt == 1
+
+
+def test_agent_done_without_sandbox_still_fails_on_github_login_attempt(monkeypatch):
+    """#1082: on the host the agent can use the host login, so the same transcript still fails."""
+    from fabrikant import sandbox
+
+    _set_identity_token(monkeypatch)
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: False)
+    done = {
+        "status": "done",
+        "text": "Completed the task.",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "timeout 15 gh issue view 1077 2>&1 | head -100"},
+                "status": "completed",
+                "exit_code": 0,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    res, _ = _run(monkeypatch, [done])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
+
+
+def test_agent_failed_sandbox_without_identity_keeps_auth_classification(monkeypatch):
+    """#1082: the sandbox relaxation covers finished sessions only; a failed session keeps its class."""
+    from fabrikant import sandbox
+
+    monkeypatch.setattr(sandbox, "sandbox_enabled", lambda env=None: True)
+    failed = {
+        "status": "failed",
+        "text": "LLM 500",
+        "tokens": {},
+        "cost": 0,
+        "tools": ["bash"],
+        "tool_calls": [
+            {
+                "tool": "bash",
+                "input": {"command": "gh issue view 1077"},
+                "status": "error",
+                "exit_code": 1,
+                "output_tail": _GH_LOGIN_MESSAGE,
+            }
+        ],
+    }
+    res, _ = _run(monkeypatch, [failed])
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT
 
 
 def test_agent_failed_returns_error_text(monkeypatch):
@@ -855,6 +1056,67 @@ def test_agent_stale_retry_flushes_evidence_before_restart(monkeypatch):
     assert evidence_line < retry_line
 
 
+def test_agent_stale_not_restarted_salvages_and_logs_warning(monkeypatch):
+    """A stale session whose step does not restart it is salvaged like a timeout (issue #1077):
+    the salvage warning reaches the run log and no cancel() discards the work."""
+
+    class _StaleSalvageBackend(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__(
+                [
+                    [
+                        {
+                            "status": "failed",
+                            "retryable": True,
+                            "stale": True,
+                            "text": "hang inactive",
+                            "tokens": {},
+                            "cost": 0,
+                            "tools": [],
+                        }
+                    ]
+                ]
+            )
+            self.salvaged = 0
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            self.salvaged += 1
+            return "sandbox: the result did not come back in time — its work was discarded"
+
+    fake = _StaleSalvageBackend()
+    res, _, emits = _run_retry(monkeypatch, fake, {"retries": 0})
+    assert res["ok"] is False and fake.salvaged == 1 and fake.cancelled == 0
+    assert any("its work was discarded" in line for line in emits)
+
+
+def test_agent_stale_restarted_still_cancels_without_salvage(monkeypatch):
+    """A stale session the step restarts is cancelled/discarded as before: the new session starts
+    from the same base; salvage is not involved."""
+
+    class _StaleRetryBackend(_RetryFakeBackend):
+        def __init__(self):
+            failed = {
+                "status": "failed",
+                "retryable": True,
+                "stale": True,
+                "text": "hang inactive",
+                "tokens": {},
+                "cost": 0,
+                "tools": [],
+            }
+            done = {"status": "done", "text": "done", "tokens": {"input": 5, "output": 3}, "cost": 0.0, "tools": []}
+            super().__init__([[failed], [done]])
+            self.salvaged = 0
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            self.salvaged += 1
+            return None
+
+    fake = _StaleRetryBackend()
+    res, _, _ = _run_retry(monkeypatch, fake, {"retries": 1})
+    assert res["ok"] is True and fake.cancelled == 1 and fake.salvaged == 0
+
+
 def test_agent_retries_exhausted_returns_failure(monkeypatch):
     """All attempts failed transiently → error after max_retries (no
     endless retry loop)."""
@@ -1022,28 +1284,23 @@ def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
 def test_agent_never_started_sandbox_restarts_with_github_identity_and_unchanged_prompt(monkeypatch):
     """#1016: a runtime-proven never-started sandbox restarts within retries even with a github_identity;
     no GitHub action was possible, so the prompt needs no interrupted-session warning."""
-    from fabrikant.i18n import t
-
     _set_identity_token(monkeypatch)
     fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_done_session()]])
     res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
     assert res["ok"] is True and fake.attempt == 2
     assert fake.prompts == ["hello", "hello"]
-    assert t("steps.agent.earlier_session_interrupted") not in fake.prompts[1]
+    assert agent_session.EARLIER_SESSION_INTERRUPTED not in fake.prompts[1]
 
 
 def test_agent_lost_sandbox_with_identity_restarts_with_setting_and_warns(monkeypatch):
     """#1016: `restart_on_lost_sandbox: true` opts in to restarting a lost-midway sandbox with an identity;
     the fresh prompt warns about the earlier session and the first prompt stays unchanged."""
-    monkeypatch.setenv("FABRIKANT_LANG", "en")
-    from fabrikant.i18n import t
-
     _set_identity_token(monkeypatch)
     fake = _OneShotRetryFake([[_LOST_SANDBOX], [_done_session()]])
     step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
     res, _, _ = _run_retry(monkeypatch, fake, step)
     assert res["ok"] is True and fake.attempt == 2
-    note = t("steps.agent.earlier_session_interrupted")
+    note = agent_session.EARLIER_SESSION_INTERRUPTED
     assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
     assert fake.prompts[1] == "hello" + note
     assert "interrupted" in note.lower()
@@ -1061,14 +1318,12 @@ def test_restarted_prompt_omits_warning_without_identity(monkeypatch):
 def test_restarted_prompt_warns_only_after_an_attempt_that_may_have_acted(monkeypatch):
     """A never-started first attempt leaves no warning on the retry; once a later attempt ran, the next
     retry gets the warning."""
-    from fabrikant.i18n import t
-
     _set_identity_token(monkeypatch)
     fake = _OneShotRetryFake([[_NOT_STARTED_SANDBOX], [_LOST_SANDBOX], [_done_session()]])
     step = _identity_retry_step() | {"restart_on_lost_sandbox": True}
     res, _, _ = _run_retry(monkeypatch, fake, step)
     assert res["ok"] is True and fake.attempt == 3
-    note = t("steps.agent.earlier_session_interrupted")
+    note = agent_session.EARLIER_SESSION_INTERRUPTED
     assert fake.prompts[0] == "hello"
     assert fake.prompts[1] == "hello"
     assert fake.prompts[2] == "hello" + note
@@ -1224,9 +1479,7 @@ def test_agent_done_identity_tool_auth_failure_retries_with_fresh_token(monkeypa
     assert fake.env_at_prompt[1]["GH_TOKEN"] == "tok-new"
     assert res["usage"]["total_tokens"] == 7
     assert any("retry" in line.lower() for line in emits)
-    from fabrikant.i18n import t
-
-    note = t("steps.agent.earlier_session_interrupted")
+    note = agent_session.EARLIER_SESSION_INTERRUPTED
     assert fake.prompts[0] == "hello" and note not in fake.prompts[0]
     assert fake.prompts[1] == "hello" + note
 
@@ -2153,12 +2406,19 @@ def test_agent_exception_aborts_session_and_ignores_cancel_failure(monkeypatch):
     assert cancels == ["ses_fake", "ses_fake"]
 
 
-def test_auth_failure_is_logged_and_not_retried(monkeypatch):
-    """Issue #543: an auth failure names the fix and is never restarted."""
+@pytest.mark.parametrize("connection_auth", [False, True])
+def test_auth_failure_is_logged_and_not_retried(monkeypatch, connection_auth):
+    """Issue #543: an auth failure names the fix and is never restarted; a connection secret
+    failure points to the connection instead of the server's Claude variables."""
     from fabrikant.runmodel import FailureKind
 
     events = []
     calls = []
+    hint = (
+        "Claude Code authentication failed with the connection's secret; update the agent connection's secret"
+        if connection_auth
+        else "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY"
+    )
 
     class AuthBackend:
         name = "claude_code"
@@ -2179,8 +2439,9 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
         def poll(self, *a):
             return {
                 "status": "failed",
-                "text": "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY",
+                "text": hint,
                 "failure_kind": "auth",
+                **({"connection_auth": True} if connection_auth else {}),
             }
 
         def transcript(self, *a):
@@ -2189,6 +2450,7 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
         def cancel(self, *a):
             pass
 
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
     monkeypatch.setattr(agent_step, "known_backends", lambda: ["claude_code"])
     monkeypatch.setattr(agent_step, "create_backend", lambda *a: AuthBackend())
     step = {"name": "agent", "type": "agent", "backend": "claude_code", "model": "opus", "prompt": "hi", "retries": 2}
@@ -2197,10 +2459,12 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
     )
     assert res["ok"] is False and res["failure_kind"] == FailureKind.AUTH.value
     assert len(calls) == 1  # no retry
-    assert any(
-        "ANTHROPIC_API_KEY" in line and "authentication failed" in line.lower() or "authentifizierung" in line.lower()
-        for line in events
-    )
+    log = "\n".join(events)
+    if connection_auth:
+        assert "agent authentication failed with the connection's secret" in log
+        assert "ANTHROPIC_API_KEY" not in log
+    else:
+        assert "re-login Claude Code or set ANTHROPIC_API_KEY" in log
 
 
 def _agent_run(ctx: dict) -> agent_step._AgentRun:
@@ -2329,3 +2593,275 @@ def test_agent_copilot_status_401_is_auth_without_restart(monkeypatch):
     res, fake, _ = _run_retry(monkeypatch, _RetryFakeBackend([[failed], [failed]]))
     assert res["failure_kind"] == "auth"
     assert fake.attempt == 1
+
+
+def test_agent_timeout_cancel_during_salvage_raises_run_canceled(monkeypatch):
+    """A cancel request that arrives during the timeout takeover ends the run as canceled."""
+    canceled = {"value": False}
+
+    class _SalvageBackend(_FakeBackend):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            canceled["value"] = True
+            return None
+
+    fake = _SalvageBackend([{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 1,
+    }
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._step_agent(ctx, step, lambda m: None)
+
+
+class _CancelStore:
+    """Mutable run-store record for a real CancelToken (only what check() reads)."""
+
+    def __init__(self):
+        self.cancel_at: str | None = None
+
+    def get_record(self, run_id: str, project: str) -> dict:
+        record = {"id": run_id, "status": "running"}
+        if self.cancel_at is not None:
+            record["cancel_requested_at"] = self.cancel_at
+        return record
+
+
+def _cancel_attempt() -> agent_step._AgentAttempt:
+    attempt = agent_step._AgentAttempt(
+        0, "ses_1", 0.0, agent_step._ToolCallCounter("fake", "m"), agent_step._Progress(started=0.0)
+    )
+    attempt.state.last = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    return attempt
+
+
+def test_takeover_cancel_check_before_host_apply_is_not_throttled(monkeypatch):
+    """A cancel requested 0.1 s after a previous (throttled) check is seen before the host apply."""
+    store = _CancelStore()
+    monkeypatch.setattr(agent_step.cancellation, "STORE", store)
+
+    class _Backend(_FakeBackend):
+        checked_before_apply = False
+        host_applied = False
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            assert cancel_requested is not None
+            self.checked_before_apply = cancel_requested()
+            if not self.checked_before_apply:
+                self.host_applied = True
+            return None
+
+    fake = _Backend([{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}])
+    run = _agent_run({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    attempt = _cancel_attempt()
+    attempt.state.last = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    with agent_step.cancellation.active("p", "r1") as token:
+        assert token.check() is False  # unfiltered previous check: records the poll timestamp
+        time.sleep(0.1)
+        store.cancel_at = "2026-12-25T00:00:00Z"
+        with pytest.raises(agent_step.cancellation.RunCanceled):
+            agent_step._attempt_timeout(run, attempt)
+    assert fake.checked_before_apply is True and fake.host_applied is False
+
+
+def test_takeover_cancel_check_after_host_apply_is_not_throttled(monkeypatch):
+    """A cancel requested 0.1 s after the pre-apply check is seen after the host apply."""
+    store = _CancelStore()
+    monkeypatch.setattr(agent_step.cancellation, "STORE", store)
+
+    class _Backend(_FakeBackend):
+        checked_before_apply: bool | None = None
+        host_applied = False
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            assert cancel_requested is not None
+            self.checked_before_apply = cancel_requested()
+            self.host_applied = True
+            time.sleep(0.1)
+            store.cancel_at = "2026-12-25T00:00:00Z"
+            return None
+
+    fake = _Backend([])
+    run = _agent_run({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    with agent_step.cancellation.active("p", "r1"), pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._attempt_failed(run, _cancel_attempt())
+    assert fake.checked_before_apply is False and fake.host_applied is True
+
+
+def test_agent_stale_salvage_cancel_during_takeover_raises_run_canceled(monkeypatch):
+    """The stale-session salvage path honours a cancel that arrives during the takeover too."""
+    canceled = {"value": False}
+
+    class _StaleSalvageBackend(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__(
+                [
+                    [
+                        {
+                            "status": "failed",
+                            "retryable": True,
+                            "stale": True,
+                            "text": "hang inactive",
+                            "tokens": {},
+                            "cost": 0,
+                            "tools": [],
+                        }
+                    ]
+                ]
+            )
+            self.salvaged = 0
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            self.salvaged += 1
+            canceled["value"] = True
+            return None
+
+    fake = _StaleSalvageBackend()
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        _run_retry(monkeypatch, fake, {"retries": 0})
+    assert fake.salvaged == 1
+
+
+def test_agent_timeout_cancel_during_salvage_flushes_transcript_and_records_usage(monkeypatch):
+    """Before RunCanceled, the timeout takeover flushes the transcript and logs usage/cost."""
+    canceled = {"value": False}
+    transcript = [{"info": {"finish": None}, "parts": [{"type": "text", "text": "partial timeout output"}]}]
+
+    class _SalvageBackend(_FakeBackend):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            canceled["value"] = True
+            return None
+
+    running = {
+        "status": "running",
+        "text": "still working",
+        "tokens": {"input": 11, "output": 7},
+        "cost": 0.4,
+        "tools": [],
+    }
+    fake = _SalvageBackend([running], transcript=transcript)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    log = _StepLog()
+    emits: list[str] = []
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": log}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 1,
+    }
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._step_agent(ctx, step, emits.append)
+    assert any("partial timeout output" in line for line in emits)
+    assert any(kind == "message" and "partial timeout output" in fields.get("text", "") for kind, fields in log.events)
+    costs = [fields for kind, fields in log.events if kind == "cost"]
+    assert costs and costs[-1]["tokens_in"] == 11 and costs[-1]["tokens_out"] == 7
+    assert costs[-1]["cost_usd"] == pytest.approx(0.4)
+
+
+def test_agent_stale_salvage_cancel_records_cost_and_evidence_before_raising(monkeypatch):
+    """The stale takeover records usage and emits partial evidence before RunCanceled."""
+    canceled = {"value": False}
+
+    class _Backend(_FakeBackend):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            canceled["value"] = True
+            return None
+
+    fake = _Backend([])
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
+    log = _StepLog()
+    run = _agent_run({"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": log})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    emits: list[str] = []
+    run.emit = emits.append
+    attempt = _cancel_attempt()
+    attempt.state.last = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {"input": 9, "output": 4},
+        "cost": 0.2,
+        "stdout_tail": "partial stale work",
+        "tools": [],
+    }
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._attempt_failed(run, attempt)
+    costs = [fields for kind, fields in log.events if kind == "cost"]
+    assert costs and costs[-1]["tokens_in"] == 9 and costs[-1]["tokens_out"] == 4
+    assert costs[-1]["cost_usd"] == pytest.approx(0.2)
+    assert any("partial stale work" in line for line in emits)
+
+
+def test_agent_timeout_salvages_sandbox_work_and_logs_failure_warning(monkeypatch):
+    """The timeout path asks a one-shot backend to salvage its sandbox work; a salvage warning is
+    logged while the failure class and timeout message stay as before (issue #1077)."""
+    emits: list[str] = []
+
+    class _SalvageBackend(_FakeBackend):
+        salvaged = 0
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            self.salvaged += 1
+            return "sandbox: the result did not come back in time — its work was discarded"
+
+    fake = _SalvageBackend([{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 1,
+    }
+    res = agent_step._step_agent(ctx, step, emits.append)
+    assert fake.salvaged == 1 and not fake.cancelled
+    assert any("the result did not come back in time" in line for line in emits)
+    assert res["ok"] is False and res["summary"].startswith("agent timeout after 1s (session ses_fake)")

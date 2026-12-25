@@ -30,10 +30,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import config
 from .i18n import t
 from .safepath import real_path_below
+
+if TYPE_CHECKING:
+    from .runstore_sql import SqlRunStore
 
 STORE_ENV = "FABRIKANT_CHECKPOINT_STORE"
 DIR_ENV = "FABRIKANT_CHECKPOINT_DIR"
@@ -323,10 +327,10 @@ class DatabaseStore(ArtifactStore):
     name = StoreName.DATABASE
 
     @staticmethod
-    def _sql():
-        from .runstore import STORE
+    def _sql() -> SqlRunStore:
+        from .runstore import sql_store
 
-        return STORE.backend()
+        return sql_store()
 
     def put(self, project: str, run_id: str, kind: ArtifactKind | str, data: bytes) -> None:
         kind = _check(project, run_id, kind, data)

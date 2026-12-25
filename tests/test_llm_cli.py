@@ -126,6 +126,7 @@ class _FakeBackend(OneShotCliBackend):
         self.states = list(states)
         self.prompt = None
         self.cancelled = False
+        self.cancel_calls = 0
 
     def create_task(self, workdir, title, permissions=None):
         return "sid"
@@ -138,6 +139,7 @@ class _FakeBackend(OneShotCliBackend):
 
     def cancel(self, sid, directory):
         self.cancelled = True
+        self.cancel_calls += 1
 
 
 def test_run_returns_terminal_result(clean_llm_env, monkeypatch):
@@ -163,6 +165,15 @@ def test_run_timeout_kills_cli(clean_llm_env, monkeypatch):
     with pytest.raises(llm_cli.LlmCliError, match="Timeout"):
         llm_cli._run(be, "p", "wd", 0, None)
     assert be.cancelled
+
+
+def test_run_stale_result_cancels_cli(clean_llm_env, monkeypatch):
+    monkeypatch.setattr(llm_cli, "_POLL_INTERVAL_S", 0)
+    stale = {"status": "failed", "stale": True, "text": "inactive for 900s"}
+    be = _FakeBackend([{"status": "running"}, stale])
+    result = llm_cli._run(be, "p", "wd", 5, None)
+    assert result == stale
+    assert be.cancel_calls == 1
 
 
 # ---------------------------------------------------------------- complete

@@ -16,6 +16,7 @@
 
 ## Language
 - write docs (README, ADRs), issues, PR descriptions, commit messages, comments and docstrings in English.
+- only user-facing messages are translated (`FABRIKANT_LANG`). Model prompts, system prompts, MCP instructions and prompt framing stay fixed English; prompts may quote user-facing message text but their instructions must not depend on the language. Stored identifiers and names stay English, and replay comparison must not depend on the language (compare structured statuses/verdicts, not translated summaries).
 
 ## Commits and pull request titles
 - use Conventional Commits (`type(scope): description`) for every commit subject and every PR title; the PR title becomes the squash commit on `main`, which automatic semantic versioning will read.
@@ -27,5 +28,5 @@
 - all critical decisions should be documented in ADRs (architecture decision records) or design docs.
 - docs are in docs/adr or docs/
 - if you change an ADR numbering, search the codebase for references to it and update them. don't just change the number in the ADR file.
-- when merging a PR that contains ADRs, make sure to update the ADR index (docs/adr/README.md) with the new ADRs and their status. Merge to main is status=accepted.
+- when merging a PR that contains ADRs, make sure to update the ADR index (docs/adr/README.md) with the new ADRs and their status. Merge to main is status=accepted, unless the text itself says that a decision is pending.
 - when updating an ADR, make sure to update the status in the index and in the ADR file with the date and a short summary of the change.

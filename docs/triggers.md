@@ -60,6 +60,7 @@ Trigger types (`config.TRIGGER_TYPES`): `manual`, `cron`, `on_file`, `on_issue`,
   status, and marks the project degraded in
   `fabrikant list` and the web UI. The project stays degraded until a poll succeeds again. With `notify`
   configured, one alert is sent per outage (not per poll). Persisted state: `state/trigger-health.json` (ADR 0077).
+  Entries and per-repo alert memory expire after 30 days without a recorded failure, so an ongoing outage stays one outage.
 - **on_webhook** — `POST /api/webhook/<project>/<loop>` (ADR 0027). Auth via HMAC-SHA256 of the raw body in the
   header `X-Fabrikant-Signature: sha256=<hex>`; wrong/missing → `401`. Opt-in replay protection
   (`replay_protection: true`) via `X-Fabrikant-Timestamp`/`X-Fabrikant-Nonce` (ADR 0058). Payload→variables via `map` (dot paths; invalid JSON
@@ -252,8 +253,8 @@ After every run whose status is in `events`:
   with a port like `gpu01:8080`, names under a self-hosted suffix like `*.duckdns.org`, `*.ts.net`,
   `*.internal`, private/loopback/CGNAT IPs incl. IPv6 unique-local, email addresses and `user@host`)
   to `[REDACTED]` — in the log tail (issue body, slack, webhook) and in the issue title (switch
-  `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: unredacted +
-  warning). Bare hostnames without port and everything else you want scrubbed (e.g. your subdomain):
+  `config.ALERT_LOG_REDACTION`, on by default; on a redaction error fail-safe: the original text is
+  withheld and a short fixed text is sent + a warning is logged without the text). Bare hostnames without port and everything else you want scrubbed (e.g. your subdomain):
   `FABRIKANT_REDACT_PATTERNS`, one regex per line.
   Heuristic — still keep the targets restricted (ADR 0025, ADR 0026)
 

@@ -8,12 +8,27 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Breaking changes
 
+- `claude_code` connections with a stored secret now need an explicit `auth_mode` (`api_key` or
+  `subscription`): existing connections that already have a secret fail as `environment` until an admin sets
+  the mode or removes the secret. The mode is never derived from the secret's shape.
+- A `password` set on a `claude_code` step was ignored and is now used as its login; it needs `auth_mode` on
+  the step (`api_key` or `subscription`), otherwise the step fails as `environment`.
+- Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM
+  connections (e.g. from `http` to a CLI driver); enter a new secret or clear the stored one.
 - **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
   `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
   hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
 
 ### Added
 
+- `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:
+  `api_key` sends it as `ANTHROPIC_API_KEY` (the secret must start `sk-ant-api…`), `subscription` as
+  `CLAUDE_CODE_OAUTH_TOKEN` (the secret must not). The mode is stated on the connection (Settings → Connections)
+  and never guessed from the secret; saving refuses a missing mode or a secret that does not fit. For those steps
+  the server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
+  `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the mode
+  (`api` or `subscription`). Steps without a connection secret keep the server's auth
+  ([docs/backends.md](docs/backends.md#claude_code)).
 - `/api/kpis` and `/api/metrics` report gate-fix and `pr_review` fix rounds per loop and per step, with
   per-round durations. The counts come from stored extra-step records (`kind`), never from summary text.
   Extra-record names are always fixed English (`<step> · fix N`, `· retry N`, `· round N`, `· check N`)
@@ -21,6 +36,11 @@ All notable changes to fabrikant are documented here. The format follows
 - `pr_review` accepts `escalate_on_fix_failure: true` (default `false`): a red `fix_checks` posts an `exhausted`
   escalation marker comment and adds the project's escalation label, so the escalation step opens a `human_input`
   request; nothing is committed or pushed (#940).
+- The `develop` and `hotfix` templates accept the opt-in `escalate_on_fix_failure` parameter (default `false`):
+  when set to `true`, a check that is red after a fix round posts an escalation comment on the pull request and adds
+  the escalation label; the run still ends `outcome` and nothing is pushed. It needs an `escalation` loop whose
+  `item_label` is the `pr_label` of these pull requests; validation warns when no escalation
+  loop would start for them.
 - `fabrikant validate` warns when a `review` or `pr_review` step declares the same model as the last top-level
   `agent` step before it, which the run would refuse; the spec still loads (#71).
 - `on_alert` accepts `source: datadog`: fabrikant polls an allowlist of Datadog monitors and starts one run per
@@ -31,6 +51,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `pr_review` fix rounds run on the connection the last `agent` step used, no longer on the reviewer's endpoint and
+  credentials with the builder's backend. Loops without an `agent` step keep the reviewer's connection
+  ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).
+- `FABRIKANT_AGENT_PASSWORD` reaches the `opencode` backend only. With another backend in `FABRIKANT_AGENT_BACKEND` it
+  is ignored.
+- The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
+  option and the loop runs at tier 1, so a non-critical change still pauses and a critical change asks once
+  before the merge (naming its reasons) instead of again at the tier gate after it.
 - Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;

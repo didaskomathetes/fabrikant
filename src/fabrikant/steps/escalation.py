@@ -580,8 +580,9 @@ def migrate_waiting_runs() -> list[str]:
 
 
 def escalation_label(spec: dict, repo: str) -> str:
-    """The label of the project's escalation step for ``repo`` (its ``label``, else the default): the label comes
-    from the project's configuration, never from a request."""
+    """The label of the first escalation step for ``repo`` in spec order (its ``label``, else the default): the
+    label comes from the project's configuration, never from a request. Several escalation loops must therefore
+    share the same ``human_label``."""
     from ..specs import with_default_repo
 
     for loop in (spec.get("loops") or {}).values():
