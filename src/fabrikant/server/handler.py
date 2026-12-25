@@ -12,7 +12,7 @@ from http.server import ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from . import (
+from .. import (
     alerts,
     auth,
     config,
@@ -24,41 +24,41 @@ from . import (
     runartifacts,
     sandbox,
     secrets,
-    server_payloads,
-    server_streaming,
     spec_proposals,
     webhook,
 )
-from .chat import (
+from ..chat import (
     requeue_approved_runs,
     start_decision_recovery,
     wake_waiting_run,
 )
-from .decisions import step_run
-from .decisions.model import DecisionError
-from .engine import (
+from ..decisions import step_run
+from ..decisions.model import DecisionError
+from ..engine import (
     requeue_queued_runs,
     set_decision_waker,
     shutdown_launcher,
 )
-from .execution import registry
-from .execution.registry import create_runtime
-from .gitops import cleanup_orphaned_worktrees
-from .i18n import t
-from .logsetup import configure_logging
-from .memory import gateway as memory_gateway
-from .routes import Route, find_route
-from .runs import (
+from ..execution import registry
+from ..execution.registry import create_runtime
+from ..gitops import cleanup_orphaned_worktrees
+from ..i18n import t
+from ..logsetup import configure_logging
+from ..memory import gateway as memory_gateway
+from ..routes import Route, find_route
+from ..runs import (
     reap_orphaned_runs,
 )
-from .scheduler import Scheduler
-from .server_endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
-from .server_endpoints_connections import ConnectionEndpointsMixin
-from .server_endpoints_decisions import DecisionEndpointsMixin
-from .server_endpoints_mcp import TOKENS_PATH, McpEndpointsMixin
-from .server_endpoints_projects import ProjectEndpointsMixin
-from .server_endpoints_runs import RunEndpointsMixin
-from .steps.escalation import migrate_waiting_runs
+from ..scheduler import Scheduler
+from ..steps.escalation import migrate_waiting_runs
+from . import payloads as server_payloads
+from . import streaming as server_streaming
+from .endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
+from .endpoints_connections import ConnectionEndpointsMixin
+from .endpoints_decisions import DecisionEndpointsMixin
+from .endpoints_mcp import TOKENS_PATH, McpEndpointsMixin
+from .endpoints_projects import ProjectEndpointsMixin
+from .endpoints_runs import RunEndpointsMixin
 
 _logger = logging.getLogger(__name__)
 
@@ -76,7 +76,7 @@ class FabrikantHandler(
     ConnectionEndpointsMixin,
     McpEndpointsMixin,
 ):
-    """HTTP handler: plumbing/dispatch in this class, endpoints in the ``server_endpoints_*`` mixins."""
+    """HTTP handler: plumbing/dispatch in this class, endpoints in the ``endpoints_*`` mixins."""
 
     server_version = "fabrikant/0.3"
 
@@ -165,7 +165,7 @@ class FabrikantHandler(
         self.end_headers()
 
     def _static(self, rel: str):
-        """Serve a UI file from ``WEB_DIR`` (serving: :func:`fabrikant.server_streaming.serve_static`)."""
+        """Serve a UI file from ``WEB_DIR`` (serving: :func:`fabrikant.server.streaming.serve_static`)."""
         server_streaming.serve_static(self, rel)
 
     def do_GET(self):
@@ -200,15 +200,15 @@ class FabrikantHandler(
             self._json({"error": t("api.unknown_route")}, 404)
 
     def _run_stream(self, rid: str):
-        """GET /api/run/<id>/stream (serving: :func:`fabrikant.server_streaming.serve_run_stream`)."""
+        """GET /api/run/<id>/stream (serving: :func:`fabrikant.server.streaming.serve_run_stream`)."""
         server_streaming.serve_run_stream(self, rid)
 
     def _run_transcript(self, rid: str):
-        """GET /api/run/<id>/transcript (serving: :func:`fabrikant.server_streaming.serve_run_transcript`)."""
+        """GET /api/run/<id>/transcript (serving: :func:`fabrikant.server.streaming.serve_run_transcript`)."""
         server_streaming.serve_run_transcript(self, rid)
 
     def _run_events(self, rid: str):
-        """GET /api/run/<id>/events (serving: :func:`fabrikant.server_streaming.serve_run_events`)."""
+        """GET /api/run/<id>/events (serving: :func:`fabrikant.server.streaming.serve_run_events`)."""
         server_streaming.serve_run_events(self, rid)
 
     def _query_param(self, name: str) -> str | None:
@@ -217,40 +217,40 @@ class FabrikantHandler(
         return vals[-1] or None if vals else None
 
     def _runs_response(self):
-        """GET /api/runs (payload shaping: :func:`fabrikant.server_payloads.runs_response`)."""
+        """GET /api/runs (payload shaping: :func:`fabrikant.server.payloads.runs_response`)."""
         params = {k: v[-1] for k, v in parse_qs(urlsplit(self.path).query, keep_blank_values=True).items()}
         payload, code = server_payloads.runs_response(params)
         self._json(payload, code)
 
     def _llm_payload(self):
-        """Provider list for the UI (shaping: :func:`fabrikant.server_payloads.llm_payload`)."""
+        """Provider list for the UI (shaping: :func:`fabrikant.server.payloads.llm_payload`)."""
         return server_payloads.llm_payload()
 
     def _chain_payload(self, chain: retry_chains.RetryChain) -> dict:
-        """A retry chain for the UI (shaping: :func:`fabrikant.server_payloads.chain_payload`)."""
+        """A retry chain for the UI (shaping: :func:`fabrikant.server.payloads.chain_payload`)."""
         return server_payloads.chain_payload(chain)
 
     def _run_retry_info(self, r: dict, spec: dict | None = None, *, spec_loaded: bool = False) -> dict | None:
-        """Retry-chain info for a run (shaping: :func:`fabrikant.server_payloads.run_retry_info`)."""
+        """Retry-chain info for a run (shaping: :func:`fabrikant.server.payloads.run_retry_info`)."""
         if spec_loaded:
             return server_payloads.run_retry_info(r, spec, spec_loaded=True)
         return server_payloads.run_retry_info(r)
 
     def _projects_payload(self):
-        """Project list for the UI (shaping: :func:`fabrikant.server_payloads.projects_payload`)."""
+        """Project list for the UI (shaping: :func:`fabrikant.server.payloads.projects_payload`)."""
         return server_payloads.projects_payload()
 
     def _queue_payload(self, records: list[dict], specs: dict[str, dict]) -> dict:
-        """Queue snapshot for the schedule view (shaping: :func:`fabrikant.server_payloads.queue_payload`)."""
+        """Queue snapshot for the schedule view (shaping: :func:`fabrikant.server.payloads.queue_payload`)."""
         return server_payloads.queue_payload(records, specs)
 
     @staticmethod
     def _loop_limit_payload(specs: dict[str, dict], snap: dict) -> list[dict]:
-        """Loops with their ``max_parallel`` (shaping: :func:`fabrikant.server_payloads.loop_limit_payload`)."""
+        """Loops with their ``max_parallel`` (shaping: :func:`fabrikant.server.payloads.loop_limit_payload`)."""
         return server_payloads.loop_limit_payload(specs, snap)
 
     def _schedule_payload(self) -> dict:
-        """GET /api/schedule payload (shaping: :func:`fabrikant.server_payloads.schedule_payload`)."""
+        """GET /api/schedule payload (shaping: :func:`fabrikant.server.payloads.schedule_payload`)."""
         return server_payloads.schedule_payload()
 
 
@@ -739,7 +739,7 @@ def _check_sandbox_runtime() -> None:
 
 
 def _pending_spec_changes():
-    """Backward-compatible alias (logic: :func:`fabrikant.server_payloads.pending_spec_changes`)."""
+    """Backward-compatible alias (logic: :func:`fabrikant.server.payloads.pending_spec_changes`)."""
     return server_payloads.pending_spec_changes()
 
 
@@ -768,7 +768,7 @@ def serve(port: int | None = None, host: str | None = None):
     host = host or os.environ.get("FABRIKANT_HOST", "").strip() or config.DEFAULT_HOST
     port = config.serve_port(port)
     auth.check_bind(host)
-    from .copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
+    from ..copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
 
     mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")
     mcp_hosted.check_config()  # nor the hosted MCP endpoint (ADR 0064 "Hosted profile")
@@ -777,7 +777,7 @@ def serve(port: int | None = None, host: str | None = None):
     registry.check_sandbox_switch()  # a chosen runtime with the sandbox off would run everything on the host
     for warning in runartifacts.check_setup():  # the checkpoint store (ADR 0082): refuses what run jobs cannot reach
         _logger.warning(warning)
-    from .specs import load_projects  # logs spec warnings, including push-identity installation checks
+    from ..specs import load_projects  # logs spec warnings, including push-identity installation checks
 
     load_projects()
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
