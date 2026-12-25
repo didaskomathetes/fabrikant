@@ -13,6 +13,7 @@ import ast
 import importlib
 import logging
 import sys
+from unittest.mock import patch
 
 import pytest
 
@@ -112,6 +113,19 @@ def test_rebinding_restored_when_patch_context_ends():
     assert runs.get_run is original
 
 
+def test_mock_patch_restores_facade_attribute():
+    original = runs.get_run
+
+    def marker():
+        return None
+
+    with patch("fabrikant.runs.get_run", marker):
+        assert api.get_run is marker
+        assert runs.get_run is marker
+    assert api.get_run is original
+    assert runs.get_run is original
+
+
 def test_facade_new_attribute_stays_on_package(monkeypatch):
     monkeypatch.setattr(runs, "_runs_split_test_only", 42, raising=False)
     assert runs._runs_split_test_only == 42
@@ -145,16 +159,42 @@ def test_top_level_files_are_alias_shims_only(alias_name):
     assert not [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
 
 
+def _imported_names(source: str) -> set[str]:
+    """All dotted import components in ``source`` (relative and absolute)."""
+    imported: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            imported.update((node.module or "").split("."))
+            if node.module in (None, "fabrikant"):
+                imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.update(alias.name.split("."))
+    return imported
+
+
 @pytest.mark.parametrize("target_name", [*ALIASES.values(), "api"])
 def test_moved_modules_use_sibling_and_parent_imports_not_legacy_shims(target_name):
     source = (config.PACKAGE_DIR / "runs" / f"{target_name}.py").read_text(encoding="utf-8")
-    imported: set[str] = set()
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            imported.add(node.module.split(".")[0])
-        elif isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
-    assert not imported & {*ALIASES}
+    assert not _imported_names(source) & {*ALIASES}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from ..runstore import X\n",
+        "from .. import runstore\n",
+        "from fabrikant.runstore import X\n",
+        "import fabrikant.runstore\n",
+    ],
+)
+def test_layering_check_catches_legacy_shim_imports(source):
+    assert _imported_names(source) & {*ALIASES}
+
+
+def test_layering_check_accepts_sibling_and_parent_imports():
+    source = "from .. import config\nfrom . import store\nfrom ..specs import load_projects\n"
+    assert not _imported_names(source) & {*ALIASES}
 
 
 def test_migrations_directory_is_packaged():

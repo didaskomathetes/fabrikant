@@ -25,7 +25,18 @@ from __future__ import annotations
 
 import sys
 import types
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .api import *  # noqa: F403
+    from .api import (  # noqa: F401
+        _ClaimRequest,
+        _prepare_lookup,
+        _priority_waiters,
+        _slots_cond,
+        _valid_project,
+        _valid_run_id,
+    )
 
 
 def __getattr__(name: str) -> Any:
@@ -50,13 +61,29 @@ class _RunsPackage(types.ModuleType):
 
     def __setattr__(self, name: str, value: object) -> None:
         api = sys.modules.get(f"{__name__}.api") or globals().get("api")
+        deleted = self.__dict__.get("_runs_deleted_api_attrs")
         # Importing a sibling submodule sets its attribute on the package; do not let that
         # overwrite an identically named attribute (``log``) of the implementation module.
         is_submodule = isinstance(value, types.ModuleType) and value.__name__ == f"{__name__}.{name}"
-        if api is not None and not name.startswith("__") and not is_submodule and hasattr(api, name):
+        if (
+            api is not None
+            and not name.startswith("__")
+            and not is_submodule
+            and (hasattr(api, name) or (deleted is not None and name in deleted))
+        ):
             setattr(api, name, value)
+            if deleted is not None:
+                deleted.discard(name)
             return
         super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        api = sys.modules.get(f"{__name__}.api")
+        if name not in self.__dict__ and api is not None and hasattr(api, name):
+            delattr(api, name)
+            self.__dict__.setdefault("_runs_deleted_api_attrs", set()).add(name)
+            return
+        super().__delattr__(name)
 
 
 sys.modules[__name__].__class__ = _RunsPackage
