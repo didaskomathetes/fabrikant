@@ -2,6 +2,40 @@
 
 Split from :mod:`fabrikant.sandbox`, which re-exports every name here and resolves patchable
 collaborators through that facade at call time. The bundle checks and their order are unchanged.
+
+The exchange moves the worktree state in three steps:
+0. Precondition: the directory must be the root of a git worktree, otherwise the bundle could
+   contain a parent repo and the patch would hit wrong paths.
+1. In: fabrikant writes the worktree state (HEAD + uncommitted + untracked changes, without
+   ignored files) as a temporary commit via its own index — index, HEAD and files stay unchanged
+   — and as a git bundle in a private temp dir, mounted read-only as ``/in/base.bundle``.
+2. In the container: the entrypoint clones the bundle to ``/work/repo``; the agent works with its
+   own full git. Then staging/commit/bundle writes ``/out/result.bundle``. Git output goes to
+   stderr because stdout belongs to the agent (prompt via stdin, answer via stdout as without the
+   sandbox). The host worktree is never mounted; only ``/out`` is a writable mount.
+3. Back: the container is stopped before the host reads the result. The result is accepted only
+   after checks: regular file (not a symlink), fetch with fsck, descent from the base commit or
+   a caller-named anchor, no ``.git`` path component, no symlinks or gitlinks, bundle and patch
+   size limits. The diff is computed on the host and applied via ``git apply`` without external
+   diff drivers/textconv; the worktree looks as after an agent on the host that did not commit,
+   except that published merges in the result are kept as pending merge state (``MERGE_HEAD``,
+   #832) for the next host commit.
+   The result is also taken over on exit != 0 (changes of a failed agent stay in place); a
+   rejected or missing result makes the step fail. Pushing from the container is not intended
+   and not required by the exchange, but not prevented if the step has a token and egress.
+
+Shallow bundle (#148): the state travels as a parentless commit, or above one parentless
+merge-base boundary when extra refs (e.g. ``origin/main``) are bundled, so merge-base and
+three-dot diffs work in the container, while the history below the boundary (deleted files,
+old secrets) stays on the host. Commits above the boundary travel with their full trees, and a
+ref without shared history travels as it is. The exchange checks still hold: the result descends
+from the shallow base and the host has the commit.
+
+``CARRY_DIRS`` is the exception to "ignored files stay out": locally ignored directories such as
+``HARNESS_DIR`` travel into the container and back. Staging runs in three steps identically on
+the host and in the container: everything per the repo's rules, carry directories removed from
+the index again, then force-add their files filtered only by ``HARNESS_LOCAL_FILE``. The private
+``HARNESS_PRIVATE_DIR`` never reaches the agent and paths under it are rejected.
 """
 
 from __future__ import annotations
@@ -20,8 +54,6 @@ from pathlib import Path
 from types import ModuleType
 
 from . import gitstage
-from .config import HARNESS_PRIVATE_DIR
-from .gitenv import hardened_git_env
 from .i18n import t
 from .sandbox_config import (
     _ENTRYPOINT_GIT,
@@ -34,8 +66,6 @@ from .sandbox_config import (
     EX_EXCHANGE,
     IN_BUNDLE,
     OUT_DIR,
-    RESULT_BUNDLE_NAME,
-    WORK_DIR,
     SandboxError,
 )
 
@@ -51,7 +81,7 @@ log = logging.getLogger("fabrikant.sandbox")
 
 
 def entrypoint_script(
-    work_dir: str = WORK_DIR, in_bundle: str = IN_BUNDLE, out_dir: str = OUT_DIR, carry: tuple[str, ...] = CARRY_DIRS
+    work_dir: str | None = None, in_bundle: str = IN_BUNDLE, out_dir: str = OUT_DIR, carry: tuple[str, ...] = CARRY_DIRS
 ) -> str:
     """Entrypoint in the container (POSIX sh, needs git in the image): $1 = base ref in the bundle,
     followed by the agent command. git output goes to stderr — stdout belongs to the agent
@@ -59,6 +89,7 @@ def entrypoint_script(
     Staging works like on the host (`_worktree_commit`): everything except `carry` per the rules of the
     repo, `carry` only per `HARNESS_LOCAL_FILE`. Paths are parameters so tests can run the script
     without Docker."""
+    work_dir = _s().WORK_DIR if work_dir is None else work_dir
     dirs = " ".join(shlex.quote(d) for d in carry)
     unstage, listing, force_add = (shlex.join(c) for c in (_s()._UNSTAGE_CARRY, _s()._LIST_CARRY, _s()._FORCE_ADD))
     return f"""\
@@ -175,7 +206,7 @@ export_result() {{
     && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
     && {_ENTRYPOINT_GIT} \\
       commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result"; }} >&2 || commit_failed=1
-  git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD
+  git bundle create -q {out_dir}/{_s().RESULT_BUNDLE_NAME} fabrikant-base..HEAD
 }}
 export_result >&2 || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
 [ "$commit_failed" = 0 ] || [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}
@@ -217,7 +248,7 @@ def _run_git(
     return subprocess.run(
         ["git", *_s()._GIT_QUIET_CONFIG, *args],
         cwd=workdir,
-        env=hardened_git_env({**os.environ, **(env or {})}),
+        env=_s().hardened_git_env({**os.environ, **(env or {})}),
         input=stdin,
         capture_output=True,
         check=False,
@@ -529,7 +560,7 @@ def _reject_unsafe_paths(paths: list[str]) -> None:
     for path in paths:
         if any(part.lower() == ".git" for part in path.split("/")):
             raise _s().SandboxResultRejected(t("sandbox.result_rejected_path_touches_git", path=path))
-        if path.split("/", 1)[0] == HARNESS_PRIVATE_DIR:
+        if path.split("/", 1)[0] == _s().HARNESS_PRIVATE_DIR:
             raise _s().SandboxResultRejected(f"result rejected: path {path!r} is in the private harness directory")
 
 

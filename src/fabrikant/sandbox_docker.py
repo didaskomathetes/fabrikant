@@ -2,6 +2,26 @@
 
 Split from :mod:`fabrikant.sandbox`, which re-exports every name here and resolves patchable
 collaborators through that facade at call time.
+
+Container hardening (ADR 0054): one container per run (``fabrikant-agent-<sid>``, ``--rm``,
+``--init``), on the internal network (ADR 0051, no direct internet), with ``--cap-drop ALL``,
+``--security-opt no-new-privileges`` and ``--pull never``. The execution user is host uid:gid;
+if fabrikant runs as root, an unprivileged user (10001:10001) is used — without userns-remap
+root in the container is root uid on the host. Resource caps: ``--memory`` equals
+``--memory-swap`` (no swap), ``--cpus``, ``--pids-limit`` and size-limited tmpfs mounts for
+``/tmp``, ``HOME`` and the working clone. The root filesystem is read-only; the host worktree is
+not mounted, and the only writable mount is the empty exchange ``/out`` (helpers and identity
+files are mounted read-only). Environment rules live in :mod:`fabrikant.sandbox_config`, the
+exchange in :mod:`fabrikant.sandbox_exchange`.
+
+Cancel and timeout: cancelling kills the client process group and runs ``docker rm -f`` — a
+``killpg`` on the docker CLI does not stop the running image — and discards the result. On an
+agent timeout the transport signals the entrypoint (``STOP_AGENT_SCRIPT``): it stops the agent
+and its process tree, still exports the result bundle, and the container is stopped before the
+host reads it (ADR 0082, #1077). A shell-step timeout discards the execution.
+
+Shell steps run through the configured sandbox runtime port with the same exchange; a missing
+result bundle means the exchange failed, whatever the command's exit code.
 """
 
 from __future__ import annotations
@@ -16,13 +36,9 @@ from typing import TYPE_CHECKING
 
 from .i18n import t
 from .sandbox_config import (
-    AGENT_LABEL,
     DOCKER_GH_DIR,
     IN_BUNDLE,
     OUT_DIR,
-    SANDBOX_ENV_OVERRIDES,
-    SMALL_TMPFS_SIZE,
-    WORK_DIR,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -114,10 +130,10 @@ def render_docker_cmd(
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
-        f"{SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={SMALL_TMPFS_SIZE}",  # NOSONAR # container-private tmpfs in its own mount namespace
+        f"{_s().SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={_s().SMALL_TMPFS_SIZE}",  # NOSONAR # container-private tmpfs in its own mount namespace
         # Working clone: exec (the agent's build/test tools), size limited.
         "--tmpfs",
-        f"{WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",  # NOSONAR # container-private tmpfs in its own mount namespace
+        f"{_s().WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",  # NOSONAR # container-private tmpfs in its own mount namespace
         "-u",
         cfg.effective_user,
         *mounts,
@@ -178,7 +194,7 @@ def sweep_stale_containers() -> int:
     Best effort: no docker/timeout/error → warning, never an abort of the start."""
     try:
         ls = subprocess.run(
-            ["docker", "ps", "-aq", "--filter", f"label={AGENT_LABEL}"],
+            ["docker", "ps", "-aq", "--filter", f"label={_s().AGENT_LABEL}"],
             capture_output=True,
             text=True,
             timeout=_s().DOCKER_TIMEOUT,

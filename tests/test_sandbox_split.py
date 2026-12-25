@@ -7,7 +7,10 @@ implementations inline, and patchable collaborators resolved through the facade.
 from __future__ import annotations
 
 import ast
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from fabrikant import sandbox, sandbox_config, sandbox_docker, sandbox_exchange
 
@@ -93,3 +96,50 @@ def test_facade_keeps_config_patch_target(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox, "FABRIKANT_HOME", tmp_path)
     (tmp_path / "scripts").mkdir()
     assert str(tmp_path / "scripts") in sandbox._helper_script_dirs()
+
+
+def test_agent_label_resolves_through_facade_for_label_and_sweep(monkeypatch):
+    monkeypatch.setattr(sandbox, "AGENT_LABEL", "fabrikant.agent=test")
+    ex = sandbox.Exchange(Path("/x/ex"), "base", "ref", session_id="s1")
+    argv = sandbox.render_docker_cmd(sandbox.SandboxConfig(), "s1", ["true"], ex, {})
+    assert argv[argv.index("--label") + 1] == "fabrikant.agent=test"
+
+    calls: list[list[str]] = []
+
+    class Result:
+        returncode = 0
+        stdout = ""
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return Result()
+
+    monkeypatch.setattr(sandbox_docker.subprocess, "run", fake_run)
+    assert sandbox.sweep_stale_containers() == 0
+    assert calls == [["docker", "ps", "-aq", "--filter", "label=fabrikant.agent=test"]]
+
+
+def test_config_and_git_names_resolve_through_facade(monkeypatch):
+    monkeypatch.setattr(sandbox, "WORK_DIR", "/custom-work")
+    monkeypatch.setattr(sandbox, "SMALL_TMPFS_SIZE", "64m")
+    ex = sandbox.Exchange(Path("/x/ex"), "base", "ref", session_id="s1")
+    argv = sandbox.render_docker_cmd(sandbox.SandboxConfig(), "s1", ["true"], ex, {})
+    assert "/custom-work:rw,exec,mode=1777,size=2g" in argv
+    assert argv[argv.index("-w") + 1] == "/custom-work"
+    assert "/home/agent:rw,mode=1777,size=64m" in argv
+    assert "/custom-work/repo" in sandbox.entrypoint_script()
+
+    monkeypatch.setattr(sandbox, "HARNESS_PRIVATE_DIR", "private-dir")
+    with pytest.raises(sandbox.SandboxResultRejected, match="private-dir"):
+        sandbox._reject_unsafe_paths(["private-dir/x"])
+
+    seen: list[dict[str, str]] = []
+    monkeypatch.setattr(sandbox, "hardened_git_env", lambda env=None: {**(env or {}), "HARDENED": "1"})
+
+    def fake_run(args, **kwargs):
+        seen.append(kwargs["env"])
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(sandbox_exchange.subprocess, "run", fake_run)
+    sandbox._run_git("/tmp", "status")
+    assert seen[0]["HARDENED"] == "1"
