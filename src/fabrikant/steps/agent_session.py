@@ -477,8 +477,8 @@ def _salvage_or_cancel(
     ``cancel_requested`` is polled during the takeover wait at the normal polling rate and checked
     fresh before the host applies a taken-over result and again after the takeover. A cancel during
     or after the apply does not undo it: the changes stay in the worktree. Returns whether a cancel
-    arrived meanwhile (the exchange was discarded before apply): the caller flushes the
-    transcript/evidence and records usage before raising ``RunCanceled``."""
+    was requested by the end of the takeover (whether or not the result was already applied): the
+    caller flushes the transcript/evidence and records usage before raising ``RunCanceled``."""
     salvage = getattr(be, "salvage_timeout", None)
     if callable(salvage):
         try:

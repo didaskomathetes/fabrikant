@@ -1460,6 +1460,43 @@ def test_salvage_timeout_slow_stop_that_took_effect_still_takes_over_work(tmp_pa
         proc.wait()
 
 
+def test_salvage_timeout_stop_error_at_its_time_limit_counts_as_timeout(tmp_path, monkeypatch):
+    """A stop error raised when its own limit expires is a timeout, not a failure.
+
+    The adapters enforce the same limit as the outer wait and report expiry as an ordinary error; if
+    the waiting thread wakes late, the error arrives after the limit and must still get the full
+    takeover wait for the client to deliver its result."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 2.0)
+    real_join = threading.Thread.join
+
+    def late_join(self, timeout=None):
+        if timeout is not None:
+            time.sleep(timeout + 0.02)  # the waiting thread is scheduled late
+        return real_join(self)
+
+    monkeypatch.setattr(threading.Thread, "join", late_join)
+
+    def stop_timed_out() -> None:
+        time.sleep(0.06)
+        raise sandbox.SandboxError("docker exec timed out")
+
+    execution = _SalvageExecution(stop=stop_timed_out)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    threading.Timer(0.5, proc.kill).start()
+    try:
+        started = time.monotonic()
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert time.monotonic() - started >= 0.5
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
 def test_salvage_timeout_stop_agent_taking_too_long_falls_back(tmp_path, monkeypatch):
     from fabrikant.backends import _oneshot
 
@@ -1548,6 +1585,53 @@ def test_salvage_timeout_cancel_during_client_wait_discards_immediately(tmp_path
         assert time.monotonic() - started < 1.0
         assert execution.calls == ["stop_agent", "discard"]
         assert "finish_sandbox" not in execution.calls and "finish_host" not in execution.calls
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_captures_diagnostics_before_finish(tmp_path):
+    """Diagnostics are captured before finish_sandbox can delete the sandbox, not after it."""
+
+    class _OrderedDiagnostics(_SalvageExecution):
+        def diagnostics(self) -> str:
+            self.calls.append("diagnostics")
+            return "pod diag"
+
+    execution = _OrderedDiagnostics()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "diagnostics", "finish_sandbox", "finish_host"]
+        assert be.partial_output(sid).get("execution_diagnostics") == "pod diag"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_slow_stop_discards_immediately(tmp_path, monkeypatch):
+    """A cancel noticed while stop_agent is still running ends the takeover without finishing."""
+    from fabrikant import cancellation
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.05)
+    started = time.monotonic()
+    execution = _SalvageExecution(stop=lambda: time.sleep(0.5))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        warning = be.salvage_timeout(
+            sid,
+            str(tmp_path),
+            cancel_requested=lambda: time.monotonic() - started >= 0.1,
+        )
+        assert warning is None
+        assert time.monotonic() - started < 1.0
+        assert execution.calls == ["stop_agent", "discard"]
     finally:
         if proc.poll() is None:
             proc.kill()
