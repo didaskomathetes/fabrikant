@@ -67,9 +67,9 @@ def _write(p: Path, data: dict) -> None:
 def seed(project: str, workdir: Path) -> dict[str, dict]:
     """Seeds a new worktree, or preserves a resumed worktree.
 
-    The original seed is kept in the worktree so a resume can merge changes
-    made before approval against that baseline, even if the canonical state
-    changed while the run was paused.
+    The snapshot is kept in the worktree: the original seed, or per file the local
+    version last merged at a pause. A resume merges only changes made since then
+    (ADR 0028).
     """
     state_dir = workdir / "state"
     gitops.exclude_dir_locally(workdir, "state")
@@ -91,35 +91,49 @@ def seed(project: str, workdir: Path) -> dict[str, dict]:
     return snapshot
 
 
+def _merge_file(project: str, workdir: Path, name: str, snapshot: dict[str, dict]) -> bool:
+    """Merge one state file into the shared state and update its snapshot entry; returns whether it was merged."""
+    local_file = workdir / "state" / name
+    if not local_file.is_file():
+        return False
+    local, base = _load(local_file), snapshot.get(name, {})
+    shared = shared_dir(project) / name
+    with locked(shared):
+        merged = _load(shared)
+        for k, v in local.items():
+            if k not in base or base[k] != v:
+                merged[k] = v
+        for k in base.keys() - local.keys():  # deleted locally
+            # Do not erase a value written by another run after this
+            # run's snapshot; concurrent update/delete conflicts keep the
+            # update regardless of merge order.
+            if merged.get(k) == base[k]:
+                merged.pop(k, None)
+        _write(shared, merged)
+    snapshot[name] = local
+    return True
+
+
 def merge_back(project: str, workdir: Path, snapshot: dict[str, dict] | None = None) -> None:
     """Transfers the run's changes (local vs. snapshot) into the shared state under lock.
 
     The snapshot is persisted in the worktree by :func:`seed`, so resumes after
-    a process restart retain the baseline. After a file is merged successfully,
-    the run's local version becomes its snapshot (the merged shared state may
-    contain updates from other runs); a failed merge keeps the old snapshot
-    (ADR 0028, issue #50)."""
+    a process restart retain the baseline; an empty snapshot falls back to that
+    persisted marker. After a file is merged successfully, the run's local
+    version becomes its snapshot (the merged shared state may contain updates
+    from other runs); a failed merge keeps the old snapshot. Both files are
+    merged independently: a failure in one does not stop the other (ADR 0028,
+    issue #50)."""
     update_snapshot = snapshot is not None
-    snapshot = snapshot or {}
     marker = workdir / "state" / _SNAPSHOT_FILE
+    snapshot = snapshot or _load(marker)
+    errors: list[OSError | ValueError] = []
     for name in SHARED_FILES:
-        local_file = workdir / "state" / name
-        if not local_file.is_file():
-            continue
-        local, base = _load(local_file), snapshot.get(name, {})
-        shared = shared_dir(project) / name
-        with locked(shared):
-            merged = _load(shared)
-            for k, v in local.items():
-                if k not in base or base[k] != v:
-                    merged[k] = v
-            for k in base.keys() - local.keys():  # deleted locally
-                # Do not erase a value written by another run after this
-                # run's snapshot; concurrent update/delete conflicts keep the
-                # update regardless of merge order.
-                if merged.get(k) == base[k]:
-                    merged.pop(k, None)
-            _write(shared, merged)
-        snapshot[name] = local
-        if update_snapshot:
-            _write(marker, snapshot)
+        try:
+            merged = _merge_file(project, workdir, name, snapshot)
+            if merged and update_snapshot:
+                _write(marker, snapshot)
+        except (OSError, ValueError) as e:
+            errors.append(e)
+    if errors:
+        raise errors[0]

@@ -120,6 +120,49 @@ def test_failed_pause_merge_keeps_snapshot_per_file(tmp_path):
     assert _read(shared / "reviewed-prs.json") == {"v": "local"}
 
 
+def test_failed_pause_merge_of_first_file_still_merges_the_second(tmp_path):
+    """A corrupt first file does not stop the second from merging and getting its new snapshot (ADR 0028)."""
+    shared = agent_state.shared_dir("p")
+    shared.mkdir(parents=True)
+    (shared / "replied-comments.json").write_text(json.dumps({"r": "old"}))
+    (shared / "reviewed-prs.json").write_text(json.dumps({"v": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "replied-comments.json", {"r": "local"})
+    _write(wd, "reviewed-prs.json", {"v": "local"})
+    (shared / "replied-comments.json").write_text("{corrupt")
+
+    with pytest.raises(agent_state.AgentStateError):
+        agent_state.merge_back("p", wd, snap)
+    stored = _snapshot(wd)
+    assert stored["replied-comments.json"] == {"r": "old"}
+    assert stored["reviewed-prs.json"] == {"v": "local"}
+    assert _read(shared / "reviewed-prs.json") == {"v": "local"}
+    assert (shared / "replied-comments.json").read_text() == "{corrupt"
+
+    # The failed file's change is not lost: once the shared file is readable, a resume merges it.
+    (shared / "replied-comments.json").write_text(json.dumps({"r": "other"}))
+    resumed = agent_state.seed("p", wd)
+    agent_state.merge_back("p", wd, resumed)
+    assert _read(shared / "replied-comments.json") == {"r": "local"}
+
+
+def test_merge_back_empty_snapshot_falls_back_to_persisted_marker(tmp_path):
+    """A resume failing before seed passes an empty snapshot; the persisted pause snapshot still wins (issue #50)."""
+    shared = agent_state.shared_dir("p") / "reviewed-prs.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(json.dumps({"1": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "reviewed-prs.json", {"1": "local"})
+    agent_state.merge_back("p", wd, snap)  # pause: local becomes the snapshot
+    shared.write_text(json.dumps({"1": "newer"}))  # another run writes while paused
+
+    agent_state.merge_back("p", wd, {})  # failed resume before seed
+    assert _read(shared) == {"1": "newer"}
+    assert _snapshot(wd)["reviewed-prs.json"] == {"1": "local"}
+
+
 def test_two_pauses_in_a_row_advance_the_snapshot(tmp_path):
     shared = agent_state.shared_dir("p") / "reviewed-prs.json"
     shared.parent.mkdir(parents=True)

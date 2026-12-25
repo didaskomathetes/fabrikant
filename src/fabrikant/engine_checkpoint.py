@@ -462,6 +462,19 @@ def _release_paused_branch(rn: _Run, pause_saved: bool) -> None:
         rn.emit(_t("engine.pause_branch_release_failed", branch=branch or "-", error=e), Level.WARNING)
 
 
+def _finish_worktree(rn: _Run, paused: bool) -> tuple[dict[str, str], bool]:
+    """Merge the run worktree's agent state and clean it up or save its pause; returns (errors, pause_saved)."""
+    errors: dict[str, str] = {}
+    errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
+    if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
+        errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+    pause_saved = False
+    if paused:
+        # The merge updates the persisted snapshot first: the pause bundle saves state/ with it (issue #50).
+        pause_saved = _eng()._save_pause_artifacts(rn)
+    return errors, pause_saved
+
+
 def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     """Run end or pause: clean up the workdir (ADR 0020/0028).
 
@@ -481,12 +494,7 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
                 pause_saved = _eng()._save_pause_artifacts(rn)
             errors["scratch_cleanup_error"] = _eng()._cleanup_scratch(rn.run_id, rn.emit) or ""
         else:
-            errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
-            if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
-                errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
-            if paused:
-                # The merge updates the persisted snapshot first: the pause bundle saves state/ with it (issue #50).
-                pause_saved = _eng()._save_pause_artifacts(rn)
+            errors, pause_saved = _finish_worktree(rn, paused)
         _release_paused_branch(rn, pause_saved)
     finally:
         # Release the lease only after merge and cleanup: until then the run still works in the worktree.
