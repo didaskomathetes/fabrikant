@@ -335,8 +335,10 @@ there — the same trust caveat as `done_marker` above ("only set this on truste
 ## Run retry (ADR 0036)
 
 Failed runs are optionally repeated automatically — one **retry chain** with backoff per
-`(project, loop, trigger)`. Off by default; enabled via a `retry:` block at project or loop level (the loop
-replaces the project block completely, `max: 0` turns it off):
+`(project, loop, trigger)`. Enabled via a `retry:` block at project or loop level; a loop replaces the project
+block completely (`max: 0` turns it off). Bundled templates also carry a default retry policy for their loops
+(see [template library](templates.md#default-retry-policy)); loops without one have retry off unless their spec
+sets a `retry:` block:
 
 ```yaml
 retry:
@@ -357,7 +359,9 @@ timeout or reset may follow a committed POST, so it fails the step instead of cr
 
 Only classes in `on` (always a subset of `interrupted`/`transient`) trigger a retry;
 `unknown`/`outcome`/`environment`/`auth` end the chain. Every attempt passes all gates again (approval, blockers) and
-fetches fresh trigger variables from GitHub. If the chain exhausts the budget, the job is listed in the UI under
+fetches fresh trigger variables from GitHub; it also re-checks the trigger's label conditions (if they no longer
+hold, the chain is `dismissed`) and, with `skip_blocked: true`, waits without consuming budget while the issue has
+unresolved blockers. If the chain exhausts the budget, the job is listed in the UI under
 **Shelved** (class, last error, attempt count) with the actions **retry now** (run with the full budget; without
 a free slot it waits with priority like other manual runs) and **discard**. A running cron tick is skipped as long
 as the chain is `pending`; `reconcile` still counts every run as done. A closed issue or a merged/closed PR ends

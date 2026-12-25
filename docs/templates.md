@@ -93,6 +93,27 @@ the GitHub-only features: [GitLab](configuration.md#gitlab).
 Every template is covered by `tests/test_templates.py`, which expands it with
 sample parameters and validates the result against the spec schema.
 
+## Default retry policy
+
+Bundled templates carry a default run retry policy (ADR 0036, amendment 2026-12-24). A loop that uses a
+bundled template with `use:` gets it automatically, including existing specs:
+
+| Template | `max` | `backoff` | `on` | `max_wait` |
+|---|---|---|---|---|
+| `develop`, `hotfix` | 3 | `[5m, 30m, 2h]` | `interrupted`, `transient` | `24h` |
+| `docs`, `dogfood` | 1 | `[5m]` | `interrupted`, `transient` | `24h` |
+| `review-pr`, `bugfix-hitm`, `escalation` | none | — | — | — |
+
+The default is a template field (`default_retry:`), not a loop `retry:` block. Precedence is the loop's own
+`retry:` block, then the project `retry:` block, then the template default — exactly one block applies as a
+whole, and a present block counts even with `max: 0`. A loop with any cron trigger gets no template default
+(neither do its issue/PR triggers); set `retry:` on the loop to retry it. Loops copied from a template, user
+templates shadowing a bundled name, and loops with `insert:` or `steps:` get no default either.
+
+To switch it off, set `retry: {max: 0}` on the loop, or project-wide on `retry:` for all loops without their
+own `retry:` block. Before every attempt the trigger is checked again: changed label conditions dismiss the
+chain, and an issue with unresolved blockers waits (under `skip_blocked: true`) without consuming budget.
+
 ## Parameters
 
 For repositories that require [Conventional Commits](https://www.conventionalcommits.org/), set `title_prefix`

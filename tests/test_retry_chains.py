@@ -17,6 +17,7 @@ from helpers import http_error, not_none, put_run
 from fabrikant import config, pause, retry_chains, specs
 from fabrikant.hosting import Issue, PullRequest
 from fabrikant.retry import RetryPolicy
+from fabrikant.retry.triggers import trigger_labels_hold, trigger_skips_blocked
 from fabrikant.retry_chains import (
     BACKFILL_STAGGER,
     CHAIN_TRANSITIONS,
@@ -436,6 +437,68 @@ def test_policy_for_tolerant_parse_of_bad_block():
     policy = policy_for(spec, "l")
     assert policy is not None
     assert policy.max == 3  # Default
+
+
+_TEMPLATE_RETRY_DEFAULT = {
+    "max": 3,
+    "backoff": ["5m", "30m", "2h"],
+    "on": ["interrupted", "transient"],
+    "max_wait": "24h",
+}
+
+
+def _with_template_default(spec, default=None):
+    spec[config.TEMPLATE_RETRY_DEFAULTS_KEY] = {"l": default or _TEMPLATE_RETRY_DEFAULT}
+    return spec
+
+
+def test_policy_for_bundled_template_default():
+    policy = policy_for(_with_template_default(_spec()), "l")
+    assert policy == RetryPolicy(
+        max=3,
+        backoff=(timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2)),
+        on=frozenset({FailureKind.INTERRUPTED, FailureKind.TRANSIENT}),
+        max_wait=timedelta(hours=24),
+    )
+
+
+def test_policy_for_loop_block_replaces_template_default_without_field_merge():
+    policy = policy_for(_with_template_default(_spec(loop_retry={"max": 1})), "l")
+    assert policy == RetryPolicy(max=1)
+
+
+def test_policy_for_project_block_replaces_template_default():
+    spec = _with_template_default(_spec(project_retry={"max": 2, "backoff": ["7m"]}))
+    policy = policy_for(spec, "l")
+    assert policy is not None
+    assert policy.max == 2 and policy.backoff == (timedelta(minutes=7),)
+
+
+@pytest.mark.parametrize("project_retry", [{"max": 0}, {"max": 5}])
+def test_policy_for_loop_max_zero_disables_template_default(project_retry):
+    spec = _with_template_default(_spec(project_retry=project_retry, loop_retry={"max": 0}))
+    assert policy_for(spec, "l") is None
+
+
+def test_policy_for_project_max_zero_disables_template_default():
+    spec = _with_template_default(_spec(project_retry={"max": 0}))
+    assert policy_for(spec, "l") is None
+
+
+def test_policy_for_cron_suppresses_template_default_but_not_loop_retry():
+    spec = _with_template_default(_spec(trigger_type="on_issue"))
+    spec["loops"]["l"]["triggers"].append({"type": "cron", "cron": "*/5 * * * *"})
+    assert policy_for(spec, "l") is None
+    spec["loops"]["l"]["retry"] = {"max": 2}
+    policy = policy_for(spec, "l")
+    assert policy is not None and policy.max == 2
+
+
+def test_trigger_condition_helpers_defaults():
+    spec = _spec(trigger_type="on_issue")
+    spec["loops"]["l"]["triggers"] = []
+    assert trigger_labels_hold(spec, "l", "on_issue", []) is True
+    assert trigger_skips_blocked(spec, "l") is False
 
 
 # ---------------------------------------------------------------- trigger_key
@@ -1143,6 +1206,83 @@ def test_attempt_vars_cron_is_empty():
     assert _attempt_vars(CRON_KEY) == ({}, False)
 
 
+def _issue_spec(**trigger):
+    spec = _spec(trigger_type="on_issue")
+    spec["loops"]["l"]["triggers"][0].update(trigger)
+    return spec
+
+
+def _issue_found():
+    return Issue(42, "t", "b", "open", [], "")
+
+
+@pytest.mark.parametrize("kind", ["issue", "pr"])
+@pytest.mark.parametrize(
+    ("labels", "applies"),
+    [(["ready"], True), ([], False), (["ready", "hold"], False), (["other"], False)],
+)
+def test_attempt_vars_rechecks_trigger_labels(monkeypatch, kind, labels, applies):
+    key = ISSUE_KEY if kind == "issue" else PR_KEY
+    ttype = "on_issue" if kind == "issue" else "on_pr"
+    spec = _spec(trigger_type=ttype)
+    spec["loops"]["l"]["triggers"][0].update(labels=["ready"], exclude_labels=["hold"])
+    item = (
+        Issue(42, "t", "b", "open", labels, "")
+        if kind == "issue"
+        else PullRequest(7, "t", "", "open", labels, "u", "b", "s", "main", from_fork=False)
+    )
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (item, False))
+    vars, api_error = _attempt_vars(key, spec, loop_name="l")
+    assert (vars is not None) is applies
+    assert api_error is False
+
+
+def test_attempt_vars_labels_checked_before_blockers(monkeypatch):
+    spec = _issue_spec(skip_blocked=True, labels=["ready"])
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(
+        "fabrikant.scheduler._unresolved_blockers",
+        lambda *a: pytest.fail("blockers must not be checked when labels no longer match"),
+    )
+    assert _attempt_vars(ISSUE_KEY, spec, loop_name="l") == (None, False)
+
+
+def test_attempt_vars_blocked_issue_waits_without_consuming_budget(monkeypatch):
+    spec = _issue_spec(skip_blocked=True)
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+    seen = []
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: seen.append(a) or ["#9"])
+    assert _attempt_vars(ISSUE_KEY, spec, loop_name="l") == (None, True)
+    assert seen
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: [])
+    vars, api_error = _attempt_vars(ISSUE_KEY, spec, loop_name="l")
+    assert api_error is False and vars is not None and vars["issue_number"] == 42
+
+
+def test_attempt_vars_blocker_api_error_waits(monkeypatch):
+    spec = _issue_spec(skip_blocked=True)
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+
+    def boom(*a):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", boom)
+    assert _attempt_vars(ISSUE_KEY, spec, loop_name="l") == (None, True)
+
+
+def test_attempt_vars_skips_blocker_check_without_skip_blocked(monkeypatch):
+    spec = _issue_spec()
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(
+        "fabrikant.scheduler._unresolved_blockers",
+        lambda *a: pytest.fail("blockers must not be checked without skip_blocked"),
+    )
+    vars, api_error = _attempt_vars(ISSUE_KEY, spec, loop_name="l")
+    assert api_error is False and vars is not None and vars["issue_number"] == 42
+
+
 # ---------------------------------------------------------------- on_run_finished: claim ownership
 def _fail_record(run_id="r1", attempt=0, retry_of="", status="fail", kind="transient"):
     return {
@@ -1578,6 +1718,35 @@ def test_attempt_keeps_pending_on_api_error(due_env, monkeypatch):
     assert chain.state is ChainState.PENDING
     assert chain.next_attempt_at == (NOW + retry_chains.ATTEMPT_START_DEFER).isoformat()
     assert start_due_attempts() == []  # next tick: not due
+
+
+def test_attempt_passes_loop_name_and_dismisses_changed_labels(due_env, monkeypatch):
+    spec = _issue_spec(labels=["ready"])
+    spec["loops"]["l"]["retry"] = {"max": 3}
+    due_env["projects"]["p"] = spec
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    store = due_env["store"]
+    _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST)
+    start_due_attempts()
+    due_env["submitted"][0]()
+    chain = store.get("p", "l", ISSUE_KEY)
+    assert (chain.state, chain.claimed_run_id) == (ChainState.DISMISSED, "")
+
+
+def test_attempt_waits_pending_when_issue_blocked(due_env, monkeypatch):
+    spec = _issue_spec(skip_blocked=True)
+    spec["loops"]["l"]["retry"] = {"max": 3}
+    due_env["projects"]["p"] = spec
+    monkeypatch.setattr(retry_chains, "_load_item", lambda s, r, k, n, **kw: (_issue_found(), False))
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: ["#9"])
+    store = due_env["store"]
+    _write_chain(store, key=ISSUE_KEY, next_attempt_at=_PAST)
+    start_due_attempts()
+    due_env["submitted"][0]()
+    chain = store.get("p", "l", ISSUE_KEY)
+    assert chain.state is ChainState.PENDING and chain.claimed_run_id == ""
+    assert chain.next_attempt_at == (NOW + retry_chains.ATTEMPT_START_DEFER).isoformat()
 
 
 def test_start_due_attempts_exhausts_when_retry_disabled(due_env):

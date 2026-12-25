@@ -1,11 +1,16 @@
 """Template library (ADR 0067): every bundled template loads, expands and validates;
 `list_templates` + `scaffold_spec` + the `template` CLI subcommand."""
 
+from datetime import timedelta
+
 import pytest
 import yaml
 from helpers import escalation_warnings
 
 from fabrikant import config, pushtarget, templates
+from fabrikant.retry import RetryPolicy
+from fabrikant.retry_chains import policy_for
+from fabrikant.runmodel import FailureKind
 from fabrikant.spec_expand import expand_spec, placeholders
 from fabrikant.specschema import validate_spec
 from fabrikant.steps.escalation import escalation_label
@@ -91,6 +96,112 @@ def test_template_expands_and_validates(name):
     spec = {"name": "t", "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name]}}}
     expanded = expand_spec(spec)
     assert validate_spec(expanded) == []
+
+
+RETRY_DEFAULTS = {
+    "develop": (3, (timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2))),
+    "hotfix": (3, (timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2))),
+    "docs": (1, (timedelta(minutes=5),)),
+    "dogfood": (1, (timedelta(minutes=5),)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(SAMPLE_PARAMS))
+def test_template_default_retry_policy(name):
+    expanded = expand_spec({"name": "t", "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name]}}})
+    policy = policy_for(expanded, name)
+    if name not in RETRY_DEFAULTS:
+        assert policy is None
+        assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+        return
+    max_attempts, backoff = RETRY_DEFAULTS[name]
+    assert policy == RetryPolicy(
+        max=max_attempts,
+        backoff=backoff,
+        on=frozenset({FailureKind.INTERRUPTED, FailureKind.TRANSIENT}),
+        max_wait=timedelta(hours=24),
+    )
+    assert expanded[config.TEMPLATE_RETRY_DEFAULTS_KEY] == {
+        name: {
+            "max": max_attempts,
+            "backoff": [
+                f"{int(b.total_seconds() // 60)}m" if b < timedelta(hours=1) else f"{int(b.total_seconds() // 3600)}h"
+                for b in backoff
+            ],
+            "on": ["interrupted", "transient"],
+            "max_wait": "24h",
+        }
+    }
+    assert "retry" not in expanded["loops"][name]
+
+
+SHADOW_TEMPLATE = """\
+params:
+  repo: null
+default_retry:
+  max: 2
+  backoff: [1m]
+loop:
+  triggers:
+    - type: on_issue
+      repo: '{repo}'
+  steps:
+    - name: s
+      type: shell
+      cmd: 'true'
+"""
+
+
+def test_user_template_shadowing_bundled_name_gets_no_default(tmp_path, monkeypatch):
+    user_dir = tmp_path / "user_templates"
+    user_dir.mkdir()
+    (user_dir / "develop.loop.yaml").write_text(SHADOW_TEMPLATE)
+    monkeypatch.setattr(config, "USER_TEMPLATES_DIR", user_dir)
+    expanded = expand_spec({"name": "t", "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}})
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+
+
+def test_spec_local_template_shadowing_bundled_name_gets_no_default(tmp_path):
+    local = tmp_path / "templates"
+    local.mkdir()
+    (local / "develop.loop.yaml").write_text(SHADOW_TEMPLATE)
+    expanded = expand_spec(
+        {"name": "t", "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}},
+        tmp_path / "x.fabrikant.yaml",
+    )
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+
+
+def test_copied_loop_gets_no_template_default():
+    expanded = expand_spec(
+        {
+            "name": "t",
+            "loops": {
+                "l": {
+                    "triggers": [{"type": "on_issue", "repo": "o/r"}],
+                    "steps": [{"name": "s", "type": "shell", "cmd": "true"}],
+                }
+            },
+        }
+    )
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"insert": [{"after": "prepare", "steps": [{"name": "x", "type": "shell", "cmd": "true"}]}]},
+        {"steps": [{"name": "x", "type": "shell", "cmd": "true"}]},
+    ],
+)
+def test_template_default_retry_skipped_with_insert_or_steps(extra):
+    loop = {"use": "docs", "with": SAMPLE_PARAMS["docs"], **extra}
+    expanded = expand_spec({"name": "t", "loops": {"l": loop}})
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
 
 
 @pytest.mark.parametrize("name", sorted(SAMPLE_PARAMS))

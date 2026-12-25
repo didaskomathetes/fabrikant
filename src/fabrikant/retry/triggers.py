@@ -28,14 +28,23 @@ _UPDATE_KEY_RE = re.compile(r"[^0-9TZ]")
 
 
 def policy_for(spec: dict, loop_name: str) -> RetryPolicy | None:
-    """Effective retry policy of a loop (ADR 0036, decision 1).
+    """Effective retry policy of a loop (ADR 0036, decision 1 and amendment 2026-12-24).
 
-    Loop ``retry`` replaces the project block completely (no field merge);
-    ``max: 0`` at loop level disables a project policy for the loop.
-    None = no retry. Broken blocks are spec errors (specs.py validates);
-    here parsing is tolerant (None)."""
+    A loop ``retry`` replaces the project block completely (no field merge);
+    ``max: 0`` at loop level disables a project policy for the loop. Without
+    either block, a bundled template's default applies — unless the loop has a
+    cron trigger. None = no retry. Broken blocks are spec errors (specs.py
+    validates); here parsing is tolerant (None)."""
     loop = (spec.get("loops") or {}).get(loop_name) or {}
-    raw = loop.get("retry") if "retry" in loop else spec.get("retry")
+    if "retry" in loop:
+        raw = loop.get("retry")
+    elif spec.get("retry") is not None:
+        raw = spec.get("retry")
+    else:
+        defaults = spec.get(config.TEMPLATE_RETRY_DEFAULTS_KEY)
+        raw = defaults.get(loop_name) if isinstance(defaults, dict) else None
+        if raw is not None and _loop_triggers(spec, loop_name, "cron"):
+            raw = None
     if raw is None:
         return None
     return RetryPolicy.parse(raw, f"loop {loop_name}.retry", [])
@@ -80,6 +89,25 @@ def _loop_triggers(spec: dict, loop_name: str, ttype: str) -> list[dict]:
     """Triggers of a type of a loop, in spec order."""
     loop = (spec.get("loops") or {}).get(loop_name) or {}
     return [t for t in loop.get("triggers") or [] if isinstance(t, dict) and t.get("type") == ttype]
+
+
+def trigger_labels_hold(spec: dict, loop_name: str, ttype: str, labels: list[str]) -> bool:
+    """Label conditions of the first ``ttype`` trigger (``labels`` all present, no
+    ``exclude_labels``) still hold for an item's labels (ADR 0036, attempt re-check)."""
+    trigs = _loop_triggers(spec, loop_name, ttype)
+    if not trigs:
+        return True
+    trig = trigs[0]
+    required = {str(x) for x in (trig.get("labels") or [])}
+    excluded = {str(x) for x in (trig.get("exclude_labels") or [])}
+    present = set(labels)
+    return required <= present and not (excluded & present)
+
+
+def trigger_skips_blocked(spec: dict, loop_name: str) -> bool:
+    """Does the first ``on_issue`` trigger opt into waiting for unresolved blockers?"""
+    trigs = _loop_triggers(spec, loop_name, "on_issue")
+    return bool(trigs) and trigs[0].get("skip_blocked") is True
 
 
 def trigger_repo(spec: dict, loop_name: str, ttype: str) -> str:

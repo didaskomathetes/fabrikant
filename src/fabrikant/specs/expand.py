@@ -139,7 +139,7 @@ def find_template(name: str, spec_path: Path | None) -> Path | None:
     return None
 
 
-def _load_template(name: str, spec_path: Path | None) -> dict:
+def _load_template_with_path(name: str, spec_path: Path | None) -> tuple[dict, Path]:
     f = find_template(name, spec_path)
     if f is None:
         raise ValueError(t("spec_expand.template_not_found_name_letters", name=name))
@@ -148,7 +148,11 @@ def _load_template(name: str, spec_path: Path | None) -> dict:
         raise ValueError(t("spec_expand.template_mapping_with_loop_expected", name=name, f=f))
     if not isinstance(data.get("params") or {}, dict):
         raise ValueError(t("spec_expand.template_params_must_be_a", name=name, f=f))
-    return data
+    return data, f
+
+
+def _load_template(name: str, spec_path: Path | None) -> dict:
+    return _load_template_with_path(name, spec_path)[0]
 
 
 def is_valid_name(name: object) -> bool:
@@ -181,10 +185,10 @@ def _insert_steps(steps: list, insert, where: str) -> list:
     return steps
 
 
-def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None) -> dict:
-    """A `use:` loop → concrete loop (template defaults < vars < with; loop keys override)."""
+def _expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None) -> tuple[dict, object | None]:
+    """A `use:` loop → concrete loop and its bundled-template default retry block, if any."""
     where = f"loop {lname}"
-    tpl = _load_template(ldef["use"], spec_path)
+    tpl, tpl_file = _load_template_with_path(ldef["use"], spec_path)
     params = tpl.get("params") or {}
     given = ldef.get("with") or {}
     if not isinstance(given, dict):
@@ -208,7 +212,21 @@ def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None)
     if "insert" in ldef:
         loop["steps"] = _insert_steps(loop.get("steps") or [], substitute(ldef["insert"], mapping), where)
     loop.update({k: v for k, v in ldef.items() if k not in _USE_KEYS})
-    return loop
+    default = None
+    if (
+        tpl_file.parent.resolve() == Path(config.TEMPLATES_DIR).resolve()
+        and "insert" not in ldef
+        and "steps" not in ldef
+    ):
+        default = tpl.get(config.TEMPLATE_RETRY_DEFAULT_KEY)
+        if default is not None:
+            default = substitute(default, mapping)
+    return loop, copy.deepcopy(default)
+
+
+def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None) -> dict:
+    """A `use:` loop → concrete loop (template defaults < vars < with; loop keys override)."""
+    return _expand_loop(lname, ldef, spec_vars, spec_path)[0]
 
 
 def expand_spec(data: dict, spec_path: Path | None = None) -> dict:
@@ -219,11 +237,21 @@ def expand_spec(data: dict, spec_path: Path | None = None) -> dict:
     spec_vars = resolve_vars(data.get("vars") or {})
     loops = data.get("loops")
     out = dict(data)
+    out.pop(config.TEMPLATE_RETRY_DEFAULTS_KEY, None)
+    defaults: dict[str, object] = {}
     if isinstance(loops, dict):
-        out["loops"] = {
-            ln: expand_loop(ln, ld, spec_vars, spec_path) if isinstance(ld, dict) and "use" in ld else ld
-            for ln, ld in loops.items()
-        }
+        expanded_loops = {}
+        for ln, ld in loops.items():
+            if isinstance(ld, dict) and "use" in ld:
+                loop, default = _expand_loop(ln, ld, spec_vars, spec_path)
+                expanded_loops[ln] = loop
+                if default is not None:
+                    defaults[ln] = default
+            else:
+                expanded_loops[ln] = ld
+        out["loops"] = expanded_loops
+    if defaults:
+        out[config.TEMPLATE_RETRY_DEFAULTS_KEY] = defaults
     if spec_vars:
         out = {k: (v if k == "vars" else substitute(v, spec_vars)) for k, v in out.items()}
     return out

@@ -75,7 +75,9 @@ from .triggers import (
     pr_accepts_forks,
     pr_reconciles_per_head,
     trigger_key,
+    trigger_labels_hold,
     trigger_repo,
+    trigger_skips_blocked,
     validate_retry_cron,
 )
 from .triggers import (
@@ -332,7 +334,12 @@ def record_run_end(project: str, record: dict, projects: Mapping[str, dict] | No
 
 
 def _attempt_vars(
-    trigger_key: str, spec: dict | None = None, *, accept_closed: bool = False, accept_forks: bool = False
+    trigger_key: str,
+    spec: dict | None = None,
+    *,
+    accept_closed: bool = False,
+    accept_forks: bool = False,
+    loop_name: str = "",
 ) -> tuple[dict | None, bool]:
     """Fresh trigger variables for an attempt (issue/PR content may have
     changed; an attempt passes through all gates again, ADR 0036 no. 5).
@@ -342,8 +349,13 @@ def _attempt_vars(
     (transient, chain stays pending). ``accept_closed`` (:func:`pr_accepts_closed`):
     a closed PR still counts. A PR from a fork counts as gone unless ``accept_forks``
     (:func:`pr_accepts_forks`). Cron triggers have no variables:
-    ``({}, False)``."""
-    from ..scheduler import issue_vars, pr_vars, unknown_origin_message  # local: scheduler imports engine (cycle)
+    ``({}, False)``.
+
+    With ``spec`` and ``loop_name`` the loop's trigger conditions are re-checked:
+    labels no longer matching → ``(None, False)`` (dismiss); an issue with
+    unresolved blockers under ``skip_blocked: true`` → ``(None, True)`` (wait
+    without consuming budget); a blocker-API error likewise."""
+    from ..scheduler import _unresolved_blockers, issue_vars, pr_vars, unknown_origin_message  # local
 
     m = _GH_KEY_RE.match(trigger_key)
     if not m:
@@ -352,6 +364,17 @@ def _attempt_vars(
     item, api_error = _load_item(spec or {}, repo, kind, int(num), accept_closed=accept_closed and kind == "pr")
     if item is None:
         return None, api_error
+    if spec and loop_name:
+        ttype = "on_issue" if kind == "issue" else "on_pr"
+        if not trigger_labels_hold(spec, loop_name, ttype, item.labels):
+            return None, False
+        if kind == "issue" and isinstance(item, Issue) and trigger_skips_blocked(spec, loop_name):
+            try:
+                provider = get_provider(repo, spec=spec)
+                if _unresolved_blockers(repo, provider, item):
+                    return None, True
+            except Exception:
+                return None, True
     if isinstance(item, Issue):
         return issue_vars(item), False
     if not item.same_repository and not accept_forks:

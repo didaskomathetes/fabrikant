@@ -169,7 +169,11 @@ class _Attempt:
             return None, reason, False
         with project_github({SPEC_ENV_FILE_KEY: self.github_env_file}):
             initial_vars, api_error = _rc()._attempt_vars(
-                c.trigger_key, self.spec, accept_closed=self.accept_closed, accept_forks=self.accept_forks
+                c.trigger_key,
+                self.spec,
+                accept_closed=self.accept_closed,
+                accept_forks=self.accept_forks,
+                loop_name=c.loop,
             )
         if initial_vars is None:
             if api_error:
