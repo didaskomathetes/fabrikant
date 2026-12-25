@@ -75,9 +75,6 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
-- Relay's verify command on the host (without the sandbox) no longer sees GitHub or GitLab tokens or any
-  token-file variable, also not with a project `github_env_file`; it matches the sandbox path and keeps
-  `PATH`, `HOME` and the hosting selection (#1106).
 - Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
   and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without
@@ -88,10 +85,6 @@ All notable changes to fabrikant are documented here. The format follows
   ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).
 - `FABRIKANT_AGENT_PASSWORD` reaches the `opencode` backend only. With another backend in `FABRIKANT_AGENT_BACKEND` it
   is ignored.
-- The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
-  option and the loop runs at tier 1, so a non-critical change still pauses and a critical change asks once
-  before the merge (naming its reasons) instead of again at the tier gate after it.
-- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
   existing installs are migrated once via `docs/sonarqube.md` (#530).
@@ -103,6 +96,45 @@ All notable changes to fabrikant are documented here. The format follows
   fetchable" and the PR report lost every measure; an undefined metric now shows as not measured.
 - An agent session whose push or reply GitHub rejected (expired or invalid token) no longer passes: it is retried with
   a fresh token and otherwise fails, and a sandboxed step does not start with a token that would expire under it (#534).
+- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
+  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
+  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
+- `pr_review`: a fix round whose builder committed its fix is detected by a moved `HEAD` and pushed through the
+  push policy after the fix checks, instead of pausing as a no-op; remaining uncommitted changes are committed on
+  top of the builder's commit (#457).
+
+## [0.4.1] - 2026-12-25
+
+### Changed
+
+- With the Kubernetes sandbox, the server exits with an error that names the API endpoint and likely causes when the
+  Kubernetes API is unreachable at startup, instead of hanging without a log line (#565).
+
+### Fixed
+
+- An alert text whose redaction fails is withheld instead of sent unredacted (#1088).
+- `reply-pr` runs take part in the durable checkpoint, so work on a pull request branch survives a failed or killed
+  run (#590).
+- A run that pauses no longer overwrites shared agent state that another run changed in the meantime (#50).
+- A run resumed after an approved push continues on the pushed state of the branch (#339).
+- Runs waiting while a project is paused keep their trigger claim (#63) and their priority (#1043).
+- A trigger outage that lasts longer than 30 days stays visible (#1037).
+- A timeout ends the whole process group of network git commands (#976) and of relay's verify command on the
+  host (#975).
+- A nested git repository without commits no longer breaks staging; it is skipped and reported (#66).
+- `labels: "a,b"` on a `pr` step is read as two labels instead of single characters (#1071).
+- `codex exec` runs with an explicit approval policy (`never`), so unattended runs do not wait for an approval (#1059).
+- `fabrikant egress status` reports the filter of the running proxy and says when it differs from the
+  configuration (#59).
+- Global memory scopes are labelled as applying to every project in the web UI (#437).
+- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already
+  exists at the start revision instead of always `create`, which GitLab refused (#372).
+- The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
+  option and the loop runs at tier 1, so a non-critical change still pauses and a critical change asks once
+  before the merge (naming its reasons) instead of again at the tier gate after it.
+- Relay's verify command on the host (without the sandbox) no longer sees GitHub or GitLab tokens or any
+  token-file variable, also not with a project `github_env_file`; it matches the sandbox path and keeps
+  `PATH`, `HOME` and the hosting selection (#1106).
 - Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term
   `bedrock-api-key-...`), and `AWS_BEARER_TOKEN_BEDROCK` is treated as a secret env name (#720).
 - `wait-ci` now fails at once when the PR conflicts with its base and reports a required check that never
@@ -110,12 +142,6 @@ All notable changes to fabrikant are documented here. The format follows
 - The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,
   pinned and verified by SHA-256 per architecture instead of Debian's 2.46 package: `gh api --paginate --slurp`
   and other commands added in gh 2.48+ work in containers (#571).
-- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
-  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
-  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
-- `pr_review`: a fix round whose builder committed its fix is detected by a moved `HEAD` and pushed through the
-  push policy after the fix checks, instead of pausing as a no-op; remaining uncommitted changes are committed on
-  top of the builder's commit (#457).
 
 ## [0.4.0] - 2026-12-21
 
@@ -1239,7 +1265,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.1
 [0.4.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.0
 [0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
