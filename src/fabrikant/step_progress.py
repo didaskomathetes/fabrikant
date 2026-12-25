@@ -12,6 +12,7 @@ A CPU value a runtime cannot provide is ``None`` (unknown), never zero.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -55,7 +56,9 @@ class ReportLogState:
     """Aggregated structured test progress parsed from untrusted JSON lines.
 
     ``running`` keeps a count per nodeid so several workers (pytest-xdist) can report concurrent
-    starts/ends. Only structured fields are stored; report output/prose is never retained.
+    starts/ends. Only structured fields are stored; report output/prose is never retained. Once the
+    report exceeds the size cap, ``truncated`` marks the running set as unknown (empty) instead of
+    freezing stale entries forever.
     """
 
     started: int = 0
@@ -64,6 +67,7 @@ class ReportLogState:
     duration_total: float = 0.0
     last_duration: float | None = None
     malformed: int = 0
+    truncated: bool = False
 
     def start(self, nodeid: str) -> None:
         """Record one started test."""
@@ -95,7 +99,26 @@ class ReportLogState:
         if self.last_duration is not None:
             attrs["last_test_duration_s"] = self.last_duration
             attrs["tests_duration_s"] = self.duration_total
+        if self.truncated:
+            attrs["report_truncated"] = True
         return attrs
+
+
+@dataclass
+class _ReportBaseline:
+    """Identity and prefix digest of a report file that existed before the step started."""
+
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    prefix_len: int
+    digest: bytes
+    ends_with_newline: bool
+
+    def identity(self) -> tuple[int, int, int, int]:
+        """Stat identity tuple used to detect any change of the pre-existing file."""
+        return (self.dev, self.ino, self.size, self.mtime_ns)
 
 
 class ReportLogSource:
@@ -104,7 +127,14 @@ class ReportLogSource:
     The file is untrusted data written by the step: reads are bounded by :data:`REPORT_MAX_BYTES`,
     each line by :data:`REPORT_MAX_LINE_BYTES`, and malformed lines are ignored with a bounded
     warning. Supported records are the minimal fabrikant format (``test_start``/``test_end`` with
-    ``nodeid`` and optional ``duration``) and pytest-reportlog's ``TestStart``/``TestReport``.
+    ``nodeid`` and optional ``duration``) and pytest-reportlog's ``TestReport`` records (a passed
+    ``setup`` starts a test, ``call`` ends it; failed/skipped ``setup`` starts and ends it at once).
+
+    A report file that already exists when the source is created is treated as stale: it is ignored
+    until it is rewritten or appended to. Appends are accepted only when the old prefix is unchanged;
+    a rewritten or replaced file restarts parsing from its new content. Exceeding the size cap marks
+    the report as truncated and clears the running nodeids (their state is unknown), while keeping
+    the last counts and durations.
     """
 
     def __init__(
@@ -124,6 +154,9 @@ class ReportLogSource:
         self._cap_warned = False
         self._state = ReportLogState()
         self._lock = threading.Lock()
+        self._hasher = hashlib.sha256()
+        self._last_stat: tuple[int, int, int, int] | None = None
+        self._baseline = self._capture_baseline()
 
     def snapshot(self) -> dict[str, Any]:
         """Poll new bytes from the report and return the current progress attributes."""
@@ -131,35 +164,127 @@ class ReportLogSource:
             self._poll_locked()
             return self._state.attributes()
 
-    def _poll_locked(self) -> None:
+    def _capture_baseline(self) -> _ReportBaseline | None:
+        """Snapshot a pre-existing report file so stale entries are never reported as current."""
         try:
-            size = os.stat(self.path).st_size
+            st = os.stat(self.path)
+            prefix_len = min(st.st_size, self._max_bytes)
+            hasher = self._hash_prefix(prefix_len)
+            if hasher is None:
+                return None
+            if st.st_size == 0:
+                ends_with_newline = True
+            else:
+                with self.path.open("rb") as f:
+                    f.seek(st.st_size - 1)
+                    ends_with_newline = f.read(1) == b"\n"
         except OSError:
-            return
-        if size < self._offset:
-            # Truncated or atomically replaced: treat as a fresh report.
-            self._offset = 0
-            self._buffer = b""
-            self._discard_line = False
-            self._line_no = 0
-            self._state = ReportLogState()
-        if self._offset >= self._max_bytes:
-            self._warn_cap()
-            return
-        end = min(size, self._max_bytes)
-        if end <= self._offset:
-            return
+            return None
+        return _ReportBaseline(
+            dev=st.st_dev,
+            ino=st.st_ino,
+            size=st.st_size,
+            mtime_ns=st.st_mtime_ns,
+            prefix_len=prefix_len,
+            digest=hasher.digest(),
+            ends_with_newline=ends_with_newline,
+        )
+
+    def _hash_prefix(self, length: int) -> Any:
+        """SHA-256 hasher over the first ``length`` bytes, or ``None`` if unreadable."""
+        hasher = hashlib.sha256()
+        remaining = length
         try:
             with self.path.open("rb") as f:
-                f.seek(self._offset)
-                data = f.read(end - self._offset)
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        return None
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+        except OSError:
+            return None
+        return hasher
+
+    def _prefix_matches(self, length: int, expected: bytes) -> bool:
+        """Whether the file's first ``length`` bytes hash to ``expected``; updates the running hasher."""
+        hasher = self._hash_prefix(length)
+        if hasher is None or hasher.digest() != expected:
+            return False
+        self._hasher = hasher
+        return True
+
+    def _reset_locked(self) -> None:
+        """Forget all state and read a newly rewritten/replaced report from byte zero."""
+        self._offset = 0
+        self._buffer = b""
+        self._discard_line = False
+        self._line_no = 0
+        self._cap_warned = False
+        self._state = ReportLogState()
+        self._hasher = hashlib.sha256()
+        self._last_stat = None
+        self._baseline = None
+
+    def _adopt_baseline_change_locked(self, baseline: _ReportBaseline, st: os.stat_result) -> bool:
+        """Accept an append to the pre-existing stale file, ignoring its old prefix; otherwise reset."""
+        if (st.st_dev, st.st_ino) != (baseline.dev, baseline.ino) or st.st_size < baseline.size:
+            return False
+        if not self._prefix_matches(baseline.prefix_len, baseline.digest):
+            return False
+        if baseline.size <= self._max_bytes:
+            self._offset = baseline.size
+            self._discard_line = not baseline.ends_with_newline
+        else:
+            self._offset = self._max_bytes
+            self._discard_line = True
+        return True
+
+    def _poll_locked(self) -> None:
+        try:
+            st = os.stat(self.path)
         except OSError:
             return
-        self._offset += len(data)
-        if self._offset >= self._max_bytes and size > self._max_bytes:
-            self._warn_cap()
-        self._buffer += data
-        self._drain_lines_locked()
+        identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if self._baseline is not None:
+            baseline = self._baseline
+            if identity == baseline.identity():
+                return
+            self._baseline = None
+            if not self._adopt_baseline_change_locked(baseline, st):
+                self._reset_locked()
+        else:
+            if self._last_stat == identity:
+                return
+            if self._offset and not self._prefix_unchanged_locked(st):
+                self._reset_locked()
+        if self._state.truncated:
+            self._last_stat = identity
+            return
+        end = min(st.st_size, self._max_bytes)
+        if end > self._offset:
+            try:
+                with self.path.open("rb") as f:
+                    f.seek(self._offset)
+                    data = f.read(end - self._offset)
+            except OSError:
+                self._last_stat = None
+                return
+            self._offset += len(data)
+            self._hasher.update(data)
+            self._buffer += data
+            self._drain_lines_locked()
+        if st.st_size > self._max_bytes:
+            self._mark_truncated_locked()
+        self._last_stat = identity
+
+    def _prefix_unchanged_locked(self, st: os.stat_result) -> bool:
+        """Check the consumed prefix of an already-read report still matches (not rewound or rewritten)."""
+        if st.st_size < self._offset:
+            return False
+        if self._last_stat is not None and (st.st_dev, st.st_ino) != (self._last_stat[0], self._last_stat[1]):
+            return False
+        return self._prefix_matches(self._offset, self._hasher.digest())
 
     def _drain_lines_locked(self) -> None:
         while True:
@@ -203,37 +328,53 @@ class ReportLogSource:
         nodeid = nodeid.strip()
         if len(nodeid) > REPORT_MAX_NODEID_CHARS:
             nodeid = nodeid[:REPORT_MAX_NODEID_CHARS]
-        if event == "start":
-            self._state.start(nodeid)
-            return
         duration: float | None = None
-        raw_duration = obj.get("duration")
-        if raw_duration is not None:
-            if (
-                isinstance(raw_duration, bool)
-                or not isinstance(raw_duration, int | float)
-                or not math.isfinite(raw_duration)
-                or raw_duration < 0
-            ):
-                self._warn_malformed("invalid duration")
-                return
-            duration = float(raw_duration)
-        self._state.end(nodeid, duration)
+        if event != "start":
+            raw_duration = obj.get("duration")
+            if raw_duration is not None:
+                if (
+                    isinstance(raw_duration, bool)
+                    or not isinstance(raw_duration, int | float)
+                    or not math.isfinite(raw_duration)
+                    or raw_duration < 0
+                ):
+                    self._warn_malformed("invalid duration")
+                    return
+                duration = float(raw_duration)
+        if event in ("start", "start_end"):
+            self._state.start(nodeid)
+        if event in ("end", "start_end"):
+            self._state.end(nodeid, duration)
 
     @staticmethod
     def _event_name(obj: dict[str, Any]) -> str | None:
-        raw_type = obj.get("$report_type")
-        if isinstance(raw_type, str):
-            if raw_type in ("TestStart", "test_start"):
-                return "start"
-            if raw_type in ("TestReport", "test_end"):
-                when = obj.get("when")
-                if when is not None and when != "call":
-                    outcome = obj.get("outcome")
-                    if not (when == "setup" and outcome in ("failed", "skipped")):
-                        return "ignore"
-                return "end"
+        if "$report_type" in obj:
+            return ReportLogSource._reportlog_event(obj)
+        return ReportLogSource._alias_event(obj)
+
+    @staticmethod
+    def _reportlog_event(obj: dict[str, Any]) -> str:
+        """Map pytest-reportlog records: setup-passed starts, call ends, failed/skipped setup does both."""
+        if obj.get("$report_type") not in ("TestReport", "test_start", "test_end"):
             return "ignore"
+        if obj.get("$report_type") == "test_start":
+            return "start"
+        if obj.get("$report_type") == "test_end":
+            return "end"
+        when = obj.get("when")
+        if when == "call":
+            return "end"
+        if when != "setup":
+            return "ignore"
+        outcome = obj.get("outcome")
+        if outcome == "passed":
+            return "start"
+        if outcome in ("failed", "skipped"):
+            return "start_end"
+        return "ignore"
+
+    @staticmethod
+    def _alias_event(obj: dict[str, Any]) -> str | None:
         raw = obj.get("event") or obj.get("type") or obj.get("kind")
         if not isinstance(raw, str):
             return None
@@ -262,7 +403,10 @@ class ReportLogSource:
                 t("step_progress.report_malformed_lines_suppressed", path=self.path.name),
             )
 
-    def _warn_cap(self) -> None:
+    def _mark_truncated_locked(self) -> None:
+        """Mark progress as partially unknown: drop stale running nodeids and warn once."""
+        self._state.truncated = True
+        self._state.running.clear()
         if not self._cap_warned:
             self._cap_warned = True
             _logger.warning(

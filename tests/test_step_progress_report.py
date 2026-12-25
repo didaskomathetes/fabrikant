@@ -6,6 +6,9 @@ import json
 import logging
 import os
 import subprocess
+import sys
+import time
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -60,13 +63,25 @@ def test_report_log_supports_xdist_several_running_tests(tmp_path):
     assert attrs["tests_duration_s"] == 2.5
 
 
-def test_report_log_supports_pytest_reportlog_format(tmp_path):
+def test_report_log_supports_real_pytest_reportlog_format(tmp_path):
+    """Real pytest --report-log records: setup passed starts the test, call ends it."""
     report = tmp_path / "report.jsonl"
     source = step_progress.ReportLogSource(report)
     _write_lines(
         report,
-        {"$report_type": "TestStart", "nodeid": "tests/test_x.py::test_y"},
-        {"$report_type": "TestReport", "nodeid": "tests/test_x.py::test_y", "when": "setup", "outcome": "passed"},
+        {
+            "$report_type": "TestReport",
+            "nodeid": "tests/test_x.py::test_y",
+            "when": "setup",
+            "outcome": "passed",
+            "duration": 0.01,
+        },
+    )
+    attrs = source.snapshot()
+    assert attrs["tests_started"] == 1 and attrs["tests_finished"] == 0
+    assert attrs["running_tests"] == ["tests/test_x.py::test_y"]
+    _write_lines(
+        report,
         {
             "$report_type": "TestReport",
             "nodeid": "tests/test_x.py::test_y",
@@ -74,12 +89,46 @@ def test_report_log_supports_pytest_reportlog_format(tmp_path):
             "outcome": "passed",
             "duration": 0.25,
         },
-        {"$report_type": "TestReport", "nodeid": "tests/test_x.py::test_y", "when": "teardown", "outcome": "passed"},
+        {
+            "$report_type": "TestReport",
+            "nodeid": "tests/test_x.py::test_y",
+            "when": "teardown",
+            "outcome": "passed",
+            "duration": 0.02,
+        },
         {"$report_type": "Log", "message": "ignored"},
     )
     attrs = source.snapshot()
     assert attrs["tests_started"] == 1 and attrs["tests_finished"] == 1
+    assert attrs["running_tests"] == []
     assert attrs["last_test_duration_s"] == 0.25
+
+
+def test_report_log_pytest_reportlog_setup_failures_are_finished_immediately(tmp_path):
+    report = tmp_path / "report.jsonl"
+    source = step_progress.ReportLogSource(report)
+    _write_lines(
+        report,
+        {
+            "$report_type": "TestReport",
+            "nodeid": "tests/test_x.py::test_failed_setup",
+            "when": "setup",
+            "outcome": "failed",
+            "duration": 0.1,
+        },
+        {
+            "$report_type": "TestReport",
+            "nodeid": "tests/test_x.py::test_skipped",
+            "when": "setup",
+            "outcome": "skipped",
+            "duration": 0.2,
+        },
+        {"$report_type": "TestStart", "nodeid": "tests/test_x.py::test_old_invented"},
+    )
+    attrs = source.snapshot()
+    assert attrs["tests_started"] == 2 and attrs["tests_finished"] == 2
+    assert attrs["running_tests"] == []
+    assert attrs["tests_duration_s"] == pytest.approx(0.3)
 
 
 def test_report_log_malformed_lines_are_ignored_with_warning(tmp_path, caplog):
@@ -134,7 +183,63 @@ def test_report_log_incremental_partial_line_and_truncation(tmp_path):
     assert attrs["tests_started"] == 1 and attrs["running_tests"] == ["b"]
 
 
-def test_report_log_size_cap_and_discard_until_newline(tmp_path, caplog):
+def test_report_log_ignores_stale_file_and_reads_only_new_append(tmp_path):
+    report = tmp_path / "report.jsonl"
+    _write_lines(report, {"event": "test_start", "nodeid": "tests/test_old.py::test_old"})
+    source = step_progress.ReportLogSource(report)
+    assert source.snapshot()["tests_started"] == 0
+    assert source.snapshot()["running_tests"] == []
+    _write_lines(report, {"event": "test_start", "nodeid": "tests/test_new.py::test_new"})
+    attrs = source.snapshot()
+    assert attrs["tests_started"] == 1 and attrs["running_tests"] == ["tests/test_new.py::test_new"]
+
+    # A stale partial line without newline is discarded before new lines are parsed.
+    report2 = tmp_path / "report2.jsonl"
+    report2.write_bytes(b'{"event":"test_start","nodeid":"old-partial"')
+    source2 = step_progress.ReportLogSource(report2)
+    assert source2.snapshot()["tests_started"] == 0
+    with report2.open("ab") as f:
+        f.write(b'\n{"event":"test_start","nodeid":"new"}\n')
+    attrs2 = source2.snapshot()
+    assert attrs2["tests_started"] == 1 and attrs2["running_tests"] == ["new"]
+
+
+def test_report_log_rewritten_file_grown_past_old_offset_is_not_merged(tmp_path):
+    report = tmp_path / "report.jsonl"
+    source = step_progress.ReportLogSource(report)
+    _write_lines(report, {"event": "test_start", "nodeid": "old"})
+    assert source.snapshot()["running_tests"] == ["old"]
+    # Same inode, rewritten in place with more bytes than the old read offset: must restart, not merge.
+    new_content = (
+        json.dumps({"event": "test_start", "nodeid": "new-one"})
+        + "\n"
+        + json.dumps({"event": "test_start", "nodeid": "new-two"})
+        + "\n"
+    )
+    assert len(new_content.encode()) > len(report.read_bytes())
+    report.write_text(new_content, encoding="utf-8")
+    attrs = source.snapshot()
+    assert attrs["tests_started"] == 2
+    assert attrs["running_tests"] == ["new-one", "new-two"]
+
+
+def test_report_log_replaced_inode_resets_even_when_new_file_is_larger(tmp_path):
+    report = tmp_path / "report.jsonl"
+    _write_lines(report, {"event": "test_start", "nodeid": "old"})
+    source = step_progress.ReportLogSource(report)
+    replacement = tmp_path / "replacement.jsonl"
+    _write_lines(
+        replacement,
+        {"event": "test_start", "nodeid": "new-one"},
+        {"event": "test_start", "nodeid": "new-two"},
+    )
+    os.replace(replacement, report)
+    attrs = source.snapshot()
+    assert attrs["tests_started"] == 2
+    assert attrs["running_tests"] == ["new-one", "new-two"]
+
+
+def test_report_log_size_cap_marks_running_unknown_and_discard_until_newline(tmp_path, caplog):
     report = tmp_path / "report.jsonl"
     line = json.dumps({"event": "test_start", "nodeid": "tests/test_a.py::test_a"}) + "\n"
     source = step_progress.ReportLogSource(report, max_bytes=len(line) * 2, max_line_bytes=1000)
@@ -143,9 +248,20 @@ def test_report_log_size_cap_and_discard_until_newline(tmp_path, caplog):
         first = source.snapshot()
         second = source.snapshot()
     assert first["tests_started"] == 2
+    assert first["tests_running"] == 0 and first["running_tests"] == []
+    assert first["report_truncated"] is True
     assert second == first
     assert source._cap_warned
     assert caplog.text
+
+    # Further appends keep the truncated/unknown state.
+    _write_lines(report, {"event": "test_start", "nodeid": "later"})
+    assert source.snapshot() == first
+    # A rewritten report resets the cap and parses fresh.
+    report.write_text(json.dumps({"event": "test_start", "nodeid": "fresh"}) + "\n", encoding="utf-8")
+    fresh = source.snapshot()
+    assert fresh["tests_started"] == 1 and fresh["running_tests"] == ["fresh"]
+    assert "report_truncated" not in fresh
 
     # A long partial line is dropped up to its newline, then parsing resumes.
     report2 = tmp_path / "report2.jsonl"
@@ -170,9 +286,9 @@ def test_report_log_unknown_nodeid_keys_are_trimmed(tmp_path):
 
 def test_sampler_merges_report_attributes_and_finish(tmp_path):
     report = tmp_path / "report.jsonl"
-    _write_lines(report, {"event": "test_start", "nodeid": "tests/test_a.py::test_slow"})
     events = []
     source = step_progress.ReportLogSource(report)
+    _write_lines(report, {"event": "test_start", "nodeid": "tests/test_a.py::test_slow"})
     sampler = step_progress.StepProgressSampler(events.append, interval=1.0, report_source=source)
     attrs = sampler.sample()
     assert attrs["running_tests"] == ["tests/test_a.py::test_slow"]
@@ -267,6 +383,175 @@ def test_shell_step_emits_structured_report_progress(monkeypatch, tmp_path):
     assert events[0][1]["running_tests"] == ["tests/test_a.py::test_x"]
     assert events[0][1]["tests_started"] == 1
     assert events[-1][1]["finished"] is True and events[-1][1]["tests_finished"] == 1
+
+
+def test_shell_step_sandboxed_ignores_report_log_and_warns(monkeypatch, tmp_path):
+    from fabrikant.i18n import t
+    from fabrikant.steps import shell as shell_step
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv(config.STEP_PROGRESS_INTERVAL_ENV, "60")
+    messages: list[str] = []
+    events: list[tuple] = []
+
+    class Emitter:
+        def __call__(self, msg, level=None):
+            messages.append(msg)
+
+        def event(self, kind, attributes=None, step="", level=Level.INFO):
+            events.append((kind, dict(attributes or {}), step))
+
+    report = tmp_path / ".fabrikant-session" / "report.jsonl"
+    report.parent.mkdir()
+    _write_lines(report, {"event": "test_start", "nodeid": "stale-host"})
+
+    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None):
+        assert sandboxed is True and progress is not None
+        _write_lines(report, {"event": "test_start", "nodeid": "tests/test_a.py::test_x"})
+        progress.sample()
+        return subprocess.CompletedProcess(["sh"], 0, "ok\n", "")
+
+    monkeypatch.setattr(shell_step, "_execute", fake_execute)
+    res = shell_step._step_shell(
+        {"workdir": str(tmp_path), step_progress.CURRENT_STEP_CTX: "tests"},
+        {
+            "type": "shell",
+            "cmd": "pytest",
+            "sandboxed": True,
+            "report_log": ".fabrikant-session/report.jsonl",
+        },
+        Emitter(),
+    )
+    assert res["ok"] is True
+    assert any(t("steps.shell.report_log_sandbox_unsupported", key="report_log") in message for message in messages)
+    assert events
+    for _kind, attributes, _step in events:
+        assert "tests_started" not in attributes
+        assert "running_tests" not in attributes
+        assert "report_truncated" not in attributes
+
+
+def test_pytest_plugin_report_writer_truncates_and_handles_errors(tmp_path):
+    from fabrikant import pytest_plugin
+
+    report = tmp_path / "report.jsonl"
+    report.write_text("stale\n", encoding="utf-8")
+    now = [10.0]
+    writer = pytest_plugin.ReportLogWriter(report, clock=lambda: now[0])
+    writer.start()
+    assert report.read_text(encoding="utf-8") == ""
+    writer.test_started("a")
+    now[0] = 12.5
+    writer.test_finished("a")
+    writer.test_finished("unknown")
+    writer.close()
+    entries = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert entries[0] == {"event": "test_start", "nodeid": "a"}
+    assert entries[1] == {"event": "test_end", "nodeid": "a", "duration": 2.5}
+    assert entries[2] == {"event": "test_end", "nodeid": "unknown"}
+
+    # Unwritable path (a directory) warns once and never raises.
+    with pytest.warns(RuntimeWarning):
+        bad = pytest_plugin.ReportLogWriter(tmp_path)
+        bad.start()
+        bad.test_started("x")
+        bad.test_finished("x")
+        bad.close()
+
+    class BrokenStream:
+        def write(self, _text: str) -> int:
+            raise OSError("disk full")
+
+        def flush(self) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+    with pytest.warns(RuntimeWarning):
+        broken = pytest_plugin.ReportLogWriter(report)
+        broken._stream = BrokenStream()
+        broken.test_started("x")
+    assert broken._stream is None
+
+
+def test_pytest_plugin_xdist_reports_several_running_nodeids(tmp_path):
+    """A real pytest -n 2 run with the plugin exposes two running tests at once (acceptance #674)."""
+    report = tmp_path / "progress.jsonl"
+    _write_lines(report, {"event": "test_start", "nodeid": "stale"})
+    source = step_progress.ReportLogSource(report)
+    test_file = tmp_path / "test_progress.py"
+    test_file.write_text(
+        "import time\n"
+        "from pathlib import Path\n"
+        "\n"
+        "def _wait(name):\n"
+        "    Path(f'{name}.started').write_text('1')\n"
+        "    deadline = time.monotonic() + 20\n"
+        "    while not Path('release').exists():\n"
+        "        if time.monotonic() > deadline:\n"
+        "            raise AssertionError('release file never appeared')\n"
+        "        time.sleep(0.02)\n"
+        "\n"
+        "def test_one():\n"
+        "    _wait('one')\n"
+        "\n"
+        "def test_two():\n"
+        "    _wait('two')\n",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(step_progress.__file__).resolve().parents[1])}
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-n",
+            "2",
+            "-p",
+            "fabrikant.pytest_plugin",
+            f"--fabrikant-report-log={report}",
+        ],
+        cwd=tmp_path,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    release = tmp_path / "release"
+    try:
+        deadline = time.monotonic() + 30
+        seen: dict[str, Any] | None = None
+        while time.monotonic() < deadline and proc.poll() is None:
+            attrs = source.snapshot()
+            if set(attrs["running_tests"]) == {"test_progress.py::test_one", "test_progress.py::test_two"}:
+                seen = attrs
+                break
+            time.sleep(0.02)
+        assert seen is not None, f"never saw two running tests; proc={proc.poll()}"
+        assert seen["tests_started"] == 2 and seen["tests_running"] == 2
+        assert "stale" not in seen["running_tests"]
+        release.write_text("go", encoding="utf-8")
+        try:
+            out, err = proc.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+            raise AssertionError(f"pytest process did not finish:\n{out}\n{err}") from None
+    finally:
+        if proc.poll() is None:
+            release.write_text("go", encoding="utf-8")
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 0, f"{out}\n{err}"
+    final = source.snapshot()
+    assert final["tests_started"] == 2 and final["tests_finished"] == 2
+    assert final["running_tests"] == []
+    assert "report_truncated" not in final
+    entries = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()]
+    assert sum(entry["event"] == "test_start" for entry in entries) == 2
+    assert sum(entry["event"] == "test_end" and "duration" in entry for entry in entries) == 2
 
 
 def test_validation_and_schema_know_report_log_keys(tmp_path):

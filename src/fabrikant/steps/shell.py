@@ -189,9 +189,20 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, **options)
 
 
+def _report_log_entry(step: dict) -> tuple[str | None, object]:
+    """The first structured-report key present on the step and its raw value, if any."""
+    return next(((key, step[key]) for key in REPORT_LOG_KEYS if key in step), (None, None))
+
+
+def _requested_report_log_key(step: dict) -> str | None:
+    """The step's structured-report key when it is enabled (present and not explicitly false)."""
+    key_used, raw = _report_log_entry(step)
+    return key_used if key_used is not None and raw is not False else None
+
+
 def _report_log_source(step: dict, workdir: str) -> ReportLogSource | None:
     """Structured test-progress source for an explicitly opted-in shell step (``report_log``)."""
-    key_used, raw = next(((key, step[key]) for key in REPORT_LOG_KEYS if key in step), (None, None))
+    key_used, raw = _report_log_entry(step)
     if key_used is None or raw is False:
         return None
     if raw is True:
@@ -215,8 +226,13 @@ def _report_log_source(step: dict, workdir: str) -> ReportLogSource | None:
     return ReportLogSource(target)
 
 
-def _progress_sampler(ctx: dict, step: dict, emit) -> StepProgressSampler | None:
-    """The step's progress sampler when configured and an observability event emitter is available."""
+def _progress_sampler(ctx: dict, step: dict, emit, *, sandboxed: bool = False) -> StepProgressSampler | None:
+    """The step's progress sampler when configured and an observability event emitter is available.
+
+    A sandboxed step runs in a container whose file writes never reach the host worktree, so its
+    ``report_log`` is ignored with a warning instead of reading a stale file on the host."""
+    if sandboxed and (key := _requested_report_log_key(step)) is not None:
+        emit(f"  ⚠ {t('steps.shell.report_log_sandbox_unsupported', key=key)}")
     event_emit = getattr(emit, "event", None)
     if not callable(event_emit):
         return None
@@ -228,7 +244,7 @@ def _progress_sampler(ctx: dict, step: dict, emit) -> StepProgressSampler | None
     def emit_progress(attributes: dict) -> None:
         event_emit(STEP_PROGRESS_KIND, attributes, step=step_name)
 
-    report_source = _report_log_source(step, step_workdir(ctx, step))
+    report_source = None if sandboxed else _report_log_source(step, step_workdir(ctx, step))
     return StepProgressSampler(emit_progress, interval=interval, report_source=report_source)
 
 
@@ -508,7 +524,7 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
     artifacts = _ArtifactExchange.load(ctx, step, workdir, sandboxed, emit)
     exec_cmd = artifacts.prepare(cmd, emit)
-    progress = _progress_sampler(ctx, step, emit)
+    progress = _progress_sampler(ctx, step, emit, sandboxed=sandboxed)
     if progress is not None:
         progress.start()
     try:
