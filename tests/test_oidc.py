@@ -516,6 +516,23 @@ def test_http_flow_creates_session_with_role(oidc_url, idp):
     assert _req(oidc_url + "/api/projects")[0] == 401
 
 
+def test_http_flow_custom_cookie_name_and_logout(oidc_url, idp, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_oidc")
+    monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
+    status, _, headers = _callback(oidc_url, idp, groups=["fab-view"])
+    assert status == 302
+    set_cookies = headers.get_all("Set-Cookie") or []
+    session = next(c for c in set_cookies if c.startswith("__Host-fab_oidc="))
+    assert "Secure" in session and "Domain" not in session
+    cookie = session.split(";")[0]
+    status, body, _ = _req(oidc_url + "/api/session", headers={"Cookie": cookie})
+    info = json.loads(body)
+    assert status == 200 and info["user"] == "anna"
+    status, _, logout = _req(oidc_url + "/api/logout", "POST", {}, {"Cookie": cookie, auth.CSRF_HEADER: info["csrf"]})
+    assert status == 200 and logout["Set-Cookie"].startswith("__Host-fab_oidc=;")
+    assert "Max-Age=0" in logout["Set-Cookie"]
+
+
 def test_http_flow_cognito_shape(oidc_url, idp, monkeypatch):
     """Cognito-shaped discovery + ID token, basic-only client; session shows name and mapped role."""
     monkeypatch.setenv("FABRIKANT_OIDC_GROUPS_CLAIM", "cognito:groups")

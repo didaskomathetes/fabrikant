@@ -768,6 +768,7 @@ def serve(port: int | None = None, host: str | None = None):
     host = host or os.environ.get("FABRIKANT_HOST", "").strip() or config.DEFAULT_HOST
     port = config.serve_port(port)
     auth.check_bind(host)
+    auth.session_cookie_name()  # invalid FABRIKANT_COOKIE_NAME is refused at startup
     from ..copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
 
     mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")

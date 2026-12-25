@@ -44,6 +44,10 @@ from .steps.pr_merge import (
 if TYPE_CHECKING:
     from .engine import _Run
 
+_MSG_DECISION_RECEIVED = "engine.decision_received"
+_MSG_DECISION_UNREADABLE = "engine.decision_unreadable"
+_MSG_GATE_DECISION_UNREADABLE = "engine.gate_decision_unreadable"
+
 
 def _eng() -> Any:
     """The engine module, resolved lazily (it imports this module; tests patch ``engine.*``)."""
@@ -113,7 +117,7 @@ def _wake_if_decided(rn: _Run, paused: dict) -> None:
     try:
         req = decisions.get(request_id)
     except DecisionError as e:
-        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e), Level.WARNING)
+        rn.emit(_t(_MSG_DECISION_UNREADABLE, id=request_id, error=e), Level.WARNING)
         return
     if req.is_open or req.status is DecisionStatus.APPROVED:
         return
@@ -273,7 +277,7 @@ def _reused_gate_approval(
             edges=_eng()._retry_update_branch_edges(rn),
         )
     except Exception as e:  # noqa: BLE001 — fail closed to today's behaviour: the gate opens a fresh request
-        rn.emit(_t("engine.gate_decision_unreadable", error=e), Level.WARNING)
+        rn.emit(_t(_MSG_GATE_DECISION_UNREADABLE, error=e), Level.WARNING)
         return None
 
 
@@ -297,7 +301,7 @@ def _apply_reused_approval(rn: _Run, req: DecisionRequest, approval: ApprovalReq
     head = approval.head_sha or str(req.subject.get("head_sha") or "")
     _eng()._bind_approved_head(rn.ctx, {"head_sha": head, "pr": approval.pr or req.subject.get("pr") or ""})
     rn.ctx.update(run_vars(req))
-    rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
+    rn.emit(_t(_MSG_DECISION_RECEIVED, id=req.id, status=req.status, by=req.decided_by or "-"))
     rn.emit(_t("engine.gate_approval_reused", id=req.id, by=req.decided_by or "-"))
     rn.record["approved_by"] = req.decided_by
     if req.note:
@@ -385,12 +389,12 @@ def _grant_decision(rn: _Run, sname: str, *, resumed: bool) -> _Grant:
         req = decisions.get(request_id)
     except DecisionError as e:
         # Fail closed: an unreadable decision never opens the gate; the run waits again (and is woken again).
-        rn.emit(_t("engine.decision_unreadable", id=request_id, error=e), Level.WARNING)
+        rn.emit(_t(_MSG_DECISION_UNREADABLE, id=request_id, error=e), Level.WARNING)
         return _Grant.WAIT
     if req.is_open:
         return _Grant.WAIT
     rn.ctx.update(run_vars(req))
-    rn.emit(_t("engine.decision_received", id=req.id, status=req.status, by=req.decided_by or "-"))
+    rn.emit(_t(_MSG_DECISION_RECEIVED, id=req.id, status=req.status, by=req.decided_by or "-"))
     if step_run.ends_run(req):
         rn.ctx[DECISION_CTX] = req  # _not_granted reports who decided
         return _Grant.END
@@ -487,7 +491,7 @@ def _grant_earlier_rejection(rn: _Run) -> None:
             rn.project, str(rn.record.get("loop") or ""), key, started=started, run_id=rn.run_id
         )
     except Exception as e:  # noqa: BLE001 — the decision is context: a failed lookup does not fail the run
-        rn.emit(_t("engine.gate_decision_unreadable", error=e), Level.WARNING)
+        rn.emit(_t(_MSG_GATE_DECISION_UNREADABLE, error=e), Level.WARNING)
         return
     if req is None:
         return
