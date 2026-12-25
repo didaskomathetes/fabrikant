@@ -377,8 +377,9 @@ Can be enabled individually; see the ADRs.
   namespace) are removed at server start; a pod that no client claims ends by itself. At server start the
   runtime logs the API endpoint and namespace before its first API call, checks pod-list access with short
   connect/read timeouts (5 s), and exits non-zero naming the endpoint and likely causes (NetworkPolicy, missing
-  service account token, RBAC) when the API is unreachable instead of hanging silently until the startup probe
-  restarts the container. The execution environment
+  service account token, RBAC) when the API is unreachable. With `FABRIKANT_K8S_API_REQUIRED=false`
+  it logs that as a warning, skips removing orphaned pods and starts; steps that
+  need the sandbox then fail. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
   server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec` and

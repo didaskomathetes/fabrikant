@@ -7,7 +7,7 @@ import pytest
 import yaml
 from helpers import escalation_warnings
 
-from fabrikant import config, pushtarget, templates
+from fabrikant import config, pushtarget, specs, templates
 from fabrikant.retry import RetryPolicy
 from fabrikant.retry_chains import policy_for
 from fabrikant.runmodel import FailureKind
@@ -74,13 +74,70 @@ def test_at_least_five_templates():
     assert set(SAMPLE_PARAMS) == names
 
 
-def test_hotfix_always_asks_once_before_the_merge():
-    """Hotfix gate uses always: true and tier 1, so a critical change asks once before the merge."""
-    loop = yaml.safe_load((config.PACKAGE_DIR / "templates" / "hotfix.loop.yaml").read_text())["loop"]
+@pytest.mark.parametrize(
+    ("extra", "loop_keys", "always", "tier"),
+    [({}, {}, True, 1), ({"gate_always": True}, {}, True, 1), ({"gate_always": False}, {"tier": 2}, False, 2)],
+)
+def test_hotfix_gate_asks_for_every_merge_unless_switched_off(extra, loop_keys, always, tier):
+    """Default: always ask, tier 1, so a critical change asks once before the merge."""
+    params = {**SAMPLE_PARAMS["hotfix"], **extra}
+    spec = {"name": "t", "loops": {"hotfix": {"use": "hotfix", "with": params, **loop_keys}}}
+    loop = expand_spec(spec)["loops"]["hotfix"]
     steps = {s["name"]: s for s in loop["steps"]}
-    assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is True
-    assert loop["tier"] == 1
+    assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is always
+    assert loop["tier"] == tier
     assert [s["name"] for s in loop["steps"]].index("gate") < [s["name"] for s in loop["steps"]].index("merge")
+
+
+@pytest.mark.parametrize(
+    ("extra", "spec_vars", "loop_keys", "warned"),
+    [
+        ({"gate_always": False}, {}, {}, True),
+        ({}, {"gate_always": False}, {}, True),
+        ({"gate_always": False}, {}, {"tier": 2}, False),
+        ({"gate_always": False}, {}, {"tier": 1}, False),
+        ({}, {}, {}, False),
+    ],
+)
+def test_hotfix_without_any_approval_warns(tmp_path, monkeypatch, extra, spec_vars, loop_keys, warned):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    path = tmp_path / "t.fabrikant.yaml"
+    (tmp_path / "p.md").write_text("fix it")
+    loop = {"use": "hotfix", "with": {**SAMPLE_PARAMS["hotfix"], **extra}, **loop_keys}
+    path.write_text(yaml.safe_dump({"name": "t", "root": str(tmp_path), "vars": spec_vars, "loops": {"fast": loop}}))
+    warnings = specs.identity_warnings(specs.load_spec(path), check_push=False)
+    assert any("loop fast" in w and "tier: 2" in w for w in warnings) is warned
+
+
+def _hotfix_spec(tmp_path, **loop_keys):
+    (tmp_path / "p.md").write_text("fix it")
+    path = tmp_path / "good.fabrikant.yaml"
+    loop = {"use": "hotfix", "with": {**SAMPLE_PARAMS["hotfix"], "gate_always": False}, **loop_keys}
+    path.write_text(yaml.safe_dump({"name": "good", "root": str(tmp_path), "loops": {"fast": loop}}))
+    return path
+
+
+def test_a_spec_with_a_yaml_error_does_not_stop_the_others(tmp_path, monkeypatch):
+    good, bad = _hotfix_spec(tmp_path), tmp_path / "bad.fabrikant.yaml"
+    bad.write_text("loops: [1")
+    monkeypatch.setattr(specs.sources, "spec_files", lambda: [bad, good])
+    projects = specs.load_projects()
+    assert set(projects) == {"bad", "good"} and projects["bad"]["_error"] and "_error" not in projects["good"]
+
+
+def test_hotfix_warning_ignores_a_spec_broken_after_loading(tmp_path):
+    path = _hotfix_spec(tmp_path)
+    spec = specs.load_spec(path)
+    path.write_text("loops: [1")
+    assert not any("loop fast" in w for w in specs.identity_warnings(spec, check_push=False))
+
+
+def test_hotfix_with_an_approval_step_gets_no_warning(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    after_gate = {"name": "ask", "type": "shell", "cmd": "true", "approval": True}
+    path = _hotfix_spec(tmp_path, insert=[{"after": "gate", "steps": [after_gate]}])
+    warnings = specs.identity_warnings(specs.load_spec(path), check_push=False)
+    assert not any("loop fast" in w for w in warnings)
 
 
 def test_list_templates_reports_required_params():

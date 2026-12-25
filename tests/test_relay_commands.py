@@ -306,6 +306,23 @@ def test_checkin_uses_progress_when_brief_has_no_verify_command(repo):
     assert (h.verify_result, h.stalled) == ("", 0)
 
 
+@pytest.mark.parametrize("host_tokens", [True, False])
+def test_checkin_passes_the_host_token_setting_to_verify(repo, monkeypatch, host_tokens):
+    gh = FakeGitHub([make_task()])
+    _, ws = checked_out(repo, gh)
+    ctx = make_ctx(repo, gh, verify_host_tokens=host_tokens)
+    agent_writes(ws, progress="1")
+    seen: list[bool] = []
+
+    def run_verify(command, cwd, timeout, *, host_tokens=False):
+        seen.append(host_tokens)
+        return "1"
+
+    monkeypatch.setattr(commands, "run_verify", run_verify)
+    commands.checkin(ctx, ISSUE)
+    assert seen == [host_tokens]
+
+
 def test_checkin_done_is_not_stalled(repo):
     ctx, ws = checked_out(repo)
     agent_writes(ws, status=Status.DONE)
@@ -1264,6 +1281,16 @@ def test_verify_on_host_gets_no_hosting_credentials_also_with_github_env_file(tm
     assert env["PATH"] == "/test/bin"
     assert env["HOME"] == str(tmp_path)
     assert env["FABRIKANT_HOSTING"] == hosting
+
+
+def test_verify_on_host_keeps_only_the_general_tokens_with_host_tokens(tmp_path, monkeypatch):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "dev-token-1234")
+    assert commands._execute_verify('test -n "$GITHUB_TOKEN"', tmp_path, 5, host_tokens=True).returncode == 0
+    assert commands._execute_verify('test -n "$GITHUB_TOKEN"', tmp_path, 5).returncode == 1
+    monkeypatch.setenv("FABRIKANT_GITLAB_BUILDER_TOKEN", "role-token-1234")
+    role = 'test -n "$FABRIKANT_GITLAB_BUILDER_TOKEN"'
+    assert commands._execute_verify(role, tmp_path, 5, host_tokens=True).returncode == 1
 
 
 def test_verify_host_timeout_uses_run_group_and_reports_timeout(tmp_path, monkeypatch):

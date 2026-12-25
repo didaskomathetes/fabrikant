@@ -273,6 +273,7 @@ Relay tasks (ADR 0037): long-running work as a chain of short audited sessions. 
 | `reviewer` | → `agent_role` | optional | Backend/model of a relay role. |
 | `max_session_minutes` | → `numeric` | optional | Session length cap from the brief (integer >= 1, default 35). |
 | `verify_timeout` | → `numeric` | optional | Verify timeout in seconds (integer >= 1, default 300). |
+| `verify_host_tokens` | boolean | optional | Without the sandbox: true = the verify command gets the host environment including the general hosting tokens, false = no GitHub/GitLab token and no token-file variable. Default false. |
 | `audit_timeout` | → `numeric` | optional | Audit agent timeout in seconds (integer >= 1, default 1200). |
 | `audit` | boolean | optional | Enable the audit loop (default true). |
 | `retry` | → `retry` | optional | Retry policy for failed runs (ADR 0036). max: 0 disables retry. Loop-level retry overrides the project-level block. |
