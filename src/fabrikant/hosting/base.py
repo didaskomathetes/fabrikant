@@ -341,6 +341,8 @@ def repo_host(ref: str | None) -> str | None:
             return None
         if not host:
             return None
+        if ":" in host:  # IPv6: ``hostname`` drops the brackets an address needs
+            host = f"[{host}]"
         return f"{host}:{port}" if port is not None else host
     if ref.startswith("git@"):
         return ref.partition("@")[2].partition(":")[0].lower() or None

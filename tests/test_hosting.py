@@ -27,6 +27,7 @@ from fabrikant.hosting import (
     spec_context,
 )
 from fabrikant.hosting import github as github_mod
+from fabrikant.hosting import base as hosting_base
 from fabrikant.hosting import gitlab as gitlab_mod
 from fabrikant.hosting import registry as registry_mod
 
@@ -2543,3 +2544,17 @@ def test_a_rerun_is_ordered_by_host_timestamp_when_reported():
     nodes[1]["startedAt"] = "2026-01-02T00:00:00Z"
     checks = _required_checks_from(pr)
     assert checks.pending == () and checks.failed == ("test",) and checks.passed == ()
+
+
+@pytest.mark.parametrize(
+    ("ref", "host"),
+    [
+        ("https://user:pass-word@gitlab.example.org:8443/g/p", "gitlab.example.org:8443"),
+        ("http://[2001:db8::1]:8080/g/p", "[2001:db8::1]:8080"),
+        ("http://user@[2001:db8::1]/g/p", "[2001:db8::1]"),
+        ("https://gitlab.example.org:port/g/p", None),
+        ("g/p", None),
+    ],
+)
+def test_repo_host_keeps_the_address_and_drops_credentials(ref, host):
+    assert hosting_base.repo_host(ref) == host
