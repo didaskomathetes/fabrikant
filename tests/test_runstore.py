@@ -31,6 +31,7 @@ def test_minimal_record_gets_documented_defaults():
     assert run.steps == () and run.approval is None and dict(run.vars) == {}
     assert run.started_by is None and run.approved_by is None and run.rejected_by is None
     assert run.resumed is False and run.error == "" and run.approval_queued == ""
+    assert run.retry_blocked is False and run.steps == ()
 
 
 def test_directory_name_wins_over_record_project():
@@ -689,6 +690,7 @@ def test_full_record_round_trip(store):
         "finished": "2026-01-01T00:01:00+00:00",
         "status": "fail",
         "failure_kind": "outcome",
+        "retry_blocked": True,
         "error": "boom",
         "started_by": "ann",
         "approved_by": "bob",
@@ -724,6 +726,7 @@ def test_full_record_round_trip(store):
                 "output": "o",
                 "failure_kind": "transient",
                 "retry_after": "2026-01-01T01:00:00+00:00",
+                "retry_blocked": True,
                 "review": {
                     "verdict": "changes_requested",
                     "model": "m",
@@ -748,7 +751,9 @@ def test_full_record_round_trip(store):
     store.create("p", "r1", json.loads(json.dumps(rec)))
     assert _stored(store) == rec
     run = store.get("r1", "p")
-    assert run.steps[3].status is StepStatus.SKIPPED and run.approval.reason is ApprovalReason.CRITICALITY  # type: ignore[union-attr]
+    assert run.retry_blocked is True and run.steps[1].retry_blocked is True  # type: ignore[union-attr]
+    assert run.steps[0].retry_blocked is False and run.steps[3].status is StepStatus.SKIPPED  # type: ignore[union-attr]
+    assert run.approval and run.approval.reason is ApprovalReason.CRITICALITY  # type: ignore[union-attr]
 
 
 # ---------------------------------------------------------------- parse_run

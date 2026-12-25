@@ -303,6 +303,8 @@ change the protected branch).
 The GitLab host is resolved in this order (first match wins): a non-GitHub URL in the step's `repo`,
 `gitlab_host`, a non-GitHub URL in `github`, `FABRIKANT_GITLAB_HOST`, `gitlab.com`. A URL in `github` therefore
 wins over the variable (and over the old behaviour that only looked at `gitlab_host` / `FABRIKANT_GITLAB_HOST`).
+With `gitlab_base_url` the API calls go to that URL; without `gitlab_host`, a step's `FABRIKANT_GITLAB_HOST` then
+names its host too.
 
 `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
 when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or the host resolved in the order

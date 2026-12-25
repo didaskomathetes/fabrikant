@@ -30,6 +30,7 @@ import shlex
 import sys
 import tarfile
 import tempfile
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import IO, Any
@@ -47,6 +48,10 @@ from .settings import ClientProcessEnv, K8sSettings, ProxyTemporarilyUnresolved,
 
 EX_RUNTIME = 125  # like `docker run` when the container cannot be run
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024  # stdout and stderr together; the Docker path has no tighter bound
+# A lost exec session is followed by a short, bounded wait for the kubelet's terminal pod status
+# (e.g. `Evicted` with the EmptyDir-limit message), which can arrive after the exec failed.
+POD_STATUS_WAIT_S = 5.0
+POD_STATUS_POLL_S = 0.25
 _ENV_KEY_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
 _POD_ENDED = cluster.POD_ENDED_PHASES
 # Claims the pod first (manifests.HOLD_SCRIPT ends a pod nobody claims), then unpacks the input.
@@ -208,7 +213,9 @@ def execute(
                 return code
             except cluster.ClusterError as e:
                 # A refusal before start (isolation gate, image/config failure) is a deterministic runtime error.
-                if started and (cause := _pod_termination(kube, name)):
+                # A lost exec session gets a short bounded wait for the kubelet's status update (e.g. Evicted).
+                wait_s = POD_STATUS_WAIT_S if isinstance(e, cluster.ClusterExecLost) else 0.0
+                if started and (cause := _pod_termination(kube, name, wait_s=wait_s)):
                     raise cluster.ClusterExecLost(t("k8s.client.pod_terminated", cause=cause, error=e)) from e
                 raise
             finally:
@@ -221,18 +228,27 @@ def execute(
         raise
 
 
-def _pod_termination(kube: cluster.Cluster, name: str) -> str | None:
+def _pod_termination(kube: cluster.Cluster, name: str, *, wait_s: float = 0.0) -> str | None:
     """Why the execution pod is gone (termination reason and kubelet message), best effort, else ``None``.
 
     Queried at failure time when the exec fails with a runtime error: the pod still exists as Failed
-    (e.g. ``Evicted`` with the kubelet's EmptyDir-limit message), or a 404 says it was already deleted."""
-    try:
-        view = kube.pod_status(name)
-    except cluster.ClusterNotFound as e:
-        return str(e)
-    except Exception:  # noqa: BLE001 - best effort: never mask the original exec failure
-        return None
-    return view.termination()
+    (e.g. ``Evicted`` with the kubelet's EmptyDir-limit message), or a 404 says it was already deleted.
+    A lost exec session waits up to ``wait_s`` for that status update to arrive instead of capturing a
+    stale ``Running`` status; the pod being gone, a read failure or the deadline ends the wait."""
+    deadline = time.monotonic() + max(wait_s, 0.0)
+    while True:
+        try:
+            view = kube.pod_status(name)
+        except cluster.ClusterNotFound as e:
+            return str(e)
+        except Exception:  # noqa: BLE001 - best effort: never mask the original exec failure
+            return None
+        if cause := view.termination():
+            return cause
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(POD_STATUS_POLL_S, remaining))
 
 
 def _emit_diagnostics(kube: cluster.Cluster, name: str, sinks: dict[int, IO[bytes]]) -> None:

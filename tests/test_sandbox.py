@@ -472,6 +472,243 @@ def test_grafted_exchange_keeps_only_the_history_above_the_merge_base(tmp_path):
         sandbox.discard_exchange(ex, str(repo))
 
 
+def _raw_commit(repo: Path, tree: str, parent: str | tuple[str, ...], headers: bytes, message: bytes = b"raw\n") -> str:
+    """Write a commit object with arbitrary headers (even ones Git would refuse to create itself)."""
+    parents = (parent,) if isinstance(parent, str) else parent
+    body = f"tree {tree}\n".encode() + b"".join(f"parent {p}\n".encode() for p in parents) + headers + b"\n" + message
+    p = subprocess.run(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally"],
+        cwd=repo,
+        input=body,
+        capture_output=True,
+        check=True,
+    )
+    return p.stdout.decode().strip()
+
+
+def test_rebuilt_commits_keep_author_committer_and_dates(tmp_path):
+    """Short exchange with extra refs: rebuilt commits keep the author, committer and both dates."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    base = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    tree = _sh(wt, "git", "rev-parse", f"{base}^{{tree}}").strip()
+    extra = _raw_commit(
+        wt,
+        tree,
+        base,
+        b"author Extra Author <extra@example.com> 1700000200 +0300\n"
+        b"committer Extra Committer <extra-c@example.com> 1700000201 -0400\n",
+        b"extra\n",
+    )
+    state = _raw_commit(
+        wt,
+        tree,
+        base,
+        b"author State Author <state@example.com> 1700000000 +0200\n"
+        b"committer State Committer <state-c@example.com> 1700000100 -0500\n",
+        b"state\n",
+    )
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", extra)
+    _sh(wt, "git", "update-ref", "refs/heads/main", state)
+    _sh(wt, "git", "reset", "-q", "--hard", state)
+    ex = sandbox.prepare_exchange("rebuilt-identities", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/origin/main:refs/remotes/origin/main",
+        )
+        fmt = "--format=%an|%ae|%ad|%cn|%ce|%cd"
+        for original, rebuilt in ((state, "refs/heads/base"), (extra, "refs/remotes/origin/main")):
+            want = _sh(wt, "git", "show", "-s", fmt, "--date=raw", original).strip()
+            got = _sh(clone, "git", "show", "-s", fmt, "--date=raw", rebuilt).strip()
+            assert got == want
+        assert _sh(clone, "git", "show", "-s", "--format=%an|%cn", "refs/heads/base^").strip() == (
+            "fabrikant-sandbox|fabrikant-sandbox"
+        )  # the boundary keeps the sandbox identity
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
+
+
+def test_rebuilt_commits_fall_back_on_bad_identities_and_keep_non_utf8_names(tmp_path):
+    """Unreadable or refused identities fall back to the sandbox part by part; non-UTF-8 names stay."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    base = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    tree = _sh(wt, "git", "rev-parse", f"{base}^{{tree}}").strip()
+    commits = [
+        _raw_commit(
+            wt,
+            tree,
+            base,
+            b"author Bad\xff Name <bad@example.com> 1700000001 +0200\ncommitter C1 <c1@example.com> 1700000002 -0300\n",
+        ),
+    ]
+    for headers in (
+        b"author  <still@example.com> 1700000003 +0200\ncommitter C2 <c2@example.com> 1700000004 +0100\n",
+        b"author Only Name <> bad +0200\ncommitter C3 <c3@example.com> 1700000006 +0000\n",
+        b"author Broken\ncommitter C4 <c4@example.com> 1700000008 +0000\n",
+        b"author Name 1700000010 +0000\ncommitter C5 <c5@example.com> 1700000012 +0000\n",
+        b"author A <x@y> <x@y> 1700000000 +0000\ncommitter C6 <c6@example.com> 1700000014 +0000\n",
+        b"author Zero <z@example.com> 01700000000 +0000\ncommitter C7 <c7@example.com> 1700000016 +0000\n",
+        b"author Negative <neg@example.com> -1 +0000\ncommitter C8 <c8@example.com> 1700000018 +0000\n",
+        b"author Overflow <over@example.com> 99999999999999999999 +0000\n"
+        b"committer C9 <c9@example.com> 1700000020 +0000\n",
+    ):
+        commits.append(_raw_commit(wt, tree, commits[-1], headers))
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", base)
+    _sh(wt, "git", "update-ref", "refs/heads/main", commits[-1])
+    _sh(wt, "git", "reset", "-q", "--hard", commits[-1])
+    ex = sandbox.prepare_exchange("bad-identities", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
+        shas = _sh(clone, "git", "log", "--reverse", "--format=%H", "refs/heads/base").split()
+        assert len(shas) == len(commits) + 1
+        rebuilt = [
+            subprocess.run(
+                ["git", "show", "-s", "--format=%an|%ae|%ad|%cn|%ce|%cd", "--date=raw", sha],
+                cwd=clone,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+            for sha in shas
+        ]
+        sandbox_ident = b"fabrikant-sandbox|sandbox@fabrikant.invalid"
+        assert rebuilt[0] == sandbox_ident + b"|" + rebuilt[0].split(b"|", 2)[2]  # boundary: sandbox name/email
+        assert rebuilt[1] == b"Bad\xff Name|bad@example.com|1700000001 +0200|C1|c1@example.com|1700000002 -0300"
+        assert rebuilt[2] == (
+            b"fabrikant-sandbox|still@example.com|1700000003 +0200|C2|c2@example.com|1700000004 +0100"
+        )
+        assert rebuilt[3].split(b"|")[:2] == [b"Only Name", b"sandbox@fabrikant.invalid"]
+        assert re.fullmatch(rb"-?\d+ [+-]\d{4}", rebuilt[3].split(b"|")[2])
+        assert rebuilt[3].split(b"|")[3:] == [b"C3", b"c3@example.com", b"1700000006 +0000"]
+        assert rebuilt[4] == sandbox_ident + b"|" + rebuilt[4].split(b"|", 2)[2]
+        assert rebuilt[4].split(b"|")[3:] == [b"C4", b"c4@example.com", b"1700000008 +0000"]
+        assert rebuilt[5] == sandbox_ident + b"|" + rebuilt[5].split(b"|", 2)[2]
+        assert rebuilt[5].split(b"|")[3:] == [b"C5", b"c5@example.com", b"1700000012 +0000"]
+        assert rebuilt[6] == b"A x@y|x@y|1700000000 +0000|C6|c6@example.com|1700000014 +0000"
+        valid_date = rb"(?:0|[1-9][0-9]{0,17}) [+-][0-9]{4}"
+        for index, original_date in ((7, b"01700000000 +0000"), (8, b"-1 +0000"), (9, b"99999999999999999999 +0000")):
+            parts = rebuilt[index].split(b"|")
+            assert parts[1] != original_date
+            assert re.fullmatch(valid_date, parts[2])
+            assert parts[3:] == [
+                f"C{index}".encode(),
+                f"c{index}@example.com".encode(),
+                f"{1700000016 + 2 * (index - 7)} +0000".encode(),
+            ]
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
+
+
+def test_rebuilt_commit_keeps_encoding_header(tmp_path):
+    """A legacy-encoded commit keeps its encoding header, so `%an` and the message render the same."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    base = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    tree = _sh(wt, "git", "rev-parse", f"{base}^{{tree}}").strip()
+    encoded = _raw_commit(
+        wt,
+        tree,
+        base,
+        b"author J\xf6rg <jorg@example.com> 1700000000 +0000\n"
+        b"committer C <c@example.com> 1700000001 +0000\n"
+        b"encoding ISO-8859-1\n",
+        b"caf\xe9\n",
+    )
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", base)
+    _sh(wt, "git", "update-ref", "refs/heads/main", encoded)
+    _sh(wt, "git", "reset", "-q", "--hard", encoded)
+    ex = sandbox.prepare_exchange("encoding", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
+        fmt = "--format=%an|%ae|%ad|%cn|%ce|%cd|%B"
+        want = _sh(wt, "git", "show", "-s", fmt, "--date=raw", encoded)
+        got = _sh(clone, "git", "show", "-s", fmt, "--date=raw", "refs/heads/base")
+        assert got == want
+        raw = subprocess.run(
+            ["git", "cat-file", "commit", "refs/heads/base"], cwd=clone, capture_output=True, check=True
+        ).stdout
+        assert b"encoding ISO-8859-1\n" in raw
+        assert b"author J\xf6rg <jorg@example.com>" in raw
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
+
+
+def test_rebuilt_merge_with_both_parents_at_boundary_has_one_parent(tmp_path):
+    """A `--no-ff` merge whose parents both map to the boundary keeps one parent, tree and message."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    _sh(wt, "git", "checkout", "-q", "-b", "feature")
+    (wt / "a.txt").write_text("feature\n")
+    _sh(wt, "git", "commit", "-q", "-am", "feature")
+    feature = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    _sh(wt, "git", "checkout", "-q", "main")
+    _sh(wt, "git", "merge", "-q", "--no-ff", "-m", "merge feature", "feature")
+    merge = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    merge_tree = _sh(wt, "git", "rev-parse", f"{merge}^{{tree}}").strip()
+    merge_message = _sh(wt, "git", "show", "-s", "--format=%B", merge)
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", merge)
+    _sh(wt, "git", "reset", "-q", "--hard", feature)
+    ex = sandbox.prepare_exchange("merge-parents", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/origin/main:refs/remotes/origin/main",
+        )
+        fields = _sh(clone, "git", "rev-list", "--parents", "-n", "1", "refs/remotes/origin/main").split()
+        assert fields[1:] == [_sh(clone, "git", "rev-parse", "refs/heads/base").strip()]
+        assert _sh(clone, "git", "rev-parse", "refs/remotes/origin/main^{tree}").strip() == merge_tree
+        assert _sh(clone, "git", "show", "-s", "--format=%B", "refs/remotes/origin/main") == merge_message
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
+
+
 def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
     """A ref with no shared history with the state cannot be grafted: it travels as it is (with
     its whole history), the state stays shallow."""

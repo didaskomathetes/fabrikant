@@ -384,6 +384,20 @@ def test_with_exit_marks_only_a_failed_unavailable_result_with_the_proof(res, rc
         assert "sandbox_not_started" not in out
 
 
+def test_with_exit_marks_a_lost_exec_session():
+    lost = "fabrikant k8s: exec session or execution pod unavailable: ClusterExecLost: ttrpc: closed\n"
+    out = OneShotCliBackend._with_exit({"status": "failed", "text": "model error"}, EX_UNAVAILABLE, lost)
+    assert out["sandbox_lost"] is True and out["exit_code"] == EX_UNAVAILABLE
+    unavailable = OneShotCliBackend._with_exit(
+        {"status": "failed", "text": "x"}, EX_UNAVAILABLE, "fabrikant k8s: ClusterUnavailable: unreachable"
+    )
+    assert "sandbox_lost" not in unavailable
+    lost_other_code = OneShotCliBackend._with_exit({"status": "failed", "text": "x"}, 1, lost)
+    assert "sandbox_lost" not in lost_other_code
+    lost_done = OneShotCliBackend._with_exit({"status": "done", "text": "x"}, EX_UNAVAILABLE, lost)
+    assert "sandbox_lost" not in lost_done
+
+
 def test_failed_isolated_session_reports_the_client_exit_code(tmp_path):
     """The agent step classifies a lost sandbox by this exit code (#1012)."""
 

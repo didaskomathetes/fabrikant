@@ -297,8 +297,8 @@ an RBAC Secret rule. On GitLab, name the general `FABRIKANT_GITLAB_TOKEN` and bo
 `FABRIKANT_GITLAB_BUILDER_TOKEN` and `FABRIKANT_GITLAB_REVIEWER_TOKEN` as needed: the run Job pods do not
 inherit the server's environment, so with only `FABRIKANT_GITLAB_TOKEN` listed both roles silently fall back to
 it (while `fabrikant validate` on the server sees both role tokens and does not warn). For a self-hosted GitLab, set
-`gitlab_host` or `gitlab_base_url` in the spec: `FABRIKANT_GITLAB_HOST` does not reach the run Job pods, and without
-a host in the spec they use gitlab.com and send the token there. Do not route these keys
+`gitlab_host` or `gitlab_base_url` in the spec: `FABRIKANT_GITLAB_HOST` does not reach the run Job pods unless
+listed here too, and without a host in the spec they use gitlab.com and send the token there. Do not route these keys
 through `FABRIKANT_AGENT_ENV_EXTRA`: role tokens are cleared, but on a GitHub project the general
 `FABRIKANT_GITLAB_TOKEN` still reaches `agent` steps through that list: every one on the host, and in the sandbox
 those with `github_identity`. The default is empty, so the run Job pods carry only the database URL. The keys must be valid env names

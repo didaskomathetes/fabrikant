@@ -146,8 +146,8 @@ def subprocess_env(spec: dict | None = None) -> dict[str, str]:
     For helper scripts a shell step runs (``pr-status.py``): they choose the same provider as the run. Whenever
     the resolved kind is GitLab (explicit ``hosting: gitlab`` or a non-GitHub URL in the spec's ``github``
     field), the resolved host (name and port only, never URL credentials) is exported as well, keeping an
-    explicit ``gitlab_base_url``; without ``gitlab_host`` that URL names the host, as it does for the API calls. Empty for a GitHub project without these keys, so its subprocesses see no
-    change."""
+    explicit ``gitlab_base_url``; without ``gitlab_host`` that URL names the host, as it does for the API calls.
+    Empty for a GitHub project without these keys, so its subprocesses see no change."""
     raw_spec = _spec.get() if spec is None else spec
     spec = raw_spec or {}
     env = {var: str(spec[key]).strip() for key, var in _SUBPROCESS_VARS.items() if str(spec.get(key) or "").strip()}

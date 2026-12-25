@@ -150,7 +150,7 @@ dispatcher:
   # `FABRIKANT_GITLAB_REVIEWER_TOKEN` as needed: the pods do not inherit the server's environment, so with only
   # `FABRIKANT_GITLAB_TOKEN` listed both roles silently fall back to it (while `fabrikant validate` on the
   # server sees both role tokens and does not warn). For a self-hosted GitLab, set `gitlab_host` or
-  # `gitlab_base_url` in the spec: `FABRIKANT_GITLAB_HOST` does not reach these pods, and without a host in
+  # `gitlab_base_url` in the spec: `FABRIKANT_GITLAB_HOST` does not reach these pods unless listed too, and without a host in
   # the spec they use gitlab.com and send the token there. Do not route these keys through
   # `FABRIKANT_AGENT_ENV_EXTRA`: role tokens are cleared, but on a GitHub project the general
   # `FABRIKANT_GITLAB_TOKEN` still reaches `agent` steps through that list: every one on the host, and in the

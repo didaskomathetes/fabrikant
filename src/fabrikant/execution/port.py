@@ -17,7 +17,9 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   back. A failure of the runtime itself is a non-zero exit **without** a result; callers that need a
   result detect it by ``finish() is False``, never by the exit code alone. Without a result, the exit
   code :data:`EX_UNAVAILABLE` says the runtime was unavailable — unreachable, or the execution pod/exec
-  session went away (the step is ``transient``). When the runtime knows the command never started, its
+  session went away (the step is ``transient``). A lost exec session is followed by a short bounded
+  wait for the pod's terminal status (e.g. ``Evicted``) before diagnostics are captured and the pod is
+  deleted. When the runtime knows the command never started, its
   client records that out of band by writing :data:`NOT_STARTED_FILE` into the exchange's private
   directory (never into output the sandbox can write); an execution may expose it through the optional
   `not_started()` capability below. Callers treat its absence as "may have started" and never guess it

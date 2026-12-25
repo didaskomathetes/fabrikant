@@ -723,8 +723,16 @@ def _chain(state, next_at="", claimed="", last="r0"):
     )
 
 
-def _end(status="fail", kind=FailureKind.TRANSIENT, attempt=0, run_id="r1", retry_of="", retry_after=None):
-    return RunEnd(run_id, status, kind, attempt, retry_of, FINISHED, retry_after)
+def _end(
+    status="fail",
+    kind=FailureKind.TRANSIENT,
+    attempt=0,
+    run_id="r1",
+    retry_of="",
+    retry_after=None,
+    retry_blocked=False,
+):
+    return RunEnd(run_id, status, kind, attempt, retry_of, FINISHED, retry_after, retry_blocked)
 
 
 def _attempt_run(status="fail", kind=FailureKind.TRANSIENT, attempt=1):
@@ -807,6 +815,23 @@ def test_decide_attempt_fail_out_of_on_exhausts():
     assert (d.action, d.target) == (ChainAction.TRANSITION, ChainState.EXHAUSTED)
 
 
+def test_decide_attempt_fail_blocked_exhausts():
+    """A known class with `retry_blocked` (e.g. lost sandbox with identity) ends the chain."""
+    chain, _ = _attempt_run()
+    run = _end(attempt=1, retry_of="r0", retry_blocked=True)
+    d = _decide_outcome(chain, _policy(max=3), run)
+    assert (d.action, d.target) == (ChainAction.TRANSITION, ChainState.EXHAUSTED)
+    assert d.next_attempt_at is None
+    assert d.last_run_id == "r1"
+
+
+def test_decide_foreign_blocked_fail_does_not_reopen_or_create():
+    d = _decide_outcome(_chain(ChainState.EXHAUSTED), _policy(max=3), _end(run_id="tick", retry_blocked=True))
+    assert d.action is ChainAction.NONE and d.in_chain is False
+    d = _decide_outcome(None, _policy(max=3), _end(run_id="manual", retry_blocked=True))
+    assert d.action is ChainAction.NONE and d.in_chain is False
+
+
 def test_decide_attempt_fail_without_policy_exhausts():
     """Retry switched off while the chain was running: the chain ends, the claim is freed."""
     chain, run = _attempt_run()
@@ -879,6 +904,8 @@ def test_decide_retry_after_capped_by_max_wait():
 def test_run_end_from_record_clamps_attempt():
     run = RunEnd.from_record({"id": "r", "status": "fail", "attempt": -3}, NOW)
     assert run.attempt == 0 and run.finished == NOW
+    assert run.retry_blocked is False
+    assert RunEnd.from_record({"id": "r", "status": "fail", "retry_blocked": True}, NOW).retry_blocked is True
 
 
 # ---------------------------------------------------------------- on_run_finished
@@ -2216,6 +2243,14 @@ def test_backfill_run_without_kind_is_exhausted(runs_dir, store):
     run("r1", 42)
     backfill()
     assert store.get("p", "l", ISSUE_KEY).state is ChainState.EXHAUSTED
+
+
+def test_backfill_retry_blocked_last_run_is_exhausted(runs_dir, store):
+    run, backfill = _mk_backfill(runs_dir, store)
+    run("r1", 42, kind="transient", finished="2026-01-01T00:10:00+00:00", retry_blocked=True)
+    assert backfill() == BackfillSummary(exhausted=1)
+    chain = store.get("p", "l", ISSUE_KEY)
+    assert (chain.state, chain.next_attempt_at, chain.last_run_id) == (ChainState.EXHAUSTED, "", "r1")
 
 
 def test_backfill_uses_kind_of_last_run(runs_dir, store):

@@ -28,7 +28,8 @@ class AgentBackend(Protocol):
     sets it; then `exit_code` is not the cause).
     A failed one-shot result also carries `sandbox_not_started: True` when the runtime proved out of
     band that the command never started (#1016; Kubernetes only today, read through the optional
-    execution capability, never inferred from command output or the exit code alone).
+    execution capability, never inferred from command output or the exit code alone), and
+    `sandbox_lost: True` when the runtime reported a lost exec session/pod (``ClusterExecLost``).
     Optional: `billing() -> fabrikant.billing.Billing` (billing mode derived from the given auth);
     if absent, `unknown` applies. One-shot CLI backends also offer
     `salvage_timeout(session_id, directory, cancel_requested=None) -> str | None`, which on an agent
