@@ -1,13 +1,13 @@
 # ADR 0110: Credential providers on connections — short-lived secrets are minted before the step that needs them
 
-- Status: Proposed (2026-12-22, revised 2026-12-24 after review; #721; pending the maintainer's decision)
+- Status: Proposed (2026-12-22, revised 2026-12-24 and 2026-12-25 after review; #721; pending the maintainer's decision)
 - Issue: #721
 - Builds on: ADR 0035 (failure classes), ADR 0036 (run retry), ADR 0050 (agent env allowlist), ADR 0052 (named
   connections), ADR 0054/0075 (sandbox, Kubernetes execution), ADR 0091 (observability), ADR 0102 (dispatcher mode)
 - Related: ADR 0093 (code-host tokens minted per step attempt; Proposed), ADR 0095 decision 9 (egress-side tool
   gateway), #184 (explicit auth mode per connection), #439 (cloud identity per step), #477 (credentials design),
-  #878 (`claude_code` connections authenticate with their own secret; not merged yet), #931 (model access through the
-  tool gateway)
+  #878 (`claude_code` connections authenticate with their own secret; merged 2026-12-25), #931 (model access through
+  the tool gateway)
 - Would amend: ADR 0052 (a connection's secret can come from a provider; see "Follow-up amendments")
 
 ## Context
@@ -131,10 +131,11 @@ remove.
   session, is shorter than the timeout), the session still starts with the fresh value; the engine records a warning
   event and a note on the step record. An authentication failure after `expires_at` is reported as `auth`, the class
   `main` uses for rejected agent credentials since #893, with the message "credential of connection X expired mid-step
-  (valid N min, step timeout M min)". Some hosts answer an expired token with 403, which `classify_agent_error` maps
-  to `environment` today; after `expires_at`, a 403 counts as this authentication failure too. For GitHub tokens
-  `main` does the opposite since #895: it refuses a sandboxed step whose token would expire during it, unless the
-  token file is refreshed meanwhile. The difference is intended here, because most sessions end long before their
+  (valid N min, step timeout M min)". Some hosts answer an expired token with 403, which has no fixed class
+  today: `classify_agent_error` (Copilot) maps the status to `environment`, while for `claude_code` the class depends
+  on the error text (`classify_agent_output`). After `expires_at`, a 403 counts as this authentication failure too.
+  For GitHub tokens `main` does the opposite since #895: it refuses a sandboxed step whose token would expire during
+  it, unless the token file is refreshed meanwhile. The difference is intended here, because most sessions end long before their
   timeout; whether to keep it is open question 7. The remedies are a longer session for the minting identity, a
   shorter step (relay tasks, ADR 0037) or #931. The connection check (section 6) shows the lifetime the provider
   actually returns, so the mismatch is visible before a run hits it. For Bedrock, note that a key generated from
@@ -162,8 +163,10 @@ The class follows ADR 0035 and the sysexits convention fabrikant's shell steps a
 
 ### 6. Visibility and audit
 
-- **Connection check** (Settings → Test, `connection_check.py`) runs the provider once, registers the value, uses it
-  for the check that a stored secret gets today (the request to the endpoint), then discards it and shows: provider
+- **Connection check** (Settings → Test, `connection_check.py`) runs the provider once, registers the value and uses
+  it for the check that a stored secret gets today. For an HTTP LLM connection that is a request to the endpoint. For a
+  one-shot CLI such as `claude_code` the secret is not tested today, so the check proves the mint but not that the key
+  is accepted, and stays not fully verified. The check then discards the value and shows: provider
   kind, `ok`, the returned `expires_at` and lifetime, and the last refresh (time, outcome, run and step). The API and
   UI never return the value. In dispatcher mode the check runs in the server while real mints run in the run Job,
   under another service account and environment. The result then says nothing certain about the runs, so it is shown
@@ -218,7 +221,7 @@ this replaces the route that `docs/backends.md` ("Amazon Bedrock") describes tod
 - **Keep the external refresh loop.** Rejected: it keeps all three weaknesses of the context.
 - **A background refresher in the server** that renews values before they expire. Rejected: it is the external
   loop moved inside, with the same lag window when the process sleeps, and it holds values nobody needs. Minting
-  at dispatch has no window.
+  before each session has no window.
 - **The server mints and stores the value encrypted in the database for run Jobs.** Rejected: it persists live
   secrets and makes every value shared; a run Job that is allowed to use the connection can mint for itself.
 - **A cloud role on the step pods.** Rejected: one compromised sandbox holds the identity, and on a cluster that
@@ -251,9 +254,9 @@ this replaces the route that `docs/backends.md` ("Amazon Bedrock") describes tod
 
 - ADR 0052: a connection's secret is either stored or provided by a `credential_provider`; the connection check
   reports the provider's state.
-- ADR 0052, amendment of #878 (depends on #878 being merged; needed for slice 3): it allows exactly two login
-  variables for `claude_code` and keeps `CLAUDE_CODE_USE_*` and `AWS_BEARER_TOKEN_BEDROCK` out of the step when the
-  connection has a secret. A Bedrock mode changes both rules.
+- ADR 0052, amendment 2026-12-24 (#878; needed for slice 3): it allows exactly two login variables for `claude_code`,
+  keeps `CLAUDE_CODE_USE_*` and `AWS_BEARER_TOKEN_BEDROCK` out of the step when the connection has a secret, and knows
+  only the billing kinds of these two logins. A Bedrock mode changes all three rules.
 
 ## Slices (to be filed after the decision)
 
@@ -262,9 +265,10 @@ this replaces the route that `docs/backends.md` ("Amazon Bedrock") describes tod
    classification. Typed at the subprocess boundary: a provider configuration and a minted credential with value and
    expiry, the value kept out of its `repr`. The slice says whether it shares ADR 0093's `StepCredential`. A provider
    connection has no secret when it is saved, so the auth mode that #878 checks together with a stored secret is
-   required there as well. A mint failure keeps the usage of earlier sessions. Tests cover at least: a mint failure
-   before the second session, both fix-round paths, malformed output that contains the value, concurrent `shared`
-   mints, and a listing that must not mint.
+   required there as well. The minted value replaces the backend's own secret, and a provider connection never
+   falls back to the server's login. A mint failure keeps the usage of earlier sessions. Tests cover at least: no
+   server login in a step of a provider connection, a mint failure before the second session, both fix-round paths,
+   malformed output that contains the value, concurrent `shared` mints, and a listing that must not mint.
 2. **Visibility:** refresh state in the store, connection check and Settings UI (expiry, lifetime, last refresh),
    audit events and metrics.
 3. **Bedrock auth for `claude_code` connections** (builds on #878, part of #184): a connection in Bedrock mode
@@ -299,4 +303,4 @@ this replaces the route that `docs/backends.md` ("Amazon Bedrock") describes tod
    tokens, or a setting per connection?
 8. **Should the `command` kind be off** until the operator enables it in the server's environment, so that admin access
    to the API alone is not enough to run commands?
-9. **Order:** does slice 1 wait for #878 and ship together with slice 3?
+9. **Order:** does slice 1 ship together with slice 3? (#878, which both build on, is merged.)
