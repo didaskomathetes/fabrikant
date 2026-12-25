@@ -17,16 +17,19 @@ The exchange moves the worktree state in three steps:
    after checks: regular file (not a symlink), fetch with fsck, descent from the base commit or
    a caller-named anchor, no ``.git`` path component, no symlinks or gitlinks, bundle and patch
    size limits. The diff is computed on the host and applied via ``git apply`` without external
-   diff drivers/textconv; the worktree looks as after an agent on the host that did not commit.
+   diff drivers/textconv; the worktree looks as after an agent on the host that did not commit,
+   except that published merges in the result are kept as pending merge state (``MERGE_HEAD``,
+   #832) for the next host commit.
    The result is also taken over on exit != 0 (changes of a failed agent stay in place); a
    rejected or missing result makes the step fail. Pushing from the container is not intended
    and not required by the exchange, but not prevented if the step has a token and egress.
 
 Shallow bundle (#148): the state travels as a parentless commit, or above one parentless
 merge-base boundary when extra refs (e.g. ``origin/main``) are bundled, so merge-base and
-three-dot diffs work in the container while deleted files and old secrets in the history stay
-on the host. The exchange checks still hold: the result descends from the shallow base and the
-host has the commit.
+three-dot diffs work in the container, while the history below the boundary (deleted files,
+old secrets) stays on the host. Commits above the boundary travel with their full trees, and a
+ref without shared history travels as it is. The exchange checks still hold: the result descends
+from the shallow base and the host has the commit.
 
 ``CARRY_DIRS`` is the exception to "ignored files stay out": locally ignored directories such as
 ``HARNESS_DIR`` travel into the container and back. Staging runs in three steps identically on
@@ -63,7 +66,6 @@ from .sandbox_config import (
     EX_EXCHANGE,
     IN_BUNDLE,
     OUT_DIR,
-    RESULT_BUNDLE_NAME,
     SandboxError,
 )
 
@@ -204,7 +206,7 @@ export_result() {{
     && {{ [ ! -s "$carried" ] || GIT_LITERAL_PATHSPECS=1 git {force_add} <"$carried"; }} && rm -f "$carried" \\
     && {_ENTRYPOINT_GIT} \\
       commit -q --no-verify --allow-empty -m "fabrikant-sandbox: result"; }} >&2 || commit_failed=1
-  git bundle create -q {out_dir}/{RESULT_BUNDLE_NAME} fabrikant-base..HEAD
+  git bundle create -q {out_dir}/{_s().RESULT_BUNDLE_NAME} fabrikant-base..HEAD
 }}
 export_result >&2 || {{ [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}; }}
 [ "$commit_failed" = 0 ] || [ "$rc" -ne 0 ] || rc={EX_EXCHANGE}

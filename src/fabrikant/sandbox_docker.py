@@ -39,7 +39,6 @@ from .sandbox_config import (
     DOCKER_GH_DIR,
     IN_BUNDLE,
     OUT_DIR,
-    SANDBOX_ENV_OVERRIDES,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -131,7 +130,7 @@ def render_docker_cmd(
         # HOME of the agent CLIs (config, caches). Own tmpfs options → mode explicit,
         # otherwise root:755 and not writable for the agent user.
         "--tmpfs",
-        f"{SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={_s().SMALL_TMPFS_SIZE}",  # NOSONAR # container-private tmpfs in its own mount namespace
+        f"{_s().SANDBOX_ENV_OVERRIDES['HOME']}:rw,mode=1777,size={_s().SMALL_TMPFS_SIZE}",  # NOSONAR # container-private tmpfs in its own mount namespace
         # Working clone: exec (the agent's build/test tools), size limited.
         "--tmpfs",
         f"{_s().WORK_DIR}:rw,exec,mode=1777,size={cfg.work_size}",  # NOSONAR # container-private tmpfs in its own mount namespace

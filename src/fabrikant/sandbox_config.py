@@ -10,8 +10,9 @@ which additionally gets ``DOCKER_*``/``XDG_RUNTIME_DIR`` to find the daemon (nev
 the container). Host path variables (:data:`SANDBOX_ENV_STRIP`) are stripped: they point to host
 paths that do not exist on the read-only root fs or shadow the image binaries. Container
 defaults (:data:`SANDBOX_ENV_OVERRIDES`) come last and win (Docker applies the last duplicate
-``-e``). Optional ``HTTP(S)_PROXY`` (ADR 0051) requires ``fabrikant egress start``; without a
-running proxy agent HTTP calls fail closed. With the proxy, ``NO_PROXY`` (loopback) and the
+``-e``). ``HTTP(S)_PROXY`` (ADR 0051) is always set (default: the proxy container of
+``fabrikant egress start``); without a running proxy agent HTTP calls fail closed. With the
+proxy, ``NO_PROXY`` (loopback) and the
 lowercase variants curl/wget read are set too; loopback deliberately bypasses the proxy and stays
 container-local with no egress effect.
 
