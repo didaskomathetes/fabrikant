@@ -365,8 +365,8 @@ def redact_alert_text(text: str) -> str:
     default-deny for token shapes no secret value list knows), PII (:func:`redact_pii`) and
     operator patterns (``FABRIKANT_REDACT_PATTERNS``, e.g. the operator's own subdomains).
     Controlled via ``config.ALERT_LOG_REDACTION``. Fail-safe (ADR 0026): all-or-nothing — on a
-    redaction error the original text is returned unredacted (+ warning), so an alert is never
-    lost."""
+    redaction error a short fixed text is returned instead of the original (+ warning without the
+    text), so an alert is never lost and no unredacted text is published."""
     if not config.ALERT_LOG_REDACTION:
         return text
     try:
@@ -377,8 +377,8 @@ def redact_alert_text(text: str) -> str:
             scrubbed = pat.sub(REDACTED, scrubbed)
         return scrubbed
     except Exception:
-        log.warning(t("secrets.alert_text_redaction_failed"), exc_info=True)
-        return text
+        log.warning(t("secrets.alert_text_redaction_failed"))
+        return t("secrets.alert_text_withheld")
 
 
 # Key-based masking of structured data (specs shown to agents/UI): values of secret-looking keys.
