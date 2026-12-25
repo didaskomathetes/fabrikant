@@ -1631,6 +1631,18 @@ def test_exchange_execution_stop_agent_requires_transport_capability(tmp_path):
         execution.stop_agent(1.0)
 
 
+def test_exchange_execution_satisfies_execution_and_salvageable_capabilities(tmp_path):
+    from fabrikant.execution.exchange import ExchangeExecution
+    from fabrikant.execution.port import Execution, SalvageableExecution
+
+    marker = cast(sandbox.Exchange, SimpleNamespace(session_id="sid-x", tmpdir=tmp_path))
+    execution = ExchangeExecution(
+        exchange=marker, top=str(tmp_path), transport=cast(Any, object()), argv=[], env={}, cwd=""
+    )
+    assert isinstance(execution, Execution)
+    assert isinstance(execution, SalvageableExecution)
+
+
 def test_exchange_execution_finish_discards_exchange_when_stop_fails(tmp_path):
     exchange_dir = tmp_path / "exchange-dir"
     exchange_dir.mkdir()

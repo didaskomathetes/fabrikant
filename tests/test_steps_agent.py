@@ -6,6 +6,7 @@ what the session was waiting for.
 """
 
 import json
+import time
 
 import pytest
 
@@ -2396,7 +2397,7 @@ def test_agent_timeout_cancel_during_salvage_raises_run_canceled(monkeypatch):
     fake = _SalvageBackend([{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}])
     monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
     monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
-    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id: canceled["value"])
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
     calls = {"n": 0}
 
     def _fake_time():
@@ -2415,6 +2416,90 @@ def test_agent_timeout_cancel_during_salvage_raises_run_canceled(monkeypatch):
     }
     with pytest.raises(agent_step.cancellation.RunCanceled):
         agent_step._step_agent(ctx, step, lambda m: None)
+
+
+class _CancelStore:
+    """Mutable run-store record for a real CancelToken (only what check() reads)."""
+
+    def __init__(self):
+        self.cancel_at: str | None = None
+
+    def get_record(self, run_id: str, project: str) -> dict:
+        record = {"id": run_id, "status": "running"}
+        if self.cancel_at is not None:
+            record["cancel_requested_at"] = self.cancel_at
+        return record
+
+
+def _cancel_attempt() -> agent_step._AgentAttempt:
+    attempt = agent_step._AgentAttempt(
+        0, "ses_1", 0.0, agent_step._ToolCallCounter("fake", "m"), agent_step._Progress(started=0.0)
+    )
+    attempt.state.last = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    return attempt
+
+
+def test_takeover_cancel_check_before_host_apply_is_not_throttled(monkeypatch):
+    """A cancel requested 0.1 s after a previous (throttled) check is seen before the host apply."""
+    store = _CancelStore()
+    monkeypatch.setattr(agent_step.cancellation, "STORE", store)
+
+    class _Backend(_FakeBackend):
+        checked_before_apply = False
+        host_applied = False
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            assert cancel_requested is not None
+            self.checked_before_apply = cancel_requested()
+            if not self.checked_before_apply:
+                self.host_applied = True
+            return None
+
+    fake = _Backend([{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}])
+    run = _agent_run({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    attempt = _cancel_attempt()
+    attempt.state.last = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    with agent_step.cancellation.active("p", "r1") as token:
+        assert token.check() is False  # unfiltered previous check: records the poll timestamp
+        time.sleep(0.1)
+        store.cancel_at = "2026-12-25T00:00:00Z"
+        with pytest.raises(agent_step.cancellation.RunCanceled):
+            agent_step._attempt_timeout(run, attempt)
+    assert fake.checked_before_apply is True and fake.host_applied is False
+
+
+def test_takeover_cancel_check_after_host_apply_is_not_throttled(monkeypatch):
+    """A cancel requested 0.1 s after the pre-apply check is seen after the host apply."""
+    store = _CancelStore()
+    monkeypatch.setattr(agent_step.cancellation, "STORE", store)
+
+    class _Backend(_FakeBackend):
+        checked_before_apply: bool | None = None
+        host_applied = False
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            assert cancel_requested is not None
+            self.checked_before_apply = cancel_requested()
+            self.host_applied = True
+            time.sleep(0.1)
+            store.cancel_at = "2026-12-25T00:00:00Z"
+            return None
+
+    fake = _Backend([])
+    run = _agent_run({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    with agent_step.cancellation.active("p", "r1"), pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._attempt_failed(run, _cancel_attempt())
+    assert fake.checked_before_apply is False and fake.host_applied is True
 
 
 def test_agent_stale_salvage_cancel_during_takeover_raises_run_canceled(monkeypatch):
@@ -2446,10 +2531,93 @@ def test_agent_stale_salvage_cancel_during_takeover_raises_run_canceled(monkeypa
             return None
 
     fake = _StaleSalvageBackend()
-    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id: canceled["value"])
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
     with pytest.raises(agent_step.cancellation.RunCanceled):
         _run_retry(monkeypatch, fake, {"retries": 0})
     assert fake.salvaged == 1
+
+
+def test_agent_timeout_cancel_during_salvage_flushes_transcript_and_records_usage(monkeypatch):
+    """Before RunCanceled, the timeout takeover flushes the transcript and logs usage/cost."""
+    canceled = {"value": False}
+    transcript = [{"info": {"finish": None}, "parts": [{"type": "text", "text": "partial timeout output"}]}]
+
+    class _SalvageBackend(_FakeBackend):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            canceled["value"] = True
+            return None
+
+    running = {
+        "status": "running",
+        "text": "still working",
+        "tokens": {"input": 11, "output": 7},
+        "cost": 0.4,
+        "tools": [],
+    }
+    fake = _SalvageBackend([running], transcript=transcript)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    log = _StepLog()
+    emits: list[str] = []
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": log}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 1,
+    }
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._step_agent(ctx, step, emits.append)
+    assert any("partial timeout output" in line for line in emits)
+    assert any(kind == "message" and "partial timeout output" in fields.get("text", "") for kind, fields in log.events)
+    costs = [fields for kind, fields in log.events if kind == "cost"]
+    assert costs and costs[-1]["tokens_in"] == 11 and costs[-1]["tokens_out"] == 7
+    assert costs[-1]["cost_usd"] == pytest.approx(0.4)
+
+
+def test_agent_stale_salvage_cancel_records_cost_and_evidence_before_raising(monkeypatch):
+    """The stale takeover records usage and emits partial evidence before RunCanceled."""
+    canceled = {"value": False}
+
+    class _Backend(_FakeBackend):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            canceled["value"] = True
+            return None
+
+    fake = _Backend([])
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id, **_kw: canceled["value"])
+    log = _StepLog()
+    run = _agent_run({"project": "p", "run_id": "r1", "workdir": "/tmp/wd", "log": log})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    emits: list[str] = []
+    run.emit = emits.append
+    attempt = _cancel_attempt()
+    attempt.state.last = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {"input": 9, "output": 4},
+        "cost": 0.2,
+        "stdout_tail": "partial stale work",
+        "tools": [],
+    }
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._attempt_failed(run, attempt)
+    costs = [fields for kind, fields in log.events if kind == "cost"]
+    assert costs and costs[-1]["tokens_in"] == 9 and costs[-1]["tokens_out"] == 4
+    assert costs[-1]["cost_usd"] == pytest.approx(0.2)
+    assert any("partial stale work" in line for line in emits)
 
 
 def test_agent_timeout_salvages_sandbox_work_and_logs_failure_warning(monkeypatch):

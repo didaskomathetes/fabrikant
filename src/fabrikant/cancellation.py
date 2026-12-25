@@ -108,10 +108,13 @@ def current(project: str, run_id: str) -> CancelToken | None:
         return _tokens.get((project, run_id))
 
 
-def requested(project: str, run_id: str) -> bool:
-    """Whether the run's cancellation was requested (False when no token is active)."""
+def requested(project: str, run_id: str, *, force: bool = False) -> bool:
+    """Whether the run's cancellation was requested (False when no token is active).
+
+    Polls the run store at most every :data:`POLL_INTERVAL_S`; ``force`` reads it fresh, for
+    checks that must observe a request shortly before or after an irreversible action."""
     token = current(project, run_id)
-    return bool(token and token.check())
+    return bool(token and token.check(force=force))
 
 
 def _requested_now(project: str, run_id: str) -> bool:

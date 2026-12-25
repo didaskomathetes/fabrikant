@@ -29,9 +29,11 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   `diagnostics()` returning best-effort evidence about the still-running sandbox (Kubernetes pod
   status, ADR 0081), or `not_started()` returning whether the runtime client proved the command never
   started (#1016). Callers capture both *before* `finish()`/`discard()` delete the sandbox/exchange;
-  they never raise and a missing capability counts as unknown (started). A sandbox execution may also offer
-  `stop_agent(timeout)` (Docker, Kubernetes): on an agent step timeout it stops only the command inside
-  the sandbox so the entrypoint still exports the result (issue #1077); without it a timeout discards as before.
+  they never raise and a missing capability counts as unknown (started). A sandbox execution may also
+  implement :class:`SalvageableExecution` (Docker, Kubernetes, issue #1077): on an agent step timeout
+  it stops only the command inside the sandbox (`stop_agent`), exports the result bundle
+  (`finish_sandbox`) and checks/applies it on the host (`finish_host`). All three methods belong
+  together; without them a timeout discards as before.
 - Secret values never appear in the argv: the client process gets them through :attr:`Execution.env`;
   the argv names only the keys.
 - :meth:`SandboxRuntime.sweep` removes orphans of earlier processes (call only at server start);
@@ -114,6 +116,39 @@ class Execution(Protocol):
 
     def discard(self) -> None:
         """Stop the execution and drop its result (idempotent, best effort, never raises)."""
+        ...
+
+
+@runtime_checkable
+class SalvageableExecution(Protocol):
+    """Optional capability of an isolated :class:`Execution`: take over a timed-out agent's work.
+
+    On an agent step timeout the caller stops only the command inside the sandbox, lets the
+    entrypoint export its result bundle, then checks and applies it on the host (issue #1077).
+    All three methods belong together; an execution without them is discarded on timeout as before."""
+
+    def stop_agent(self, timeout: float) -> None:
+        """Stop only the command inside the sandbox, leaving the entrypoint to export its result.
+
+        Raises:
+            SandboxError: the runtime could not reach or stop the running sandbox."""
+        ...
+
+    def finish_sandbox(self) -> bool:
+        """Stop the runtime once the result bundle is out; True when a result bundle exists.
+
+        Does not touch the host worktree and does not drop the exchange (the caller applies or
+        discards it).
+
+        Raises:
+            SandboxError: the runtime could not be stopped."""
+        ...
+
+    def finish_host(self) -> None:
+        """Check and apply the result bundle on the host, then drop the exchange.
+
+        Raises:
+            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied."""
         ...
 
 

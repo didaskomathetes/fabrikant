@@ -45,7 +45,13 @@ from typing import Any, TypedDict, cast
 from .. import egress, procs, sandbox
 from ..agentenv import build_agent_env
 from ..billing import Billing
-from ..execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE, Execution, ExecutionRequest
+from ..execution.port import (
+    DIAGNOSTICS_MARKER,
+    EX_UNAVAILABLE,
+    Execution,
+    ExecutionRequest,
+    SalvageableExecution,
+)
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_for
 from ..failures import ENVIRONMENT_EXIT_CODES, github_auth_excerpt, is_strong_github_auth_failure
 from ..i18n import t
@@ -570,8 +576,9 @@ class OneShotCliBackend:
     def _stale_failure(self, s: dict, session_id: str, directory: str, base: dict, idle: float) -> dict:
         """The failed result for a session that went silent past `stale_after`.
 
-        Leaves the session running for the agent step: it either restarts the session (cancel and
-        discard as before) or ends the step, which salvages a sandbox session's work (#1077)."""
+        Leaves the session running for the caller: the agent step either restarts the session (cancel
+        and discard as before) or ends the step, which salvages a sandbox session's work (#1077); chat
+        calls cancel it before returning."""
         drain = s.get("drain")
         partial = drain.snapshot() if drain else self._empty_partial(idle)
         # `retryable`: a hanging CLI is transient — a fresh session heals it (agent step retry, ADR 0035).
@@ -792,7 +799,13 @@ class OneShotCliBackend:
     @classmethod
     def _stop_sandbox_agent(cls, execution: Execution) -> str | None:
         """Signal the sandbox entrypoint to stop the agent, bounded; warning reason or None."""
-        stop = cast(Any, execution).stop_agent
+        if isinstance(execution, SalvageableExecution):
+            stop: Any = execution.stop_agent
+        else:
+            # Older/incomplete executions may still offer only stop_agent; finish reports the missing part.
+            stop = getattr(execution, "stop_agent", None)
+        if not callable(stop):
+            return t("backends._oneshot.sandbox_result_missing")
         finished, _, error = cls._bounded_call(lambda: stop(STOP_AGENT_TIMEOUT_S), STOP_AGENT_TIMEOUT_S)
         if not finished:
             return t("backends._oneshot.sandbox_stop_agent_timeout")
@@ -833,11 +846,11 @@ class OneShotCliBackend:
         (``finish_sandbox``) succeeded, so a started apply is never abandoned halfway (which would
         race the fallback discard). A cancel request seen before the host apply discards the exchange
         instead (raises ``_SalvageCanceled``). Warning reason or None on success."""
-        finish_sandbox = getattr(execution, "finish_sandbox", None)
-        finish_host = getattr(execution, "finish_host", None)
-        if not callable(finish_sandbox) or not callable(finish_host):
+        if not isinstance(execution, SalvageableExecution) or not callable(execution.finish_sandbox):
             return t("backends._oneshot.sandbox_result_missing")
-        finished, has_result, error = cls._bounded_call(finish_sandbox, timeout)
+        if not callable(execution.finish_host):
+            return t("backends._oneshot.sandbox_result_missing")
+        finished, has_result, error = cls._bounded_call(execution.finish_sandbox, timeout)
         if not finished:
             return t("backends._oneshot.sandbox_result_timeout")
         if error is not None:
@@ -847,7 +860,7 @@ class OneShotCliBackend:
         if cancel_requested is not None and cancel_requested():
             raise _SalvageCanceled
         try:
-            finish_host()
+            execution.finish_host()
         except Exception as e:  # noqa: BLE001 - best effort takeover: reason goes to the run log
             return str(e)
         return None
