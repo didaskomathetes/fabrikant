@@ -109,6 +109,35 @@ def test_branch_fresh_entry_stays_readable(store):
     store.delete_branch(PROJECT, "fix/1", KIND)
 
 
+def test_branch_latest_producer_wins_by_created_at(store):
+    now = runartifacts.config.utcnow()
+    store.put_branch(PROJECT, "fix/1", KIND, b"new", created_at=now)
+    store.put_branch(PROJECT, "fix/1", KIND, b"old", created_at=now - timedelta(hours=1))
+    assert store.get_branch(PROJECT, "fix/1", KIND) == b"new"
+    store.put_branch(PROJECT, "fix/1", KIND, b"newer", created_at=now + timedelta(seconds=1))
+    assert store.get_branch(PROJECT, "fix/1", KIND) == b"newer"
+
+
+def test_branch_ttl_counts_from_producer_time(store):
+    old = runartifacts.config.utcnow() - timedelta(days=runartifacts.BRANCH_ARTIFACT_MAX_AGE_DAYS + 1)
+    store.put_branch(PROJECT, "fix/1", KIND, b"old", created_at=old)
+    with pytest.raises(runartifacts.ArtifactNotFound):
+        store.get_branch(PROJECT, "fix/1", KIND)
+
+
+def test_database_expiry_delete_keeps_newer_entry(store):
+    if store.name is not runartifacts.StoreName.DATABASE:
+        pytest.skip("database adapter only")
+    from fabrikant.runs.store import sql_store
+
+    store.put_branch(PROJECT, "fix/1", KIND, b"old")
+    observed = sql_store().artifact_branch_get(PROJECT, "fix/1", KIND)
+    assert observed is not None
+    store.put_branch(PROJECT, "fix/1", KIND, b"new", created_at=runartifacts.config.utcnow() + timedelta(seconds=1))
+    sql_store().artifact_branch_delete(PROJECT, "fix/1", KIND, observed[1])
+    assert store.get_branch(PROJECT, "fix/1", KIND) == b"new"
+
+
 def test_directory_branch_rejects_symlink_escape(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()

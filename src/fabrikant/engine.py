@@ -1115,7 +1115,8 @@ def _complete_run(
     _end_checkpoint(rn, status)
     if status in TERMINAL_RUN_STATUSES:
         branch = str(rn.record.get(pushtarget.PUSH_BRANCH_FIELD) or "")
-        _drop_step_artifacts(rn.project, rn.run_id, rn.emit, branch=branch)
+        started = str(rn.record.get("started") or "")
+        _drop_step_artifacts(rn.project, rn.run_id, rn.emit, branch=branch, started=started)
     _finish_workdir(rn, paused=False)
     _persist_vars(record, rn.ctx)
     _classify_run(rn)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from . import agent_state, checkpoint, config, gitops, pauseartifacts, pushtarget, retry_chains, runartifacts
@@ -297,10 +298,25 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
     return restored
 
 
-def _drop_step_artifacts(project: str, run_id: str, emit: Callable[[str], None], branch: str = "") -> None:
+def _produced_at(started: str) -> datetime | None:
+    """The producing run's start time as aware UTC; ``None`` when absent or malformed."""
+    raw = started.strip()
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+def _drop_step_artifacts(
+    project: str, run_id: str, emit: Callable[[str], None], branch: str = "", started: str = ""
+) -> None:
     """Move the run's step-declared artifacts to its branch scope (when bound) and delete the run-scoped copies.
 
-    Promotion is best effort: a failure is logged and the run-scoped copies are still deleted. ``step-*`` artifacts
+    Promotion is best effort: a failure is logged and the run-scoped copies are still deleted. The run's start
+    time is the producer time, so a late promotion cannot replace a newer producer's entry. ``step-*`` artifacts
     of a run without a push branch live only for that run (the full retention policy for other kinds is #493)."""
     try:
         store = runartifacts.configured_store()
@@ -308,6 +324,7 @@ def _drop_step_artifacts(project: str, run_id: str, emit: Callable[[str], None],
         emit(_t("engine.step_artifacts_cleanup_failed", run_id=run_id, e=e))
         return
     if branch:
+        produced_at = _produced_at(started)
         try:
             entries = store.list_prefix(project, run_id, runartifacts.STEP_KIND_PREFIX)
         except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
@@ -315,7 +332,7 @@ def _drop_step_artifacts(project: str, run_id: str, emit: Callable[[str], None],
             entries = []
         for kind, data in entries:
             try:
-                store.put_branch(project, branch, kind, data)
+                store.put_branch(project, branch, kind, data, created_at=produced_at)
             except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
                 emit(_t("engine.step_artifact_promote_failed", run_id=run_id, kind=kind, e=e))
     try:
@@ -406,7 +423,8 @@ def cleanup_rejected_run(
     """Clean up after reject/cancel of a paused run: artifacts, scratch/workdir, and cleanup errors for the record."""
     errors: dict[str, str] = {}
     branch = str((record or {}).get(pushtarget.PUSH_BRANCH_FIELD) or "")
-    _drop_step_artifacts(project, run_id, emit, branch=branch)
+    started = str((record or {}).get("started") or "")
+    _drop_step_artifacts(project, run_id, emit, branch=branch, started=started)
     _drop_pause_artifacts(project, run_id, record, emit)
     scratch_error = _eng()._cleanup_scratch(run_id, emit)
     if scratch_error:

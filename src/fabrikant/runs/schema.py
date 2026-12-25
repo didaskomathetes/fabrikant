@@ -694,7 +694,8 @@ run_artifact_chunks = Table(
 )
 
 # Branch-scoped artifacts (issue #1128): the latest artifact per (project, branch, kind), not tied to one run
-# record; ``created_at`` is the producer's ISO UTC time (an entry older than the retention limit is dropped on read).
+# record. ``created_at`` is the producing run's start time (ISO UTC): a later producer wins over an earlier one, and
+# an entry older than the retention limit is dropped on read.
 branch_artifacts = Table(
     "run_artifact_branch_chunks",
     metadata,

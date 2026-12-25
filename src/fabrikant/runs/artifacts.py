@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING
 
 from .. import config
 from ..atomicfile import write_atomic
+from ..filelock import locked
 from ..i18n import t
 from ..safepath import real_path_below
 from ..validation import validate_branch_name
@@ -205,8 +206,17 @@ class ArtifactStore(ABC):
         """The ``(kind, data)`` pairs of the run whose kind starts with ``prefix``."""
 
     @abstractmethod
-    def put_branch(self, project: str, branch: str, kind: ArtifactKind | str, data: bytes) -> None:
-        """Store ``data`` under the branch scope (project, branch, kind), replacing an older entry."""
+    def put_branch(
+        self,
+        project: str,
+        branch: str,
+        kind: ArtifactKind | str,
+        data: bytes,
+        created_at: datetime | None = None,
+    ) -> None:
+        """Store ``data`` under the branch scope (project, branch, kind) at producer time ``created_at``.
+
+        An existing entry produced later wins: the write is skipped. Defaults to the current time."""
 
     @abstractmethod
     def get_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bytes:
@@ -288,10 +298,21 @@ def _check_branch(project: str, branch: str, kind: ArtifactKind | str, data: byt
     return _check_kind(branch, kind, data)
 
 
+def _utc(moment: datetime | None) -> datetime:
+    """``moment`` as an aware UTC time (naive values are taken as UTC; ``None`` is now)."""
+    current = moment or config.utcnow()
+    return current.replace(tzinfo=UTC) if current.tzinfo is None else current.astimezone(UTC)
+
+
 def _branch_expired(created: datetime, now: datetime | None = None) -> bool:
     """Whether a branch-scoped entry is older than :data:`BRANCH_ARTIFACT_TTL`."""
     current = now or config.utcnow()
     return current - created > BRANCH_ARTIFACT_TTL
+
+
+def _branch_lock(target: Path) -> Path:
+    """Lock-file base next to a branch artifact; the dot prefix never collides with an artifact kind."""
+    return target.with_name(f".{target.name}")
 
 
 class DirectoryStore(ArtifactStore):
@@ -412,11 +433,27 @@ class DirectoryStore(ArtifactStore):
                 t("runartifacts.path_escape", project=project, run_id=branch, kind=kind_name(kind), root=root)
             ) from None
 
-    def put_branch(self, project: str, branch: str, kind: ArtifactKind | str, data: bytes) -> None:
+    def put_branch(
+        self,
+        project: str,
+        branch: str,
+        kind: ArtifactKind | str,
+        data: bytes,
+        created_at: datetime | None = None,
+    ) -> None:
         kind = _check_branch(project, branch, kind, data)
         target = self.branch_path(project, branch, kind)
+        timestamp = _utc(created_at).timestamp()
         try:
-            write_atomic(target, data, mode=0o600)
+            with locked(_branch_lock(target)):
+                try:
+                    existing = target.stat().st_mtime
+                except FileNotFoundError:
+                    existing = None
+                if existing is not None and existing > timestamp:
+                    return
+                write_atomic(target, data, mode=0o600)
+                os.utime(target, (timestamp, timestamp))
         except OSError as e:
             raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
 
@@ -424,13 +461,15 @@ class DirectoryStore(ArtifactStore):
         kind = _check_branch(project, branch, kind)
         target = self.branch_path(project, branch, kind)
         try:
-            created = datetime.fromtimestamp(target.stat().st_mtime, tz=UTC)
-            if _branch_expired(created):
-                target.unlink(missing_ok=True)
-                raise ArtifactNotFound(
-                    t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind))
-                )
-            return target.read_bytes()
+            target.stat()  # missing: no lock file/directory is created by a read
+            with locked(_branch_lock(target)):
+                created = datetime.fromtimestamp(target.stat().st_mtime, tz=UTC)
+                if _branch_expired(created):
+                    target.unlink(missing_ok=True)
+                    raise ArtifactNotFound(
+                        t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind))
+                    )
+                return target.read_bytes()
         except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
             raise ArtifactNotFound(
                 t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind))
@@ -492,10 +531,17 @@ class DatabaseStore(ArtifactStore):
         _check_prefix(project, run_id, prefix)
         return self._sql().artifact_list_prefix(run_id, prefix)
 
-    def put_branch(self, project: str, branch: str, kind: ArtifactKind | str, data: bytes) -> None:
+    def put_branch(
+        self,
+        project: str,
+        branch: str,
+        kind: ArtifactKind | str,
+        data: bytes,
+        created_at: datetime | None = None,
+    ) -> None:
         kind = _check_branch(project, branch, kind, data)
         chunks = [data[i : i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)] or [b""]
-        self._sql().artifact_branch_put(project, branch, kind_name(kind), chunks, config.utcnow().isoformat())
+        self._sql().artifact_branch_put(project, branch, kind_name(kind), chunks, _utc(created_at).isoformat())
 
     def get_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bytes:
         kind = _check_branch(project, branch, kind)
@@ -510,7 +556,7 @@ class DatabaseStore(ArtifactStore):
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=UTC)
         if _branch_expired(created_at):
-            self._sql().artifact_branch_delete(project, branch, kind_name(kind))
+            self._sql().artifact_branch_delete(project, branch, kind_name(kind), created)
             raise ArtifactNotFound(t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind)))
         return data
 

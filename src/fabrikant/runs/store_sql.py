@@ -34,7 +34,7 @@ import sqlite3
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -973,10 +973,19 @@ class SqlRunStore(BaseRunStore):
                 {"scope": f"{len(project)}:{project}{branch}", "kind": kind},
             )
 
+    @staticmethod
+    def _branch_time(value: str) -> datetime | None:
+        """Parse a branch artifact's ISO timestamp as aware UTC; ``None`` when corrupt."""
+        try:
+            moment = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
     def artifact_branch_put(
         self, project: str, branch: str, kind: str, chunks: Sequence[bytes], created_at: str
     ) -> None:
-        """Replace the branch-scoped artifact (project, branch, kind) with ``chunks``."""
+        """Replace the branch-scoped artifact (project, branch, kind) unless the stored one is newer."""
         where = and_(
             branch_artifacts.c.project == project,
             branch_artifacts.c.branch == branch,
@@ -984,6 +993,11 @@ class SqlRunStore(BaseRunStore):
         )
         with self.write_tx() as conn:
             self._lock_branch_writer(conn, project, branch, kind)
+            existing = conn.execute(select(branch_artifacts.c.created_at).where(where).limit(1)).scalar_one_or_none()
+            if existing is not None:
+                old_time, new_time = self._branch_time(str(existing)), self._branch_time(created_at)
+                if old_time is not None and new_time is not None and old_time > new_time:
+                    return
             conn.execute(delete(branch_artifacts).where(where))
             rows = [
                 {
@@ -999,29 +1013,32 @@ class SqlRunStore(BaseRunStore):
             conn.execute(insert(branch_artifacts), rows)
 
     def artifact_branch_get(self, project: str, branch: str, kind: str) -> tuple[bytes, str] | None:
-        """The branch-scoped artifact bytes and its ``created_at``; ``None`` if absent."""
+        """The branch-scoped artifact bytes and its ``created_at`` from one snapshot; ``None`` if absent."""
         where = and_(
             branch_artifacts.c.project == project,
             branch_artifacts.c.branch == branch,
             branch_artifacts.c.kind == kind,
         )
         with self.read_tx() as conn:
-            row = conn.execute(select(branch_artifacts.c.created_at).where(where).limit(1)).scalar_one_or_none()
-            if row is None:
-                return None
-            chunks = conn.execute(
-                select(branch_artifacts.c.data).where(where).order_by(branch_artifacts.c.seq)
-            ).scalars()
-            data = b"".join(bytes(c) for c in chunks)
-        return data, str(row)
+            rows = conn.execute(
+                select(branch_artifacts.c.created_at, branch_artifacts.c.data)
+                .where(where)
+                .order_by(branch_artifacts.c.seq)
+            ).all()
+        if not rows:
+            return None
+        return b"".join(bytes(row.data) for row in rows), str(rows[0].created_at)
 
-    def artifact_branch_delete(self, project: str, branch: str, kind: str) -> None:
-        """Delete the branch-scoped artifact (project, branch, kind); a missing one is no error."""
-        where = and_(
+    def artifact_branch_delete(self, project: str, branch: str, kind: str, created_at: str | None = None) -> None:
+        """Delete the branch-scoped artifact; with ``created_at`` only that observed version is deleted."""
+        clauses = [
             branch_artifacts.c.project == project,
             branch_artifacts.c.branch == branch,
             branch_artifacts.c.kind == kind,
-        )
+        ]
+        if created_at is not None:
+            clauses.append(branch_artifacts.c.created_at == created_at)
+        where = and_(*clauses)
         with self.write_tx() as conn:
             self._lock_branch_writer(conn, project, branch, kind)
             conn.execute(delete(branch_artifacts).where(where))
