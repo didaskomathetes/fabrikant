@@ -542,7 +542,7 @@ RUN_JSON_PATTERNS = (r'glob\("\*\.json"\)', r'glob\("\*/\*\.json"\)', r"\{run_id
 
 
 def test_no_module_outside_the_store_reads_run_json():
-    """runmigrate.py is the one read-only exception: the JSON importer scans runs/ (#62)."""
+    """runs/migrate.py is the one read-only exception: the JSON importer scans runs/ (#62)."""
     import re
     from pathlib import Path
 
@@ -550,7 +550,7 @@ def test_no_module_outside_the_store_reads_run_json():
     offenders = [
         f"{path.relative_to(src)}: {pattern}"
         for path in src.rglob("*.py")
-        if path.name not in ("runstore.py", "runmigrate.py")
+        if path.relative_to(src).as_posix() not in ("runs/store.py", "runs/migrate.py")
         for pattern in RUN_JSON_PATTERNS
         if re.search(pattern, path.read_text(encoding="utf-8"))
     ]
