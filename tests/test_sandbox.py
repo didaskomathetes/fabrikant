@@ -1626,6 +1626,58 @@ def test_docker_runtime_without_identity_gets_no_token_from_step_env(tmp_path, m
     assert gitops.token_source(env) == ("", "")
 
 
+@pytest.mark.parametrize("host", ["github", "gitlab"])
+def test_docker_identity_delivery_matches_host(tmp_path, monkeypatch, host):
+    """A GitLab project mounts no GitHub token dir into Docker; GitHub keeps the token refresher."""
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+    from fabrikant.hosting import spec_context
+    from fabrikant.steps import shell as shell_step
+
+    tokens = {
+        "GH_TOKEN": "ambient-gh-token-1234",
+        "GITHUB_TOKEN": "ambient-github-dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "ambient-github-reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "ambient-gitlab-general-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "ambient-gitlab-builder-token-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "ambient-gitlab-reviewer-token-1234",
+    }
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(gitops.ENV_FILE_VAR, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setattr(gitops, "_gh_wrapper_dir", lambda role, path: None)
+    project_dev = "project-github-dev-token-1234"
+    source = tmp_path / "fabrikant.env"
+    source.write_text(f"GITHUB_TOKEN={project_dev}\nGITHUB_REVIEWER_TOKEN=project-github-reviewer-token-1234\n")
+    spec = {"hosting": host, "github_env_file": str(source)}
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="r", session_id="sid")
+    ex.tmpdir.mkdir()
+    runtime = docker.DockerRuntime(refresh_interval=60.0)
+    with spec_context(spec), gitops.project_github(spec):
+        env = shell_step.container_env(gitops.identity_env("dev"), {})
+        token_file, token_key = gitops.token_source(env)
+        try:
+            argv = runtime.command(_cfg(proxy_url=""), "sid", ["true"], ex, env)
+            gh_dir = ex.tmpdir / sandbox.DOCKER_GH_DIR_NAME
+            mount = f"{gh_dir}:{sandbox.DOCKER_GH_DIR}:ro"
+            if host == "gitlab":
+                assert (token_file, token_key) == ("", "")
+                assert mount not in argv
+                assert not gh_dir.exists()
+            else:
+                assert (token_file, token_key) == (str(source), gitops.GH_TOKEN_ENV["dev"])
+                assert mount in argv
+                wrapped = (gh_dir / "bin" / "gh").read_text() == token_refresh.gh_wrapper_script(
+                    sandbox.DOCKER_GH_TOKEN_FILE, sandbox.DOCKER_GH_BIN_DIR
+                )
+                assert wrapped is True
+                token_matches_project = (gh_dir / "token").read_text() == project_dev
+                assert token_matches_project is True
+        finally:
+            runtime.stop("sid")
+
+
 def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, caplog):
     """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
     from fabrikant import gitops

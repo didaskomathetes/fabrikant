@@ -2004,6 +2004,55 @@ def test_k8s_runtime_without_identity_ignores_step_env_override(tmp_path, monkey
     assert not {gitops.GH_IDENTITY_VAR, gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(req.env_keys)
 
 
+@pytest.mark.parametrize("host", ["github", "gitlab"])
+def test_k8s_identity_delivery_matches_host(tmp_path, monkeypatch, host):
+    """A GitLab project's pod request has no GitHub token source and uploads no wrapper/token."""
+    from fabrikant.hosting import spec_context
+    from fabrikant.steps import shell as shell_step
+
+    tokens = {
+        "GH_TOKEN": "ambient-gh-token-1234",
+        "GITHUB_TOKEN": "ambient-github-dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "ambient-github-reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "ambient-gitlab-general-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "ambient-gitlab-builder-token-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "ambient-gitlab-reviewer-token-1234",
+    }
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(gitops.ENV_FILE_VAR, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setattr(gitops, "_gh_wrapper_dir", lambda role, path: None)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    source = tmp_path / "fabrikant.env"
+    source.write_text(
+        "GITHUB_TOKEN=project-github-dev-token-1234\nGITHUB_REVIEWER_TOKEN=project-github-review-token-1234\n"
+    )
+    spec = {"hosting": host, "github_env_file": str(source)}
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="refs/r", session_id="s")
+    ex.tmpdir.mkdir()
+    ex.in_bundle.write_bytes(b"B")
+    ex.out_dir.mkdir()
+    with spec_context(spec), gitops.project_github(spec):
+        env = shell_step.container_env(gitops.identity_env("dev"), {})
+        argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+        req = PodRequest.from_json(argv[-1])
+        if host == "gitlab":
+            assert (req.gh_token_file, req.gh_token_key) == ("", "")
+        else:
+            assert (req.gh_token_file, req.gh_token_key) == (str(source), KEY)
+        fake = _FakeCluster(b"R")
+        fake.install(monkeypatch)
+        assert client.execute(req, SETTINGS, b"", {}, {1: io.BytesIO()}) == 0
+    uploads = [then for kind, then in fake.calls if kind == "upload"]
+    if host == "gitlab":
+        assert all(manifests.GH_TOKEN_FILE not in then and client._STORE_WRAPPER not in then for then in uploads)
+    else:
+        assert client._STORE_WRAPPER in uploads
+        assert client._STORE_TOKEN in uploads
+
+
 def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, capsys):
     path = _token_file(tmp_path, "tok-1")
     pod = _FakePod(fail=1)
