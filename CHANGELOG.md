@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Relay's verify command on the host (without the sandbox) no longer sees GitHub or GitLab tokens or any
+  token-file variable, also not with a project `github_env_file`; it matches the sandbox path and keeps
+  `PATH`, `HOME` and the hosting selection (#1106).
 - Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term
   `bedrock-api-key-...`), and `AWS_BEARER_TOKEN_BEDROCK` is treated as a secret env name (#720).
 - `wait-ci` now fails at once when the PR conflicts with its base and reports a required check that never
