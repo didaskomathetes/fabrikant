@@ -395,6 +395,36 @@ def test_run_group_with_activity_waits_for_background_pipe_until_deadline():
     assert exc.value.output == "out"
 
 
+def test_run_group_with_activity_timeout_kills_background_child(tmp_path):
+    activity = _Activity()
+    marker = tmp_path / "late"
+    with pytest.raises(subprocess.TimeoutExpired):
+        procs.run_group(
+            ["sh", "-c", 'printf out; (sleep 0.4; : > "$1") &', "sh", str(marker)],
+            timeout=0.2,
+            activity=activity,
+        )
+    time.sleep(0.5)
+    assert not marker.exists()
+
+
+def test_run_group_with_activity_cancel_kills_background_child(tmp_path):
+    from fabrikant.cancellation import RunCanceled
+
+    activity = _Activity()
+    marker = tmp_path / "late"
+    started = time.monotonic()
+    with pytest.raises(RunCanceled):
+        procs.run_group(
+            ["sh", "-c", 'printf out; (sleep 0.4; : > "$1") &', "sh", str(marker)],
+            timeout=10,
+            cancel=lambda: time.monotonic() - started > 0.1,
+            activity=activity,
+        )
+    time.sleep(0.5)
+    assert not marker.exists()
+
+
 def test_run_group_with_activity_bytes_mode_and_timeout_and_cancel():
     activity = _Activity()
     p = procs.run_group(["sh", "-c", "printf ok"], timeout=10, text=False, activity=activity)

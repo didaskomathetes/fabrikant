@@ -187,15 +187,16 @@ def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text):
     for reader in readers:
         reader.start()
     try:
-        while proc.poll() is None:
-            _check_cancel_or_deadline(argv, timeout, deadline, cancel)
-            time.sleep(_PUMP_POLL_S)
-        # The process exited (or closed its pipes only after its children did): wait for EOF
-        # under the same deadline/cancel checks, like communicate() does.
+        # Wait for the pipes to reach EOF first: the leader must stay an unreaped zombie so
+        # kill_group can still resolve its process group on a timeout or cancel. EOF also
+        # waits for background children that inherited the pipes, like communicate().
         while any(reader.is_alive() for reader in readers):
             _check_cancel_or_deadline(argv, timeout, deadline, cancel)
             for reader in readers:
                 reader.join(timeout=_PUMP_POLL_S)
+        while proc.poll() is None:
+            _check_cancel_or_deadline(argv, timeout, deadline, cancel)
+            time.sleep(_PUMP_POLL_S)
     except BaseException as exc:
         kill_group(proc)
         _stop_readers(readers, stop_readers)
@@ -215,13 +216,17 @@ def _check_cancel_or_deadline(argv, timeout, deadline: float | None, cancel) -> 
 def _pump_stream(stream, key: str, chunks: dict[str, list[bytes]], activity, stop_readers: threading.Event) -> None:
     """Read raw bytes from ``stream`` until EOF or ``stop_readers``; decode happens once in ``_collect``."""
     fd = stream.fileno()
+    poller = select.poll()
+    try:
+        poller.register(fd, select.POLLIN | select.POLLHUP)
+    except (OSError, ValueError):
+        return
     while not stop_readers.is_set():
         try:
-            ready, _, _ = select.select([fd], [], [], _PUMP_POLL_S)
-        except (OSError, ValueError):
+            if not poller.poll(_PUMP_POLL_S * 1000):
+                continue
+        except OSError:
             break
-        if not ready:
-            continue
         try:
             data = os.read(fd, 4096)
         except OSError:
