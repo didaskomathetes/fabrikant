@@ -31,6 +31,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Opt-in structured test progress for shell steps (`report_log: <path>` or `true`, issue #674): a JSON-lines report in the session directory (`test_start`/`test_end` with `nodeid` and optional `duration`, or pytest `--report-log`) adds tests started/finished and currently running nodeids to `step.progress` events, including concurrent workers (pytest-xdist). Only the structured file is read (size-capped, never console text); malformed lines are ignored with a warning.
 - Step artifacts of a terminally finished run with a push branch are retained in a branch-scoped namespace for 30 days before the run-scoped copies are deleted; paused runs keep them run-scoped until they end (#1128).
 - Opt-in shell-step progress sampling (`FABRIKANT_STEP_PROGRESS_INTERVAL`, default `0` = off) emits `step.progress` events with output byte counts/output age and CPU rate, exposed as live Prometheus gauges `fabrikant_step_last_output_age_seconds` and `fabrikant_step_cpu_rate` (ADR 0091/0088, #673). No output text is stored in events; an unavailable CPU source is reported as unknown, never zero. The series are removed when a step ends; under `FABRIKANT_LAUNCHER=k8s-job` they stay in the run Job process and are not visible in the server's `/api/metrics` (see `docs/metrics.md`).
 - `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:

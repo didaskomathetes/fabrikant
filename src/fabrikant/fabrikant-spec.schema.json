@@ -443,6 +443,38 @@
           "type": "boolean",
           "description": "shell: true = a stdout line `::fabrikant-done::` (exit 0) ends the run successfully after this step (default false: the line stays ordinary output). Set it only on trusted gate steps."
         },
+        "report_log": {
+          "x-types": ["shell"],
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string", "minLength": 1 }
+          ],
+          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report written by the step (issue #674; true uses the default `.fabrikant-session/progress.jsonl`). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning."
+        },
+        "progress_report": {
+          "x-types": ["shell"],
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string", "minLength": 1 }
+          ],
+          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report written by the step (alias of `report_log`, issue #674; true uses the default `.fabrikant-session/progress.jsonl`). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning."
+        },
+        "progress_log": {
+          "x-types": ["shell"],
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string", "minLength": 1 }
+          ],
+          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report written by the step (alias of `report_log`, issue #674; true uses the default `.fabrikant-session/progress.jsonl`). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning."
+        },
+        "test_progress": {
+          "x-types": ["shell"],
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string", "minLength": 1 }
+          ],
+          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report written by the step (alias of `report_log`, issue #674; true uses the default `.fabrikant-session/progress.jsonl`). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning."
+        },
         "artifacts": {
           "x-types": ["shell"],
           "type": "array",

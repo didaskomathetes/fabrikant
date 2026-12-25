@@ -32,7 +32,11 @@ that re-runs). Steps without a recorded duration (skipped/waiting) are excluded.
 
 Opt-in with `FABRIKANT_STEP_PROGRESS_INTERVAL` (default `0`, disabled). While a shell step runs,
 samples every interval update two live gauges (`step.progress` events through the observability
-pipeline, ADR 0088/0091); both series are removed when the step ends:
+pipeline, ADR 0088/0091); both series are removed when the step ends. A shell step can also opt into
+a structured test-progress report with `report_log` (`docs/spec-reference.md`): the `step.progress`
+events then additionally carry `tests_started`, `tests_finished`, and the currently running test
+nodeids (`running_tests`/`running_nodeids`), read only from the JSON-lines report file (never from
+console text); malformed lines are ignored with a warning (issue #674).
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|

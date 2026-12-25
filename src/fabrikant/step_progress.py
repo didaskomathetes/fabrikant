@@ -12,6 +12,7 @@ A CPU value a runtime cannot provide is ``None`` (unknown), never zero.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -19,7 +20,11 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
+
+from .i18n import t
 
 _logger = logging.getLogger(__name__)
 
@@ -30,6 +35,245 @@ CURRENT_STEP_CTX = "_current_step_name"
 #: Default sampling interval: disabled (existing setups keep their behaviour).
 DEFAULT_INTERVAL_S = 0.0
 _PROC_TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+#: Optional structured progress report keys of a shell step (issue #674). ``report_log`` is canonical;
+#: the other names are accepted aliases to keep older/newer specs portable.
+REPORT_LOG_KEYS = ("report_log", "progress_report", "progress_log", "test_progress")
+#: Default report file (relative to the workdir) when a step sets ``report_log: true``.
+DEFAULT_REPORT_LOG_PATH = ".fabrikant-session/progress.jsonl"
+#: Maximum bytes read from an untrusted progress report (the rest is ignored with a warning).
+REPORT_MAX_BYTES = 4 * 1024 * 1024
+#: Maximum length of one JSON-lines report entry.
+REPORT_MAX_LINE_BYTES = 64 * 1024
+#: Maximum nodeid length kept in an event.
+REPORT_MAX_NODEID_CHARS = 512
+_REPORT_MAX_WARNINGS = 5
+
+
+@dataclass
+class ReportLogState:
+    """Aggregated structured test progress parsed from untrusted JSON lines.
+
+    ``running`` keeps a count per nodeid so several workers (pytest-xdist) can report concurrent
+    starts/ends. Only structured fields are stored; report output/prose is never retained.
+    """
+
+    started: int = 0
+    finished: int = 0
+    running: dict[str, int] = field(default_factory=dict)
+    duration_total: float = 0.0
+    last_duration: float | None = None
+    malformed: int = 0
+
+    def start(self, nodeid: str) -> None:
+        """Record one started test."""
+        self.started += 1
+        self.running[nodeid] = self.running.get(nodeid, 0) + 1
+
+    def end(self, nodeid: str, duration: float | None) -> None:
+        """Record one finished test and its optional duration."""
+        self.finished += 1
+        count = self.running.get(nodeid, 0)
+        if count <= 1:
+            self.running.pop(nodeid, None)
+        else:
+            self.running[nodeid] = count - 1
+        if duration is not None:
+            self.last_duration = duration
+            self.duration_total += duration
+
+    def attributes(self) -> dict[str, Any]:
+        """Event attributes naming counts and the currently running nodeids (sorted)."""
+        running = sorted(self.running)
+        attrs: dict[str, Any] = {
+            "tests_started": self.started,
+            "tests_finished": self.finished,
+            "tests_running": len(running),
+            "running_tests": running,
+            "running_nodeids": list(running),
+        }
+        if self.last_duration is not None:
+            attrs["last_test_duration_s"] = self.last_duration
+            attrs["tests_duration_s"] = self.duration_total
+        return attrs
+
+
+class ReportLogSource:
+    """Incrementally reads a JSON-lines test progress report without touching console output.
+
+    The file is untrusted data written by the step: reads are bounded by :data:`REPORT_MAX_BYTES`,
+    each line by :data:`REPORT_MAX_LINE_BYTES`, and malformed lines are ignored with a bounded
+    warning. Supported records are the minimal fabrikant format (``test_start``/``test_end`` with
+    ``nodeid`` and optional ``duration``) and pytest-reportlog's ``TestStart``/``TestReport``.
+    """
+
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        max_bytes: int = REPORT_MAX_BYTES,
+        max_line_bytes: int = REPORT_MAX_LINE_BYTES,
+    ):
+        self.path = Path(path)
+        self._max_bytes = max_bytes
+        self._max_line_bytes = max_line_bytes
+        self._offset = 0
+        self._buffer = b""
+        self._discard_line = False
+        self._line_no = 0
+        self._cap_warned = False
+        self._state = ReportLogState()
+        self._lock = threading.Lock()
+
+    def snapshot(self) -> dict[str, Any]:
+        """Poll new bytes from the report and return the current progress attributes."""
+        with self._lock:
+            self._poll_locked()
+            return self._state.attributes()
+
+    def _poll_locked(self) -> None:
+        try:
+            size = os.stat(self.path).st_size
+        except OSError:
+            return
+        if size < self._offset:
+            # Truncated or atomically replaced: treat as a fresh report.
+            self._offset = 0
+            self._buffer = b""
+            self._discard_line = False
+            self._line_no = 0
+            self._state = ReportLogState()
+        if self._offset >= self._max_bytes:
+            self._warn_cap()
+            return
+        end = min(size, self._max_bytes)
+        if end <= self._offset:
+            return
+        try:
+            with self.path.open("rb") as f:
+                f.seek(self._offset)
+                data = f.read(end - self._offset)
+        except OSError:
+            return
+        self._offset += len(data)
+        if self._offset >= self._max_bytes and size > self._max_bytes:
+            self._warn_cap()
+        self._buffer += data
+        self._drain_lines_locked()
+
+    def _drain_lines_locked(self) -> None:
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline < 0:
+                if self._discard_line:
+                    self._buffer = b""
+                elif len(self._buffer) > self._max_line_bytes:
+                    self._discard_line = True
+                    self._buffer = b""
+                    self._warn_malformed("line too long")
+                return
+            line, self._buffer = self._buffer[:newline], self._buffer[newline + 1 :]
+            self._line_no += 1
+            if self._discard_line:
+                self._discard_line = False
+                continue
+            self._parse_line_locked(line)
+
+    def _parse_line_locked(self, raw: bytes) -> None:
+        if not raw.strip():
+            return
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            self._warn_malformed("invalid JSON")
+            return
+        if not isinstance(obj, dict):
+            self._warn_malformed("not a JSON object")
+            return
+        event = self._event_name(obj)
+        if event == "ignore":
+            return
+        if event is None:
+            self._warn_malformed("unknown event")
+            return
+        nodeid = obj.get("nodeid") or obj.get("test") or obj.get("test_nodeid")
+        if not isinstance(nodeid, str) or not nodeid.strip():
+            self._warn_malformed("missing nodeid")
+            return
+        nodeid = nodeid.strip()
+        if len(nodeid) > REPORT_MAX_NODEID_CHARS:
+            nodeid = nodeid[:REPORT_MAX_NODEID_CHARS]
+        if event == "start":
+            self._state.start(nodeid)
+            return
+        duration: float | None = None
+        raw_duration = obj.get("duration")
+        if raw_duration is not None:
+            if (
+                isinstance(raw_duration, bool)
+                or not isinstance(raw_duration, int | float)
+                or not math.isfinite(raw_duration)
+                or raw_duration < 0
+            ):
+                self._warn_malformed("invalid duration")
+                return
+            duration = float(raw_duration)
+        self._state.end(nodeid, duration)
+
+    @staticmethod
+    def _event_name(obj: dict[str, Any]) -> str | None:
+        raw_type = obj.get("$report_type")
+        if isinstance(raw_type, str):
+            if raw_type in ("TestStart", "test_start"):
+                return "start"
+            if raw_type in ("TestReport", "test_end"):
+                when = obj.get("when")
+                if when is not None and when != "call":
+                    outcome = obj.get("outcome")
+                    if not (when == "setup" and outcome in ("failed", "skipped")):
+                        return "ignore"
+                return "end"
+            return "ignore"
+        raw = obj.get("event") or obj.get("type") or obj.get("kind")
+        if not isinstance(raw, str):
+            return None
+        name = raw.strip().lower().replace("-", "_")
+        if name in ("test_start", "test_started"):
+            return "start"
+        if name in ("test_end", "test_finished", "test_done"):
+            return "end"
+        return None
+
+    def _warn_malformed(self, reason: str) -> None:
+        self._state.malformed += 1
+        if self._state.malformed <= _REPORT_MAX_WARNINGS:
+            _logger.warning(
+                "%s",
+                t(
+                    "step_progress.report_malformed_line",
+                    path=self.path.name,
+                    line=self._line_no,
+                    reason=reason,
+                ),
+            )
+        elif self._state.malformed == _REPORT_MAX_WARNINGS + 1:
+            _logger.warning(
+                "%s",
+                t("step_progress.report_malformed_lines_suppressed", path=self.path.name),
+            )
+
+    def _warn_cap(self) -> None:
+        if not self._cap_warned:
+            self._cap_warned = True
+            _logger.warning(
+                "%s",
+                t("step_progress.report_size_cap", path=self.path.name, limit=self._max_bytes),
+            )
+
+
+#: Compatibility aliases for the structured test-progress source.
+StructuredProgressSource = ReportLogSource
+PytestProgressSource = ReportLogSource
 
 
 class CpuSource(Protocol):
@@ -166,6 +410,8 @@ class StepProgressSampler:
         interval: float,
         clock: Callable[[], float] = time.monotonic,
         cpu_source: CpuSource | None = None,
+        report_source: ReportLogSource | None = None,
+        report_log: ReportLogSource | None = None,
     ):
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("step progress interval must be a finite number > 0")
@@ -173,6 +419,7 @@ class StepProgressSampler:
         self.interval = interval
         self._clock = clock
         self._cpu_source = cpu_source
+        self._report_source = report_source if report_source is not None else report_log
         self._lock = threading.Lock()
         self._emit_lock = threading.Lock()
         self._stop = threading.Event()
@@ -250,6 +497,7 @@ class StepProgressSampler:
             "cpu_rate": cpu_rate,
             "cpu_known": cpu is not None,
         }
+        attributes.update(self._report_attributes())
         # Check and emit under the lock shared with stop(): a sample whose CPU read outlived
         # stop()'s join must not emit after the step has ended.
         with self._emit_lock:
@@ -272,19 +520,30 @@ class StepProgressSampler:
             self._finished = True
         now = self._clock()
         stdout_bytes, stderr_bytes, last_output_at, last_cpu, _ = self._snapshot()
+        final: dict[str, Any] = {
+            "output_bytes": stdout_bytes + stderr_bytes,
+            "stdout_bytes": stdout_bytes,
+            "stderr_bytes": stderr_bytes,
+            "last_output_age_s": self._age(now, last_output_at),
+            "cpu_seconds": last_cpu,
+            "cpu_rate": None,
+            "cpu_known": last_cpu is not None,
+            "finished": True,
+        }
+        final.update(self._report_attributes())
         with self._emit_lock:
-            self._emit_safely(
-                {
-                    "output_bytes": stdout_bytes + stderr_bytes,
-                    "stdout_bytes": stdout_bytes,
-                    "stderr_bytes": stderr_bytes,
-                    "last_output_age_s": self._age(now, last_output_at),
-                    "cpu_seconds": last_cpu,
-                    "cpu_rate": None,
-                    "cpu_known": last_cpu is not None,
-                    "finished": True,
-                }
-            )
+            self._emit_safely(final)
+
+    def _report_attributes(self) -> dict[str, Any]:
+        """Structured report fields for this sample; a broken report source never fails the step."""
+        source = self._report_source
+        if source is None:
+            return {}
+        try:
+            return source.snapshot()
+        except Exception:  # noqa: BLE001 - report parsing is best effort
+            _logger.warning("step progress report read failed", exc_info=True)
+            return {}
 
     def _cpu_snapshot(self) -> float | None:
         if self._cpu_source is None:

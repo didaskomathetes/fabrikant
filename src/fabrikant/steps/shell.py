@@ -60,6 +60,8 @@ come back through the checked bundle exchange. Without `FABRIKANT_SANDBOX` the s
 
 from __future__ import annotations
 
+import logging
+import os
 import subprocess
 import uuid
 from collections.abc import Callable
@@ -97,8 +99,16 @@ from ..runmodel import (
 )
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_helper_paths, resolve_script_references
-from ..step_progress import CURRENT_STEP_CTX, STEP_PROGRESS_KIND, StepProgressSampler
+from ..step_progress import (
+    CURRENT_STEP_CTX,
+    DEFAULT_REPORT_LOG_PATH,
+    REPORT_LOG_KEYS,
+    STEP_PROGRESS_KIND,
+    ReportLogSource,
+    StepProgressSampler,
+)
 
+_logger = logging.getLogger(__name__)
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GITLAB_TOKEN_ENV)  # only the role token goes into the container
 _TAIL_LINES = 8  # output lines the summary is taken from
@@ -179,6 +189,32 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, **options)
 
 
+def _report_log_source(step: dict, workdir: str) -> ReportLogSource | None:
+    """Structured test-progress source for an explicitly opted-in shell step (``report_log``)."""
+    key_used, raw = next(((key, step[key]) for key in REPORT_LOG_KEYS if key in step), (None, None))
+    if key_used is None or raw is False:
+        return None
+    if raw is True:
+        raw = DEFAULT_REPORT_LOG_PATH
+    if not isinstance(raw, str) or not raw.strip():
+        _logger.warning("%s", t("steps.shell.report_log_invalid_path", key=key_used, path=raw))
+        return None
+    raw = raw.strip()
+    if "\x00" in raw or "\\" in raw:
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=key_used, path=raw))
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        # A bare file name lives in the session directory (issue #674); other relative paths are workdir-relative.
+        target = Path(workdir) / (Path(config.HARNESS_DIR) / target if len(target.parts) == 1 else target)
+    real_wd = os.path.realpath(workdir)
+    real_target = os.path.realpath(target)
+    if real_target == real_wd or os.path.commonpath((real_wd, real_target)) != real_wd:
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=key_used, path=raw))
+        return None
+    return ReportLogSource(target)
+
+
 def _progress_sampler(ctx: dict, step: dict, emit) -> StepProgressSampler | None:
     """The step's progress sampler when configured and an observability event emitter is available."""
     event_emit = getattr(emit, "event", None)
@@ -192,7 +228,8 @@ def _progress_sampler(ctx: dict, step: dict, emit) -> StepProgressSampler | None
     def emit_progress(attributes: dict) -> None:
         event_emit(STEP_PROGRESS_KIND, attributes, step=step_name)
 
-    return StepProgressSampler(emit_progress, interval=interval)
+    report_source = _report_log_source(step, step_workdir(ctx, step))
+    return StepProgressSampler(emit_progress, interval=interval, report_source=report_source)
 
 
 def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
