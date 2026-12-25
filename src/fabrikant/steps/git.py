@@ -39,9 +39,9 @@ from ..context import _substitute, missing_vars
 from ..decisions.model import Actor, DecisionError, DecisionRequest
 from ..decisions.runlink import DECISION_CTX
 from ..failures import GitError, GitPermissionRefused, failed
-from ..gitauth import origin_url, remote_env
-from ..gitenv import hardened_git_env
 from ..gitops import _git_fetch, repo_lock, sync_tracking_ref
+from ..gitops.auth import origin_url, remote_env
+from ..gitops.env import hardened_git_env
 from ..i18n import t
 from ..pushpolicy import LOCAL_IDENTITY, PushNeedsDecision, PushRefused
 from ..runmodel import DecisionStatus, FailureKind

@@ -463,7 +463,8 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     """The relay ``git-ref`` archive stores the audit trail in a hidden ref ``refs/fabrikant/relay/<N>/audit-<k>``,
     outside ``refs/heads`` and ``refs/tags``. This verifies GitLab accepts such a push and serves it back
     (ADR 0076 stage 1). Checked over git: the REST API reads only branches and tags."""
-    from fabrikant import gitauth, gitops
+    from fabrikant import gitops
+    from fabrikant.gitops import auth as gitauth
     from fabrikant.hosting import spec_context
 
     branch = f"capref-{uuid.uuid4().hex[:6]}"

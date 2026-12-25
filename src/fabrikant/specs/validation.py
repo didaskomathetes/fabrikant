@@ -35,8 +35,8 @@ from ..backends._oneshot import csv_arg
 from ..backends.registry import BACKEND_ENV_VAR
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
-from ..gitauth import origin_url, project_remote
 from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
+from ..gitops.auth import origin_url, project_remote
 from ..hosting import HostingConfigError, registered_providers, repo_host
 from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
 from ..hosting.select import HOSTING_KEY, resolve_kind

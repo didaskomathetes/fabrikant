@@ -1,22 +1,35 @@
 """Gitops split: extracted modules keep resolving through the ``fabrikant.gitops`` facade.
 
-Covers re-export identity, shared module/state aliasing and patchable collaborators
-resolved through the facade at call time.
+Covers re-export identity, compatibility shims, shared module/state aliasing and
+patchable collaborators resolved through the facade at call time.
 """
 
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 
 import pytest
 
-from fabrikant import config, gitops, gitops_github, gitops_http, gitops_lease, gitops_worktree
+from fabrikant import (
+    config,
+    gitauth,
+    gitenv,
+    gitops,
+    gitops_github,
+    gitops_http,
+    gitops_lease,
+    gitops_worktree,
+    gitstage,
+)
+from fabrikant.gitops import auth, env, github, http, lease, stage, worktree
 
-MODULES = (gitops_worktree, gitops_lease, gitops_github, gitops_http)
+MODULES = (worktree, lease, github, http)
 
 
 def _defined(module) -> set[str]:
-    source = (config.PACKAGE_DIR / f"{module.__name__.rsplit('.', 1)[1]}.py").read_text(encoding="utf-8")
+    assert module.__file__ is not None
+    source = Path(module.__file__).read_text(encoding="utf-8")
     names: set[str] = set()
     for node in ast.parse(source).body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -26,6 +39,23 @@ def _defined(module) -> set[str]:
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             names.add(node.target.id)
     return names
+
+
+def test_moved_modules_live_in_gitops_subpackage():
+    for module in (*MODULES, auth, env, stage):
+        assert module.__file__ is not None
+        assert Path(module.__file__).parent == config.PACKAGE_DIR / "gitops", module.__name__
+
+
+def test_compatibility_shims_alias_subpackage_modules():
+    assert gitops_worktree is worktree
+    assert gitops_lease is lease
+    assert gitops_github is github
+    assert gitops_http is http
+    assert gitauth is auth
+    assert gitenv is env
+    assert gitstage is stage
+    assert stage.hardened_git_env is env.hardened_git_env
 
 
 def test_moved_names_reexported_identically():
@@ -42,18 +72,18 @@ def test_facade_no_longer_defines_moved_implementation():
 
 
 def test_shared_module_aliases():
-    assert gitops.config is gitops_worktree.config is gitops_lease.config is gitops_github.config
-    assert gitops.netretry is gitops_worktree.netretry is gitops_http.netretry
-    assert gitops.httpsafe is gitops_http.httpsafe
-    assert gitops.subprocess is gitops_worktree.subprocess
-    assert gitops.shutil is gitops_worktree.shutil
-    assert gitops.urllib.request is gitops_http.urllib.request
+    assert gitops.config is worktree.config is lease.config is github.config
+    assert gitops.netretry is worktree.netretry is http.netretry
+    assert gitops.httpsafe is http.httpsafe
+    assert gitops.subprocess is worktree.subprocess
+    assert gitops.shutil is worktree.shutil
+    assert gitops.urllib.request is http.urllib.request
 
 
 def test_shared_state_aliasing():
-    assert gitops._active_leases is gitops_lease._active_leases
-    assert gitops._active_leases_cond is gitops_lease._active_leases_cond
-    assert gitops._project is gitops_github._project
+    assert gitops._active_leases is lease._active_leases
+    assert gitops._active_leases_cond is lease._active_leases_cond
+    assert gitops._project is github._project
 
 
 def test_github_helpers_resolve_patch_targets_through_facade(monkeypatch):
@@ -75,12 +105,12 @@ def test_http_helpers_resolve_patch_targets_through_facade(monkeypatch):
 def test_lease_heartbeat_resolves_write_through_facade(monkeypatch, tmp_path):
     wt = tmp_path / "p" / "r"
     wt.mkdir(parents=True)
-    lease = gitops.HeartbeatLease(wt)
-    gitops.write_lease(wt, lease._token)
+    lease_obj = gitops.HeartbeatLease(wt)
+    gitops.write_lease(wt, lease_obj._token)
     calls: list[tuple[object, str | None]] = []
     monkeypatch.setattr(gitops, "write_lease", lambda w, t=None: calls.append((w, t)) or t)
-    assert lease._renew() is True
-    assert calls == [(wt, lease._token)]
+    assert lease_obj._renew() is True
+    assert calls == [(wt, lease_obj._token)]
 
 
 def test_worktree_remote_helpers_resolve_patch_targets_through_facade(monkeypatch, tmp_path):
@@ -90,10 +120,13 @@ def test_worktree_remote_helpers_resolve_patch_targets_through_facade(monkeypatc
     assert calls == [(tmp_path, ("fetch", "origin", gitops.tracking_refspec("feat")))]
 
 
-@pytest.mark.parametrize("module_name", ["gitops_worktree", "gitops_lease", "gitops_github", "gitops_http"])
-def test_extracted_modules_do_not_import_facade_at_module_load(module_name):
-    source = (config.PACKAGE_DIR / f"{module_name}.py").read_text(encoding="utf-8")
-    imported = {
-        node.module for node in ast.parse(source).body if isinstance(node, ast.ImportFrom) and node.module is not None
-    }
-    assert "gitops" not in imported
+@pytest.mark.parametrize("module", MODULES)
+def test_extracted_modules_do_not_import_facade_at_module_load(module):
+    assert module.__file__ is not None
+    source = Path(module.__file__).read_text(encoding="utf-8")
+    imported: set[str] = set()
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+            imported.update(alias.name for alias in node.names)
+    assert not any(name == "gitops" or name.endswith(".gitops") for name in imported)
