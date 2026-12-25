@@ -1486,6 +1486,75 @@ def test_execute_emits_pod_diagnostics_when_the_run_raises(tmp_path, monkeypatch
     assert "OOMKilled" in err.getvalue().decode() and fake.calls[-1][0] == "delete"
 
 
+def test_execute_waits_briefly_for_eviction_status_after_a_lost_exec_session(tmp_path, monkeypatch):
+    """A lost exec session polls the still-Running pod until the kubelet reports Evicted, so the
+    termination reason and EmptyDir message reach both the error and execution_diagnostics."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _LateEvicted(_FakeCluster):
+        def __init__(self):
+            super().__init__(None)
+            self.reads = 0
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            self.reads += 1
+            self.calls.append(("read-pod", name))
+            if self.reads < 3:
+                return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+            pod = _pod("Failed", reason="Evicted")
+            pod.status.message = 'Usage of EmptyDir volume "tmp" exceeds the limit "4Gi"'
+            return pod
+
+    fake = _LateEvicted()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 1.0)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def broken(*args):
+        raise cluster.ClusterExecLost("failed to create exec: ttrpc: closed")
+
+    monkeypatch.setattr(fake, "run", broken)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost) as exc:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
+    assert "Evicted" in str(exc.value) and "EmptyDir" in str(exc.value)
+    text = err.getvalue().decode()
+    assert "fabrikant pod diagnostics:" in text and "reason=Evicted" in text and "EmptyDir" in text
+    assert fake.reads >= 3 and fake.calls[-1][0] == "delete"
+
+
+def test_execute_reports_a_lost_exec_session_with_unknown_reason_when_pod_stays_running(tmp_path, monkeypatch):
+    """The status wait is bounded: a stale Running pod is not polled forever and stays a lost session."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 0.02)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def still_running(name, namespace, **kw):
+        fake.calls.append(("read-pod", name))
+        return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+
+    def broken(*args):
+        raise cluster.ClusterExecLost("failed to create exec: ttrpc: closed")
+
+    monkeypatch.setattr(fake, "read_namespaced_pod", still_running)
+    monkeypatch.setattr(fake, "run", broken)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost, match="ttrpc: closed"):
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
+    assert sum(1 for kind, _ in fake.calls if kind == "read-pod") >= 2
+    assert "phase=Running" in err.getvalue().decode() and "Evicted" not in err.getvalue().decode()
+
+
 def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatch, capsys):
     """A vanishing pod during exec is classified as runtime-unavailable and names Evicted + kubelet message."""
     bundle = tmp_path / "base.bundle"

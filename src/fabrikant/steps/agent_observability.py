@@ -60,6 +60,29 @@ def _failure_tail(text: str, budget: int = _FAILURE_TEXT_CHARS) -> str:
     return _ELLIPSIS + tail
 
 
+_POD_REASON = re.compile(r"\breason=(\S+)(?:\s+message=(.*))?$")
+_POD_TERMINATED_REASON = re.compile(r"\bstate\.terminated\b[^\n]*\breason=(\S+)")
+
+
+def _sandbox_lost_reason(last: dict) -> str:
+    """Known reason the sandbox was lost, from the runtime's pod diagnostics; ``""`` when unknown.
+
+    The pod status summary's first line names e.g. ``phase=Failed reason=Evicted message=…``;
+    a terminated container state (e.g. ``OOMKilled``) is the fallback. A stale ``Running`` status,
+    missing diagnostics or an unavailable pod status yields ``""`` so the summary says unknown."""
+    diagnostics = str(last.get("execution_diagnostics") or "")
+    for line in diagnostics.splitlines():
+        if line.startswith("phase="):
+            if match := _POD_REASON.search(line):
+                reason, message = match.group(1), (match.group(2) or "").strip()
+                return f"{reason}: {message}" if message else reason
+            break
+    for line in diagnostics.splitlines():
+        if match := _POD_TERMINATED_REASON.search(line):
+            return match.group(1)
+    return ""
+
+
 def _emit_agent_prompt(emit, prompt: str) -> None:
     """Agent prompt (input) into the run log — capped so large prompts do not
     blow up the log (full text stays in the session / prompt file)."""
@@ -324,6 +347,8 @@ def _session_failure(
     (:func:`_exit_code_failure`, which explains ``acts_on_github`` and ``restart_on_lost_sandbox``)."""
     if last.get("sandbox_not_started"):
         return Failure(FailureKind.TRANSIENT)
+    if last.get("sandbox_lost"):
+        return _exit_code_failure(last, acts_on_github=acts_on_github, restart_on_lost_sandbox=restart_on_lost_sandbox)
     text = str(last.get("text") or "")
     if auth_retryable and (is_github_auth_failure(text) or auth_evidence):
         return Failure(FailureKind.TRANSIENT)
@@ -492,7 +517,8 @@ def _session_failed(
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
     text = str(last.get("text") or "")
-    exhausted = is_context_exhausted(text)
+    sandbox_lost = bool(last.get("sandbox_lost"))
+    exhausted = is_context_exhausted(text) and not sandbox_lost
     failure = (
         _context_exhausted(sid, emit)
         if exhausted
@@ -508,12 +534,16 @@ def _session_failed(
         emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
-    return failed(
-        f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid}){liveness}",
-        failure,
-        usage=usage,
-        **extra,
-    )
+    if sandbox_lost:
+        reason = _sandbox_lost_reason(last)
+        lost = _t("steps.agent.sandbox_lost", reason=reason) if reason else _t("steps.agent.sandbox_lost_unknown")
+        agent_output = _failure_tail(text)
+        if agent_output:
+            lost = f"{lost} — {_t('steps.agent.sandbox_lost_agent_output', text=agent_output)}"
+        summary = f"agent session failed{exit_note}: {lost} (session {sid}){liveness}"
+    else:
+        summary = f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid}){liveness}"
+    return failed(summary, failure, usage=usage, **extra)
 
 
 class _Progress:

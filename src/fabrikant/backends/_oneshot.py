@@ -67,6 +67,8 @@ TOOL_ARG_MAX = 300  # characters per tool argument value in the trace
 # Minimum effective staleness window for backends that can be silent while working
 # (a long tool execution, a slow first token): claude_code/opencode_cli opt into it.
 SILENT_TOOL_STALE_FLOOR_S = 1800
+# Stable exception name the Kubernetes runtime client writes on stderr when the exec session/pod was lost.
+_EXEC_LOST_MARKER = "ClusterExecLost"
 
 
 class PartialOutput(TypedDict, total=False):
@@ -698,11 +700,15 @@ class OneShotCliBackend:
         `stderr_tail` only when stderr reports a GitHub auth failure (#534).
 
         A failed result with exit code :data:`EX_UNAVAILABLE` and the execution's out-of-band never-started
-        proof becomes `sandbox_not_started` (#1016); other exit codes or statuses never do."""
+        proof becomes `sandbox_not_started` (#1016); other exit codes or statuses never do.
+        Exit :data:`EX_UNAVAILABLE` whose stderr names a lost exec session (``ClusterExecLost``) becomes
+        `sandbox_lost`, so the summary reports the lost sandbox before the agent's own output."""
         if sandbox_not_started and res.get("status") == "failed" and returncode == EX_UNAVAILABLE:
             res = {**res, "sandbox_not_started": True}
         if res.get("status") == "failed":
-            return {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+            res = {**res, "exit_code": returncode, "stderr_tail": _tail(err)}
+            if returncode == EX_UNAVAILABLE and _EXEC_LOST_MARKER in err:
+                res = {**res, "sandbox_lost": True}
         if res.get("status") == "done" and is_strong_github_auth_failure(err):
             return {**res, "stderr_tail": github_auth_excerpt(_redact(err), STDERR_TAIL_CHARS)}
         return res

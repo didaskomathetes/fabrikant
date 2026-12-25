@@ -378,6 +378,12 @@ others of the same permission are `deny`. Legacy agent steps can instead use `cm
   **Risk:** with `restart_on_lost_sandbox: true`, an agent that already commented, reviewed, replied or
   pushed before its sandbox was lost may repeat those actions despite the warning; enable it only where
   duplicate comments, reviews, replies or pushes can be tolerated or cleaned up.
+- A lost execution sandbox (`ClusterExecLost`, exit 75) is reported first in the step summary with its
+  known reason (e.g. `Evicted` and the kubelet message), followed by the agent's own stderr marked as
+  agent output. The Kubernetes client waits a short bounded time for the kubelet's terminal pod status
+  so that reason also reaches `execution_diagnostics`; when the pod is gone or stays running, the summary
+  says the sandbox was lost for an unknown reason. Failures of the agent itself with a live sandbox are
+  reported as before.
 - Containment: file tools (`edit`) are confined to the session workdir (`external_directory` = ask → deny when
   headless); `bash "*"` is deliberately broad — real isolation (non-root user, container, VM) is a **deployment
   prerequisite**, not a config option. Override: `step.permissions`.

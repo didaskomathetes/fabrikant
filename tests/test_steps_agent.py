@@ -1260,6 +1260,62 @@ def test_session_failure_lost_sandbox_setting_allows_transient_with_github_ident
     )
 
 
+def test_session_failed_puts_a_lost_sandbox_and_its_reason_before_agent_output(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    last = {
+        "status": "failed",
+        "text": '[claude-code:unrecognized_model] {"model":"claude-opus-5-6"}',
+        "exit_code": 75,
+        "sandbox_lost": True,
+        "execution_diagnostics": (
+            'fab-exec-x:\nphase=Failed reason=Evicted message=Usage of EmptyDir volume "tmp" exceeds the limit "4Gi"'
+        ),
+    }
+    lines: list[str] = []
+    res = agent_step._session_failed(last, "s1", {}, lines.append)
+    summary = res["summary"]
+    assert summary.startswith("agent session failed (exit 75): sandbox lost: Evicted: Usage of EmptyDir")
+    assert summary.index("sandbox lost") < summary.index("agent output: [claude-code:unrecognized_model]")
+    assert res["failure_kind"] == "transient"
+
+
+def test_session_failed_lost_sandbox_without_reason_is_unknown_reason_not_unknown_kind(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    last = {
+        "status": "failed",
+        "text": "agent failed first",
+        "exit_code": 75,
+        "sandbox_lost": True,
+        "execution_diagnostics": "fab-exec-x:\nphase=Running",
+    }
+    res = agent_step._session_failed(last, "s1", {}, lambda _line: None)
+    assert res["summary"].startswith(
+        "agent session failed (exit 75): sandbox lost for an unknown reason — agent output: agent failed first"
+    )
+    assert res["failure_kind"] == "transient"
+
+
+def test_session_failed_lost_sandbox_uses_terminated_container_reason(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    last = {
+        "status": "failed",
+        "text": "",
+        "exit_code": 75,
+        "sandbox_lost": True,
+        "execution_diagnostics": (
+            "fab-exec-x:\nphase=Failed\nsandbox: restartCount=0; state.terminated reason=OOMKilled exitCode=137"
+        ),
+    }
+    res = agent_step._session_failed(last, "s1", {}, lambda _line: None)
+    assert res["summary"] == "agent session failed (exit 75): sandbox lost: OOMKilled (session s1)"
+
+
+def test_session_failed_lost_sandbox_keeps_github_identity_classification():
+    last = {"status": "failed", "text": "model not found", "exit_code": 75, "sandbox_lost": True}
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "unknown"
+    assert agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True).kind == "transient"
+
+
 def test_session_failed_passes_never_started_and_lost_sandbox_settings():
     last = {"status": "failed", "text": "x", "exit_code": 75}
     never_started = {**last, "sandbox_not_started": True}
