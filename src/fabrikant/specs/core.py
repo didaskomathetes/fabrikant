@@ -243,6 +243,9 @@ from .validation import (
     _validate_push_policy as _validate_push_policy,
 )
 from .validation import (
+    _validate_report_log as _validate_report_log,
+)
+from .validation import (
     _validate_retry_block as _validate_retry_block,
 )
 from .validation import (

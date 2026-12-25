@@ -73,34 +73,78 @@ _STEP_NAMES = {"step", "st"}  # st: the step-dict parameter name used in specs/v
 _TRIGGER_NAMES = {"trig", "trigger", "t"}
 
 
+def _string_keys(value: object) -> set[str]:
+    if isinstance(value, str):
+        return {value}
+    if isinstance(value, (tuple, list, set, frozenset)) and all(isinstance(v, str) for v in value):
+        return set(value)
+    return set()
+
+
+def _resolved_keys(node: ast.expr, constants: dict) -> set[str]:
+    """String keys named by a literal, a string constant or a constant sequence of strings."""
+    if isinstance(node, ast.Constant):
+        return _string_keys(node.value)
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return set().union(*(_resolved_keys(elt, constants) for elt in node.elts))
+    if isinstance(node, ast.Name):
+        return _string_keys(constants.get(node.id))
+    if isinstance(node, ast.Attribute):
+        owner = constants.get(node.value.id) if isinstance(node.value, ast.Name) else None
+        if owner is not None and hasattr(owner, node.attr):
+            return _string_keys(getattr(owner, node.attr))
+        return _string_keys(constants.get(node.attr))
+    return set()
+
+
+def _mapping_key_uses(root: ast.AST, names: set[str]) -> list[ast.expr]:
+    """Expressions in ``root`` used as a key of a mapping called one of ``names``."""
+    used: list[ast.expr] = []
+    for node in ast.walk(root):
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in names:
+            used.append(node.slice)
+        elif isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.In | ast.NotIn):
+            first = node.comparators[0]
+            if isinstance(first, ast.Name) and first.id in names:
+                used.append(node.left)
+        elif isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr in ("get", "pop") and node.args:
+                if isinstance(func.value, ast.Name) and func.value.id in names:
+                    used.append(node.args[0])
+            elif len(node.args) > 1 and isinstance(node.args[0], ast.Name) and node.args[0].id in names:
+                used.append(node.args[1])
+    return used
+
+
+def _loop_read_keys(tree: ast.AST, names: set[str], constants: dict) -> set[str]:
+    """Keys read in a loop/comprehension iterating over a constant tuple (``for key in KEYS``)."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            loop_specs = [(node.target, node.iter, ast.Module(body=node.body + node.orelse, type_ignores=[]))]
+        elif isinstance(node, (ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)):
+            loop_specs = [(gen.target, gen.iter, node) for gen in node.generators]
+        else:
+            continue
+        for target, iterable, subtree in loop_specs:
+            if not isinstance(target, ast.Name):
+                continue
+            keys = _resolved_keys(iterable, constants)
+            uses = _mapping_key_uses(subtree, names)
+            if keys and any(isinstance(key, ast.Name) and key.id == target.id for key in uses):
+                found |= keys
+    return found
+
+
 def keys_read(source: str, names: set[str], constants: dict | None = None) -> set[str]:
     """Literal keys (or string constants) that ``source`` reads from a mapping called one of ``names``."""
     constants = constants or {}
-
-    def literal(node: ast.expr) -> str | None:
-        if isinstance(node, ast.Constant):
-            return node.value if isinstance(node.value, str) else None
-        name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
-        value = constants.get(name) if name else None
-        return value if isinstance(value, str) else None
-
-    def is_mapping(node: ast.expr) -> bool:
-        return isinstance(node, ast.Name) and node.id in names
-
-    found: set[str | None] = set()
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Subscript) and is_mapping(node.value):
-            found.add(literal(node.slice))
-        elif isinstance(node, ast.Compare) and isinstance(node.ops[0], ast.In | ast.NotIn):
-            if is_mapping(node.comparators[0]):
-                found.add(literal(node.left))
-        elif isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Attribute) and func.attr in ("get", "pop") and is_mapping(func.value) and node.args:
-                found.add(literal(node.args[0]))
-            elif len(node.args) > 1 and is_mapping(node.args[0]):
-                found.add(literal(node.args[1]))
-    return {key for key in found if key is not None}
+    tree = ast.parse(source)
+    found: set[str] = set()
+    for key_node in _mapping_key_uses(tree, names):
+        found |= _resolved_keys(key_node, constants)
+    return found | _loop_read_keys(tree, names, constants)
 
 
 def module_keys(module_name: str, names: set[str]) -> set[str]:
