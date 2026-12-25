@@ -653,7 +653,7 @@ MESSAGES: dict[str, str] = {
     "scheduler.artifact_sweep_failed": "⚠ Artefakt-Bereinigung fehlgeschlagen: {e}",
     "scheduler.artifact_sweep_removed": "Bereinigung verwaister Artefakte: Pause-Artefakte von {count} Runs gelöscht",
     "scheduler.artifact_sweep_failed_run": "⚠ Artefakt-Bereinigung für Run {run_id} fehlgeschlagen: {e}",
-    "secrets.alert_text_redaction_failed": "Alert-Text-Redaction fehlgeschlagen — Text wird aus der Alert zurückgehalten",
+    "secrets.alert_text_redaction_failed": "Alert-Text-Redaction fehlgeschlagen — Text wird im Alert zurückgehalten",
     "secrets.alert_text_withheld": "[Text zurückgehalten: Redaction fehlgeschlagen]",
     "secrets.invalid_redact_pattern": "Redaction-Muster {pattern} in {env} ist keine gültige Regex — übersprungen",
     "server.login_only_in_fabrikant_auth": "Login nur im Modus FABRIKANT_AUTH=local",

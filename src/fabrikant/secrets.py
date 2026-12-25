@@ -376,8 +376,8 @@ def redact_alert_text(text: str) -> str:
         for pat in _extra_patterns():
             scrubbed = pat.sub(REDACTED, scrubbed)
         return scrubbed
-    except Exception:
-        log.warning(t("secrets.alert_text_redaction_failed"))
+    except Exception as e:
+        log.warning("%s (%s)", t("secrets.alert_text_redaction_failed"), type(e).__name__)
         return t("secrets.alert_text_withheld")
 
 
