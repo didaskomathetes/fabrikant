@@ -353,30 +353,45 @@ def _finish_done_agent_session(
     attempt: int,
     max_retries: int,
     wait,
+    sandbox_enabled: bool = False,
 ) -> tuple[dict | None, dict]:
-    """Finish a `done` session: log/usage, then fail (or retry with a fresh token) when GitHub auth was blocked."""
+    """Finish a `done` session: log/usage, then fail (or retry with a fresh token) when GitHub auth was blocked.
+
+    A sandboxed session without `github_identity` only notes a GitHub login attempt: the sandbox has no
+    credential on purpose and the engine pushes later, so the following steps judge the result (#1082)."""
     final_txt = str(last.get("text") or "").strip()
     _log_final_text(emit, lg, sname, final_txt, messages)
     usage = _agent_usage(last, backend_name, model, carry, billing)
     auth_evidence = _github_auth_evidence(last, messages)
     if auth_evidence or _github_auth_blocked(final_txt):
-        # A clean session exit is not a pass when GitHub rejected the token and the deliverable
-        # (push/reply) never landed (#534).
-        emit(f"  agent final reported a GitHub authentication failure (session {sid})")
         output_text = auth_evidence or _redact(final_txt)
-        if identity_role and attempt < max_retries:
-            wait_s = 5 * (attempt + 1)
-            _emit_agent_retry(emit, backend_name, output_text, wait_s, attempt, max_retries)
-            wait(wait_s)
-            return None, usage
-        _record_cost(lg, sname, usage, last)
-        kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
-        return failed(
-            f"agent session reported a GitHub authentication failure: {_failure_tail(output_text)} (session {sid})",
-            kind,
-            usage=usage,
-            output=_cap(output_text),
-        ), carry
+        if sandbox_enabled and not identity_role:
+            # A sandbox has no GitHub credential on purpose: a gh call there fails with a login
+            # message however unimportant it was, and the engine pushes the changes later (#1082).
+            emit(
+                _t(
+                    "steps.agent.agent_tried_github_without_login",
+                    sid=sid,
+                    text=_failure_tail(output_text),
+                )
+            )
+        else:
+            # A clean session exit is not a pass when GitHub rejected the token and the deliverable
+            # (push/reply) never landed (#534).
+            emit(f"  agent final reported a GitHub authentication failure (session {sid})")
+            if identity_role and attempt < max_retries:
+                wait_s = 5 * (attempt + 1)
+                _emit_agent_retry(emit, backend_name, output_text, wait_s, attempt, max_retries)
+                wait(wait_s)
+                return None, usage
+            _record_cost(lg, sname, usage, last)
+            kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
+            return failed(
+                f"agent session reported a GitHub authentication failure: {_failure_tail(output_text)} (session {sid})",
+                kind,
+                usage=usage,
+                output=_cap(output_text),
+            ), carry
     _record_cost(lg, sname, usage, last)
     return {
         "ok": True,
@@ -636,6 +651,7 @@ class _AgentRun:
     carry: dict = field(default_factory=dict)  # consumption of discarded attempts
     restart_on_lost_sandbox: bool = False  # opt-in: restart a lost-midway sandbox with a GitHub identity (#1016)
     prior_session_started: bool = False  # a previous attempt may already have acted on GitHub (#1016)
+    sandbox: bool = False  # the session runs in the sandbox (no GitHub credential without an identity)
 
     @property
     def lg(self):
@@ -846,6 +862,7 @@ def _attempt_done(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         attempt.number,
         run.max_retries,
         run.wait,
+        sandbox_enabled=run.sandbox,
     )
     if result is None:
         run.prior_session_started = True
@@ -921,6 +938,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         # → max. 3 attempts). Backoff between attempts: 5s, 15s, …
         max_retries=max(0, int(step.get("retries", 2))),
         restart_on_lost_sandbox=bool(step.get(sandbox.RESTART_ON_LOST_SANDBOX_KEY, False)),
+        sandbox=sandbox.sandbox_enabled(),
     )
     try:
         for number in range(run.max_retries + 1):

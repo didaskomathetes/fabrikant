@@ -94,7 +94,7 @@ def test_pause_then_restart_restores_workspace_and_agent_state(runs_dir, project
     _restart_worktree(tmp_path, name, paused["id"])
     shared = agent_state.shared_dir(name) / "reviewed-prs.json"
     shared.parent.mkdir(parents=True, exist_ok=True)
-    shared.write_text(json.dumps({"99": "other"}))
+    shared.write_text(json.dumps({"42": "newer", "99": "other"}))
 
     approve_gate(name, paused["id"])
     resumed = run_loop(name, "s", resume_id=paused["id"])
@@ -103,8 +103,9 @@ def test_pause_then_restart_restores_workspace_and_agent_state(runs_dir, project
     log = _log(runs_dir, name, resumed)
     assert t("engine.pause_artifacts_saved", run_id=paused["id"]) in log
     assert t("engine.pause_artifacts_restored", run_id=paused["id"]) in log
-    # The local paused state (42) won over the shared state changed meanwhile (99), then merged back.
-    assert json.loads(shared.read_text()) == {"99": "other", "42": "sha42"}
+    # The paused workspace still holds its local state (the gate checked sha42), but the pause merge made that
+    # local version the snapshot, so resuming does not overwrite the newer shared value (issue #50).
+    assert json.loads(shared.read_text()) == {"42": "newer", "99": "other"}
 
 
 def test_pause_stores_and_restores_agent_session_ids(runs_dir, projects_dir, tmp_path, monkeypatch, store):

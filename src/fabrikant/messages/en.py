@@ -794,6 +794,7 @@ MESSAGES: dict[str, str] = {
     "steps.agent.agent_says": "  agent says: {text}",
     "steps.agent.agent_step_without_cmd_backend": "  ⚠ agent step without cmd/backend — skipped (no agent CLI configured)",
     "steps.agent.agent_step_unknown_backend_available": "agent step: unknown backend '{backend_name}' (available: {v2})",
+    "steps.agent.agent_tried_github_without_login": "  agent tried to use GitHub without a login in the sandbox (session {sid}): {text}",
     "steps.agent.agent_retry_loop_without_result": "agent({backend_name}): retry loop without result (session {sid})",
     "steps.agent.prompt_file_missing": "prompt_file missing: {pf}",
     "steps.agent.opencode_backend_endpoint_model_missing": "opencode backend: endpoint/model missing (step.endpoint/model or FABRIKANT_AGENT_ENDPOINT + FABRIKANT_AGENT_MODEL; in the sandbox, model as <connection>/<model> is enough)",
