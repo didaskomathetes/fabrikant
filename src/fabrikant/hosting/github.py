@@ -61,6 +61,8 @@ if TYPE_CHECKING:
 # ``[^/:@]`` rejects URLs/SSH refs (``git@host:owner/name``) so they are parsed separately.
 _GITHUB_SLUG = re.compile(r"^(?P<owner>[^/:@]+)/(?P<name>[^/:@]+?)(?:\.git)?/?$")
 
+_BAD_REF = "unparseable GitHub repo ref"
+
 
 def _normalize_http_error(error: urllib.error.HTTPError) -> NoReturn:
     """Translate a rejected credential into the port error; other HTTP errors pass through.
@@ -605,19 +607,19 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
             if not sep:
                 host, sep, path = rest.partition("/")
             owner, _, name = path.strip("/").partition("/")
-            if sep and host.lower() == self.HOST and owner and name:
+            if sep and is_github_host(host) and owner and name:
                 return RepoRef(self.HOST, owner, name.removesuffix(".git"))
-            raise HostingConfigError("unparseable GitHub repo ref")
+            raise HostingConfigError(_BAD_REF)
         if "://" in ref:
             host = repo_host(ref)
             if not is_github_host(host):
-                raise HostingConfigError("unparseable GitHub repo ref")
+                raise HostingConfigError(_BAD_REF)
             owner, _, name = urllib.parse.urlsplit(ref).path.strip("/").partition("/")
             if not owner or not name:
-                raise HostingConfigError("unparseable GitHub repo ref")
+                raise HostingConfigError(_BAD_REF)
             return RepoRef(self.HOST, owner, name.removesuffix(".git"))
         shown = "" if "@" in ref else f": {ref!r}"  # never a part of a password
-        raise HostingConfigError(f"unparseable GitHub repo ref{shown}")
+        raise HostingConfigError(f"{_BAD_REF}{shown}")
 
     # -- issues --------------------------------------------------------------
     def create_issue(self, ref, title, body="", labels=None, milestone=None):

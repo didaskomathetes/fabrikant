@@ -83,6 +83,8 @@ GITLAB_ROLE_TOKEN_ENV = {  # nosec B105 # env var names, not secrets
 }
 GITLAB_ROLES = tuple(GITLAB_ROLE_TOKEN_ENV)
 
+_BAD_REF = "unparseable GitLab repo ref"
+
 # Host / base-URL resolution for the registry factory (ADR 0063).
 GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
 DEFAULT_GITLAB_HOST = "gitlab.com"
@@ -459,20 +461,20 @@ class GitLabProvider(Provider):
             host, _, path = ref[len("git@") :].partition(":")
             owner, _, name = path.partition("/")
             if not host or not owner or not name:
-                raise HostingConfigError("unparseable GitLab repo ref")
+                raise HostingConfigError(_BAD_REF)
             return RepoRef(host, owner, name.removesuffix(".git"))
         if "://" in ref:
             host = repo_host(ref)
             if not host:
-                raise HostingConfigError("unparseable GitLab repo ref")
+                raise HostingConfigError(_BAD_REF)
             owner, _, name = urllib.parse.urlsplit(ref).path.strip("/").partition("/")
             if not owner or not name:
-                raise HostingConfigError("unparseable GitLab repo ref")
+                raise HostingConfigError(_BAD_REF)
             return RepoRef(host, owner, name.removesuffix(".git"))
         owner, _, name = ref.partition("/")
         if not owner or not name:
             shown = "" if "@" in ref else f": {ref!r}"  # never a part of a password
-            raise HostingConfigError(f"unparseable GitLab repo ref{shown}")
+            raise HostingConfigError(f"{_BAD_REF}{shown}")
         return RepoRef(self._host, owner, name.removesuffix(".git"))
 
     # -- issues --------------------------------------------------------------

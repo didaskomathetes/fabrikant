@@ -2656,9 +2656,17 @@ def test_ssh_github_url_names_the_host_and_sends_only_there(monkeypatch):
     assert seen == ["https://gitlab.example.org/api/v4/projects/g%2Fp"]
 
 
-def test_unreadable_host_error_carries_no_part_of_the_url():
+def test_github_ssh_address_on_the_https_port_is_github():
+    url = "ssh://git@ssh.github.com:443/o/r.git"
+    assert hosting_base.is_github_host(hosting_base.repo_host(url))
+    ref = github_mod.GitHubProvider().parse_repo(url)
+    assert (ref.host, ref.owner, ref.name) == ("github.com", "o", "r")
+
+
+@pytest.mark.parametrize("password", ["sec/ret", "12/sec"])
+def test_unreadable_host_error_carries_no_part_of_the_url(password):
     """Also not in the traceback: urlsplit's own error quotes the "port", here a part of the password."""
     with pytest.raises(hosting_base.HostingConfigError) as exc:
-        hosting_base.repo_host("https://bot:sec/ret@gitlab.example.org/g/p")
+        hosting_base.repo_host(f"https://bot:{password}@gitlab.example.org/g/p")
     assert exc.value.__cause__ is None and exc.value.__suppress_context__
     assert "sec" not in str(exc.value)

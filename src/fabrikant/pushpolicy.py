@@ -609,13 +609,16 @@ def unwritable_change(root: Path, base: str | None) -> tuple[tuple[str, ...], st
     paths = changed_paths(root, base)
     if not paths:
         return None
-    from .hosting import current_spec, is_github_host, repo_host
+    from .hosting import HostingConfigError, current_spec, is_github_host, repo_host
     from .hosting.select import HOSTING_KEY
 
     spec = current_spec()
     hosting = str(spec.get(HOSTING_KEY) or "").strip().lower()
     if not hosting:
-        host = repo_host(_git_output(root, "remote", "get-url", gitops.ORIGIN) or "")
+        try:
+            host = repo_host(_git_output(root, "remote", "get-url", gitops.ORIGIN) or "")
+        except HostingConfigError:  # a remote helper's URL, for example: not GitHub
+            return None
         hosting = "github" if host is None or is_github_host(host) else host
     if hosting != "github":
         return None

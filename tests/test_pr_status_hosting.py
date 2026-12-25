@@ -174,6 +174,8 @@ def test_hosting_kind(mod, monkeypatch, repo, hosting, kind):
         ("https://github.com/o/r", {}),
         ("https://github.com:443/o/r", {}),
         ("https://user:token@github.com/o/r", {}),
+        ("ssh://git@github.com/o/r.git", {}),
+        ("ssh://git@ssh.github.com:443/o/r.git", {}),
         ("https://gitlab.example.org/g/p", {}),
         ("https://gitlab.example.org:8443/g/p", {}),
         ("o/r", {}),
@@ -237,8 +239,9 @@ def test_utc(mod, stamp, utc):
     assert mod._utc(stamp) == utc
 
 
-def test_hosting_kind_stops_on_a_url_without_a_readable_host(mod, monkeypatch):
+@pytest.mark.parametrize("password", ["sec/ret", "12/sec"])
+def test_hosting_kind_stops_on_a_url_without_a_readable_host(mod, monkeypatch, password):
     monkeypatch.delenv("FABRIKANT_HOSTING", raising=False)
     with pytest.raises(SystemExit, match="no readable host") as exc:
-        mod.hosting_kind("https://bot:sec/ret@gitlab.example.org/g/p")
+        mod.hosting_kind(f"https://bot:{password}@gitlab.example.org/g/p")
     assert "sec" not in str(exc.value)
