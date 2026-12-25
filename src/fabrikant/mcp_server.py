@@ -66,7 +66,7 @@ from .runs import (
     reap_orphaned_runs,
 )
 from .secrets import redact_for_agent, redact_secret_keys, redact_text
-from .specs import load_projects, load_spec_raw, spec_hash, spec_path
+from .specs import UNSET_PARAMS_KEY, load_projects, load_spec_raw, spec_hash, spec_path
 from .specschema import validate_spec
 
 SERVER_NAME = "fabrikant"
@@ -425,7 +425,9 @@ def list_projects() -> ProjectList:
 def get_spec(project: _Project) -> dict[str, Any]:
     """Expanded spec of a project (loops, steps, triggers) plus content hash (``_hash``)."""
     spec = _known_project(project)
-    out = redact_secret_keys({k: v for k, v in spec.items() if k != "_path"})  # no filesystem paths / secrets
+    out = redact_secret_keys(
+        {k: v for k, v in spec.items() if k not in ("_path", UNSET_PARAMS_KEY)}
+    )  # no filesystem paths / secrets
     out["_hash"] = spec_hash(spec_path(project))
     return out
 

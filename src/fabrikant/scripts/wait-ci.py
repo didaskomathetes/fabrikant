@@ -8,13 +8,15 @@ authoritative signal. A satisfied check whose status is not ``completed`` is rep
 anomaly note. A check whose conclusion is any other terminal value fails the wait; a required
 check without a check-run on the head is still pending (missing).
 
-A PR that conflicts with its base fails at once, before waiting for checks that cannot run. A
-required check that has no run five minutes after wait-ci first observed it missing while other
-checks have started is reported by name and fails the wait.
+A PR that conflicts with its base while required checks are outstanding fails at once: no further
+checks can run. A required check that has no run five minutes after wait-ci first observed it missing
+while other checks have started is reported by name. With ``--missing-grace SECONDS`` the wait fails
+after that time instead of using the whole timeout; ``0`` turns both off. From 0.5.0 the default is a
+grace of 300 seconds.
 
 Usage:
     wait-ci.py <pr> --repo OWNER/NAME [--base BRANCH] --checks NAME[,NAME...] [--sha SHA]
-               [--timeout SECONDS] [--interval SECONDS]
+               [--timeout SECONDS] [--interval SECONDS] [--missing-grace SECONDS]
 
 The compatibility form ``wait-ci.py OWNER/NAME <pr> <base> [checks...]`` is also accepted.
 
@@ -83,6 +85,7 @@ class WaitArgs:
     sha: str | None
     timeout_s: float
     interval_s: float
+    missing_grace_s: float | None = None
 
 
 class GhError(RuntimeError):
@@ -193,12 +196,16 @@ def wait_ci(
     sha: str | None = None,
     timeout_s: float = DEFAULT_TIMEOUT_S,
     interval_s: float = DEFAULT_INTERVAL_S,
+    missing_grace_s: float | None = None,
     gh: Callable[..., Any] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     out: TextIO = sys.stdout,
 ) -> int:
-    """Poll until all required checks are satisfied; return 0, or 1 on failure/timeout."""
+    """Poll until all required checks are satisfied; return 0, or 1 on failure/timeout.
+
+    ``missing_grace_s``: fail when a required check has not started after this time (``0``: never);
+    ``None`` only warns after :data:`MISSING_CHECK_GRACE_S`."""
     run_gh = gh or gh_json
     ordered = list(dict.fromkeys(checks))
     head, detected_base = resolve_head(repo, pr, sha, gh=run_gh)
@@ -209,16 +216,8 @@ def wait_ci(
     deadline = wait_started + timeout_s
     noted: set[str] = set()
     missing_since: dict[str, float] = {}
+    grace_warned = False
     while True:
-        pr_state = fetch_pr_state(repo, pr, gh=run_gh)
-        if pr_state.mergeable == CONFLICTING:
-            base_note = f" (base {base})" if base else ""
-            print(
-                f"wait-ci: PR #{pr} of {repo} conflicts with its base{base_note} — no pull_request checks "
-                "can run; resolve the conflict",
-                file=out,
-            )
-            return EXIT_FAIL
         now = clock()
         runs = fetch_check_runs(repo, head, gh=run_gh)
         verdicts = evaluate_checks(ordered, runs)
@@ -241,6 +240,15 @@ def wait_ci(
             extra = f" ({', '.join(anomalies)} stuck in_progress with a passing conclusion)" if anomalies else ""
             print(f"wait-ci: all {len(verdicts)} required checks satisfied{extra}", file=out)
             return EXIT_OK
+        pr_state = fetch_pr_state(repo, pr, gh=run_gh)
+        if pr_state.mergeable == CONFLICTING:
+            base_note = f" (base {base})" if base else ""
+            print(
+                f"wait-ci: PR #{pr} of {repo} conflicts with its base{base_note} — no pull_request checks "
+                "can run; resolve the conflict",
+                file=out,
+            )
+            return EXIT_FAIL
         missing = [v for v in verdicts if v.state is CheckState.MISSING]
         others_started = bool(runs) or any(v.state is not CheckState.MISSING for v in verdicts)
         if missing and others_started:
@@ -251,14 +259,22 @@ def wait_ci(
             for v in missing:
                 missing_since.setdefault(v.name, now)
             elapsed = max(now - missing_since[v.name] for v in missing)
-            if elapsed >= MISSING_CHECK_GRACE_S:
+            grace = MISSING_CHECK_GRACE_S if missing_grace_s is None else missing_grace_s
+            if grace and elapsed >= grace:
                 names = ", ".join(f"{v.name} ({v.state.value}: {v.detail})" for v in missing)
-                print(
-                    f"wait-ci: required check(s) never started after {MISSING_CHECK_GRACE_S / 60:g} minutes: "
-                    f"{names} — other checks have started",
-                    file=out,
+                report = (
+                    f"required check(s) never started after {grace / 60:g} minutes: {names} — other checks have started"
                 )
-                return EXIT_FAIL
+                if missing_grace_s is not None:
+                    print(f"wait-ci: {report}", file=out)
+                    return EXIT_FAIL
+                if not grace_warned:
+                    grace_warned = True
+                    print(
+                        f"wait-ci: WARNING: {report}. Still waiting; from 0.5.0 this fails the wait. "
+                        "Set --missing-grace SECONDS to fail now, or 0 to always wait for the whole timeout",
+                        file=out,
+                    )
         remaining = deadline - clock()
         waiting = ", ".join(f"{v.name} ({v.state.value}: {v.detail})" for v in pending)
         print(f"wait-ci: waiting for {waiting}; {max(remaining, 0.0):.0f}s left", file=out)
@@ -289,6 +305,11 @@ def _parse_args(argv: Sequence[str] | None = None) -> WaitArgs:
     parser.add_argument("--sha", help="head SHA (default: resolve the PR's headRefOid)")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="budget in seconds (default 2520)")
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S, help="poll interval in seconds")
+    parser.add_argument(
+        "--missing-grace",
+        type=float,
+        help="fail when a required check has not started after this many seconds; 0 = never (default: only warn)",
+    )
     args = parser.parse_intermixed_args(argv)
     items = list(args.items)
     repo = args.repo
@@ -316,7 +337,9 @@ def _parse_args(argv: Sequence[str] | None = None) -> WaitArgs:
         parser.error("--timeout must be >= 0")
     if args.interval < 0:
         parser.error("--interval must be >= 0")
-    return WaitArgs(repo, pr, base, checks, args.sha, args.timeout, args.interval)
+    if args.missing_grace is not None and args.missing_grace < 0:
+        parser.error("--missing-grace must be >= 0")
+    return WaitArgs(repo, pr, base, checks, args.sha, args.timeout, args.interval, args.missing_grace)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -331,6 +354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sha=args.sha,
             timeout_s=args.timeout_s,
             interval_s=args.interval_s,
+            missing_grace_s=args.missing_grace_s,
         )
     except (GhError, OSError) as exc:
         print(f"wait-ci: ERROR: {exc}", file=sys.stderr)

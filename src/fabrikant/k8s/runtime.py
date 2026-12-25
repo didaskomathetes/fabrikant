@@ -23,6 +23,7 @@ from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
+    API_REQUIRED_VAR,
     CHAT_PROXY_URL_VAR,
     ISOLATION_VAR,
     ClientProcessEnv,
@@ -71,6 +72,7 @@ class KubernetesRuntime:
             self.settings = settings or K8sSettings.from_env()
         except SettingsError as e:
             raise SandboxError(str(e)) from e
+        self._unreachable_at_start = False
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
         if request.egress not in ("", EGRESS_AGENT, EGRESS_CHAT):
@@ -140,15 +142,20 @@ class KubernetesRuntime:
             retry.start()
 
     def sweep(self) -> int:
+        """Remove orphaned pods; skipped when :meth:`diagnose` found the API unreachable (it would only wait for the
+        same timeouts again and hold up the server start)."""
+        if self._unreachable_at_start:
+            return 0
         return self._delete(manifests.selector(self.settings))
 
     def diagnose(self) -> str | None:
         """Can this process reach the cluster and see pods in the namespace? Warns when isolation is off.
 
         Logs the endpoint and namespace before the first API request and uses the short startup
-        connect/read timeouts. Raises:
-            SandboxError: the API is unreachable or timed out at startup, so the server exits non-zero
-                with the cause in the process log instead of hanging until the startup probe kills it."""
+        connect/read timeouts. An unreachable API is a reported problem like any other unless
+        ``FABRIKANT_K8S_API_REQUIRED=true``. Raises:
+            SandboxError: the API is required and unreachable or timed out at startup, so the server exits
+                non-zero with the cause in the process log."""
         if not self.settings.isolated:
             log.warning(t("k8s.runtime.isolation_off", var=ISOLATION_VAR))
         try:
@@ -166,16 +173,20 @@ class KubernetesRuntime:
             kube.can_list_pods()
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
             if cluster.is_unreachable(e):
-                raise SandboxError(
-                    t(
-                        "k8s.runtime.startup_unreachable",
-                        endpoint=endpoint,
-                        namespace=self.settings.namespace,
-                        error=e,
-                        connect=cluster.DIAGNOSE_CONNECT_TIMEOUT_S,
-                        read=cluster.DIAGNOSE_READ_TIMEOUT_S,
-                    )
-                ) from e
+                self._unreachable_at_start = True
+                problem = t(
+                    "k8s.runtime.startup_unreachable",
+                    endpoint=endpoint,
+                    namespace=self.settings.namespace,
+                    error=e,
+                    connect=cluster.DIAGNOSE_CONNECT_TIMEOUT_S,
+                    read=cluster.DIAGNOSE_READ_TIMEOUT_S,
+                )
+                if self.settings.api_required:
+                    raise SandboxError(problem) from e
+                if self.settings.api_required is None:
+                    problem += ". " + t("k8s.runtime.api_required_default_changes", var=API_REQUIRED_VAR)
+                return problem
             return t(
                 "k8s.runtime.unreachable",
                 endpoint=endpoint,

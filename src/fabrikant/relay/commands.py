@@ -6,6 +6,7 @@ searchable run history (`relay #<N> s<k> …`).
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -388,24 +389,29 @@ def _verify_host_env() -> dict[str, str]:
     return {k: v for k, v in process_env().items() if k not in drop}
 
 
-def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+def _execute_verify(
+    command: str, cwd: Path, timeout: int, *, host_tokens: bool = False
+) -> subprocess.CompletedProcess[str]:
     """Run the verify command where the agent ran: it executes files the session just changed.
 
     With the sandbox on (ADR 0054) it runs in the agent container with the agent env and without a
-    hosting token; otherwise on the host, with `PATH`, `HOME` and the hosting selection but no
-    GitHub/GitLab token and no token-file variable (also not the project's `github_env_file`).
+    hosting token; otherwise on the host, like the agent itself. ``host_tokens`` (``relay.verify_host_tokens``)
+    passes the whole host environment on; without it the command gets `PATH`, `HOME` and the hosting
+    selection but no GitHub/GitLab token and no token-file variable (also not the project's `github_env_file`).
     The host path runs in its own process group (`procs.run_group`), so a timeout kills the whole
     command tree."""
     if sandbox.sandbox_enabled():
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
-    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout, env=_verify_host_env())
+    host_env = None if host_tokens else _verify_host_env()
+    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout, env=host_env)
 
 
-def run_verify(command: str, cwd: Path, timeout: int) -> str:
-    """Run the verify command → last output line (progress evidence), redacted."""
+def run_verify(command: str, cwd: Path, timeout: int, *, host_tokens: bool = False) -> str:
+    """Run the verify command → last output line (progress evidence), redacted (``host_tokens``: see
+    :func:`_execute_verify`)."""
     try:
-        p = _execute_verify(command, cwd, timeout)
+        p = _execute_verify(command, cwd, timeout, host_tokens=host_tokens)
     except subprocess.TimeoutExpired:
         return f"timeout after {timeout}s"
     except sandbox.SandboxError as e:  # never fall back to the host
@@ -423,8 +429,9 @@ def _evidence(handoff: Handoff, has_verify: bool) -> str:
     return handoff.verify_result if has_verify else handoff.progress
 
 
-def checkin(ctx: RelayContext, issue: int, verify: Callable[[str, Path, int], str] = run_verify) -> str:
+def checkin(ctx: RelayContext, issue: int, verify: Callable[[str, Path, int], str] | None = None) -> str:
     """After the agent session: check/repair handoff, verify, stall, scope, log line."""
+    verify = verify or functools.partial(run_verify, host_tokens=ctx.cfg.verify_host_tokens)
     ws = ctx.workspace(issue)
     plan, before = ws.load_plan()
     notes: list[str] = ws.settle_session(plan.head, ctx.cfg.base)
