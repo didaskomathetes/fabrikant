@@ -297,6 +297,7 @@ def _handle_failed_agent_session(
     max_retries: int,
     wait,
     restart_on_lost_sandbox: bool = False,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[dict | None, dict]:
     """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result.
 
@@ -342,7 +343,7 @@ def _handle_failed_agent_session(
             raise
         return None, new_carry
     if stale:
-        _salvage_or_cancel(be, sid, workdir, emit)
+        _salvage_or_cancel(be, sid, workdir, emit, cancel_requested=cancel_requested)
         last = _refresh_stale_partial(last, be, sid)
     usage = _agent_usage(last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, last)
@@ -443,12 +444,21 @@ def _validate_agent_backend_config(backend_name: str, endpoint: str, model: str)
     return None
 
 
-def _salvage_or_cancel(be: AgentBackend, sid: str, workdir: str, emit) -> None:
-    """Stop a timed-out or stale session: take over a sandbox session's work if supported, else cancel."""
+def _salvage_or_cancel(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    cancel_requested: Callable[[], bool] | None = None,
+) -> None:
+    """Stop a timed-out or stale session: take over a sandbox session's work if supported, else cancel.
+
+    ``cancel_requested`` is checked before the host applies a taken-over result and again after the
+    takeover: a cancel that arrives meanwhile discards the exchange and raises ``RunCanceled``."""
     salvage = getattr(be, "salvage_timeout", None)
     if callable(salvage):
         try:
-            warning = salvage(sid, workdir)
+            warning = salvage(sid, workdir, cancel_requested=cancel_requested)
         except Exception as e:  # noqa: BLE001 - best effort takeover must not break the timeout result
             warning = str(e)
             with contextlib.suppress(Exception):
@@ -457,6 +467,8 @@ def _salvage_or_cancel(be: AgentBackend, sid: str, workdir: str, emit) -> None:
             emit(f"  ⚠ {warning}")
     else:
         be.cancel(sid, workdir)
+    if cancel_requested is not None and cancel_requested():
+        raise cancellation.RunCanceled()
 
 
 def _flush_agent_timeout_transcript(
@@ -469,9 +481,10 @@ def _flush_agent_timeout_transcript(
     emitted_n: int,
     recorded_n: int,
     tool_counter: _ToolCallCounter,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> None:
     """Cancel a timed-out session and flush its remaining transcript to the log (best effort)."""
-    _salvage_or_cancel(be, sid, workdir, emit)
+    _salvage_or_cancel(be, sid, workdir, emit, cancel_requested=cancel_requested)
     # suppress: in the timeout case the backend may be gone — a transcript error must not additionally
     # crash the (already failed) step.
     with contextlib.suppress(Exception):
@@ -591,11 +604,23 @@ def _agent_timeout_result(
     model: str,
     carry: dict,
     billing: Billing,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Result of a session that timed out while polling."""
     # Timeout (while condition false) — no retry: restarting a hanging
     # session would only double the wait time.
-    _flush_agent_timeout_transcript(be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter)
+    _flush_agent_timeout_transcript(
+        be,
+        sid,
+        workdir,
+        emit,
+        lg,
+        sname,
+        state.emitted_n,
+        state.recorded_n,
+        tool_counter,
+        cancel_requested=cancel_requested,
+    )
     # Make the timeout output usable: last known text + tools,
     # so one sees WHAT the session was waiting for (instead of just
     # "timeout after 1800s"). On a persistent backend error name
@@ -833,6 +858,7 @@ def _attempt_timeout(run: _AgentRun, attempt: _AgentAttempt) -> dict:
         run.model,
         run.carry,
         run.billing,
+        run.cancel_requested,
     )
 
 
@@ -857,6 +883,7 @@ def _attempt_failed(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         run.max_retries,
         run.wait,
         restart_on_lost_sandbox=run.restart_on_lost_sandbox,
+        cancel_requested=run.cancel_requested,
     )
     if result is None and not attempt.state.last.get("sandbox_not_started"):
         run.prior_session_started = True

@@ -260,7 +260,21 @@ stop_requested=0
 nonce=$(od -An -N8 -tx1 /dev/urandom 2>/dev/null | tr -d ' \\n')
 [ -n "$nonce" ] || nonce="$$-$(date +%s)"
 agent_marker="{AGENT_MARKER_VAR}=$nonce"
+agent_pid_running() {{
+  [ -n "$agent_pid" ] || return 1
+  [ -r "/proc/$agent_pid/status" ] || return 1
+  while read -r key state rest; do
+    [ "$key" = "State:" ] || continue
+    case "$state" in
+      Z|X) return 1 ;;
+      *) return 0 ;;
+    esac
+  done <"/proc/$agent_pid/status" 2>/dev/null
+  return 1
+}}
 agent_pids() {{
+  # Between fork and exec the agent child does not yet carry the marker in its environ.
+  agent_pid_running && printf '%s\\n' "$agent_pid"
   for proc in /proc/[0-9]*; do
     [ -r "$proc/environ" ] || continue
     if tr '\\0' '\\n' <"$proc/environ" 2>/dev/null | grep -Fqx "$agent_marker"; then

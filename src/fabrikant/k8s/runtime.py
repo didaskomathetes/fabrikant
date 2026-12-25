@@ -122,7 +122,7 @@ class KubernetesRuntime:
         """Signal the entrypoint in the pod to stop the agent and still export the result."""
         kube = runtime_api(self.settings)
         pod = kube.pod(pod_name(session_id), manifests.CONTAINER)
-        code = pod.run(["sh", "-c", STOP_AGENT_SCRIPT], {}, 4096)
+        code = pod.run(["sh", "-c", STOP_AGENT_SCRIPT], {}, 4096, timeout=timeout)
         if code != 0:
             raise SandboxError(t("k8s.runtime.stop_agent_failed", session_id=session_id, code=code))
 

@@ -1394,6 +1394,61 @@ def test_salvage_timeout_sandbox_finish_taking_too_long_falls_back_without_host_
         proc.wait()
 
 
+def test_salvage_timeout_cancel_before_host_apply_discards(tmp_path):
+    execution = _SalvageExecution()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: True) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+        assert "finish_host" not in execution.calls
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_takeover_discards_before_host_apply(tmp_path):
+    class _CancelDuringSandbox(_SalvageExecution):
+        canceled = False
+
+        def finish_sandbox(self):
+            result = super().finish_sandbox()
+            self.canceled = True
+            return result
+
+    execution = _CancelDuringSandbox()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: execution.canceled) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_host_apply_does_not_abandon_it(tmp_path):
+    class _CancelDuringHost(_SalvageExecution):
+        canceled = False
+
+        def finish_host(self):
+            super().finish_host()
+            self.canceled = True
+
+    execution = _CancelDuringHost()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: execution.canceled) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
 def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, monkeypatch):
     from fabrikant.backends import _oneshot
 

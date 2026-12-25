@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1698,6 +1699,41 @@ def test_timeout_stop_result_falls_back_to_latest_commit_when_uncommitted_cannot
         assert sandbox.finish_exchange(ex, str(repo)) is None
         assert (repo / "committed.txt").read_text() == "committed\n"
         assert not (repo / "b.txt").exists()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_timeout_stop_kills_the_agent_pid_when_no_process_carries_the_marker(repo, tmp_path):
+    """Between fork and exec the agent has no marker yet: the running agent pid itself still stops."""
+    ex = sandbox.prepare_exchange("sid-no-marker", str(repo))
+    started = tmp_path / "no-marker-started"
+    agent_pidfile = tmp_path / "no-marker.pid"
+    agent = (
+        f"exec env -u {sandbox.AGENT_MARKER_VAR} sh -c "
+        f"'echo $$ > {shlex.quote(str(agent_pidfile))}; : > {shlex.quote(str(started))}; exec sleep 30'"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not (started.exists() and agent_pidfile.exists()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert started.exists() and agent_pidfile.exists()
+        agent_pid = int(agent_pidfile.read_text())
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(agent_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail(f"agent process {agent_pid} is still alive after the stop")
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
     finally:
         if p.poll() is None:
             p.kill()

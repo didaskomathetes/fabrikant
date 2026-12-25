@@ -84,6 +84,10 @@ class PartialOutput(TypedDict, total=False):
     execution_diagnostics: str
 
 
+class _SalvageCanceled(Exception):
+    """A cancel request arrived before the host apply: discard the exchange instead of applying it."""
+
+
 def _pod_diagnostics_from_stderr(err: str) -> str:
     """The pod-diagnostics block the Kubernetes client appended to stderr, or "".
 
@@ -792,12 +796,18 @@ class OneShotCliBackend:
         return None
 
     @classmethod
-    def _salvage_finish(cls, execution: Execution, timeout: float) -> str | None:
+    def _salvage_finish(
+        cls,
+        execution: Execution,
+        timeout: float,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> str | None:
         """Take over the exported result: bound only stopping the sandbox/copying the bundle out.
 
         The host's check and apply (``finish_host``) run without a time limit once the sandbox part
         (``finish_sandbox``) succeeded, so a started apply is never abandoned halfway (which would
-        race the fallback discard). Warning reason or None on success."""
+        race the fallback discard). A cancel request seen before the host apply discards the exchange
+        instead (raises ``_SalvageCanceled``). Warning reason or None on success."""
         finish_sandbox = getattr(execution, "finish_sandbox", None)
         finish_host = getattr(execution, "finish_host", None)
         if not callable(finish_sandbox) or not callable(finish_host):
@@ -809,6 +819,8 @@ class OneShotCliBackend:
             return str(error)
         if not has_result:
             return t("backends._oneshot.sandbox_result_missing")
+        if cancel_requested is not None and cancel_requested():
+            raise _SalvageCanceled
         try:
             finish_host()
         except Exception as e:  # noqa: BLE001 - best effort takeover: reason goes to the run log
@@ -826,14 +838,20 @@ class OneShotCliBackend:
             cast("_PipeDrain", drain).join(timeout=_CANCEL_DRAIN_JOIN_S)
         cls._bounded_call(execution.discard, STOP_AGENT_TIMEOUT_S)
 
-    def salvage_timeout(self, session_id: str, directory: str) -> str | None:
+    def salvage_timeout(
+        self,
+        session_id: str,
+        directory: str,
+        cancel_requested: Callable[[], bool] | None = None,
+    ) -> str | None:
         """On a step timeout, stop only the sandbox agent and take over its work (best effort).
 
         Unlike :meth:`cancel` (a cancelled run or a session restarted within the step, which discards
         the exchange), an isolated agent session has its entrypoint stop the agent and its process
         tree, export the result bundle as after a normal end, and the result is taken over with the
-        regular checks before the container or pod is removed. Returns a warning line for the run log
-        when the work could not be taken over (failures or timeouts end as before: discarded)."""
+        regular checks before the container or pod is removed. A cancel request seen before
+        ``finish_host`` discards the exchange without applying it. Returns a warning line for the run
+        log when the work could not be taken over (failures or timeouts end as before: discarded)."""
         s = self._sessions.get(session_id)
         if not s:
             return None
@@ -856,9 +874,13 @@ class OneShotCliBackend:
                 failure = t("backends._oneshot.sandbox_result_timeout")
         full_err = drain.stderr_text() if drain is not None and callable(getattr(drain, "stderr_text", None)) else ""
         diagnostics = _pod_diagnostics_from_stderr(full_err) or self._execution_diagnostics(execution)
+        canceled = False
         if failure is None:
-            failure = self._salvage_finish(execution, deadline - time.monotonic())
-        if failure is not None:
+            try:
+                failure = self._salvage_finish(execution, deadline - time.monotonic(), cancel_requested)
+            except _SalvageCanceled:
+                canceled = True
+        if failure is not None or canceled:
             self._salvage_discard(execution, proc, drain)
         elif proc is not None:
             procs.untrack(cast(subprocess.Popen, proc))

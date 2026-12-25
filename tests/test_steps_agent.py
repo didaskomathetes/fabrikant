@@ -879,7 +879,7 @@ def test_agent_stale_not_restarted_salvages_and_logs_warning(monkeypatch):
             )
             self.salvaged = 0
 
-        def salvage_timeout(self, sid, workdir):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
             self.salvaged += 1
             return "sandbox: the result did not come back in time — its work was discarded"
 
@@ -908,7 +908,7 @@ def test_agent_stale_restarted_still_cancels_without_salvage(monkeypatch):
             super().__init__([[failed], [done]])
             self.salvaged = 0
 
-        def salvage_timeout(self, sid, workdir):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
             self.salvaged += 1
             return None
 
@@ -2384,6 +2384,74 @@ def test_agent_copilot_status_401_is_auth_without_restart(monkeypatch):
     assert fake.attempt == 1
 
 
+def test_agent_timeout_cancel_during_salvage_raises_run_canceled(monkeypatch):
+    """A cancel request that arrives during the timeout takeover ends the run as canceled."""
+    canceled = {"value": False}
+
+    class _SalvageBackend(_FakeBackend):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            canceled["value"] = True
+            return None
+
+    fake = _SalvageBackend([{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "sleep", lambda s: None)
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id: canceled["value"])
+    calls = {"n": 0}
+
+    def _fake_time():
+        calls["n"] += 1
+        return 0.0 if calls["n"] <= 2 else 1000.0
+
+    monkeypatch.setattr(agent_step.time, "time", _fake_time)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "ollama/m",
+        "timeout": 1,
+    }
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        agent_step._step_agent(ctx, step, lambda m: None)
+
+
+def test_agent_stale_salvage_cancel_during_takeover_raises_run_canceled(monkeypatch):
+    """The stale-session salvage path honours a cancel that arrives during the takeover too."""
+    canceled = {"value": False}
+
+    class _StaleSalvageBackend(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__(
+                [
+                    [
+                        {
+                            "status": "failed",
+                            "retryable": True,
+                            "stale": True,
+                            "text": "hang inactive",
+                            "tokens": {},
+                            "cost": 0,
+                            "tools": [],
+                        }
+                    ]
+                ]
+            )
+            self.salvaged = 0
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            self.salvaged += 1
+            canceled["value"] = True
+            return None
+
+    fake = _StaleSalvageBackend()
+    monkeypatch.setattr(agent_step.cancellation, "requested", lambda project, run_id: canceled["value"])
+    with pytest.raises(agent_step.cancellation.RunCanceled):
+        _run_retry(monkeypatch, fake, {"retries": 0})
+    assert fake.salvaged == 1
+
+
 def test_agent_timeout_salvages_sandbox_work_and_logs_failure_warning(monkeypatch):
     """The timeout path asks a one-shot backend to salvage its sandbox work; a salvage warning is
     logged while the failure class and timeout message stay as before (issue #1077)."""
@@ -2392,7 +2460,7 @@ def test_agent_timeout_salvages_sandbox_work_and_logs_failure_warning(monkeypatc
     class _SalvageBackend(_FakeBackend):
         salvaged = 0
 
-        def salvage_timeout(self, sid, workdir):
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
             self.salvaged += 1
             return "sandbox: the result did not come back in time — its work was discarded"
 
