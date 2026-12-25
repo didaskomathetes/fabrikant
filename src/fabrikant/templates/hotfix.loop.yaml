@@ -28,6 +28,12 @@ params:
   fix_timeout: 900  # timeout per fix round, in seconds
   builder_timeout: 1800  # timeout of the builder agent step, in seconds
   poll: 30  # seconds between two polls of the trigger
+# Default retry policy (ADR 0036 amendment 2026-12-24): a loop or project `retry:` block replaces it.
+default_retry:
+  max: 3
+  backoff: [5m, 30m, 2h]
+  "on": [interrupted, transient]
+  max_wait: 24h
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
   # Tier 1: the human_gate always asks before the merge; a tier-2 gate would add a redundant pause after it.

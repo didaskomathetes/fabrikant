@@ -351,6 +351,39 @@ class ChainStore:
             next_attempt_at=None if state is ChainState.DISMISSED else _UNSET,
         )
 
+    def defer_claim(
+        self,
+        project: str,
+        loop: str,
+        trigger_key: str,
+        run_id: str,
+        now: datetime,
+        *,
+        next_attempt_at: datetime,
+    ) -> RetryChain | None:
+        """Move the due time of a claimed pending attempt without releasing its claim
+        (e.g. waiting for blockers). Only the holder ``run_id`` may defer; None otherwise."""
+        key = _store_key(project, loop, trigger_key)
+        with locked(self.root):
+            chains = self._load()
+            chain = self._parse(chains.get(key, {}))
+            if chain is None or chain.claimed_run_id != run_id or chain.state is not ChainState.PENDING:
+                return None
+            updated = RetryChain(
+                project=chain.project,
+                loop=chain.loop,
+                trigger_key=chain.trigger_key,
+                state=chain.state,
+                next_attempt_at=_iso(next_attempt_at),
+                last_run_id=chain.last_run_id,
+                claimed_run_id=chain.claimed_run_id,
+                created=chain.created,
+                updated=_iso(now),
+            )
+            chains[key] = asdict(updated)
+            self._save(chains)
+        return updated
+
     def due(self, now: datetime) -> list[RetryChain]:
         """Due, unclaimed ``pending`` chains (``next_attempt_at <= now``)."""
         out = []
