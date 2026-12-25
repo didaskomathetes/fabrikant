@@ -354,7 +354,8 @@ def _boundary_commit(workdir: str, merge_base: str) -> str:
 _IDENT_KINDS = ("author", "committer")
 # Characters Git strips from names and emails; a value made only of these is refused.
 _IDENT_CRUD = frozenset(".,:;<>\"\\'")
-_IDENT_DATE_RE = re.compile(r"-?\d+ [+-]\d{4}")
+# Git's fsck: no zero padding (except "0"), no negative or overflowing timestamps.
+_IDENT_DATE_RE = re.compile(r"(?:0|[1-9][0-9]{0,17}) [+-][0-9]{4}")
 
 
 def _sandbox_date(workdir: str, kind: str) -> str:
@@ -380,6 +381,7 @@ def _identity_line(workdir: str, kind: str, value: str) -> bytes:
         name, email = "", ""
     else:
         email = email[:-1]
+    name, email = (re.sub(r"[<>]", "", part).strip() for part in (name, email))
     sandbox = _s()._GIT_IDENTITY
     if not any(not ch.isspace() and ch not in _IDENT_CRUD for ch in name):
         name = sandbox[f"GIT_{kind.upper()}_NAME"]
@@ -401,7 +403,7 @@ def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
     for commit in commits.split():
         raw = _s()._git(workdir, "cat-file", "commit", commit).stdout.decode(errors="surrogateescape")
         headers, _, message = raw.partition("\n\n")
-        tree, parents = "", []
+        tree, parents, encoding = "", [], ""
         identities: dict[str, str] = {}
         for line in headers.split("\n"):
             key, _, value = line.partition(" ")
@@ -411,12 +413,16 @@ def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
                 parents.append(value)
             elif key in _IDENT_KINDS:
                 identities[key] = value
+            elif key == "encoding":
+                encoding = value
             # gpgsig lines and their indented continuations are dropped: a rebuilt commit cannot
             # keep a valid signature.
         parts = [f"tree {tree}\n".encode()]
-        for parent in parents:
-            parts.append(f"parent {rebuilt.get(parent, boundary)}\n".encode())
+        for parent in dict.fromkeys(rebuilt.get(p, boundary) for p in parents):
+            parts.append(f"parent {parent}\n".encode())
         parts += [_identity_line(workdir, kind, identities.get(kind, "")) for kind in _IDENT_KINDS]
+        if encoding:
+            parts.append(f"encoding {encoding}\n".encode("utf-8", errors="surrogateescape"))
         parts.append(b"\n")
         parts.append(message.encode("utf-8", errors="surrogateescape"))
         # `hash-object` instead of `commit-tree`: commit-tree re-encodes non-UTF-8 identities.
