@@ -13,7 +13,6 @@ token would otherwise expire mid-run.
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import subprocess
 import threading
@@ -21,6 +20,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from .. import sandbox, token_refresh
+from ..atomicfile import write_atomic
 from ..gitops import token_source
 from ..i18n import t
 from . import exchange
@@ -53,10 +53,7 @@ class TokenRefresher(token_refresh.TokenRefresher):
         )
 
     def _publish(self, token: str) -> None:
-        tmp = self._dir / f".token.{os.getpid()}.{threading.get_ident()}"
-        tmp.write_text(token)
-        tmp.chmod(0o644)
-        tmp.replace(self._file)
+        write_atomic(self._file, token, mode=0o644)
 
     def _warn(self, e: BaseException) -> None:
         _logger.warning("%s", t("docker.token_refresh_failed", error=token_refresh.describe_error(e)))

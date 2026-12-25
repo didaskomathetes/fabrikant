@@ -15,13 +15,11 @@ do not ignore the directory themselves would otherwise commit it via `git add :/
 
 from __future__ import annotations
 
-import contextlib
 import json
-import os
-import tempfile
 from pathlib import Path
 
 from . import config, gitops
+from .atomicfile import write_atomic
 from .filelock import locked
 from .i18n import t
 
@@ -51,17 +49,7 @@ def _load(p: Path) -> dict:
 
 
 def _write(p: Path, data: dict) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=".state-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=1, ensure_ascii=False)
-            fh.write("\n")
-        os.replace(tmp, p)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    write_atomic(p, json.dumps(data, indent=1, ensure_ascii=False) + "\n", mode=0o600)
 
 
 def seed(project: str, workdir: Path) -> dict[str, dict]:

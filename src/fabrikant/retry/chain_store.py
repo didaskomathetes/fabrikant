@@ -9,8 +9,6 @@ names are re-exported by :mod:`fabrikant.retry_chains`.
 from __future__ import annotations
 
 import json
-import os
-import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -18,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from .. import config
+from ..atomicfile import write_atomic
 from ..filelock import locked
 from ..i18n import t as _t
 from ..runmodel import InvalidTransition, check_transition
@@ -133,14 +132,8 @@ class ChainStore:
         return {k: v for k, v in data.items() if isinstance(v, dict)}
 
     def _save(self, chains: dict[str, dict]) -> None:
-        p = self.root
-        p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex}.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps(chains, indent=1, ensure_ascii=False))
-            f.flush()
-            os.fsync(f.fileno())  # before the rename: no truncated store after a power outage
-        tmp.replace(p)
+        # fsync before the replace: no truncated store after a power outage
+        write_atomic(self.root, json.dumps(chains, indent=1, ensure_ascii=False), fsync=True)
 
     @staticmethod
     def _parse(d: dict) -> RetryChain | None:
