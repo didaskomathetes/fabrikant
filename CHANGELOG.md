@@ -65,6 +65,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- The agent sandbox image is based on Node 26 instead of Node 24. The Node 26 image no longer contains `yarn` and
+  `corepack`; `npm` and `npx` stay. If a lint or test command of a target repository calls `yarn` or `corepack`,
+  install them in your own image on top. The change applies once you rebuild the sandbox image, and images built on
+  top of it, such as the Godot image, need a rebuild too.
 - Bundled loop templates now carry default retry policies: `develop` and `hotfix` retry failed runs up to 3 more
   times (`backoff: [5m, 30m, 2h]`), `docs` and `dogfood` once (`[5m]`), for `interrupted`/`transient` failures with
   `max_wait: 24h`; `review-pr`, `bugfix-hitm` and `escalation` keep no retry. Existing specs using these templates

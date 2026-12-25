@@ -67,7 +67,8 @@ RUN apt-get update \
     && install -m 0755 "/tmp/gh_${GH_VERSION}_linux_${arch}/bin/gh" /usr/local/bin/gh \
     && rm -rf /tmp/gh.tar.gz "/tmp/gh_${GH_VERSION}_linux_${arch}"
 
-# Base: Node (agent CLIs are npm packages), pinned by digest.
+# Base: Node (agent CLIs are npm packages), pinned by digest. Node 26 images ship without yarn and corepack;
+# a target repo that needs them adds them in its own image.
 FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 
 # Python for target repos with `requires-python` beyond Debian's python3 (e.g. 3.13).
