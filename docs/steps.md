@@ -102,8 +102,10 @@ loops:
   `.git`; `.`/`..` and absolute paths are rejected. The port's size limit applies (64 MiB); failures to store
   are warnings in the run log. Never put secrets in artifacts (they are not secret-scanned). Sandboxed steps
   return only the outputs staged by the sandbox, even when the repo ignores them (e.g. `coverage.xml`), and
-  never fall back to a host file. Step artifacts are deleted from the run-artifacts store when the run ends;
-  retention of other artifact kinds is tracked in #493.
+  never fall back to a host file. When a run with a push branch ends, its step artifacts are copied to a
+  branch-scoped namespace (project, branch, kind; latest producer wins, entries older than 30 days expire) before
+  the run-scoped copies are deleted; paused runs keep them run-scoped until they end. Retention of other
+  artifact kinds is tracked in #493.
 - `inputs: [{kind, path}]` — before the step the engine places a stored artifact at `path` (relative to the
   step workdir, same containment rules as `artifacts`) **only if** its stored tree hash equals the current
   worktree tree hash. Otherwise the file is left absent and the run log says why (never stale data).

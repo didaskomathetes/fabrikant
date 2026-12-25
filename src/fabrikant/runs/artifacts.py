@@ -27,6 +27,7 @@ import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -35,6 +36,7 @@ from .. import config
 from ..atomicfile import write_atomic
 from ..i18n import t
 from ..safepath import real_path_below
+from ..validation import validate_branch_name
 
 if TYPE_CHECKING:
     from .store_sql import SqlRunStore
@@ -49,6 +51,9 @@ MAX_BYTES = 64 * 1024 * 1024
 CHUNK_BYTES = 1024 * 1024
 #: The launcher that runs in the server process (runs share its volume).
 _SERVER_LAUNCHER = "inprocess"
+#: Age limit of one branch-scoped entry (30 days); older entries read as absent and are removed by the read.
+BRANCH_ARTIFACT_MAX_AGE_DAYS = 30
+BRANCH_ARTIFACT_TTL = timedelta(days=BRANCH_ARTIFACT_MAX_AGE_DAYS)
 
 
 class ArtifactError(Exception):
@@ -195,6 +200,26 @@ class ArtifactStore(ABC):
     def delete_prefix(self, project: str, run_id: str, prefix: str) -> int:
         """Delete every artifact of the run whose kind starts with ``prefix``; returns the number of kinds removed."""
 
+    @abstractmethod
+    def list_prefix(self, project: str, run_id: str, prefix: str) -> list[tuple[str, bytes]]:
+        """The ``(kind, data)`` pairs of the run whose kind starts with ``prefix``."""
+
+    @abstractmethod
+    def put_branch(self, project: str, branch: str, kind: ArtifactKind | str, data: bytes) -> None:
+        """Store ``data`` under the branch scope (project, branch, kind), replacing an older entry."""
+
+    @abstractmethod
+    def get_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bytes:
+        """The branch-scoped bytes; an entry older than :data:`BRANCH_ARTIFACT_TTL` reads as absent and is removed."""
+
+    @abstractmethod
+    def delete_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> None:
+        """Remove the branch-scoped entry (a missing one is no error)."""
+
+    @abstractmethod
+    def exists_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bool:
+        """Whether a fresh branch-scoped entry is stored (an aged entry is removed and reads as absent)."""
+
 
 def _check_ids(project: str, run_id: str, kind: object) -> None:
     """Validate the path-like ids of a reference (no traversal)."""
@@ -228,6 +253,45 @@ def _check_prefix(project: str, run_id: str, prefix: str) -> None:
     _check_ids(project, run_id, prefix)
     if not isinstance(prefix, str) or not _PREFIX_RE.fullmatch(prefix):
         raise ArtifactStoreError(t("runartifacts.invalid_ids", project=project, run_id=run_id, kind=str(prefix)))
+
+
+def _check_kind(run_id: str, kind: ArtifactKind | str, data: bytes | None = None) -> ArtifactKind | str:
+    """Validate one artifact kind and the size cap."""
+    if isinstance(kind, ArtifactKind):
+        normalized: ArtifactKind | str = kind
+    else:
+        try:
+            normalized = ArtifactKind(kind)
+        except ValueError:
+            if not isinstance(kind, str) or not _STEP_KIND_RE.fullmatch(kind):
+                raise ArtifactStoreError(
+                    t("runartifacts.invalid_ids", project="", run_id=run_id, kind=str(kind))
+                ) from None
+            normalized = kind
+    if data is not None and len(data) > MAX_BYTES:
+        raise ArtifactTooLarge(t("runartifacts.too_large", size=len(data), limit=MAX_BYTES))
+    return normalized
+
+
+def _check_branch(project: str, branch: str, kind: ArtifactKind | str, data: bytes | None = None) -> ArtifactKind | str:
+    """Valid project, branch name and kind (no path traversal) plus the size cap."""
+    from .store import valid_project
+
+    if not valid_project(project) or "\x00" in project or "\x00" in branch:
+        raise ArtifactStoreError(t("runartifacts.invalid_ids", project=project, run_id=branch, kind=str(kind)))
+    try:
+        validate_branch_name(branch)
+    except ValueError:
+        raise ArtifactStoreError(
+            t("runartifacts.invalid_ids", project=project, run_id=branch, kind=str(kind))
+        ) from None
+    return _check_kind(branch, kind, data)
+
+
+def _branch_expired(created: datetime, now: datetime | None = None) -> bool:
+    """Whether a branch-scoped entry is older than :data:`BRANCH_ARTIFACT_TTL`."""
+    current = now or config.utcnow()
+    return current - created > BRANCH_ARTIFACT_TTL
 
 
 class DirectoryStore(ArtifactStore):
@@ -312,6 +376,82 @@ class DirectoryStore(ArtifactStore):
             raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
         return removed
 
+    def list_prefix(self, project: str, run_id: str, prefix: str) -> list[tuple[str, bytes]]:
+        _check_prefix(project, run_id, prefix)
+        root = self._root()
+        try:
+            project_dir = real_path_below(root, project)
+        except ValueError:
+            raise ArtifactStoreError(
+                t("runartifacts.path_escape", project=project, run_id=run_id, kind=prefix, root=root)
+            ) from None
+        if not project_dir.is_dir():
+            return []
+        stem = f"{run_id}."
+        found: list[tuple[str, bytes]] = []
+        try:
+            for entry in sorted(project_dir.iterdir()):
+                if not entry.name.startswith(stem):
+                    continue
+                kind = entry.name[len(stem) :]
+                if not kind.startswith(prefix) or (entry.is_dir() and not entry.is_symlink()):
+                    continue
+                found.append((kind, entry.read_bytes()))
+        except OSError as e:
+            raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
+        return found
+
+    def branch_path(self, project: str, branch: str, kind: ArtifactKind | str) -> Path:
+        """Where a branch-scoped artifact lives: ``<root>/<project>/.branches/<branch>/<kind>``."""
+        kind = _check_branch(project, branch, kind)
+        root = self._root()
+        try:
+            return real_path_below(root, project, ".branches", *branch.split("/"), kind_name(kind))
+        except ValueError:
+            raise ArtifactStoreError(
+                t("runartifacts.path_escape", project=project, run_id=branch, kind=kind_name(kind), root=root)
+            ) from None
+
+    def put_branch(self, project: str, branch: str, kind: ArtifactKind | str, data: bytes) -> None:
+        kind = _check_branch(project, branch, kind, data)
+        target = self.branch_path(project, branch, kind)
+        try:
+            write_atomic(target, data, mode=0o600)
+        except OSError as e:
+            raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
+
+    def get_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bytes:
+        kind = _check_branch(project, branch, kind)
+        target = self.branch_path(project, branch, kind)
+        try:
+            created = datetime.fromtimestamp(target.stat().st_mtime, tz=UTC)
+            if _branch_expired(created):
+                target.unlink(missing_ok=True)
+                raise ArtifactNotFound(
+                    t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind))
+                )
+            return target.read_bytes()
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            raise ArtifactNotFound(
+                t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind))
+            ) from None
+        except OSError as e:
+            raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
+
+    def delete_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> None:
+        kind = _check_branch(project, branch, kind)
+        try:
+            self.branch_path(project, branch, kind).unlink(missing_ok=True)
+        except OSError as e:
+            raise ArtifactStoreError(t("runartifacts.store_error", error=e)) from e
+
+    def exists_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bool:
+        try:
+            self.get_branch(project, branch, kind)
+        except ArtifactNotFound:
+            return False
+        return True
+
 
 class DatabaseStore(ArtifactStore):
     """``bytea``/``BLOB`` chunks of :data:`CHUNK_BYTES` in the run store's ``run_artifact_chunks`` table (migration 0015)."""
@@ -347,6 +487,43 @@ class DatabaseStore(ArtifactStore):
     def delete_prefix(self, project: str, run_id: str, prefix: str) -> int:
         _check_prefix(project, run_id, prefix)
         return self._sql().artifact_delete_prefix(run_id, prefix)
+
+    def list_prefix(self, project: str, run_id: str, prefix: str) -> list[tuple[str, bytes]]:
+        _check_prefix(project, run_id, prefix)
+        return self._sql().artifact_list_prefix(run_id, prefix)
+
+    def put_branch(self, project: str, branch: str, kind: ArtifactKind | str, data: bytes) -> None:
+        kind = _check_branch(project, branch, kind, data)
+        chunks = [data[i : i + CHUNK_BYTES] for i in range(0, len(data), CHUNK_BYTES)] or [b""]
+        self._sql().artifact_branch_put(project, branch, kind_name(kind), chunks, config.utcnow().isoformat())
+
+    def get_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bytes:
+        kind = _check_branch(project, branch, kind)
+        stored = self._sql().artifact_branch_get(project, branch, kind_name(kind))
+        if stored is None:
+            raise ArtifactNotFound(t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind)))
+        data, created = stored
+        try:
+            created_at = datetime.fromisoformat(created)
+        except ValueError:
+            created_at = config.utcnow() - BRANCH_ARTIFACT_TTL - timedelta(seconds=1)
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        if _branch_expired(created_at):
+            self._sql().artifact_branch_delete(project, branch, kind_name(kind))
+            raise ArtifactNotFound(t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind)))
+        return data
+
+    def delete_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> None:
+        kind = _check_branch(project, branch, kind)
+        self._sql().artifact_branch_delete(project, branch, kind_name(kind))
+
+    def exists_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> bool:
+        try:
+            self.get_branch(project, branch, kind)
+        except ArtifactNotFound:
+            return False
+        return True
 
 
 def on_kubernetes(env: Mapping[str, str] | None = None) -> bool:

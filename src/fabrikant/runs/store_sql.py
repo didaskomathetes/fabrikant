@@ -80,6 +80,7 @@ from .schema import (
     VarType,
     approval_permissions,
     approvals,
+    branch_artifacts,
     review_acceptance,
     review_findings,
     review_results,
@@ -944,6 +945,86 @@ class SqlRunStore(BaseRunStore):
                     )
                 )
         return len(matched)
+
+    def artifact_list_prefix(self, run_id: str, prefix: str) -> list[tuple[str, bytes]]:
+        """All artifacts of ``run_id`` whose kind starts with ``prefix``, as ``(kind, bytes)`` pairs."""
+        kind_col = run_artifact_chunks.c.kind
+        with self.read_tx() as conn:
+            kinds = sorted(
+                str(k)
+                for k in conn.execute(
+                    select(kind_col).where(run_artifact_chunks.c.run_id == run_id).distinct()
+                ).scalars()
+                if str(k).startswith(prefix)
+            )
+        found: list[tuple[str, bytes]] = []
+        for kind in kinds:
+            data = self.artifact_get(run_id, kind)
+            if data is not None:
+                found.append((kind, data))
+        return found
+
+    @staticmethod
+    def _lock_branch_writer(conn: Connection, project: str, branch: str, kind: str) -> None:
+        """Serialise writers of one branch-scoped artifact on PostgreSQL (no-op on SQLite)."""
+        if conn.dialect.name == "postgresql":
+            conn.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:scope), hashtext(:kind))"),
+                {"scope": f"{len(project)}:{project}{branch}", "kind": kind},
+            )
+
+    def artifact_branch_put(
+        self, project: str, branch: str, kind: str, chunks: Sequence[bytes], created_at: str
+    ) -> None:
+        """Replace the branch-scoped artifact (project, branch, kind) with ``chunks``."""
+        where = and_(
+            branch_artifacts.c.project == project,
+            branch_artifacts.c.branch == branch,
+            branch_artifacts.c.kind == kind,
+        )
+        with self.write_tx() as conn:
+            self._lock_branch_writer(conn, project, branch, kind)
+            conn.execute(delete(branch_artifacts).where(where))
+            rows = [
+                {
+                    "project": project,
+                    "branch": branch,
+                    "kind": kind,
+                    "seq": seq,
+                    "created_at": created_at,
+                    "data": chunk,
+                }
+                for seq, chunk in enumerate(chunks)
+            ]
+            conn.execute(insert(branch_artifacts), rows)
+
+    def artifact_branch_get(self, project: str, branch: str, kind: str) -> tuple[bytes, str] | None:
+        """The branch-scoped artifact bytes and its ``created_at``; ``None`` if absent."""
+        where = and_(
+            branch_artifacts.c.project == project,
+            branch_artifacts.c.branch == branch,
+            branch_artifacts.c.kind == kind,
+        )
+        with self.read_tx() as conn:
+            row = conn.execute(select(branch_artifacts.c.created_at).where(where).limit(1)).scalar_one_or_none()
+            if row is None:
+                return None
+            chunks = conn.execute(
+                select(branch_artifacts.c.data).where(where).order_by(branch_artifacts.c.seq)
+            ).scalars()
+            data = b"".join(bytes(c) for c in chunks)
+        return data, str(row)
+
+    def artifact_branch_delete(self, project: str, branch: str, kind: str) -> None:
+        """Delete the branch-scoped artifact (project, branch, kind); a missing one is no error."""
+        where = and_(
+            branch_artifacts.c.project == project,
+            branch_artifacts.c.branch == branch,
+            branch_artifacts.c.kind == kind,
+        )
+        with self.write_tx() as conn:
+            self._lock_branch_writer(conn, project, branch, kind)
+            conn.execute(delete(branch_artifacts).where(where))
 
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
     def runlog_append(self, project: str, run_id: str, data: bytes, *, chunk_bytes: int, max_bytes: int) -> int:

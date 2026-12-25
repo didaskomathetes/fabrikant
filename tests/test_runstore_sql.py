@@ -88,7 +88,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0030"
+    assert version == "0031"
 
 
 @sqlite_only
