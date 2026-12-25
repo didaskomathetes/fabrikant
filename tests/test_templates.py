@@ -4,8 +4,8 @@
 import pytest
 import yaml
 
-from fabrikant import config, pushtarget, templates
-from fabrikant.spec_expand import expand_spec, placeholders
+from fabrikant import config, pushtarget, specs, templates
+from fabrikant.spec_expand import expand_spec, placeholders, unset_changing_params
 from fabrikant.specschema import validate_spec
 
 
@@ -67,13 +67,40 @@ def test_at_least_five_templates():
     assert set(SAMPLE_PARAMS) == names
 
 
-def test_hotfix_always_asks_once_before_the_merge():
-    """Hotfix gate uses always: true and tier 1, so a critical change asks once before the merge."""
-    loop = yaml.safe_load((config.PACKAGE_DIR / "templates" / "hotfix.loop.yaml").read_text())["loop"]
+@pytest.mark.parametrize(
+    ("extra", "loop_keys", "always", "tier"),
+    [({}, {}, False, 2), ({"gate_always": False}, {}, False, 2), ({"gate_always": True}, {"tier": 1}, True, 1)],
+)
+def test_hotfix_gate_asks_for_every_merge_only_when_chosen(extra, loop_keys, always, tier):
+    """A patch release keeps the 0.4.0 behaviour (critical changes only, tier 2) unless the loop opts in."""
+    params = {**SAMPLE_PARAMS["hotfix"], **extra}
+    spec = {"name": "t", "loops": {"hotfix": {"use": "hotfix", "with": params, **loop_keys}}}
+    loop = expand_spec(spec)["loops"]["hotfix"]
     steps = {s["name"]: s for s in loop["steps"]}
-    assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is True
-    assert loop["tier"] == 1
+    assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is always
+    assert loop["tier"] == tier
     assert [s["name"] for s in loop["steps"]].index("gate") < [s["name"] for s in loop["steps"]].index("merge")
+
+
+@pytest.mark.parametrize(
+    ("extra", "spec_vars", "warned"),
+    [({}, {}, True), ({"gate_always": False}, {}, False), ({}, {"gate_always": True}, False)],
+)
+def test_hotfix_warns_while_the_changing_default_is_unset(tmp_path, monkeypatch, extra, spec_vars, warned):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    path = tmp_path / "t.fabrikant.yaml"
+    (tmp_path / "p.md").write_text("fix it")
+    loop = {"use": "hotfix", "with": {**SAMPLE_PARAMS["hotfix"], **extra}}
+    path.write_text(yaml.safe_dump({"name": "t", "root": str(tmp_path), "vars": spec_vars, "loops": {"fast": loop}}))
+    warnings = specs.identity_warnings(specs.load_spec(path), check_push=False)
+    assert any("loop fast" in w and "gate_always" in w and "0.5.0" in w for w in warnings) is warned
+
+
+def test_a_template_without_the_parameter_gets_no_warning(tmp_path):
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "hotfix.loop.yaml").write_text("loop: {steps: []}\n")
+    data = {"loops": {"h": {"use": "hotfix"}, "other": {"steps": []}}}
+    assert unset_changing_params(data, tmp_path / "t.fabrikant.yaml") == []
 
 
 def test_list_templates_reports_required_params():

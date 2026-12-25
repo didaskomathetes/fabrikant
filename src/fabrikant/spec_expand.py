@@ -59,6 +59,8 @@ RESERVED_VARS = frozenset(
 )
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _USE_KEYS = ("use", "with", "insert")
+#: Template parameters whose default changes in the next minor release; a loop that leaves one unset gets a warning.
+CHANGING_PARAMS = {"hotfix": ("gate_always",)}
 
 
 def substitute(obj: Any, mapping: dict) -> Any:
@@ -206,6 +208,21 @@ def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None)
         loop["steps"] = _insert_steps(loop.get("steps") or [], substitute(ldef["insert"], mapping), where)
     loop.update({k: v for k, v in ldef.items() if k not in _USE_KEYS})
     return loop
+
+
+def unset_changing_params(data: dict, spec_path: Path | None = None) -> list[tuple[str, str]]:
+    """``(loop, parameter)`` of an unexpanded, valid spec: its template declares a parameter of
+    :data:`CHANGING_PARAMS` that neither ``with:`` nor ``vars:`` sets."""
+    loops = data.get("loops")
+    found: list[tuple[str, str]] = []
+    for lname, ldef in loops.items() if isinstance(loops, dict) else ():
+        names = CHANGING_PARAMS.get(str(ldef.get("use")), ()) if isinstance(ldef, dict) else ()
+        if not names:
+            continue
+        declared = _load_template(ldef["use"], spec_path).get("params") or {}
+        given = {**(data.get("vars") or {}), **(ldef.get("with") or {})}
+        found += [(str(lname), name) for name in names if name in declared and name not in given]
+    return found
 
 
 def expand_spec(data: dict, spec_path: Path | None = None) -> dict:

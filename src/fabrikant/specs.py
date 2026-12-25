@@ -62,11 +62,14 @@ from .sandbox import (  # by name: tests/test_spec_key_types.py resolves module 
     STEP_IMAGE_KEY,
 )
 from .secrets import redact_text
-from .spec_expand import expand_spec
+from .spec_expand import expand_spec, unset_changing_params
 from .spec_yaml import load_yaml
 from .steps import extra_context
 from .steps import registry as step_registry
 from .steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
+
+#: Private key of a loaded spec: :func:`fabrikant.spec_expand.unset_changing_params`, for :func:`identity_warnings`.
+UNSET_PARAMS_KEY = "_unset_changing_params"
 
 
 class SpecConflict(ValueError):
@@ -323,7 +326,9 @@ def load_spec(path: Path, *, check_root: bool = True) -> dict:
     data = load_yaml(text) if yaml else json.loads(text)
     if not isinstance(data, dict):
         raise ValueError(_t("specs.spec_must_be_a_mapping", path=path))
-    data = expand_spec(data, path)
+    raw = data
+    data = expand_spec(raw, path)
+    data[UNSET_PARAMS_KEY] = unset_changing_params(raw, path)
     if not data.get("name"):
         data["name"] = spec_sources.default_name(path)
     if not data.get("root") and path.parent.name in spec_sources.TARGET_SPEC_DIR_NAMES:
@@ -688,7 +693,8 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     does not configure while the sandbox is off; a step ``image`` a host execution would ignore
     (:func:`_host_image_warnings`); spec-directory helper scripts that differ from the packaged copy
     (:func:`fabrikant.spec_sources.script_drift_warnings`); a push identity whose installation does not reach the
-    project repository with the permissions it needs (:func:`push_identity_warnings`). Warnings only, never
+    project repository with the permissions it needs (:func:`push_identity_warnings`); settings left unset whose
+    default changes in the next minor release (:func:`_changing_default_warnings`). Warnings only, never
     validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
@@ -709,7 +715,20 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         found += spec_sources.script_drift_warnings(path)
     if check_push:
         found += push_identity_warnings(spec)
-    return found + _host_image_warnings(spec)
+    return found + _host_image_warnings(spec) + _changing_default_warnings(spec)
+
+
+def _changing_default_warnings(spec: dict) -> list[str]:
+    """Settings the spec leaves unset although their default changes in 0.5.0; setting them either way ends the
+    warning."""
+    found = [
+        _t("specs.template_param_default_changes", loop=loop, param=param)
+        for loop, param in spec.get(UNSET_PARAMS_KEY) or ()
+    ]
+    relay = spec.get("relay")
+    if isinstance(relay, dict) and relay.get("verify_host_tokens") is None and not sandbox.sandbox_enabled():
+        found.append(_t("specs.relay_verify_tokens_default_changes"))
+    return found
 
 
 def _host_image_warnings(spec: dict) -> list[str]:

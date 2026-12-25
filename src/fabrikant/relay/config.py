@@ -124,6 +124,8 @@ class RelayConfig:
     max_session_minutes: int = DEFAULT_MAX_SESSION_MINUTES
     verify_timeout: int = DEFAULT_VERIFY_TIMEOUT
     audit_timeout: int = DEFAULT_AUDIT_TIMEOUT
+    # False: verify on the host (no sandbox) runs without hosting tokens. Unset keeps them; the default changes in 0.5.0.
+    verify_host_tokens: bool = True
     # Required (from_spec validates); `""` only as dataclass default for partial construction in tests.
     bot_login: str = ""
     audit: bool = True
@@ -161,6 +163,9 @@ class RelayConfig:
         audit = raw.get("audit", True)
         if not isinstance(audit, bool):
             errs.append(t("relay.config.relay_audit_must_be_true"))
+        verify_host_tokens = raw.get("verify_host_tokens")
+        if verify_host_tokens is not None and not isinstance(verify_host_tokens, bool):
+            errs.append(t("relay.config.relay_verify_host_tokens_must_be_true"))
         cfg = cls(
             project=str(spec.get("name", "")),
             repo=str(repo),
@@ -176,6 +181,7 @@ class RelayConfig:
             ),
             verify_timeout=_positive(raw.get("verify_timeout"), DEFAULT_VERIFY_TIMEOUT, "verify_timeout", errs),
             audit_timeout=_positive(raw.get("audit_timeout"), DEFAULT_AUDIT_TIMEOUT, "audit_timeout", errs),
+            verify_host_tokens=verify_host_tokens is not False,
             bot_login=str(bot_login).strip() if isinstance(bot_login, str) else "",
             audit=bool(audit),
             retry=RetryPolicy.parse(raw.get("retry"), "relay.retry", errs),

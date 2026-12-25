@@ -126,6 +126,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
 | `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
+| `FABRIKANT_K8S_API_REQUIRED` | `false` | Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, `false` = it logs a warning and starts; the default becomes `true` in 0.5.0 |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_K8S_RUN_JOB_IMAGE` | — | Kubernetes run job: image of the orchestrator container |
 | `FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT` | `default` | Kubernetes run job: ServiceAccount of the orchestrator pod |

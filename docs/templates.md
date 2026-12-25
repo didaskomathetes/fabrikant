@@ -30,7 +30,7 @@ then `fabrikant validate`.
 | `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | yes (after `human_gate` for critical changes) |
 | `review-pr` | cross-model review of labeled PRs (ADR 0003) | n/a (no merge step) |
 | `docs` | documentation issues → PR | **no** (no merge step; PR creation needs approval) |
-| `hotfix` | fast fix onto a release branch | yes (after a `human_gate` that always pauses, before the merge) |
+| `hotfix` | fast fix onto a release branch | yes (after `human_gate` for critical changes; `gate_always: true`: for every change) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
@@ -242,6 +242,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `fix_timeout` | `900` | timeout per fix round, in seconds |
 | `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
 | `poll` | `30` | seconds between two polls of the trigger |
+| `gate_always` | `false` | true = a person approves every merge, not only critical ones; becomes the default in 0.5.0 |
 
 ### `review-pr`
 
@@ -311,10 +312,11 @@ loops:
 The work branch starts at `origin/<base>`, so the pull request carries only the fix, whatever branch the project
 runs on.
 
-Hotfixes cut ahead of dependency gates (`skip_blocked: false`). The `human_gate` runs its criticality check and
-uses `always: true`, so a person approves every merge before it happens: a critical change names its reasons in
-the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no second approval
-after the merge.
+Hotfixes cut ahead of dependency gates (`skip_blocked: false`) and always pass
+a `human_gate` before the squash merge. The gate pauses only for a critical change. To have a person approve
+every merge, set `gate_always: true` under `with:` and `tier: 1` on the loop (otherwise the tier gate asks a
+second time after the merge). 0.5.0 makes this the default; until then `fabrikant validate` and the server log
+warn while `gate_always` is not set. `gate_always: false` keeps the current behaviour and ends the warning.
 
 ### dogfood — the on-ramp for new projects
 
