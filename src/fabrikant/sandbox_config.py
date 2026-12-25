@@ -2,6 +2,21 @@
 
 Split from :mod:`fabrikant.sandbox`, which re-exports every name here and resolves patchable
 collaborators through that facade at call time.
+
+Container environment rules (ADR 0050, 0051): only the already scrubbed allowlist env travels as
+explicit ``-e KEY`` flags; the value stays out of the argv (visible in ``ps``/``docker inspect``)
+and comes from the env of the docker CLI process (:func:`fabrikant.sandbox_docker.docker_cli_env`),
+which additionally gets ``DOCKER_*``/``XDG_RUNTIME_DIR`` to find the daemon (never passed into
+the container). Host path variables (:data:`SANDBOX_ENV_STRIP`) are stripped: they point to host
+paths that do not exist on the read-only root fs or shadow the image binaries. Container
+defaults (:data:`SANDBOX_ENV_OVERRIDES`) come last and win (Docker applies the last duplicate
+``-e``). Optional ``HTTP(S)_PROXY`` (ADR 0051) requires ``fabrikant egress start``; without a
+running proxy agent HTTP calls fail closed. With the proxy, ``NO_PROXY`` (loopback) and the
+lowercase variants curl/wget read are set too; loopback deliberately bypasses the proxy and stays
+container-local with no egress effect.
+
+This module also holds the resource caps, per-project/per-step image allowlisting (operator-
+configured names resolved to deployment references) and the helper-script mount list.
 """
 
 from __future__ import annotations
@@ -96,7 +111,7 @@ DOCKER_GH_DIR_NAME = "gh"  # under Exchange.tmpdir on the host
 # Helper scripts (relative to FABRIKANT_HOME) that specs call by host path, e.g.
 # `{fabrikant_home}/scripts/ci-matrix-pytest.py`; see `SandboxConfig.helper_scripts`.
 HELPER_SCRIPTS_DIR = "scripts"
-# Locally ignored directories that nevertheless travel into the container and back (module docstring).
+# Locally ignored directories that nevertheless travel into the container and back (see :mod:`fabrikant.sandbox_exchange`).
 CARRY_DIRS: tuple[str, ...] = (HARNESS_DIR,)
 # Exit code of the entrypoint when the git exchange in the container fails (EX_SOFTWARE).
 EX_EXCHANGE = 70
@@ -148,7 +163,9 @@ STOP_AGENT_SCRIPT = f'p=$(cat {shlex.quote(ENTRYPOINT_PID_PATH)}) || exit 1; kil
 AGENT_MARKER_VAR = "FABRIKANT_SANDBOX_AGENT_ID"
 
 
-# stripped and replaced by SANDBOX_ENV_OVERRIDES.
+# Host path variables (`HOME`, `PATH`, `XDG_*`, `TMPDIR`, …): stripped and replaced by
+# SANDBOX_ENV_OVERRIDES. They point to host paths that do not exist on the read-only root FS
+# (HOME=/root) or shadow the image binaries (host PATH).
 SANDBOX_ENV_STRIP: tuple[str, ...] = (
     "HOME",
     "PATH",
@@ -422,7 +439,7 @@ class SandboxConfig:
 
 
 # Per-project execution overrides (image and resources) live under this top-level spec key; the engine binds the
-
+# active run spec for the whole run (`hosting.spec_context`), and `SandboxOverrides.from_spec` reads it.
 SANDBOX_SPEC_KEY = "sandbox"
 
 

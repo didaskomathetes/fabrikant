@@ -1,11 +1,12 @@
 """Per-run agent sandbox facade — public names and re-export surface (ADR 0054).
 
 The implementation is split by responsibility into focused sibling modules:
-:mod:`fabrikant.sandbox_exchange` (ADR 0054 workspace exchange, validators, merge state and
-cleanup), :mod:`fabrikant.sandbox_config` (configuration, environment scrubbing/overrides and
-image resolution), and :mod:`fabrikant.sandbox_docker` (Docker rendering, container lifecycle
-and shell execution through the runtime port). Every moved name is re-exported here as the
-identical object; patchable collaborators are resolved through this facade at call time.
+:mod:`fabrikant.sandbox_exchange` (ADR 0054 workspace exchange, shallow bundles, result
+validators, merge state and cleanup), :mod:`fabrikant.sandbox_config` (configuration, container
+environment rules, image resolution and resource caps), and :mod:`fabrikant.sandbox_docker`
+(container hardening, Docker command rendering, lifecycle, cancel/timeout and shell execution
+through the runtime port). Every moved name is re-exported here as the identical object;
+patchable collaborators are resolved through this facade at call time.
 """
 
 from __future__ import annotations
