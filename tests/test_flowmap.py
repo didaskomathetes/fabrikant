@@ -1458,7 +1458,7 @@ def flow_project(tmp_path, monkeypatch):
 
 
 def test_flow_endpoint(flow_project, monkeypatch):
-    from fabrikant import server_endpoints_projects as ep
+    from fabrikant.server import endpoints_projects as ep
 
     class _Store:
         def active(self, project):

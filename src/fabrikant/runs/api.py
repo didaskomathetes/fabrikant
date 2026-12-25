@@ -1,7 +1,7 @@
 """Run records: run slots (project and loop max_parallel, dedup, priority), directories, list/get.
 
-Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034, SQL
-only). Run logs go through the run log port (:mod:`fabrikant.runlog`, ADR 0083): files
+Reading goes exclusively through the run store (:data:`fabrikant.runs.store.STORE`, ADR 0034, SQL
+only). Run logs go through the run log port (:mod:`fabrikant.runs.log`, ADR 0083): files
 (``runs/<project>/<id>.log``) by default, the database (``run_log_*`` tables) on Kubernetes."""
 
 from __future__ import annotations
@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
-from . import config, metrics, run_lease, sessionlog
-from .i18n import t
-from .runmodel import APPROVAL_QUEUED_VIEW, Run, RunStatus, StepStatus
-from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
-from .steprecords import effective_status, effective_summary
+from .. import config, metrics, sessionlog
+from ..i18n import t
+from ..steprecords import effective_status, effective_summary
+from . import lease as run_lease
+from .model import APPROVAL_QUEUED_VIEW, Run, RunStatus, StepStatus
+from .store import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
 
 LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in names (specs._validate_spec)
 CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
@@ -65,7 +66,7 @@ def lock_key(project: str, loop_name: str) -> str:
     """Scope key for ``project``/``loop_name`` per the current spec state.
 
     Unknown project/loop or broken spec → project scope."""
-    from .specs import load_projects  # local import: specs → branches → … (avoid import cycle)
+    from ..specs import load_projects  # local import: specs → branches → … (avoid import cycle)
 
     spec = load_projects().get(project) or {}
     loop = (spec.get("loops") or {}).get(loop_name) if not spec.get("_error") else None
@@ -97,7 +98,7 @@ class RunClaim:
             _slots_cond.notify_all()
 
 
-log = logging.getLogger(__name__)
+_log = logging.getLogger(__name__)
 # Errors of a run store that a queued (blocking) claim retries; anything else is a bug and propagates.
 _STORE_ERRORS = (OSError, RunStoreError, RecordError, sqlite3.Error)
 
@@ -120,7 +121,7 @@ def max_parallel_for(project: str, spec: dict | None = None) -> int:
     From `max_parallel` of the spec (default `config.DEFAULT_MAX_PARALLEL`). Specs
     without `repo:` work without isolation directly in `root` → fixed 1 (ADR 0028).
     `spec` already loaded → no repeated `load_projects()`."""
-    from .specs import load_projects
+    from ..specs import load_projects
 
     try:
         if spec is None:
@@ -138,13 +139,13 @@ def exclusive_groups(project: str, spec: dict | None = None) -> dict[str, str]:
     issue/PR (e.g. `review-pr` + `pr-reply`: no review of a head that the running fix is about to replace).
     Like the dedup, the check against running runs is process-local; concurrent processes for the same
     project are unsupported (ADR 0028)."""
-    from .specs import load_projects
+    from ..specs import load_projects
 
     try:
         if spec is None:
             spec = load_projects().get(project) or {}
     except (OSError, ValueError) as e:
-        log.warning("%s: spec unreadable, exclusive_group is not enforced for this claim: %s", project, e)
+        _log.warning("%s: spec unreadable, exclusive_group is not enforced for this claim: %s", project, e)
         return {}
     loops = spec.get("loops") or {}
     return {
@@ -158,13 +159,13 @@ def loop_limits(project: str, spec: dict | None = None) -> dict[str, int]:
     """Loop → its own `max_parallel` (loops without one are left out): at most that many runs of the loop at once,
     across all issues/PRs, on top of the project's limit. Applies to every loop of the project, also
     ``worktree: false`` and ``lane: system`` loops. Process-local like the project slots (ADR 0028)."""
-    from .specs import load_projects
+    from ..specs import load_projects
 
     try:
         if spec is None:
             spec = load_projects().get(project) or {}
     except (OSError, ValueError) as e:
-        log.warning("%s: spec unreadable, loop max_parallel is not enforced for this claim: %s", project, e)
+        _log.warning("%s: spec unreadable, loop max_parallel is not enforced for this claim: %s", project, e)
         return {}
     loops = spec.get("loops") or {}
     if not isinstance(loops, dict):
@@ -260,7 +261,7 @@ class _StoreRetry:
         self.failures += 1
         if not self.blocking or self.failures >= config.CLAIM_STORE_MAX_ATTEMPTS:
             raise error
-        log.warning(t("runs.claim_store_error", project=self.project, e=error))
+        _log.warning(t("runs.claim_store_error", project=self.project, e=error))
         return min(config.CLAIM_STORE_RETRY_SECONDS * 2 ** (self.failures - 1), config.CLAIM_STORE_RETRY_MAX_SECONDS)
 
 
@@ -573,7 +574,7 @@ def runs_dir_for(project: str) -> Path:
 def load_runs(project: str | None = None) -> list[Run]:
     """Typed runs of all or one project (unsorted); unloadable records are skipped.
 
-    Read path of the run store (:class:`~fabrikant.runstore.BaseRunStore`); ``project`` is the directory name.
+    Read path of the run store (:class:`~fabrikant.runs.store.BaseRunStore`); ``project`` is the directory name.
     Unloadable
     records (with reason) are provided by ``STORE.load_report()``."""
     return STORE.load_all(project)
@@ -692,7 +693,7 @@ def is_queued_resume(run: Mapping | Run) -> bool:
 
 
 def display_status(run: Mapping) -> str:
-    """Status to show: :data:`~fabrikant.runmodel.APPROVAL_QUEUED_VIEW` for an approved run waiting for a slot,
+    """Status to show: :data:`~fabrikant.runs.model.APPROVAL_QUEUED_VIEW` for an approved run waiting for a slot,
     otherwise the stored status (CLI lists; the web UI mirrors it as ``runStatusKey``)."""
     return APPROVAL_QUEUED_VIEW if is_queued_resume(run) else str(run.get("status") or "")
 
@@ -834,27 +835,27 @@ def reap_orphaned_runs() -> list[str]:
     """Server start: orphaned 'running' records → error (no alert, log only).
 
     A 'running' record is orphaned unless another live process still holds its liveness
-    lease (:mod:`fabrikant.run_lease` — host-local file lease or heartbeat row in the
+    lease (:mod:`fabrikant.runs.lease` — host-local file lease or heartbeat row in the
     shared store, ADR 0075 stage 2 — e.g. a CLI ``fabrikant run`` started before the
     server, or a run whose orchestrator lives on another host sharing only the database);
     such runs are left alone. `needs_approval` stays (paused, resumable).
     Every cleaned-up run updates its retry chain (ADR 0036: the
     restart consumes the attempt, the next one is planned after backoff).
     Returns the cleaned-up run ids."""
-    from . import retry_chains  # local: retry_chains imports get_run from this module
-    from .specs import load_projects
+    from .. import retry_chains  # local: retry_chains imports get_run from this module
+    from ..specs import load_projects
 
     reaped: list[str] = []
     projects: dict[str, dict] | None = None  # load once, only when a run is cleaned up
     try:
         running = STORE.load_records(status=RunStatus.RUNNING)
     except (OSError, RunStoreError) as e:
-        log.warning(t("runs.fabrikant_orphaned_runs_unreadable", e=e))
+        _log.warning(t("runs.fabrikant_orphaned_runs_unreadable", e=e))
         running = []
     for r in running:
         project, run_id = r["project"], r.get("id", "")
         if run_lease.is_held_elsewhere(project, run_id):
-            log.info("run %s is still alive in another process → not reaped", run_id)
+            _log.info("run %s is still alive in another process → not reaped", run_id)
             continue
         # Via the store: precondition `running` — a run that has meanwhile a
         # different status is not overwritten (PreconditionError → skip).
@@ -869,7 +870,7 @@ def reap_orphaned_runs() -> list[str]:
         retry_chains.record_run_end(project, r, projects)
         metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="restart")
         reaped.append(run_id)
-        log.warning("orphaned run %s → error (restart)", run_id)
+        _log.warning("orphaned run %s → error (restart)", run_id)
     # Release remaining claims of runs that are no longer running (ADR 0036,
     # decision 3) — otherwise the chain would stay claimed forever.
     retry_chains.release_stale_claims()
@@ -890,7 +891,7 @@ def get_run(run_id: str, project: str | None = None) -> dict | None:
         found = STORE.get_record(run_id, project) if project else None
         return found if found is not None else STORE.get_record(run_id)
     except RunStoreError as e:
-        log.warning(t("runs.fabrikant_run_unreadable", run_id=run_id, e=e))
+        _log.warning(t("runs.fabrikant_run_unreadable", run_id=run_id, e=e))
         return None
 
 
@@ -955,7 +956,7 @@ def get_run_log_path(run_id: str, project: str | None = None) -> Path | None:
 
     Resolved through the configured store (ADR 0083): only the ``file`` adapter has a path — with the
     ``database`` store there is none, use :func:`get_run_log` or :func:`run_log_exists`."""
-    from .runlog import FileRunLogStore, configured_store
+    from .log import FileRunLogStore, configured_store
 
     store = configured_store()
     return store.find_path(project, run_id) if isinstance(store, FileRunLogStore) else None
@@ -963,7 +964,7 @@ def get_run_log_path(run_id: str, project: str | None = None) -> Path | None:
 
 def run_log_exists(run_id: str, project: str | None = None) -> bool:
     """Whether a run log exists in the configured store (ADR 0083 port); False on invalid ids."""
-    from .runlog import configured_store
+    from .log import configured_store
 
     return configured_store().exists(project, run_id)
 
@@ -972,6 +973,6 @@ def get_run_log(run_id: str, project: str | None = None) -> str | None:
     """Raw run log as text, read through the run log port (ADR 0083; file or database store).
 
     None if the id is invalid or no log exists (e.g. runs that ran before the log feature)."""
-    from .runlog import configured_store
+    from .log import configured_store
 
     return configured_store().read_text(project, run_id)

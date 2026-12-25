@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import config, cron, pause
+from .atomicfile import write_atomic
 from .i18n import t
 from .runs import last_run_per_loop, load_records, parse_runs
 from .specs import load_projects
@@ -188,11 +189,7 @@ def _load_onetimes() -> dict[str, dict] | None:
 
 
 def _save_onetimes(data: dict[str, dict]) -> None:
-    path = _onetime_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    write_atomic(_onetime_path(), json.dumps(data, indent=2, ensure_ascii=False))
 
 
 def _onetime_key(project: str, loop: str) -> str:

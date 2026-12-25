@@ -342,7 +342,7 @@ def test_save_golden_concurrent_no_lost_updates(projects_dir):
 
 
 def test_save_golden_failure_cleans_temp(projects_dir, monkeypatch):
-    monkeypatch.setattr(golden.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("boom")))
+    monkeypatch.setattr("os.replace", lambda *a: (_ for _ in ()).throw(OSError("boom")))
     g = {"loop": "l", "baseline_run": "x", "expect": {"status": "pass", "steps": []}}
     with pytest.raises(OSError, match="boom"):
         golden.save_golden("p", "l", g)

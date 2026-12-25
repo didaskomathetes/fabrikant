@@ -16,6 +16,7 @@ from helpers import put_run, stored_run
 
 from fabrikant import chat, config, dispatch, engine, retry_attempts, retry_chains, run_lease, runs
 from fabrikant.launcher import RunHandle, RunOutcome
+from fabrikant.retry_attempts import _AttemptVars
 from fabrikant.retry_chain_store import ChainState, RetryChain
 from fabrikant.retry_triggers import policy_for
 
@@ -244,7 +245,7 @@ def test_manual_retry_queued_record_starts_while_paused(runs_dir, tmp_path, monk
     monkeypatch.setattr(
         retry_chains,
         "_attempt_vars",
-        lambda *a, **k: ({"issue_number": 7, "issue_title": "fresh", "issue_commit_type": "chore"}, False),
+        lambda *a, **k: _AttemptVars({"issue_number": 7, "issue_title": "fresh", "issue_commit_type": "chore"}),
     )
     monkeypatch.setattr(pause, "manual_block_reason", lambda *a: None)
     put_run(
@@ -637,7 +638,7 @@ def test_dispatcher_refreshes_retry_vars_and_trigger_before_execution(dispatcher
         "issue_body": "fresh body",
         "issue_commit_type": "fix",
     }
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda *a, **k: (fresh, False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda *a, **k: _AttemptVars(fresh))
     monkeypatch.setattr(pause, "manual_block_reason", lambda *a: None)
     put_run(
         "p",
@@ -684,7 +685,7 @@ def test_dispatcher_discards_retry_record_when_trigger_is_gone(dispatcher_env, r
     _write_retry_chain(store, state=ChainState.PENDING, claimed_run_id="r1", trigger_key="issue:o/r#7")
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _retry_spec()})
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda *a, **k: (None, False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda *a, **k: _AttemptVars(None, dismissed=True))
     monkeypatch.setattr(pause, "manual_block_reason", lambda *a: None)
     put_run(
         "p",
@@ -725,7 +726,7 @@ def test_dispatcher_start_failure_releases_and_books_retry_chain(dispatcher_env,
     monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
     monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": _retry_spec()})
     fresh = {"issue_number": 7, "issue_title": "t", "issue_commit_type": "chore"}
-    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda *a, **k: (fresh, False))
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda *a, **k: _AttemptVars(fresh))
     put_run(
         "p",
         {
@@ -784,6 +785,57 @@ def test_dispatcher_aborts_retry_chain_if_blocked_after_prepare(dispatcher_env, 
     assert rec["status"] == "error" and rec["trigger"] == "" and rec["error"] == "paused"
     chain = store.get("p", "l", "issue:o/r#7")
     assert chain is not None and chain.claimed_run_id == "" and chain.state is ChainState.PENDING
+    assert launcher.requests == []
+
+
+def test_dispatcher_blocked_issue_stays_queued_without_error_records(dispatcher_env, runs_dir, tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from fabrikant.hosting import Issue
+    from fabrikant.runstore import STORE as RUN_STORE
+
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(config, "utcnow", lambda: now)
+    spec = _retry_spec()
+    spec["loops"]["l"]["triggers"][0]["skip_blocked"] = True
+    store = retry_chains.ChainStore(path=tmp_path / "chains.json")
+    _write_retry_chain(store, state=ChainState.PENDING, claimed_run_id="r1", trigger_key="issue:owner/repo#7")
+    monkeypatch.setattr(retry_chains, "ChainStore", lambda: store)
+    monkeypatch.setattr(retry_chains, "load_projects", lambda: {"p": spec})
+    monkeypatch.setattr(
+        retry_chains,
+        "_load_item",
+        lambda *a, **k: (Issue(7, "t", "b", "open", [], ""), False),
+    )
+    monkeypatch.setattr(retry_chains, "get_provider", lambda repo, spec=None: object())
+    monkeypatch.setattr("fabrikant.scheduler._unresolved_blockers", lambda *a: ["#9"])
+    put_run(
+        "p",
+        {
+            "id": "r1",
+            "project": "p",
+            "loop": "l",
+            "status": "queued",
+            "trigger": "on_issue:#7",
+            "queued_vars": {"issue_number": 7},
+            "attempt": 1,
+            "retry_of": "r0",
+            "trigger_key": "issue:owner/repo#7",
+        },
+    )
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    assert dispatcher.run_once() == 0
+    rec = stored_run("r1", "p")
+    assert rec["status"] == "queued" and "error" not in rec
+    chain = store.get("p", "l", "issue:owner/repo#7")
+    assert chain is not None and chain.state is ChainState.PENDING and chain.claimed_run_id == "r1"
+    due = now + retry_chains.BLOCKED_START_DEFER
+    assert chain.next_attempt_at == due.isoformat()
+    assert dispatcher.run_once() == 0
+    assert stored_run("r1", "p")["status"] == "queued"
+    assert store.get("p", "l", "issue:owner/repo#7").next_attempt_at == due.isoformat()
+    assert len(RUN_STORE.load_records()) == 1
     assert launcher.requests == []
 
 

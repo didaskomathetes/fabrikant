@@ -1,4 +1,4 @@
-"""The server's route table (``fabrikant.server.ROUTES``): matching, authorization and completeness."""
+"""The server's route table (``fabrikant.server.handler.ROUTES``): matching, authorization and completeness."""
 
 from __future__ import annotations
 

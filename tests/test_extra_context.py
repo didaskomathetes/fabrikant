@@ -246,6 +246,21 @@ def test_cmd_source_runs_with_process_env_identity(tmp_path, monkeypatch):
     assert f'<context name="env">\nproj-dev|proj-dev||{proj}\n</context>' in out
 
 
+def test_cmd_source_on_gitlab_project_names_the_host(tmp_path, monkeypatch):
+    """extra_context commands get the provider selection (`hosting.subprocess_env`), not just process_env."""
+    from fabrikant.hosting import spec_context
+
+    monkeypatch.delenv("FABRIKANT_HOSTING", raising=False)
+    monkeypatch.delenv("FABRIKANT_GITLAB_HOST", raising=False)
+    spec = {"hosting": "gitlab", "gitlab_host": "gitlab.example.org"}
+    with spec_context(spec), gitops.project_github(spec):
+        out, _ = _render(
+            tmp_path,
+            [{"name": "env", "cmd": 'echo "$FABRIKANT_HOSTING|$FABRIKANT_GITLAB_HOST"', "trusted": True}],
+        )
+    assert '<context name="env">\ngitlab|gitlab.example.org\n</context>' in out
+
+
 def test_file_and_cmd_resolve_against_step_workdir(tmp_path):
     sub = tmp_path / "sub"
     sub.mkdir()

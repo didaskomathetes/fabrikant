@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from fabrikant import sandbox, server
+from fabrikant import sandbox
 from fabrikant.execution import registry
+from fabrikant.server import handler as server
 
 
 class _Runtime:

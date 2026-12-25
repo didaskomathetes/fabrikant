@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from fabrikant import gitauth
+from fabrikant.gitops import auth as gitauth
 from fabrikant.hosting import GitLabProvider, spec_context
 from fabrikant.hosting.github import GitHubProvider
 from fabrikant.hosting.select import provider_for_remote

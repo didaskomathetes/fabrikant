@@ -37,7 +37,7 @@ from typing import Any
 from .. import config
 from ..context import untrusted_blocks
 from ..failures import classify_exception
-from ..gitenv import hardened_git_env
+from ..gitops.env import hardened_git_env
 from ..i18n import t
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import MASKED_VALUE, REDACTED, is_secret_key, redact_for_agent, redact_text, secret_shapes

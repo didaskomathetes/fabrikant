@@ -503,10 +503,115 @@ def test_shell_without_verdict_has_no_field(tmp_path):
 
 
 # ---------------------------------------------------------------- github_identity (ADR 0010)
+HOST_TOKEN_VARS = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_REVIEWER_TOKEN",
+    "FABRIKANT_GITLAB_TOKEN",
+    "FABRIKANT_GITLAB_BUILDER_TOKEN",
+    "FABRIKANT_GITLAB_REVIEWER_TOKEN",
+)
+
+
+def _host_token_presence(env):
+    """Which code-host token variables are non-empty (names/booleans only, never token values)."""
+    return {name: bool(env.get(name)) for name in HOST_TOKEN_VARS}
+
+
+def _capture_host_env(monkeypatch):
+    calls = []
+
+    def fake_execute(cmd, workdir, env, *args, **kwargs):
+        calls.append(env)
+        return subprocess.CompletedProcess("sh", 0, "ok\n", "")
+
+    monkeypatch.setattr(shell_step, "_execute", fake_execute)
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("host", "with_env_file"), [("github", False), ("github", True), ("gitlab", False), ("gitlab", True)]
+)
+def test_host_shell_step_without_identity_complete_token_set(tmp_path, monkeypatch, host, with_env_file):
+    """A host shell step without an identity never carries GitLab role tokens; on GitLab it carries no
+    GitHub token either, also with a project token file (ADR 0062 amendment decision 5)."""
+    from fabrikant import gitops
+    from fabrikant.hosting import spec_context
+
+    tokens = {
+        "GH_TOKEN": "base-gh-token-1234",
+        "GITHUB_TOKEN": "base-github-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "base-reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "base-gitlab-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "base-builder-token-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "base-gitlab-reviewer-1234",
+        "COPILOT_GITHUB_TOKEN": "copilot-login-token-1234",
+    }
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    spec = {"hosting": host}
+    if with_env_file:
+        proj = tmp_path / "proj.env"
+        proj.write_text("GITHUB_TOKEN=project-dev-token-1234\nGITHUB_REVIEWER_TOKEN=project-rev-token-1234\n")
+        spec[gitops.SPEC_ENV_FILE_KEY] = str(proj)
+    calls = _capture_host_env(monkeypatch)
+    with spec_context(spec), gitops.project_github(spec):
+        res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true"}, NOOP)
+    assert res["ok"] is True
+    env = calls[0]
+    expected = {
+        "GH_TOKEN": host == "github",
+        "GITHUB_TOKEN": host == "github",
+        "GITHUB_REVIEWER_TOKEN": host == "github" and not with_env_file,
+        "FABRIKANT_GITLAB_TOKEN": True,
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": False,
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": False,
+    }
+    assert _host_token_presence(env) == expected
+    assert bool(env.get("COPILOT_GITHUB_TOKEN") == tokens["COPILOT_GITHUB_TOKEN"])
+
+
+@pytest.mark.parametrize(
+    ("role", "role_token_var"),
+    [("dev", "FABRIKANT_GITLAB_BUILDER_TOKEN"), ("reviewer", "FABRIKANT_GITLAB_REVIEWER_TOKEN")],
+)
+def test_host_shell_step_gitlab_identity_complete_token_set(tmp_path, monkeypatch, role, role_token_var):
+    """A host shell step with an identity on GitLab carries only the role's token as the general
+    ``FABRIKANT_GITLAB_TOKEN``; every other code-host token is empty."""
+    from fabrikant import gitops
+    from fabrikant.hosting import spec_context
+
+    tokens = {
+        "GH_TOKEN": "github-gh-token-1234",
+        "GITHUB_TOKEN": "github-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "github-reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "gitlab-general-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "gitlab-builder-token-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "gitlab-reviewer-token-1234",
+    }
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    calls = _capture_host_env(monkeypatch)
+    spec = {"hosting": "gitlab"}
+    with spec_context(spec), gitops.project_github(spec):
+        res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "github_identity": role}, NOOP)
+    assert res["ok"] is True
+    env = calls[0]
+    assert _host_token_presence(env) == {
+        "GH_TOKEN": False,
+        "GITHUB_TOKEN": False,
+        "GITHUB_REVIEWER_TOKEN": False,
+        "FABRIKANT_GITLAB_TOKEN": True,
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": False,
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": False,
+    }
+    assert bool(env["FABRIKANT_GITLAB_TOKEN"] == tokens[role_token_var])
+
+
 def test_shell_github_identity_sets_role_token(tmp_path, monkeypatch):
     """`github_identity: reviewer` → `gh` in the command runs with that role's token."""
     monkeypatch.setattr(
-        "fabrikant.steps.shell.github_env", lambda role: {"PATH": os.environ["PATH"], "GH_TOKEN": f"tok-{role}"}
+        "fabrikant.steps.shell.identity_env", lambda role: {"PATH": os.environ["PATH"], "GH_TOKEN": f"tok-{role}"}
     )
     # Print only the role part: the token itself is masked in the output.
     step = {"type": "shell", "cmd": 'echo "role=${GH_TOKEN#tok-}"', "github_identity": "reviewer"}
@@ -519,7 +624,7 @@ def test_shell_github_identity_keeps_project_env(tmp_path, monkeypatch):
     """The identity env is laid OVER the project env: `github_env` carries no HOME (and PATH only with
     the gh wrapper), yet `gh`/`git` in the command need both."""
     monkeypatch.setenv("HOME", "/home/someone")
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
+    monkeypatch.setattr("fabrikant.steps.shell.identity_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
     step = {"type": "shell", "cmd": 'echo "$HOME|$GH_TOKEN"', "github_identity": "dev"}
     res = _step_shell(_ctx(tmp_path), step, NOOP)
     assert res["ok"] is True
@@ -541,7 +646,7 @@ def test_shell_github_identity_missing_token_fails_as_environment(tmp_path, monk
     def _missing(role):
         raise RuntimeError("GITHUB_REVIEWER_TOKEN not available")
 
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", _missing)
+    monkeypatch.setattr("fabrikant.steps.shell.identity_env", _missing)
     res = _step_shell(_ctx(tmp_path), {"type": "shell", "cmd": "true", "github_identity": "reviewer"}, NOOP)
     assert res["ok"] is False
     assert res["failure_kind"] == "environment"
@@ -571,7 +676,7 @@ def test_shell_sandboxed_env_cannot_choose_identity_or_token_file(tmp_path, monk
 
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setattr(
-        "fabrikant.steps.shell.github_env",
+        "fabrikant.steps.shell.identity_env",
         lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", gitops.GH_IDENTITY_VAR: role},
     )
     calls = _capture_run_shell(monkeypatch)
@@ -606,7 +711,7 @@ def test_shell_sandboxed_runs_in_container_with_scrubbed_env(tmp_path, monkeypat
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("SOME_HOST_SECRET", "s3cret")
     monkeypatch.setattr(
-        "fabrikant.steps.shell.github_env",
+        "fabrikant.steps.shell.identity_env",
         lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok", "FABRIKANT_ENV_FILE": "/h"},
     )
     calls = _capture_run_shell(monkeypatch)
@@ -627,7 +732,7 @@ def test_shell_sandboxed_expiring_token_fails_fast_as_transient(tmp_path, monkey
     monkeypatch.setenv(gitops.ENV_FILE_VAR, str(tmp_path / "missing.env"))
     monkeypatch.setenv("GITHUB_TOKEN", "ghs_expiring")
     monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", "2000-01-01T00:00:00Z")
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
+    monkeypatch.setattr("fabrikant.steps.shell.identity_env", lambda role: {"GH_TOKEN": "tok", "GITHUB_TOKEN": "tok"})
     calls = _capture_run_shell(monkeypatch)
     messages: list[str] = []
     res = _step_shell(
@@ -646,6 +751,37 @@ def test_shell_sandboxed_expiring_token_fails_fast_as_transient(tmp_path, monkey
     assert any(expected in message for message in messages)
 
 
+@pytest.mark.parametrize(("spec", "refused"), [({"hosting": "gitlab"}, False), ({"hosting": "github"}, True)])
+def test_shell_sandboxed_token_expiry_applies_only_to_github(tmp_path, monkeypatch, spec, refused):
+    """An expired GitHub token present in the server env must not stop a GitLab sandboxed step."""
+    from fabrikant import gitops
+    from fabrikant.hosting import spec_context
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(tmp_path / "missing.env"))
+    monkeypatch.setenv("GITHUB_TOKEN", "expired-github-token")
+    monkeypatch.setenv("GITHUB_TOKEN_EXPIRES_AT", "2000-01-01T00:00:00Z")
+    monkeypatch.setattr(
+        "fabrikant.steps.shell.identity_env",
+        lambda role: {"FABRIKANT_GITLAB_TOKEN": "gitlab-token-1234", "GH_TOKEN": "github-token-1234"},
+    )
+    calls = _capture_run_shell(monkeypatch)
+    with spec_context(spec):
+        res = _step_shell(
+            _ctx(tmp_path),
+            {"type": "shell", "cmd": "true", "sandboxed": True, "github_identity": "dev"},
+            NOOP,
+        )
+    if refused:
+        assert res["ok"] is False
+        assert res["reason"] == "github-token-expiry"
+        assert calls == []
+    else:
+        assert res["ok"] is True
+        assert len(calls) == 1
+
+
 def test_shell_sandboxed_without_identity_gets_no_token(tmp_path, monkeypatch):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("GH_TOKEN", "host-token")
@@ -661,7 +797,7 @@ def test_shell_sandboxed_passes_the_identity_marker_without_the_token_file_path(
 
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setattr(
-        "fabrikant.steps.shell.github_env",
+        "fabrikant.steps.shell.identity_env",
         lambda role: {
             "GH_TOKEN": "tok",
             "GITHUB_TOKEN": "tok",
@@ -820,7 +956,7 @@ def test_shell_sandbox_mounts_only_helpers_named_in_the_template(tmp_path, monke
 
 def test_shell_sandboxed_with_identity_runs_the_spec_helper(tmp_path, monkeypatch):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok"})
+    monkeypatch.setattr("fabrikant.steps.shell.identity_env", lambda role: {"GH_TOKEN": "tok"})
     calls = _capture_run_shell(monkeypatch)
     ctx, spec_dir = _same_named_helper(tmp_path)
     step = {"type": "shell", "cmd": "sh scripts/which.sh", "sandboxed": True, "github_identity": "reviewer"}
@@ -860,7 +996,7 @@ def test_shell_sandbox_helpers_ignore_substituted_values_and_dotdot(tmp_path, mo
 
 def test_shell_sandboxed_with_identity_prefers_spec_helper_and_mounts_it(tmp_path, monkeypatch):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "tok"})
+    monkeypatch.setattr("fabrikant.steps.shell.identity_env", lambda role: {"GH_TOKEN": "tok"})
     calls = _capture_run_shell(monkeypatch)
     ctx, spec_dir = _same_named_helper(tmp_path)
     step = {
@@ -928,7 +1064,7 @@ def test_shell_identity_token_is_redacted_from_output(tmp_path, monkeypatch):
 
     monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
     monkeypatch.setattr(secrets, "_runtime_secrets", [])
-    monkeypatch.setattr("fabrikant.steps.shell.github_env", lambda role: {"GH_TOKEN": "rotated-token-value"})
+    monkeypatch.setattr("fabrikant.steps.shell.identity_env", lambda role: {"GH_TOKEN": "rotated-token-value"})
     step = {"type": "shell", "cmd": 'echo "got $GH_TOKEN"', "github_identity": "reviewer"}
     res = _step_shell(_ctx(tmp_path), step, NOOP)
     assert res["summary"] == "got [REDACTED]" and "rotated-token-value" not in res["output"]
@@ -945,7 +1081,7 @@ def test_shell_sandboxed_reviewer_gets_only_the_reviewer_token(tmp_path, monkeyp
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("GITHUB_REVIEWER_TOKEN", "ambient-reviewer-token")
     monkeypatch.setattr(
-        "fabrikant.steps.shell.github_env",
+        "fabrikant.steps.shell.identity_env",
         lambda role: {"GH_TOKEN": f"{role}-token", "GITHUB_TOKEN": f"{role}-token", "FABRIKANT_ENV_FILE": "/h"},
     )
     calls = _capture_run_shell(monkeypatch)

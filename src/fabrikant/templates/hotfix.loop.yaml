@@ -1,5 +1,5 @@
 # Loop template `hotfix` (ADR 0067): issue with a hotfix label → fast fix branch →
-# lint/test → PR on a release branch → one review round → human gate → merge.
+# lint/test → PR on a release branch → one review round → human gate (always) → merge.
 # Unlike `develop`: single review round, tight timeouts, `skip_blocked: false`
 # (a hotfix cuts ahead of dependency gates), and the base is a release branch.
 # Usage (ADR 0047):  hotfix: {use: hotfix, with: {repo: ..., prompt_file: ..., base: release/1.0, ...}}
@@ -16,6 +16,7 @@ params:
   reviewer_model: null  # cross-model reviewer ≠ builder (ADR 0001)
   reviewer_backend: copilot  # agent backend of the reviewer
   gate_provider: copilot  # pinned: a UI toggle must not switch the merge gate
+  gate_timeout: 180  # timeout of the human_gate LLM criticality check, in seconds
   base: null  # release branch — hotfixes rarely target main
   branch_prefix: fabrikant/hotfix  # work branch is <prefix>/<issue number>
   title_prefix: hotfix  # starts the PR title and commit subject; "{issue_commit_type}" follows the issue label
@@ -28,9 +29,16 @@ params:
   fix_timeout: 900  # timeout per fix round, in seconds
   builder_timeout: 1800  # timeout of the builder agent step, in seconds
   poll: 30  # seconds between two polls of the trigger
+# Default retry policy (ADR 0036 amendment 2026-12-24): a loop or project `retry:` block replaces it.
+default_retry:
+  max: 3
+  backoff: [5m, 30m, 2h]
+  "on": [interrupted, transient]
+  max_wait: 24h
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
-  tier: 2
+  # Tier 1: the human_gate always asks before the merge; a tier-2 gate would add a redundant pause after it.
+  tier: 1
   triggers:
     - type: on_issue
       repo: "{repo}"
@@ -104,7 +112,9 @@ loop:
       type: human_gate
       repo: "{repo}"
       provider: "{gate_provider}"
+      timeout: "{gate_timeout}"
       adr_paths: "{adr_paths}"
+      always: true  # a person approves every hotfix merge (ADR 0067)
     - name: merge
       type: pr_merge
       repo: "{repo}"

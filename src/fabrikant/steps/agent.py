@@ -3,7 +3,7 @@
 Agent backend session execution lives in :mod:`fabrikant.steps.agent_session` and its
 observability in :mod:`fabrikant.steps.agent_observability`; every moved name is re-exported
 here as the identical object, and the imports below stay on this module so existing patch
-targets (``create_backend``, ``github_env``, ``OneShotCliBackend``, ``time`` …) keep working.
+targets (``create_backend``, ``identity_env``, ``OneShotCliBackend``, ``time`` …) keep working.
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from ..failures import (
     is_github_auth_failure,
     is_strong_github_auth_failure,
 )
-from ..gitops import cleared_tokens, github_env, subprocess_env, token_expiry_problem, token_overrides
+from ..gitops import cleared_tokens, identity_env, subprocess_env, token_expiry_problem, token_overrides
 from ..i18n import t as _t
 from ..memory import gateway as memory_gateway
 from ..memory import run_proposals as memory_proposals
@@ -55,10 +55,13 @@ from .agent_observability import (
     _FAILURE_TEXT_MIN_KEPT,
     _GITHUB_COMMAND,
     _GITHUB_TOOL,
+    _POD_REASON,
+    _POD_TERMINATED_REASON,
     _SHELL_TOOL,
     _agent_usage,
     _auth_excerpt,
     _auth_text,
+    _block_github_retry,
     _context_exhausted,
     _done_session_summary,
     _emit_agent_message,
@@ -67,12 +70,15 @@ from .agent_observability import (
     _emit_liveness,
     _emit_new_agent_messages,
     _exit_code_failure,
+    _failure_output_fields,
     _failure_tail,
     _github_auth_blocked,
     _github_auth_evidence,
     _has_model_output,
     _liveness,
     _log_final_text,
+    _lost_sandbox_failure,
+    _lost_sandbox_summary,
     _may_reach_github,
     _message_tool_candidates,
     _Progress,
@@ -80,6 +86,7 @@ from .agent_observability import (
     _record_cost,
     _record_evidence,
     _restart_reason,
+    _sandbox_lost_reason,
     _session_failed,
     _session_failure,
     _tool_call_auth_evidence,
@@ -121,8 +128,10 @@ from .agent_session import (
     _poll_agent_session,
     _poll_attempt,
     _refresh_identity_env,
+    _refresh_stale_partial,
     _resolve_agent_stale_after,
     _run_agent_attempt,
+    _salvage_or_cancel,
     _sandbox_github_token_error,
     _start_agent_attempt,
     _step_agent_backend,
@@ -158,6 +167,7 @@ __all__ = [
     "_await_attempt",
     "Billing",
     "billing_for_step",
+    "_block_github_retry",
     "Callable",
     "_cancel_and_flush_agent",
     "cancellation",
@@ -187,6 +197,7 @@ __all__ = [
     "failed",
     "Failure",
     "_exit_code_failure",
+    "_failure_output_fields",
     "_failure_tail",
     "_FAILURE_TEXT_CHARS",
     "_FAILURE_TEXT_MIN_KEPT",
@@ -202,7 +213,7 @@ __all__ = [
     "_github_auth_evidence",
     "github_auth_excerpt",
     "_GITHUB_COMMAND",
-    "github_env",
+    "identity_env",
     "_GITHUB_TOOL",
     "_handle_failed_agent_session",
     "_has_model_output",
@@ -214,6 +225,8 @@ __all__ = [
     "known_backends",
     "_liveness",
     "_log_final_text",
+    "_lost_sandbox_failure",
+    "_lost_sandbox_summary",
     "_may_reach_github",
     "memory_gateway",
     "_memory_offered",
@@ -227,6 +240,8 @@ __all__ = [
     "_poll_agent_session",
     "_poll_attempt",
     "_POLL_INTERVAL_MAX_S",
+    "_POD_REASON",
+    "_POD_TERMINATED_REASON",
     "_POLL_INTERVAL_MIN_S",
     "_Progress",
     "pushpolicy",
@@ -236,6 +251,7 @@ __all__ = [
     "_record_evidence",
     "_redact",
     "_refresh_identity_env",
+    "_refresh_stale_partial",
     "render_extra_context",
     "_resolve_agent_stale_after",
     "resolve_relative",
@@ -246,8 +262,10 @@ __all__ = [
     "RUN_ID_ENV",
     "run_id_env",
     "_RUN_ID_PROMPT_NOTE",
+    "_salvage_or_cancel",
     "sandbox",
     "_sandbox_github_token_error",
+    "_sandbox_lost_reason",
     "_session_failed",
     "_session_failure",
     "_SHELL_TOOL",

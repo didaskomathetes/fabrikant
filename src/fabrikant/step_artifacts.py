@@ -26,8 +26,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import gitstage, runartifacts
+from . import runartifacts
 from .config import HARNESS_DIR, HARNESS_PRIVATE_DIR
+from .gitops import stage as gitstage
 from .i18n import t
 
 log = logging.getLogger(__name__)

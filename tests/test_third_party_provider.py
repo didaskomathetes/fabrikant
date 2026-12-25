@@ -147,15 +147,16 @@ def test_missing_updated_at_is_reported_once(provider, started, logs):
 
 
 def test_retry_does_not_trust_unknown_origin_and_says_why(provider, logs):
-    assert retry_chains._attempt_vars("pr:o/r#7", SPEC) == (None, False)
+    unknown = retry_chains._attempt_vars("pr:o/r#7", SPEC)
+    assert (unknown.vars, unknown.dismissed) == (None, True)
     out = logs()
     assert "OldProvider" in out and "PullRequest.from_fork" in out
 
 
 def test_retry_with_forks_accepted_keys_on_the_head(provider):
-    values, api_error = retry_chains._attempt_vars("pr:o/r#7", SPEC, accept_forks=True)
-    assert values is not None and not api_error
-    assert retry_chains._trigger_for_key("pr:o/r#7", values, per_update=True) == "on_pr:#7@abc123"
+    result = retry_chains._attempt_vars("pr:o/r#7", SPEC, accept_forks=True)
+    assert result.vars is not None and result.reason == "" and not result.dismissed
+    assert retry_chains._trigger_for_key("pr:o/r#7", result.vars, per_update=True) == "on_pr:#7@abc123"
 
 
 class DuckProvider:

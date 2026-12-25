@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from pathlib import Path
@@ -9,7 +10,8 @@ from typing import Any, cast
 
 import pytest
 
-from fabrikant import gitops, specs
+from fabrikant import connections, gitops, specs
+from fabrikant.connections import Connection, ConnectionKind
 from fabrikant.failures import ConfigError
 from fabrikant.i18n import t
 from fabrikant.steps import pr_review
@@ -789,6 +791,253 @@ def test_fix_round_passes_variant_to_agent(monkeypatch, tmp_path):
     assert "variant" not in steps[0]  # review round stays untouched
 
 
+# ---------------------------------------------------------------- fix round connection of the builder
+_OC_REVIEWER_PW = "opencode-reviewer-password"
+_CC_REVIEWER_SECRET = "sk-ant-oat01-reviewer-connection"
+_CC_BUILDER_SECRET = "sk-ant-oat01-builder-connection"
+_OC_DEFAULT_PW = "opencode-default-connection-password"
+
+
+def _save_agent_connection(
+    name: str,
+    driver: str,
+    secret: str = "",
+    *,
+    auth_mode: str = "",
+    model: str = "sonnet",
+    endpoint: str = "",
+    username: str = "",
+    is_default: bool = False,
+) -> None:
+    if driver == "opencode" and not endpoint:
+        endpoint = "http://127.0.0.1:4096"
+        model = "p/m" if model == "sonnet" else model
+    if driver == "claude_code" and secret and not auth_mode:
+        auth_mode = "api_key" if secret.startswith("sk-ant-api") else "subscription"
+    connections.save_connection(
+        Connection(
+            name=name,
+            kind=ConnectionKind.AGENT,
+            driver=driver,
+            endpoint=endpoint,
+            model=model,
+            username=username,
+            secret=secret,
+            auth_mode=connections.AuthMode(auth_mode) if auth_mode else None,
+            is_default=is_default,
+        )
+    )
+
+
+def test_fix_step_drops_reviewer_opencode_connection_for_claude_builder():
+    _save_agent_connection("reviewer-oc", "opencode", _OC_REVIEWER_PW, username="reviewer-user")
+    reviewer = connections.apply_to_step({"type": "pr_review", "connection": "reviewer-oc"})
+    ctx = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_connection": ""}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"]) == ("claude_code", "sonnet")
+    assert all(k not in fix for k in ("connection", "password", "username", "endpoint"))
+    assert _OC_REVIEWER_PW not in repr(fix)
+
+
+def test_fix_step_drops_reviewer_claude_secret_for_opencode_builder():
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET)
+    reviewer = connections.apply_to_step({"type": "pr_review", "connection": "reviewer-cc"})
+    ctx = {"last_agent_backend": "opencode", "last_agent_model": "p/m", "last_agent_connection": ""}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"]) == ("opencode", "p/m")
+    assert all(k not in fix for k in ("connection", "password", "username", "endpoint"))
+    assert _CC_REVIEWER_SECRET not in repr(fix)
+
+
+def test_fix_step_uses_builder_connection_with_connectionless_reviewer():
+    _save_agent_connection("builder-cc", "claude_code", _CC_BUILDER_SECRET)
+    reviewer = connections.apply_to_step({"type": "pr_review", "backend": "codex", "model": "critic"})
+    assert "password" not in reviewer
+    ctx = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_connection": "builder-cc"}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert fix["backend"] == "claude_code"
+    assert fix["connection"] == "builder-cc" and fix["password"] == _CC_BUILDER_SECRET
+    assert fix["auth_mode"] == "subscription"
+
+
+def test_fix_step_uses_builder_connection_not_reviewer_connection():
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET)
+    _save_agent_connection("builder-cc", "claude_code", _CC_BUILDER_SECRET)
+    reviewer = connections.apply_to_step({"type": "pr_review", "connection": "reviewer-cc"})
+    ctx = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_connection": "builder-cc"}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert fix["connection"] == "builder-cc" and fix["password"] == _CC_BUILDER_SECRET
+    assert _CC_REVIEWER_SECRET not in repr(fix)
+
+
+def test_fix_step_with_other_fix_backend_drops_builder_connection_and_resolves_default():
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET)
+    _save_agent_connection("builder-cc", "claude_code", _CC_BUILDER_SECRET)
+    _save_agent_connection("default-oc", "opencode", _OC_DEFAULT_PW, is_default=True)
+    reviewer = connections.apply_to_step({"type": "pr_review", "connection": "reviewer-cc", "fix_backend": "opencode"})
+    ctx = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_connection": "builder-cc"}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert fix["backend"] == "opencode"
+    assert fix["password"] == _OC_DEFAULT_PW and fix["endpoint"] == "http://127.0.0.1:4096"
+    assert all(secret not in repr(fix) for secret in (_CC_REVIEWER_SECRET, _CC_BUILDER_SECRET))
+
+
+def test_fix_step_with_other_fix_backend_without_default_has_no_secret():
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET)
+    _save_agent_connection("builder-cc", "claude_code", _CC_BUILDER_SECRET)
+    reviewer = connections.apply_to_step({"type": "pr_review", "connection": "reviewer-cc", "fix_backend": "opencode"})
+    ctx = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_connection": "builder-cc"}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert fix["backend"] == "opencode"
+    assert all(k not in fix for k in ("connection", "password", "username", "endpoint"))
+
+
+def test_fix_step_with_other_fix_backend_uses_its_default_model_and_drops_builder_variant():
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET, model="reviewer-model")
+    _save_agent_connection("default-oc", "opencode", _OC_DEFAULT_PW, model="p/default", is_default=True)
+    reviewer = connections.apply_to_step(
+        {"type": "pr_review", "connection": "reviewer-cc", "variant": "reviewer-variant", "fix_backend": "opencode"}
+    )
+    ctx = {
+        "last_agent_backend": "claude_code",
+        "last_agent_model": "sonnet",
+        "last_agent_variant": "high",
+        "last_agent_connection": "builder-cc",
+    }
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"], fix["variant"]) == ("opencode", "p/default", "")
+
+
+def test_fix_step_with_other_fix_backend_without_default_uses_no_builder_model_or_variant():
+    _save_agent_connection("builder-cc", "claude_code", _CC_BUILDER_SECRET, model="builder-model")
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET, model="reviewer-model")
+    reviewer = connections.apply_to_step(
+        {
+            "type": "pr_review",
+            "connection": "reviewer-cc",
+            "variant": "reviewer-variant",
+            "fix_backend": "opencode",
+        }
+    )
+    ctx = {
+        "last_agent_backend": "claude_code",
+        "last_agent_model": "builder-model",
+        "last_agent_variant": "high",
+        "last_agent_connection": "builder-cc",
+    }
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"], fix["variant"]) == ("opencode", "", "")
+
+
+def test_fix_step_with_other_fix_backend_keeps_explicit_fix_model_and_variant():
+    _save_agent_connection("default-oc", "opencode", _OC_DEFAULT_PW, model="p/default", is_default=True)
+    reviewer = connections.apply_to_step(
+        {
+            "type": "pr_review",
+            "backend": "copilot",
+            "model": "critic",
+            "fix_backend": "opencode",
+            "fix_model": "p/fix",
+            "fix_variant": "low",
+        }
+    )
+    ctx = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_variant": "high"}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert (fix["backend"], fix["model"], fix["variant"]) == ("opencode", "p/fix", "low")
+
+
+def test_fix_step_without_recorded_builder_connection_does_not_apply_default():
+    _save_agent_connection("default-cc", "claude_code", _CC_BUILDER_SECRET, is_default=True)
+    reviewer = connections.apply_to_step({"type": "pr_review", "backend": "codex", "model": "critic"})
+    fix = pr_review._fix_step({"last_agent_backend": "claude_code", "last_agent_model": "sonnet"}, reviewer)
+    assert fix["backend"] == "claude_code"
+    assert all(k not in fix for k in ("connection", "password", "username", "endpoint"))
+    assert _CC_BUILDER_SECRET not in repr(fix)
+
+
+_OC_TARGET = {"endpoint": "http://127.0.0.1:4096", "username": "reviewer-user", "password": _OC_REVIEWER_PW}
+
+
+@pytest.mark.parametrize(
+    ("step", "is_default"),
+    [
+        ({"connection": "oc", "fix_model": "p/fix"}, False),
+        ({"fix_model": "p/fix"}, True),
+        ({"connection": "oc", "fix_model": "p/fix", "fix_backend": "opencode"}, False),
+    ],
+    ids=["named", "default", "named-with-same-fix-backend"],
+)
+def test_fix_step_without_builder_keeps_the_reviewer_connection(monkeypatch, step, is_default):
+    monkeypatch.delenv("FABRIKANT_AGENT_BACKEND", raising=False)
+    _save_agent_connection("oc", "opencode", _OC_REVIEWER_PW, username="reviewer-user", is_default=is_default)
+    fix = pr_review._fix_step({}, connections.apply_to_step({"type": "pr_review", **step}))
+    assert (fix["backend"], fix["model"]) == ("opencode", "p/fix")
+    kept = _OC_TARGET.items() <= fix.items()
+    assert kept, "endpoint or credentials of the reviewer are missing"
+
+
+def test_fix_step_keeps_values_the_spec_sets_for_builder_and_reviewer():
+    reviewer = connections.apply_to_step({"type": "pr_review", "backend": "opencode", "model": "p/m", **_OC_TARGET})
+    ctx = {"last_agent_backend": "opencode", "last_agent_model": "p/b", "last_agent_connection": ""}
+    fix = pr_review._fix_step(ctx, reviewer)
+    kept = _OC_TARGET.items() <= fix.items()
+    assert fix["model"] == "p/b" and kept
+
+
+def test_fix_step_of_a_run_paused_before_the_connection_was_recorded_keeps_the_default():
+    _save_agent_connection("oc", "opencode", _OC_REVIEWER_PW, username="reviewer-user", is_default=True)
+    reviewer = connections.apply_to_step({"type": "pr_review", "model": "p/m"})
+    fix = pr_review._fix_step({"last_agent_backend": "opencode", "last_agent_model": "p/b"}, reviewer)
+    kept = _OC_TARGET.items() <= fix.items()
+    assert kept
+
+
+def test_fix_step_without_backend_keeps_the_reviewers_default_backend_values(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_AGENT_BACKEND", raising=False)
+    reviewer = connections.apply_to_step({"type": "pr_review", "model": "critic", **_OC_TARGET})
+    ctx = {"last_agent_backend": "opencode", "last_agent_model": "p/b", "last_agent_connection": ""}
+    fix = pr_review._fix_step(ctx, reviewer)
+    assert fix["backend"] == "opencode" and fix["model"] == "p/b"
+    assert _OC_TARGET.items() <= fix.items()
+
+
+def test_fix_step_without_backend_drops_reviewer_values_for_another_fix_backend(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_AGENT_BACKEND", raising=False)
+    reviewer = connections.apply_to_step(
+        {"type": "pr_review", "model": "critic", "fix_backend": "claude_code", **_OC_TARGET}
+    )
+    fix = pr_review._fix_step({}, reviewer)
+    assert fix["backend"] == "claude_code"
+    assert all(k not in fix for k in ("endpoint", "password"))
+    assert _OC_REVIEWER_PW not in repr(fix)
+
+
+def test_fix_step_without_builder_on_the_env_backend_drops_the_reviewer_connection(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "opencode")
+    _save_agent_connection("reviewer-cc", "claude_code", _CC_REVIEWER_SECRET)
+    reviewer = connections.apply_to_step({"type": "pr_review", "connection": "reviewer-cc"})
+    fix = pr_review._fix_step({}, reviewer)
+    leaked = _CC_REVIEWER_SECRET in repr(fix)
+    assert fix["backend"] == "opencode" and not leaked
+
+
+@pytest.mark.parametrize("change", ["deleted", "other-driver"])
+def test_fix_round_fails_when_the_builder_connection_is_gone(monkeypatch, tmp_path, change):
+    _save_agent_connection("builder-cc", "claude_code", _CC_BUILDER_SECRET)
+    _save_agent_connection("default-cc", "claude_code", _CC_REVIEWER_SECRET, is_default=True)
+    if change == "deleted":
+        connections.delete_connection("builder-cc")
+    else:
+        _save_agent_connection("builder-cc", "opencode", _OC_REVIEWER_PW)
+    _, seen = _spy_agent(monkeypatch, [CHANGES, APPROVED])
+    builder = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_connection": "builder-cc"}
+    step = {"type": "pr_review", "repo": "o/r", "backend": "copilot", "model": "critic"}
+    res = pr_review._step_pr_review(_ctx(tmp_path) | builder, step, lambda m: None)
+    assert res["ok"] is False and res["failure_kind"] == "environment"
+    assert "builder-cc" in res["summary"]
+    assert len(seen) == 1  # only the review ran, no session on another account
+
+
 # ---------------------------------------------------------------- fix_checks (before commit/push)
 def _fake_shell(monkeypatch, results):
     """Fake _step_shell: ``results`` = {cmd: result}; records (cmd, timeout)."""
@@ -1058,6 +1307,70 @@ def test_gitlab_idempotency_skips_a_marked_note_for_the_same_sha(monkeypatch):
     )
     assert result["posted"] is False and result["verdict"] == "approved"
     assert state["posts"] == []
+
+
+def test_gitlab_pr_review_reads_with_builder_and_posts_with_reviewer_token(monkeypatch, tmp_path):
+    from fabrikant.hosting import gitlab as gitlab_mod
+    from fabrikant.hosting import spec_context
+
+    builder_token, reviewer_token = "glpat-builder-read-1234", "glpat-reviewer-post-5678"
+    monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["dev"], builder_token)
+    monkeypatch.setenv(gitlab_mod.GITLAB_ROLE_TOKEN_ENV["reviewer"], reviewer_token)
+    monkeypatch.delenv(gitlab_mod.TOKEN_ENV, raising=False)
+    monkeypatch.setenv(gitlab_mod.TOKEN_FILE_ENV, "/nonexistent/gitlab-token")
+    monkeypatch.delenv(gitlab_mod.GITLAB_HOST_ENV, raising=False)
+    monkeypatch.delenv("FABRIKANT_HOSTING", raising=False)
+    _patch(monkeypatch, [APPROVED])
+
+    calls: list[tuple[str, str, str | None]] = []
+
+    def fake_urlopen(req, timeout):
+        method = req.get_method()
+        path = req.full_url.split("/api/v4", 1)[1].split("?", 1)[0]
+        calls.append((method, path, req.get_header("Private-token")))
+        if method == "GET" and path == "/version":
+            payload: object = {"version": "17.0.0"}
+        elif method == "GET" and path == "/user":
+            payload = {"username": "reviewer"}
+        elif method == "GET" and path == "/projects/o%2Fr/merge_requests/7/versions":
+            payload = [{"id": 1}]
+        elif method == "GET" and path == "/projects/o%2Fr/merge_request_diffs/1":
+            payload = {"diffs": [{"new_path": "f.py", "old_path": "f.py", "diff": "@@ -1 +1 @@\n-a\n+b\n"}]}
+        elif method == "GET" and path.endswith("/merge_requests/7/notes"):
+            payload = []
+        elif method == "GET" and path == "/projects/o%2Fr/merge_requests/7":
+            payload = {
+                "iid": 7,
+                "title": "MR",
+                "state": "opened",
+                "web_url": "https://gitlab.example.org/o/r/-/merge_requests/7",
+                "source_branch": "feat",
+                "target_branch": "main",
+                "sha": "a" * 40,
+                "author": {"username": "author"},
+            }
+        elif method == "POST" and path in (
+            "/projects/o%2Fr/merge_requests/7/approve",
+            "/projects/o%2Fr/merge_requests/7/notes",
+        ):
+            payload = {}
+        else:
+            raise AssertionError(f"unexpected GitLab request: {method} {path}")
+        return io.BytesIO(json.dumps(payload).encode())
+
+    monkeypatch.setattr(gitlab_mod.httpsafe, "urlopen", fake_urlopen)
+    with spec_context({"hosting": "gitlab", "gitlab_host": "gitlab.example.org"}):
+        res = pr_review._step_pr_review(_ctx(tmp_path), {"repo": "o/r", "model": "m2", "max_rounds": 0}, lambda m: None)
+
+    assert res["ok"] is True
+    reads = [(path, token) for method, path, token in calls if method == "GET" and path != "/user"]
+    assert reads and all(token == builder_token for _, token in reads)
+    assert ("/projects/o%2Fr/merge_request_diffs/1", builder_token) in reads
+    user_calls = [token for method, path, token in calls if method == "GET" and path == "/user"]
+    assert user_calls == [reviewer_token]
+    posts = [(path, token) for method, path, token in calls if method == "POST"]
+    assert {path.rsplit("/", 1)[-1] for path, _ in posts} == {"approve", "notes"}
+    assert all(token == reviewer_token for _, token in posts)
 
 
 def test_inline_comments_from_findings(monkeypatch, tmp_path):

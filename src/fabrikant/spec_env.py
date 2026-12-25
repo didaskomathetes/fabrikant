@@ -31,7 +31,8 @@ from .gitops import (
     SPEC_ENV_FILE_KEY,
 )
 from .hosting.gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY
-from .hosting.select import GITLAB_BASE_URL_ENV, HOSTING_ENV, HOSTING_KEY
+from .hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
+from .hosting.select import GITLAB_BASE_URL_ENV, HOSTING_ENV, HOSTING_KEY, resolve_kind
 from .i18n import t
 from .pushpolicy import POLICY_ENV, PROTECTED_PATHS_KEY
 
@@ -78,14 +79,17 @@ def _run_id_env() -> str:
     return RUN_ID_ENV
 
 
-def _step_provided(step: Mapping[str, Any]) -> set[str]:
+def _step_provided(step: Mapping[str, Any], host_kind: str = "github") -> set[str]:
     """Names the step itself provides to its command."""
     names = {_run_id_env()}
     env = step.get("env")
     if isinstance(env, Mapping):
         names.update(str(k) for k in env)
     if step.get("github_identity"):
-        names.update((GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GH_IDENTITY_VAR))
+        if host_kind == "gitlab":
+            names.add(GITLAB_TOKEN_ENV)
+        else:
+            names.update((GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GH_IDENTITY_VAR))
     return names
 
 
@@ -164,8 +168,9 @@ def _command_references(command: str, where: str) -> list[EnvReference]:
 def referenced_env(spec: Mapping[str, Any], *, loop_name: str | None = None) -> list[EnvReference]:
     """All command references in ``spec`` (or only loop ``loop_name``), in step/command order."""
     refs: list[EnvReference] = []
+    kind = resolve_kind(spec=dict(spec))
     for where, step in _iter_steps(spec, loop_name):
-        provided = _step_provided(step)
+        provided = _step_provided(step, kind)
         commands: list[tuple[str, Any]] = [(where, step.get("cmd"))]
         fix_checks = step.get("fix_checks")
         if isinstance(fix_checks, list):

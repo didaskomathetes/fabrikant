@@ -22,6 +22,8 @@ from typing import Protocol
 
 from .. import httpsafe, procs, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
+from ..gitops import IDENTITY_ENV_VARS, cleared_tokens, process_env
+from ..hosting.gitlab import TOKEN_FILE_ENV as GITLAB_TOKEN_FILE_ENV
 from ..i18n import t
 from ..runmodel import FailureKind, Run, RunStatus, StepStatus
 from ..secrets import _redact
@@ -209,7 +211,12 @@ def _outcome(run: Run) -> RunOutcome:
     published = any(s.name in PUBLISH_STEPS and s.status is StepStatus.PASS for s in run.steps)
     # Parse tolerantly (invalid → None): a broken record must not stop the dispatcher.
     return RunOutcome(
-        run.id, published, run.failure_kind, parse_retry_after(run.finished), parse_retry_after(run.retry_after)
+        run.id,
+        published,
+        run.failure_kind,
+        parse_retry_after(run.finished),
+        parse_retry_after(run.retry_after),
+        run.retry_blocked,
     )
 
 
@@ -369,16 +376,27 @@ def checkout(ctx: RelayContext, issue: int) -> str:
     return f"relay #{issue} s{plan.session}/{plan.max_sessions}: Checkout ({detail}) · end {plan.hard_deadline}"
 
 
+def _verify_host_env() -> dict[str, str]:
+    """Host env for verify: `process_env()` without hosting tokens or token-file variables.
+
+    Uses `cleared_tokens()` so the host path drops the same hosting tokens as the sandbox path.
+    """
+    drop = {*cleared_tokens(), *IDENTITY_ENV_VARS, GITLAB_TOKEN_FILE_ENV}
+    return {k: v for k, v in process_env().items() if k not in drop}
+
+
 def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
     """Run the verify command where the agent ran: it executes files the session just changed.
 
     With the sandbox on (ADR 0054) it runs in the agent container with the agent env and without a
-    GitHub token; otherwise on the host, like the agent itself. The host path runs in its own
-    process group (`procs.run_group`), so a timeout kills the whole command tree."""
+    hosting token; otherwise on the host, with `PATH`, `HOME` and the hosting selection but no
+    GitHub/GitLab token and no token-file variable (also not the project's `github_env_file`).
+    The host path runs in its own process group (`procs.run_group`), so a timeout kills the whole
+    command tree."""
     if sandbox.sandbox_enabled():
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
-    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout)
+    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout, env=_verify_host_env())
 
 
 def run_verify(command: str, cwd: Path, timeout: int) -> str:

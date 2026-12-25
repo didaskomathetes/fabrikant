@@ -882,10 +882,13 @@ def test_retry_reloads_gitlab_merge_request(monkeypatch, state, accept_closed, e
     paths = []
     _gitlab(monkeypatch, lambda path: paths.append(path) or _mr(7, state=state))
 
-    values, api_error = retry_chains._attempt_vars("pr:o/r#7", accept_closed=accept_closed)
+    result = retry_chains._attempt_vars("pr:o/r#7", accept_closed=accept_closed)
 
-    assert api_error is False
-    assert (values is not None) is expected
-    if values is not None:
-        assert values["pr_author"] == "gl-author"
+    assert (result.vars is not None) is expected
+    assert result.dismissed is (not expected)
+    if result.vars is not None:
+        assert result.reason == ""
+        assert result.vars["pr_author"] == "gl-author"
+    else:
+        assert result.reason == retry_chains._t("retry_chains.trigger_no_longer_exists")
     assert paths == ["/projects/o%2Fr/merge_requests/7"]

@@ -1,11 +1,16 @@
 """Template library (ADR 0067): every bundled template loads, expands and validates;
 `list_templates` + `scaffold_spec` + the `template` CLI subcommand."""
 
+from datetime import timedelta
+
 import pytest
 import yaml
 from helpers import escalation_warnings
 
 from fabrikant import config, pushtarget, templates
+from fabrikant.retry import RetryPolicy
+from fabrikant.retry_chains import policy_for
+from fabrikant.runmodel import FailureKind
 from fabrikant.spec_expand import expand_spec, placeholders
 from fabrikant.specschema import validate_spec
 from fabrikant.steps.escalation import escalation_label
@@ -69,6 +74,15 @@ def test_at_least_five_templates():
     assert set(SAMPLE_PARAMS) == names
 
 
+def test_hotfix_always_asks_once_before_the_merge():
+    """Hotfix gate uses always: true and tier 1, so a critical change asks once before the merge."""
+    loop = yaml.safe_load((config.PACKAGE_DIR / "templates" / "hotfix.loop.yaml").read_text())["loop"]
+    steps = {s["name"]: s for s in loop["steps"]}
+    assert steps["gate"]["type"] == "human_gate" and steps["gate"]["always"] is True
+    assert loop["tier"] == 1
+    assert [s["name"] for s in loop["steps"]].index("gate") < [s["name"] for s in loop["steps"]].index("merge")
+
+
 def test_list_templates_reports_required_params():
     by_name = {t.name: t for t in templates.list_templates()}
     assert by_name["develop"].required and "repo" in by_name["develop"].required
@@ -82,6 +96,112 @@ def test_template_expands_and_validates(name):
     spec = {"name": "t", "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name]}}}
     expanded = expand_spec(spec)
     assert validate_spec(expanded) == []
+
+
+RETRY_DEFAULTS = {
+    "develop": (3, (timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2))),
+    "hotfix": (3, (timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2))),
+    "docs": (1, (timedelta(minutes=5),)),
+    "dogfood": (1, (timedelta(minutes=5),)),
+}
+
+
+@pytest.mark.parametrize("name", sorted(SAMPLE_PARAMS))
+def test_template_default_retry_policy(name):
+    expanded = expand_spec({"name": "t", "loops": {name: {"use": name, "with": SAMPLE_PARAMS[name]}}})
+    policy = policy_for(expanded, name)
+    if name not in RETRY_DEFAULTS:
+        assert policy is None
+        assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+        return
+    max_attempts, backoff = RETRY_DEFAULTS[name]
+    assert policy == RetryPolicy(
+        max=max_attempts,
+        backoff=backoff,
+        on=frozenset({FailureKind.INTERRUPTED, FailureKind.TRANSIENT}),
+        max_wait=timedelta(hours=24),
+    )
+    assert expanded[config.TEMPLATE_RETRY_DEFAULTS_KEY] == {
+        name: {
+            "max": max_attempts,
+            "backoff": [
+                f"{int(b.total_seconds() // 60)}m" if b < timedelta(hours=1) else f"{int(b.total_seconds() // 3600)}h"
+                for b in backoff
+            ],
+            "on": ["interrupted", "transient"],
+            "max_wait": "24h",
+        }
+    }
+    assert "retry" not in expanded["loops"][name]
+
+
+SHADOW_TEMPLATE = """\
+params:
+  repo: null
+default_retry:
+  max: 2
+  backoff: [1m]
+loop:
+  triggers:
+    - type: on_issue
+      repo: '{repo}'
+  steps:
+    - name: s
+      type: shell
+      cmd: 'true'
+"""
+
+
+def test_user_template_shadowing_bundled_name_gets_no_default(tmp_path, monkeypatch):
+    user_dir = tmp_path / "user_templates"
+    user_dir.mkdir()
+    (user_dir / "develop.loop.yaml").write_text(SHADOW_TEMPLATE)
+    monkeypatch.setattr(config, "USER_TEMPLATES_DIR", user_dir)
+    expanded = expand_spec({"name": "t", "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}})
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+
+
+def test_spec_local_template_shadowing_bundled_name_gets_no_default(tmp_path):
+    local = tmp_path / "templates"
+    local.mkdir()
+    (local / "develop.loop.yaml").write_text(SHADOW_TEMPLATE)
+    expanded = expand_spec(
+        {"name": "t", "loops": {"l": {"use": "develop", "with": {"repo": "o/r"}}}},
+        tmp_path / "x.fabrikant.yaml",
+    )
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+
+
+def test_copied_loop_gets_no_template_default():
+    expanded = expand_spec(
+        {
+            "name": "t",
+            "loops": {
+                "l": {
+                    "triggers": [{"type": "on_issue", "repo": "o/r"}],
+                    "steps": [{"name": "s", "type": "shell", "cmd": "true"}],
+                }
+            },
+        }
+    )
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"insert": [{"after": "prepare", "steps": [{"name": "x", "type": "shell", "cmd": "true"}]}]},
+        {"steps": [{"name": "x", "type": "shell", "cmd": "true"}]},
+    ],
+)
+def test_template_default_retry_skipped_with_insert_or_steps(extra):
+    loop = {"use": "docs", "with": SAMPLE_PARAMS["docs"], **extra}
+    expanded = expand_spec({"name": "t", "loops": {"l": loop}})
+    assert policy_for(expanded, "l") is None
+    assert config.TEMPLATE_RETRY_DEFAULTS_KEY not in expanded
 
 
 @pytest.mark.parametrize("name", sorted(SAMPLE_PARAMS))
@@ -387,6 +507,14 @@ def test_autofix_step_runs_sandboxed_right_before_lint(name):
 
 
 @pytest.mark.parametrize("name", ["develop", "hotfix"])
+@pytest.mark.parametrize(("extra", "expected"), [({}, 180), ({"gate_timeout": 900}, 900)])
+def test_gate_timeout_param_reaches_human_gate_step(name, extra, expected):
+    """Issue #57: `gate_timeout` (default 180 s) is passed to the human_gate step timeout."""
+    gate = next(s for s in _expanded_steps(name, **extra) if s["type"] == "human_gate")
+    assert gate["timeout"] == expected
+
+
+@pytest.mark.parametrize("name", ["develop", "hotfix"])
 def test_autofix_cmd_defaults_to_noop(name):
     steps = {s["name"]: s for s in _expanded_steps(name)}
     assert steps["autofix"]["cmd"] == "true"
@@ -446,6 +574,13 @@ def test_review_pr_runs_no_fix_rounds_and_does_not_escalate_them():
     spec = expand_spec({"name": "t", "loops": {"r": {"use": "review-pr", "with": SAMPLE_PARAMS["review-pr"]}}})
     step = _review_step(spec, "r")
     assert step["max_rounds"] == 0 and "escalate_on_fix_failure" not in step
+
+
+def test_review_pr_escalation_check_runs_as_reviewer():
+    steps = {s["name"]: s for s in _expanded_steps("review-pr")}
+    step = steps["escalation-check"]
+    assert step["type"] == "shell" and step["github_identity"] == "reviewer"
+    assert step.get("sandboxed") is not True
 
 
 @pytest.mark.parametrize("human_label", [None, "ask me"])

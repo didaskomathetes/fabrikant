@@ -17,7 +17,9 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   back. A failure of the runtime itself is a non-zero exit **without** a result; callers that need a
   result detect it by ``finish() is False``, never by the exit code alone. Without a result, the exit
   code :data:`EX_UNAVAILABLE` says the runtime was unavailable — unreachable, or the execution pod/exec
-  session went away (the step is ``transient``). When the runtime knows the command never started, its
+  session went away (the step is ``transient``). A lost exec session is followed by a short bounded
+  wait for the pod's terminal status (e.g. ``Evicted``) before diagnostics are captured and the pod is
+  deleted. When the runtime knows the command never started, its
   client records that out of band by writing :data:`NOT_STARTED_FILE` into the exchange's private
   directory (never into output the sandbox can write); an execution may expose it through the optional
   `not_started()` capability below. Callers treat its absence as "may have started" and never guess it
@@ -29,7 +31,11 @@ Contract (every adapter passes ``tests/test_sandbox_runtime_contract.py``):
   `diagnostics()` returning best-effort evidence about the still-running sandbox (Kubernetes pod
   status, ADR 0081), or `not_started()` returning whether the runtime client proved the command never
   started (#1016). Callers capture both *before* `finish()`/`discard()` delete the sandbox/exchange;
-  they never raise and a missing capability counts as unknown (started).
+  they never raise and a missing capability counts as unknown (started). A sandbox execution may also
+  implement :class:`SalvageableExecution` (Docker, Kubernetes, issue #1077): on an agent step timeout
+  it stops only the command inside the sandbox (`stop_agent`), exports the result bundle
+  (`finish_sandbox`) and checks/applies it on the host (`finish_host`). All three methods belong
+  together; without them a timeout discards as before.
 - Secret values never appear in the argv: the client process gets them through :attr:`Execution.env`;
   the argv names only the keys.
 - :meth:`SandboxRuntime.sweep` removes orphans of earlier processes (call only at server start);
@@ -112,6 +118,39 @@ class Execution(Protocol):
 
     def discard(self) -> None:
         """Stop the execution and drop its result (idempotent, best effort, never raises)."""
+        ...
+
+
+@runtime_checkable
+class SalvageableExecution(Protocol):
+    """Optional capability of an isolated :class:`Execution`: take over a timed-out agent's work.
+
+    On an agent step timeout the caller stops only the command inside the sandbox, lets the
+    entrypoint export its result bundle, then checks and applies it on the host (issue #1077).
+    All three methods belong together; an execution without them is discarded on timeout as before."""
+
+    def stop_agent(self, timeout: float) -> None:
+        """Stop only the command inside the sandbox, leaving the entrypoint to export its result.
+
+        Raises:
+            SandboxError: the runtime could not reach or stop the running sandbox."""
+        ...
+
+    def finish_sandbox(self) -> bool:
+        """Stop the runtime once the result bundle is out; True when a result bundle exists.
+
+        Does not touch the host worktree and does not drop the exchange (the caller applies or
+        discards it).
+
+        Raises:
+            SandboxError: the runtime could not be stopped."""
+        ...
+
+    def finish_host(self) -> None:
+        """Check and apply the result bundle on the host, then drop the exchange.
+
+        Raises:
+            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied."""
         ...
 
 

@@ -6,6 +6,7 @@ artifact as a typed error, and stay safe under concurrent writers to the same ru
 
 from __future__ import annotations
 
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -303,15 +304,15 @@ class TestDirectoryStore:
         store = DirectoryStore(tmp_path)
         kind = ArtifactKind.WORKSPACE_BUNDLE
         store.put(PROJECT, RID, kind, b"old")
-        original = Path.replace
+        original = os.replace
 
-        def boom(self, target):
+        def boom(src, dst):
             raise OSError("disk full")
 
-        monkeypatch.setattr(Path, "replace", boom)
+        monkeypatch.setattr(os, "replace", boom)
         with pytest.raises(ArtifactStoreError):
             store.put(PROJECT, RID, kind, b"new")
-        monkeypatch.setattr(Path, "replace", original)
+        monkeypatch.setattr(os, "replace", original)
         assert store.get(PROJECT, RID, kind) == b"old"
         target = store.path(PROJECT, RID, kind)
         assert [p.name for p in target.parent.iterdir()] == [target.name]

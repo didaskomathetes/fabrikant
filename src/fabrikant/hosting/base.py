@@ -29,6 +29,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..config import GITHUB_HOST as GITHUB_HOST  # re-export
+from ..config import GITHUB_SSH_HOST
 from ..failures import FailureKind
 
 # --------------------------------------------------------------------------- errors
@@ -321,21 +322,55 @@ class WebhookEvent:
     raw: dict = field(default_factory=dict, repr=False)
 
 
-def repo_host(ref: str | None) -> str | None:
-    """The host of a repo reference, or ``None`` for a bare ``owner/name`` slug.
+_DEFAULT_PORTS = {"https": 443, "http": 80}
 
-    Understands ``http(s)://`` URLs and ``git@host:owner/name`` SSH refs. Shared by
-    provider selection and the adapters' own host resolution (so a factory can resolve
-    its host without importing :mod:`fabrikant.hosting.select`).
+
+def _url_host(url: str) -> str:
+    """The host (and port, unless it is the scheme's default or an ssh port) of a URL; raises when it is unreadable."""
+    unreadable = HostingConfigError("repo reference has no readable host")  # never with a part of the URL
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:  # its text quotes a part of the URL, possibly of a password: not chained
+        raise unreadable from None
+    if not host or "@" in parts.path:  # an `@` in the path: a `/` in the password cut the host off
+        raise unreadable
+    if parts.scheme == "ssh" or port == _DEFAULT_PORTS.get(parts.scheme):
+        port = None
+    if ":" in host:  # IPv6: ``hostname`` drops the brackets an address needs
+        host = f"[{host}]"
+    return f"{host}:{port}" if port is not None else host
+
+
+def repo_host(ref: str | None) -> str | None:
+    """The host (and port, if any) of a repo reference, or ``None`` for a bare ``owner/name`` slug.
+
+    Understands ``http(s)://`` and ``ssh://`` URLs as well as ``git@host:owner/name`` SSH refs.
+    User name and password embedded in a URL are never part of the returned host. Local paths
+    and ``file://`` remotes name no host (``None``). A value containing ``://`` whose host
+    cannot be read raises :class:`HostingConfigError` without echoing the value. Shared by
+    provider selection and the adapters' own host resolution (so a factory can resolve its
+    host without importing :mod:`fabrikant.hosting.select`).
     """
     if not ref:
         return None
     ref = ref.strip()
-    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
-        return urlsplit(ref).netloc.lower() or None
+    if not ref:
+        return None
+    if ref.lower().startswith("file://") or ref.startswith(("/", "./", "../", "~/")):
+        return None
+    if "://" in ref:
+        return _url_host(ref)
     if ref.startswith("git@"):
         return ref.partition("@")[2].partition(":")[0].lower() or None
     return None
+
+
+def is_github_host(host: str | None) -> bool:
+    """Whether ``host`` (as :func:`repo_host` returns it, with an optional port) names GitHub."""
+    if not host:
+        return False
+    return host.split(":", 1)[0].lower() in (GITHUB_HOST, GITHUB_SSH_HOST)
 
 
 # --------------------------------------------------------------------------- the port

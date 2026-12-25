@@ -2,7 +2,9 @@
 
 Curated, documented loop templates for fabrikant (ADR 0067). A template
 is an [ADR 0047](../../../docs/adr/0047-spec-sources-vars-templates.md) file in this folder
-(`params:` + `loop:`) that a spec can instantiate with `use:`/`with:`.
+(`params:` + `loop:`, optionally `default_retry:`) that a spec can instantiate with `use:`/`with:`.
+`default_retry:` is the template's default retry policy (ADR 0036 amendment 2026-12-24); loop/project
+`retry:` blocks replace it, and it does not apply to cron-triggered or `insert:`/`steps:` loops.
 
 **Resolution order** (first hit wins): the user dir (`FABRIKANT_DATA/templates`)
 overrides the bundled dir (this folder) — same order as the engine.
@@ -41,7 +43,7 @@ early as `outcome` (before lint/test); a push refused by the host for the missin
 | `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | yes (after `human_gate` for critical changes) |
 | `review-pr` | cross-model review of labeled PRs (ADR 0003) | `repo`, `prompt_file`, `reviewer_model` | n/a (no merge step) |
 | `docs` | documentation issues → PR | `repo`, `prompt_file`, `builder_model` | **no** (no merge step; PR creation needs approval) |
-| `hotfix` | fast fix onto a release branch | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model`, `base` | yes (after `human_gate`, always) |
+| `hotfix` | fast fix onto a release branch | `repo`, `prompt_file`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model`, `base` | yes (after a `human_gate` that always pauses, before the merge) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | `repo`, `test_pathspec`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | **no** (no merge step; the engineer approves test, root cause and push) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
@@ -113,8 +115,10 @@ loops:
       base: release/1.0                          # required — release branch
 ```
 
-Hotfixes cut ahead of dependency gates (`skip_blocked: false`) and always pass
-a `human_gate` before the squash merge.
+Hotfixes cut ahead of dependency gates (`skip_blocked: false`). The `human_gate` runs its criticality check and
+uses `always: true`, so a person approves every merge before it happens: a critical change names its reasons in
+the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no second approval
+after the merge.
 
 ### dogfood — the on-ramp for new projects
 

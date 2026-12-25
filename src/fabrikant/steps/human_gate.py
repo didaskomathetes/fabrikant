@@ -2,7 +2,10 @@
 
 Human approval ONLY for critical decisions: ADR change, large
 refactoring/architecture change, data loss, GDPR, …. Not critical →
-the loop continues autonomously (auto-merge).
+the loop continues autonomously (auto-merge). With ``always: true``
+(e.g. the `hotfix` template, ADR 0067) the check still runs and fails
+as today, but every run pauses — naming critical reasons if there are
+any, otherwise saying that the loop always asks.
 
 Detection (combined, fail-closed):
   - Heuristics: ADR paths, diff size (files/lines), keywords
@@ -10,9 +13,9 @@ Detection (combined, fail-closed):
     ``provider:`` (otherwise the active chat provider, switchable in the UI)
   - Statically "always human" remains `approval: true` in the loop spec.
 
-Critical → the step returns `needs_approval` → the engine pauses the run
-(needs_approval). The ctx flag `human_gate_passed` is persisted before the pause;
-on resume I recognize the flag and let the run through
+Critical (or ``always: true``) → the step returns `needs_approval` → the engine
+pauses the run (needs_approval). The ctx flag `human_gate_passed` is persisted
+before the pause; on resume I recognize the flag and let the run through
 without repeating the check.
 
 Step def:
@@ -25,6 +28,7 @@ Step def:
     keywords: [...]        # default: config.HUMAN_GATE_KEYWORDS
     llm: true              # LLM opinion (default true)
     provider: claude       # optional, like llm step; likewise model, max_tokens, timeout
+    always: false          # pause even when the check finds nothing critical
 """
 
 from __future__ import annotations
@@ -126,21 +130,27 @@ def _step_human_gate(ctx: dict, step: dict, emit) -> dict:
         if llm_reason:
             reasons.append(llm_reason)
 
-    if not reasons:
+    if not reasons and not step.get("always"):
         return {
             "ok": True,
             "summary": t("steps.human_gate.human_gate_pr_not_critical", pr_number=pr_number),
             "usage": usage,
         }
-    # Critical: set the flag BEFORE the pause (persisted via record["vars"],
+    # Pause: set the flag BEFORE the pause (persisted via record["vars"],
     # so the resume run does not repeat the check).
     ctx["human_gate_passed"] = "true"
-    what = t("human_gate.critical", reasons=" · ".join(reasons))
-    emit(t("steps.human_gate.human_gate_critical_emit", what=what))
+    if reasons:
+        what = t("human_gate.critical", reasons=" · ".join(reasons))
+        emit(t("steps.human_gate.human_gate_critical_emit", what=what))
+        summary = t("steps.human_gate.human_gate_pr_critical_pause", pr_number=pr_number)
+    else:
+        what = t("human_gate.always")
+        emit(t("steps.human_gate.human_gate_always_emit", what=what))
+        summary = t("steps.human_gate.human_gate_pr_always_pause", pr_number=pr_number)
     return {
         "ok": True,
         "needs_approval": True,
         "approval": {"reason": "criticality", "what": what},
-        "summary": t("steps.human_gate.human_gate_pr_critical_pause", pr_number=pr_number),
+        "summary": summary,
         "usage": usage,
     }

@@ -178,8 +178,10 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_ENV_FILE` | `~/.config/fabrikant/fabrikant.env` | Env file with the GitHub tokens |
 | `FABRIKANT_COMMIT_VIA` | `git` | How commits are pushed: `git` or `api` (the project's `commit_via` wins) |
 | `FABRIKANT_REVIEWER_LOGIN` | — | Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do |
-| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host (the spec's `gitlab_host` wins) |
-| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token |
+| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host fallback (order: URL in the step's `repo`, `gitlab_host`, URL in `github`, this variable, `gitlab.com`) |
+| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token (fallback for every role) |
+| `FABRIKANT_GITLAB_BUILDER_TOKEN` (secret) | — | GitLab project access token for the builder (`dev`) role |
+| `FABRIKANT_GITLAB_REVIEWER_TOKEN` (secret) | — | GitLab project access token for the reviewer (`reviewer`) role |
 | `FABRIKANT_GITLAB_TOKEN_FILE` | `~/.config/gitlab/token` | File holding the GitLab token |
 
 ### Set by fabrikant or its tests
@@ -193,6 +195,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
 | `FABRIKANT_RUN_REQUEST` | Serialized run request read by `fabrikant run-job` in the orchestrator container |
+| `FABRIKANT_SANDBOX_AGENT_ID` | Marker of one sandbox run on the agent's processes, used to stop all of them |
 | `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
@@ -252,14 +255,61 @@ loops:
       skip_blocked: false  # GitLab has no issue dependencies
 ```
 
-and the token in `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`). A personal access token with
-the `api` scope covers the API and git; a project or group access token also needs `write_repository`. A sandboxed
-agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+and a token. The simplest setup sets `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`) for every
+role; separate builder and reviewer tokens are described below. A personal access token with the `api` scope
+covers the API and git; a project or group access token used as the builder also needs `write_repository`. A
+sandboxed agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+
+**Scoped identities.** GitLab has no GitHub Apps, but a project access token has a role and scopes and acts as its
+own bot user. Use one token per role for separate builder and reviewer accounts (ADR 0062 amendment 2026-12-24):
+
+| Role | Token variable | Suggested rights |
+|---|---|---|
+| `dev` (builder) | `FABRIKANT_GITLAB_BUILDER_TOKEN` | Developer; `api`, `read_repository`, `write_repository` |
+| `reviewer` | `FABRIKANT_GITLAB_REVIEWER_TOKEN` | Developer; `api`, `read_repository` (cannot push over Git) |
+
+A role without its own token falls back to `FABRIKANT_GITLAB_TOKEN`, then the token file. Set both role tokens
+for separate accounts; when only one is set, `fabrikant validate` warns that the other role acts with the general
+token (naming the missing variable). With neither or both set there is no warning. Every write through the API
+needs the indivisible `api` scope, so a reviewer token can still write issues or files through the API within its
+role; only the Git push is blocked by scope. Narrowing is by role and repository scope, not by resource.
+
+What a step receives on a GitLab project:
+
+| Step | GitLab token in its environment |
+|---|---|
+| in-process step (`pr`, `pr_review`, `pr_merge`, `issue`, `git`) | none; the provider uses the role's token (`pr_review` reads as `dev` and posts as `reviewer`, the others use `dev`) |
+| host `shell` step with `github_identity` | the token of that role, as `FABRIKANT_GITLAB_TOKEN` |
+| `agent` step, or `shell` with `sandboxed: true`, with `github_identity` and `allow_agent_token: true` (ADR 0054) | the token of that role, as `FABRIKANT_GITLAB_TOKEN` |
+| host `shell` step without a `github_identity` | never a role token; the general token as before |
+| `agent` or sandboxed step without a `github_identity` | none |
+
+Despite its name, `github_identity` selects the role on both hosts. A step of a GitLab project never receives a
+GitHub token, also not through the token delivery of the sandbox runtimes; the GitHub token-expiry check does not
+apply to it. `fabrikant validate` warns when an agent or sandboxed shell step opts into `github_identity` with
+`allow_agent_token: true`: the sandbox then holds a static GitLab project access token that stays valid until
+someone rotates it. Every GitLab token is registered for masking before use, also one read from the token file.
+
+Project access tokens belong to one project each. Since the environment variables are server-wide, a server that
+runs several GitLab projects uses group access tokens (which cover multiple projects) or the general
+`FABRIKANT_GITLAB_TOKEN` alone; project access tokens in the role variables suit one project per fabrikant
+installation.
+
+`pr_merge` runs as the builder (`dev`). With a Developer builder token, GitLab's default protection (only
+Maintainers may merge) refuses a merge into the default branch; set the project's **Allowed to merge** setting for
+Developers so the builder can merge, rather than making the builder a Maintainer (a leaked Maintainer token could
+change the protected branch).
+
+The GitLab host is resolved in this order (first match wins): a non-GitHub URL in the step's `repo`,
+`gitlab_host`, a non-GitHub URL in `github`, `FABRIKANT_GITLAB_HOST`, `gitlab.com`. A URL in `github` therefore
+wins over the variable (and over the old behaviour that only looked at `gitlab_host` / `FABRIKANT_GITLAB_HOST`).
+With `gitlab_base_url` the API calls go to that URL; without `gitlab_host`, a step's `FABRIKANT_GITLAB_HOST` then
+names its host too.
 
 `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
-when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or `gitlab_host`, else
-`FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an HTTP header in git's environment, not in the
-remote URL. Other hosts, SSH remotes and remotes with their own credentials use git's own setup.
+when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or the host resolved in the order
+above. The token goes to git as an HTTP header in git's environment, not in the remote URL. Other hosts, SSH remotes
+and remotes with their own credentials use git's own setup.
 
 **Works on GitLab** (tested against GitLab CE in CI, `tests/test_gitlab_integration.py`):
 
@@ -268,8 +318,8 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
 - steps `git`, `pr`, `pr_review` (approval through GitLab's approve call, other verdicts as notes),
   `human_gate`, `pr_merge`, `escalation`, and `issue` (with `number: "{pr_number}"` on the merge request);
 - templates: `develop` end to end (with `skip_blocked: false`, see below), `review-pr` and `escalation`.
-  `pr-status.py escalation-check` and `escalate` work on merge requests without `gh`. `docs`, `dogfood` and
-  `hotfix` use the same steps but are not run end to end in CI.
+  `pr-status.py escalation-check` and `escalate` run as the reviewer role and work on merge requests without `gh`.
+  `docs`, `dogfood` and `hotfix` use the same steps but are not run end to end in CI.
 
 **GitHub only:**
 
@@ -283,9 +333,7 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
   message, `queue: auto` merges directly as before;
 - the other `pr-status.py` commands (`post-review`, `merge-check`, `new-comments`, `threads`, ...), which drive
   `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
-  with the review marker for `escalation-check` to find it;
-- dual identity (ADR 0010) and `github_identity`: GitLab uses one token, so builder and reviewer are the same
-  account.
+  with the review marker for `escalation-check` to find it.
 
 **Still different on GitLab:** the engine posts `pr_review` verdicts as merge request notes (GitLab has no review
 object). An approval is bound to the reviewed commit through the approve call's `sha`, so GitLab refuses it when
@@ -293,8 +341,9 @@ the head moved; a plain note has no commit binding, so for a note only the engin
 applies (a push in between is not rejected). `list_reviews` reads the notes back, so the verdict marker keeps a
 second run for the same SHA from posting another note. Inline comments are folded into the note body (no per-line
 anchoring). A merge request opened by the reviewing account (own MR) gets a `COMMENT` note instead of an approval,
-because one token is both builder and reviewer; a project whose approval rules forbid approval by the author would
-otherwise refuse it.
+because GitLab refuses approval by the author; this happens when builder and reviewer share one token (the
+single-token fallback), while separate role tokens make the reviewer a different account. A project whose
+approval rules forbid approval by the author would otherwise refuse it.
 
 ## Minimal spec
 

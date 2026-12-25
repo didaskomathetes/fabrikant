@@ -310,7 +310,7 @@ def _isolated_spec_sources(tmp_path, monkeypatch):
 def _dispose_sql_stores():
     """Close SQL run stores (own DB URL in the tmp state dir per test) after the test."""
     yield
-    sql = sys.modules.get("fabrikant.runstore_sql")
+    sql = sys.modules.get("fabrikant.runs.store_sql") or sys.modules.get("fabrikant.runstore_sql")
     if sql is not None:
         sql.dispose_stores()
 
