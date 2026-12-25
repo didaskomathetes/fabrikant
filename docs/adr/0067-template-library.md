@@ -1,6 +1,6 @@
 # ADR 0067: Template Library — Curated, Documented Loop Templates
 
-**Status:** Accepted (2026-11-24); references fixed 2026-12-02
+**Status:** Accepted (2026-11-24); references fixed 2026-12-02; amended 2026-12-25: a person approves every `hotfix` merge
 **Relates to:** ADR 0047 (spec sources, vars & templates), `docs/roadmap.md` First win 3, `src/fabrikant/spec_expand.py`
 
 ## Context
@@ -37,7 +37,8 @@ the new ones:
 - **No auto-merge for docs/dogfood** — they have no merge step, and `approval: true` on the PR
   step makes a human approve before the PR is opened. Only
   `develop`/`hotfix` merge automatically, and `hotfix` always passes a
-  `human_gate`.
+  `human_gate`. (Amended 2026-12-25: a person approves every `hotfix` merge, not only one that the gate judges
+  critical.)
 - **`hotfix` cuts ahead of dependency gates** (`skip_blocked: false`, ADR 0031
   opt-out) and targets a release branch (`base` is a required parameter).
 - **`dogfood` is intentionally minimal** — one loop, no refine, no review loop,
