@@ -109,7 +109,9 @@ A run whose `publish` did not complete is a failure. Without `relay.retry` it bl
 ADR 0035) are retried after the backoff, at most `max` additional times; if the run reports a `retry_after` (e.g.
 a rate-limit reset), the retry waits until then, at most `max_wait`. The relay steps report their class through
 the exit code (75 = `transient`: network, GitHub 5xx, rate limit; 78 = `environment`: 401/403, wrong
-`bot_login`). `unknown` always blocks.
+`bot_login`). `unknown` always blocks. A run with `retry_blocked` also blocks at once, even when its
+failure class is `transient` (for example after a lost sandbox on a step acting on GitHub): the agent may
+already have pushed or commented, so an automatic retry could repeat those actions.
 
 ## Limits
 

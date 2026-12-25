@@ -1298,6 +1298,47 @@ def test_agent_lost_sandbox_with_github_identity_is_not_restarted(monkeypatch):
     assert fake.attempt == 1
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"text": "I will fix the rate limit handling."},
+        {"text": "API overloaded, retrying"},
+        {"retryable": True, "text": "API overloaded, retrying"},
+        {"failure_kind": "transient", "text": "rate limit"},
+    ],
+)
+def test_agent_lost_sandbox_transient_output_with_github_identity_is_not_restarted(monkeypatch, extra):
+    """#1098: output or a backend retryable flag of the lost session never bypasses `retry_blocked`."""
+    _set_identity_token(monkeypatch)
+    lost = {**_LOST_SANDBOX, "sandbox_lost": True, **extra}
+    fake = _OneShotRetryFake([[lost]] * 3)
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is False and res["failure_kind"] == "transient" and res["retry_blocked"] is True
+    assert fake.attempt == 1
+
+
+def test_agent_lost_sandbox_transient_output_without_identity_still_restarts(monkeypatch):
+    """#1098: without a GitHub identity a lost sandbox with transient text restarts as before."""
+    lost = {**_LOST_SANDBOX, "sandbox_lost": True, "text": "API overloaded, retrying"}
+    res, fake, _ = _run_retry(monkeypatch, _OneShotRetryFake([[lost], [_done_session()]]))
+    assert res["ok"] is True and fake.attempt == 2
+
+
+def test_agent_lost_sandbox_backend_outcome_with_identity_is_not_restarted(monkeypatch):
+    """#1098: a copilot-style backend `outcome` on a lost sandbox is not `outcome` and not restarted."""
+    _set_identity_token(monkeypatch)
+    lost = {
+        **_LOST_SANDBOX,
+        "sandbox_lost": True,
+        "text": "Prompt is too long",
+        "failure_kind": "outcome",
+    }
+    fake = _OneShotRetryFake([[lost]] * 3)
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step())
+    assert res["ok"] is False and res["failure_kind"] == "transient" and res["retry_blocked"] is True
+    assert fake.attempt == 1
+
+
 def test_agent_lost_sandbox_prose_failure_restarts_as_transient(monkeypatch):
     """A lost sandbox is the cause even when the model already streamed prose: classify by exit
     code instead of `outcome`, restart the session and do not forward `prose_failure`."""
@@ -1500,12 +1541,50 @@ def test_session_failed_lost_sandbox_uses_terminated_container_reason(monkeypatc
     assert res["summary"] == "agent session failed (exit 75): sandbox lost: OOMKilled (session s1)"
 
 
-def test_session_failed_lost_sandbox_keeps_github_identity_classification():
-    last = {"status": "failed", "text": "model not found", "exit_code": 75, "sandbox_lost": True}
-    assert agent_step._session_failure(last, acts_on_github=True).kind == "environment"
-    assert agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True).kind == "environment"
+def test_session_failed_lost_sandbox_is_not_classified_by_agent_text(monkeypatch):
+    """#1098: a lost sandbox ignores the agent's text and backend text classification; the exit
+    code decides, and a GitHub identity blocks the resulting transient retry."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    for text in ("model not found", "Prompt is too long", "invalid api key", "rate limit exceeded"):
+        last = {"status": "failed", "text": text, "exit_code": 75, "sandbox_lost": True}
+        blocked = agent_step._session_failure(last, acts_on_github=True)
+        assert blocked.kind == "transient" and blocked.retry_blocked is True
+        unblocked = agent_step._session_failure(last, acts_on_github=True, restart_on_lost_sandbox=True)
+        assert unblocked.kind == "transient" and unblocked.retry_blocked is False
+        plain = agent_step._session_failure(last)
+        assert plain.kind == "transient" and plain.retry_blocked is False
+    last = {
+        "status": "failed",
+        "text": "Prompt is too long",
+        "failure_kind": "outcome",
+        "exit_code": 75,
+        "sandbox_lost": True,
+    }
+    assert agent_step._session_failure(last, acts_on_github=True).kind == "transient"
     res = agent_step._session_failed(last, "s1", {}, lambda _line: None, acts_on_github=True)
-    assert res["failure_kind"] == "environment" and "retry_blocked" not in res
+    assert res["failure_kind"] == "transient" and res["retry_blocked"] is True
+    assert "sandbox lost" in res["summary"]
+
+
+def test_session_failure_lost_sandbox_keeps_backend_transient_signals():
+    """#1098: without an exit code, a backend's retryable/transient statement still yields transient
+    (and is blocked for a GitHub identity), while other backend text classes are ignored."""
+    retryable = {"status": "failed", "text": "API overloaded", "retryable": True, "sandbox_lost": True}
+    blocked = agent_step._session_failure(retryable, acts_on_github=True)
+    assert blocked.kind == "transient" and blocked.retry_blocked is True
+    transient = {"status": "failed", "text": "x", "failure_kind": "transient", "sandbox_lost": True}
+    assert agent_step._session_failure(transient, acts_on_github=True).retry_blocked is True
+    outcome = {"status": "failed", "text": "x", "failure_kind": "outcome", "sandbox_lost": True}
+    assert agent_step._session_failure(outcome, acts_on_github=True).kind == "unknown"
+    rejected = {
+        "status": "failed",
+        "text": "x",
+        "result_rejected": True,
+        "failure_kind": "transient",
+        "sandbox_lost": True,
+    }
+    failure = agent_step._session_failure(rejected, acts_on_github=True)
+    assert failure.kind == "unknown" and failure.retry_blocked is False
 
 
 def test_session_failed_passes_never_started_and_lost_sandbox_settings():
@@ -1553,15 +1632,19 @@ def test_session_failure_uses_the_exit_code_last(last, kind, restart):
 
 def test_session_failure_exit_code_for_an_agent_acting_on_github():
     """An exit-code-derived transient keeps its class but blocks retries; a text-classified
-    transient error restarts as before."""
+    transient error restarts as before, while a lost sandbox ignores its text (#1098)."""
     blocked = agent_step._session_failure({"text": "x", "exit_code": 75}, acts_on_github=True)
     assert blocked.kind == "transient" and blocked.retry_blocked is True
     env = agent_step._session_failure({"text": "x", "exit_code": 126}, acts_on_github=True)
     assert env.kind == "environment" and env.retry_blocked is False
-    last = {"text": "connection reset", "exit_code": 75}
-    transient = agent_step._session_failure(last, acts_on_github=True)
+    text_transient = {"text": "API overloaded, retrying", "exit_code": 1}
+    transient = agent_step._session_failure(text_transient, acts_on_github=True)
     assert transient.kind == "transient" and transient.retry_blocked is False
-    assert agent_step._restart_reason(last, transient) == "transient"
+    assert agent_step._restart_reason(text_transient, transient) == "transient"
+    lost = {"text": "connection reset", "exit_code": 75, "sandbox_lost": True}
+    lost_failure = agent_step._session_failure(lost, acts_on_github=True)
+    assert lost_failure.kind == "transient" and lost_failure.retry_blocked is True
+    assert agent_step._restart_reason(lost, lost_failure) is None
 
 
 def _identity_retry_step(role="reviewer"):
