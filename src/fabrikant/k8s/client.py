@@ -234,7 +234,8 @@ def _pod_termination(kube: cluster.Cluster, name: str, *, wait_s: float = 0.0) -
     Queried at failure time when the exec fails with a runtime error: the pod still exists as Failed
     (e.g. ``Evicted`` with the kubelet's EmptyDir-limit message), or a 404 says it was already deleted.
     A lost exec session waits up to ``wait_s`` for that status update to arrive instead of capturing a
-    stale ``Running`` status; the pod being gone, a read failure or the deadline ends the wait."""
+    stale ``Running`` status; the pod being gone or the deadline ends the wait. A failed read counts as
+    no reason yet and keeps polling until the deadline (#1098)."""
     deadline = time.monotonic() + max(wait_s, 0.0)
     while True:
         try:
@@ -242,8 +243,8 @@ def _pod_termination(kube: cluster.Cluster, name: str, *, wait_s: float = 0.0) -
         except cluster.ClusterNotFound as e:
             return str(e)
         except Exception:  # noqa: BLE001 - best effort: never mask the original exec failure
-            return None
-        if cause := view.termination():
+            view = None
+        if view is not None and (cause := view.termination()):
             return cause
         remaining = deadline - time.monotonic()
         if remaining <= 0:

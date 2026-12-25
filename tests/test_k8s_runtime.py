@@ -987,6 +987,39 @@ def test_pod_termination_names_eviction_reason_and_kubelet_message():
     assert cluster.parse_pod_status(_pod("Failed")).termination() == "phase=Failed"
 
 
+def test_pod_termination_keeps_waiting_after_a_failed_status_read(monkeypatch):
+    """#1098: one failed status read at the moment the connection breaks does not hide a later reason."""
+    pod = _pod("Failed", reason="Evicted")
+    view = cluster.parse_pod_status(pod)
+    calls: list[str] = []
+
+    class _Kube:
+        def pod_status(self, name, **kw):
+            calls.append(name)
+            if len(calls) == 1:
+                raise cluster.ClusterError("connection reset")
+            return view
+
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.001)
+    cause = client._pod_termination(cast(Any, _Kube()), "p", wait_s=0.1)
+    assert cause is not None and "reason=Evicted" in cause
+    assert len(calls) == 2
+
+
+def test_pod_termination_failed_reads_stop_at_the_deadline(monkeypatch):
+    """#1098: repeated status read failures end as unknown reason when the wait limit is reached."""
+    calls: list[str] = []
+
+    class _Kube:
+        def pod_status(self, name, **kw):
+            calls.append(name)
+            raise cluster.ClusterError("connection reset")
+
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.001)
+    assert client._pod_termination(cast(Any, _Kube()), "p", wait_s=0.01) is None
+    assert len(calls) >= 1
+
+
 def test_pod_diagnostics_is_best_effort():
     """A refused pod read degrades to an unavailable line, never raises."""
 

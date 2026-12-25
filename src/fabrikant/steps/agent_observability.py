@@ -345,10 +345,19 @@ def _session_failure(
     keeps the work), see :func:`_step_agent_backend`. A GitHub auth failure with a configured identity
     is ``transient``: a fresh token can heal it (#534). A runtime that proves the command never
     started (``sandbox_not_started``, #1016) is ``transient`` even with a GitHub identity: no prior
-    action on GitHub is possible. When neither statement nor text names a cause, the exit code decides
-    (:func:`_exit_code_failure`, which explains ``acts_on_github`` and ``restart_on_lost_sandbox``)."""
+    action on GitHub is possible. A lost sandbox (``sandbox_lost``, #1098) is never classified by the
+    agent's text or a backend text classification: the loss is the cause, so classify from the exit
+    code (and a retryable/transient backend signal) while blocking retries for a GitHub identity
+    unless ``restart_on_lost_sandbox`` opts in. When neither statement nor text names a cause, the
+    exit code decides (:func:`_exit_code_failure`)."""
     if last.get("sandbox_not_started"):
         return Failure(FailureKind.TRANSIENT)
+    if last.get("sandbox_lost"):
+        return _block_github_retry(
+            _lost_sandbox_failure(last),
+            acts_on_github=acts_on_github,
+            restart_on_lost_sandbox=restart_on_lost_sandbox,
+        )
     text = str(last.get("text") or "")
     if auth_retryable and (is_github_auth_failure(text) or auth_evidence):
         return Failure(FailureKind.TRANSIENT)
@@ -357,18 +366,37 @@ def _session_failure(
         return reported
     if last.get("retryable"):
         return Failure(FailureKind.TRANSIENT)
-    sandbox_lost = bool(last.get("sandbox_lost"))
-    prose = bool(last.get("prose_failure"))
-    if prose and not sandbox_lost:
+    if last.get("prose_failure"):
         return Failure(FailureKind.OUTCOME)
     if auth_evidence and not is_github_auth_failure(text):
         return Failure(FailureKind.ENVIRONMENT)
-    # A lost sandbox's text is never treated as model prose or context exhaustion: the loss is
-    # the cause, so classify from the exit code (keeping `retry_blocked` for a step acting on GitHub).
-    lost_text = sandbox_lost and (prose or is_context_exhausted(text))
-    failure = Failure() if lost_text else classify_agent_output(text)
+    failure = classify_agent_output(text)
     if failure.kind is FailureKind.UNKNOWN:
         return _exit_code_failure(last, acts_on_github=acts_on_github, restart_on_lost_sandbox=restart_on_lost_sandbox)
+    return failure
+
+
+def _lost_sandbox_failure(last: dict) -> Failure:
+    """Class of a lost sandbox's failure without reading the agent's text (#1098).
+
+    The exit code decides (75 → ``transient``); a backend's explicit retryable/transient signal is
+    kept when the exit code names no cause. A rejected sandbox result stays ``unknown``."""
+    if last.get("result_rejected"):
+        return Failure()
+    code = last.get("exit_code")
+    kind = classify_exit_code(code) if isinstance(code, int) else FailureKind.UNKNOWN
+    if kind is FailureKind.UNKNOWN and (last.get("retryable") or from_result(last).kind is FailureKind.TRANSIENT):
+        kind = FailureKind.TRANSIENT
+    return Failure(kind)
+
+
+def _block_github_retry(failure: Failure, *, acts_on_github: bool, restart_on_lost_sandbox: bool) -> Failure:
+    """Block automatic retries of a ``transient`` failure when the step acts on GitHub (#595/#1016/#1098).
+
+    Keeping the class while setting ``retry_blocked`` withholds session restarts and run retries;
+    the explicit ``restart_on_lost_sandbox`` opt-in lifts the block."""
+    if acts_on_github and failure.kind is FailureKind.TRANSIENT and not restart_on_lost_sandbox:
+        return Failure(failure.kind, failure.retry_after, retry_blocked=True)
     return failure
 
 
@@ -383,10 +411,11 @@ def _exit_code_failure(last: dict, *, acts_on_github: bool, restart_on_lost_sand
     code = last.get("exit_code")
     if last.get("result_rejected") or not isinstance(code, int):
         return Failure()
-    kind = classify_exit_code(code)
-    if acts_on_github and kind is FailureKind.TRANSIENT and not restart_on_lost_sandbox:
-        return Failure(kind, retry_blocked=True)
-    return Failure(kind)
+    return _block_github_retry(
+        Failure(classify_exit_code(code)),
+        acts_on_github=acts_on_github,
+        restart_on_lost_sandbox=restart_on_lost_sandbox,
+    )
 
 
 def _restart_reason(last: dict, failure: Failure) -> str | None:
