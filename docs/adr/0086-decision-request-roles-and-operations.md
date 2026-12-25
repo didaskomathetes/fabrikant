@@ -1,6 +1,7 @@
 # ADR 0086: Decision requests declare role, quorum and sources per operation (amends ADR 0078)
 
-**Status:** Accepted (2026-12-15; merge of #538; the open questions below are still undecided)
+**Status:** Accepted (2026-12-15; merge of #538; the open questions below are still undecided); amended 2026-12-25 by ADR 0078:
+scoped API tokens may decide some operations
 **Relates to:** issue #483; ADR 0030 (roles), ADR 0078 (decision requests), ADR 0079 (project memory); issues #341,
 #343, #394, #478 (specs as versions), #484 (egress), #486, #494, #516
 **Would amend (on acceptance):** ADR 0078 decisions 2, 5 and 7
@@ -21,7 +22,9 @@ creating or archiving a project, sealing a memory. Follow-up designs also began 
 2. **Each kind and operation declares four things:** the required role, the quorum, the sources that may create it,
    and the response type. The server enforces them on creation and on response.
 3. **Creating is not deciding.** Agents, MCP and the UI can only create requests; a human with the required role
-   decides (ADR 0078 decision 5, with "`operator`" replaced by "the role the operation declares").
+   decides (ADR 0078 decision 5, with "`operator`" replaced by "the role the operation declares"). *(Exception since
+   2026-12-25: a token with a `decide` scope, only for the operations that ADR 0078, "Amendment 2026-12-25", lists as
+   delegable. Role, quorum and sources of this table still apply; a token never counts towards four eyes.)*
 4. **Quorum** is one decider, or four eyes (a second admin). Four eyes is a per-operation option and is not satisfied
    by `self_approval`. `unseal` uses it: the approval is valid for 24 h and one reveal. A single-admin installation
    can opt out; the warning is shown once and stays visible in `doctor`.

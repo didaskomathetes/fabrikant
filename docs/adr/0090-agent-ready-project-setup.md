@@ -91,7 +91,8 @@ flowchart LR
         steps needs an admin.
 
      Allowlist additions are requests of their own (#484). Creating requests needs the opt-in `--allow-spec-write`
-     (ADR 0064) and is never offered with `--read-only`. A UI form creates the same requests. `init --yes` is a
+     (ADR 0064; retired by ADR 0078, "Amendment 2026-12-25") and is never offered with
+     `--read-only`. A UI form creates the same requests. `init --yes` is a
      human's action: it applies directly and needs the roles the same changes would need as requests. An agent with
      a shell prepares the plan and leaves `--yes` to the human. **This is a documented rule, not enforced:** an agent
      with a shell can run `--yes` with the printed hash. With `auth: none` (loopback only) `init --yes` is allowed
