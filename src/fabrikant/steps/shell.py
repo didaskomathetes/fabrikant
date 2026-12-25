@@ -309,7 +309,9 @@ class _ArtifactExchange:
         if (exchange.outputs or inputs) and not exchange.has_run:
             emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
         if inputs and exchange.has_run:
-            exchange.loaded = step_artifacts.load_inputs(exchange.project, exchange.run_id, workdir, inputs, emit)
+            exchange.loaded = step_artifacts.load_inputs(
+                exchange.project, exchange.run_id, workdir, inputs, emit, ctx=ctx, step=step
+            )
         return exchange
 
     @property

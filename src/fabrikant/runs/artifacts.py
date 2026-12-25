@@ -73,6 +73,10 @@ class ArtifactNotFound(ArtifactStoreError):
     """No artifact is stored for this reference."""
 
 
+class ArtifactExpired(ArtifactNotFound):
+    """A branch-scoped artifact was stored but is older than :data:`BRANCH_ARTIFACT_TTL` (and was removed)."""
+
+
 class AgentStateError(ArtifactError):
     """The stored agent state is not valid JSON of the expected shape."""
 
@@ -466,7 +470,7 @@ class DirectoryStore(ArtifactStore):
                 created = datetime.fromtimestamp(target.stat().st_mtime, tz=UTC)
                 if _branch_expired(created):
                     target.unlink(missing_ok=True)
-                    raise ArtifactNotFound(
+                    raise ArtifactExpired(
                         t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind))
                     )
                 return target.read_bytes()
@@ -557,7 +561,7 @@ class DatabaseStore(ArtifactStore):
             created_at = created_at.replace(tzinfo=UTC)
         if _branch_expired(created_at):
             self._sql().artifact_branch_delete(project, branch, kind_name(kind), created)
-            raise ArtifactNotFound(t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind)))
+            raise ArtifactExpired(t("runartifacts.not_found", project=project, run_id=branch, kind=kind_name(kind)))
         return data
 
     def delete_branch(self, project: str, branch: str, kind: ArtifactKind | str) -> None:
