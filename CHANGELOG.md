@@ -61,6 +61,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- `pr_review` fix rounds on another `fix_backend` than the builder's no longer start with the builder's model or
+  variant (which that backend may not know, failing the round): without `fix_model`/`fix_variant` they take the
+  backend's default connection model, else the server's configuration, and no variant
+  ([docs/steps.md](docs/steps.md)).
 - `pr_review` fix rounds run on the connection the last `agent` step used, no longer on the reviewer's endpoint and
   credentials with the builder's backend. Loops without an `agent` step keep the reviewer's connection
   ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).

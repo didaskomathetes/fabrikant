@@ -891,6 +891,19 @@ def test_fix_step_with_other_fix_backend_without_default_has_no_secret():
     assert all(k not in fix for k in ("connection", "password", "username", "endpoint"))
 
 
+def test_fix_step_with_other_fix_backend_drops_builder_model_and_variant(monkeypatch):
+    monkeypatch.delenv("FABRIKANT_AGENT_MODEL", raising=False)
+    builder = {"last_agent_backend": "claude_code", "last_agent_model": "sonnet", "last_agent_variant": "medium"}
+    reviewer = connections.apply_to_step({"type": "pr_review", "model": "critic", "fix_backend": "opencode"})
+    fix = pr_review._fix_step(builder, reviewer)
+    assert fix["backend"] == "opencode"
+    assert (fix["model"], fix["variant"]) == ("", "")  # no default connection: the usual fallback applies
+    _save_agent_connection("default-oc", "opencode", _OC_DEFAULT_PW, model="p/default", is_default=True)
+    fix = pr_review._fix_step(builder, reviewer)
+    assert (fix["model"], fix["variant"]) == ("p/default", "")  # the backend's default connection model
+    assert "sonnet" not in repr(fix) and "medium" not in repr(fix)
+
+
 def test_fix_step_without_recorded_builder_connection_does_not_apply_default():
     _save_agent_connection("default-cc", "claude_code", _CC_BUILDER_SECRET, is_default=True)
     reviewer = connections.apply_to_step({"type": "pr_review", "backend": "codex", "model": "critic"})

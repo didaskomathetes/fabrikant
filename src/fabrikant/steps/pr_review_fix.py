@@ -139,9 +139,14 @@ def _fix_step(ctx: dict, step: dict) -> dict:
     backend = str(
         step.get("fix_backend") or builder_backend or os.environ.get("FABRIKANT_AGENT_BACKEND") or reviewer_backend
     ).strip()
-    # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL.
-    model = step.get("fix_model") or ctx.get("last_agent_model") or ""
-    variant = step.get("fix_variant") or ctx.get("last_agent_variant") or ""
+    # Another backend than the builder's (without one: the reviewer's). The builder's model and variant belong to
+    # the builder's backend, so they do not carry over; the backend's own default connection (or the server) decides.
+    other_backend = backend != (builder_backend or reviewer_backend or backend)
+    builder_model = "" if other_backend else ctx.get("last_agent_model")
+    builder_variant = "" if other_backend else ctx.get("last_agent_variant")
+    # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL (or the default connection's model).
+    model = step.get("fix_model") or builder_model or ""
+    variant = step.get("fix_variant") or builder_variant or ""
     out = {
         **step,
         "backend": backend,
@@ -149,8 +154,7 @@ def _fix_step(ctx: dict, step: dict) -> dict:
         "variant": str(variant).strip(),
         "timeout": int(step.get("fix_timeout") or _pr().DEFAULT_FIX_TIMEOUT_S),
     }
-    if backend != (builder_backend or reviewer_backend or backend):
-        # Another backend than the builder's (without one: the reviewer's): that backend's default connection.
+    if other_backend:
         return connections.apply_to_step(connections.without_connection(out))
     if builder_connection:
         return connections.apply_to_step({**connections.without_connection(out), "connection": builder_connection})
