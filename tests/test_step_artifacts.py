@@ -51,7 +51,7 @@ def _produce(repo: Path, body: str = "coverage-v1") -> tuple[dict, list[str]]:
     return _step_shell(_ctx(repo), step, logs.append), logs
 
 
-def _consume(repo: Path, **extra) -> tuple[dict, list[str]]:
+def _consume(repo: Path, run_id: str = RUN_ID, **extra) -> tuple[dict, list[str]]:
     logs: list[str] = []
     step = {
         "type": "shell",
@@ -59,7 +59,14 @@ def _consume(repo: Path, **extra) -> tuple[dict, list[str]]:
         "inputs": [{"kind": "coverage", "path": "coverage.xml"}],
         **extra,
     }
-    return _step_shell(_ctx(repo), step, logs.append), logs
+    return _step_shell(_ctx(repo, run_id=run_id), step, logs.append), logs
+
+
+def _put_branch(repo: Path, branch: str, data: bytes, *, created_at=None) -> None:
+    tree = step_artifacts.tree_hash(str(repo), ["coverage.xml"])
+    runartifacts.configured_store().put_branch(
+        PROJECT, branch, runartifacts.step_kind("coverage"), step_artifacts._encode(tree, data), created_at=created_at
+    )
 
 
 def test_producer_stores_with_tree_hash_and_consumer_gets_file(repo):
@@ -522,3 +529,245 @@ def test_sandboxed_producer_staging_failure_ignores_host_file(repo, monkeypatch)
     assert not runartifacts.configured_store().exists(PROJECT, RUN_ID, runartifacts.step_kind("coverage"))
     assert any(t("steps.shell.artifact_not_staged", error="")[:15] in line for line in logs)
     assert any(t("steps.shell.artifact_missing", kind="coverage", path="coverage.xml") in line for line in logs)
+
+
+def _consume_with_ctx(repo: Path, run_id: str, ctx_extra: dict | None = None, **step_extra):
+    logs: list[str] = []
+    step = {
+        "type": "shell",
+        "cmd": "if [ -f coverage.xml ]; then cat coverage.xml; else echo ABSENT; fi",
+        "inputs": [{"kind": "coverage", "path": "coverage.xml"}],
+        **step_extra,
+    }
+    return _step_shell(_ctx(repo, run_id=run_id, **(ctx_extra or {})), step, logs.append), logs
+
+
+def test_consumer_falls_back_to_branch_scope_for_a_different_run(repo):
+    from fabrikant import pushtarget
+
+    _produce(repo)
+    _put_branch(repo, "feature/branch", b"from-branch")
+    (repo / "coverage.xml").unlink()
+    target = pushtarget.RunTarget(PROJECT, "run-2", "{branch}", {"push_branch": "feature/branch"})
+    with pushtarget.run_context(target):
+        res, logs = _consume_with_ctx(repo, "run-2")
+    assert res["ok"] is True
+    assert "from-branch" in res["output"]
+    assert any(
+        t("steps.shell.input_restored_branch", kind="coverage", path="coverage.xml", branch="feature/branch") in line
+        for line in logs
+    )
+
+
+def test_run_scoped_entry_wins_and_never_calls_provider(repo, monkeypatch):
+    from fabrikant import hosting
+
+    _put_branch(repo, "feature/branch", b"branch-data")
+    tree = step_artifacts.tree_hash(str(repo), ["coverage.xml"])
+    runartifacts.configured_store().put(
+        PROJECT, "run-2", runartifacts.step_kind("coverage"), step_artifacts._encode(tree, b"run-data")
+    )
+    monkeypatch.setattr(hosting, "get_provider", lambda *a, **k: pytest.fail("provider must not be consulted"))
+    res, logs = _consume_with_ctx(
+        repo,
+        "run-2",
+        {
+            "push_branch": "feature/branch",
+            "repository": "o/r",
+            "pr_number": "7",
+            "pr_head_ref": "feature/branch",
+        },
+    )
+    assert "run-data" in res["output"]
+    assert any(t("steps.shell.input_restored", kind="coverage", path="coverage.xml") in line for line in logs)
+
+
+def test_branch_scope_miss_logs_absent_and_step_succeeds(repo):
+    res, logs = _consume_with_ctx(repo, "run-2", {"push_branch": "feature/branch"})
+    assert res["ok"] is True
+    assert "ABSENT" in res["output"]
+    assert any(
+        t(
+            "steps.shell.input_absent_branch",
+            kind="coverage",
+            path="coverage.xml",
+            branch="feature/branch",
+            reason="not-stored",
+        )
+        in line
+        for line in logs
+    )
+
+
+def test_branch_scope_tree_mismatch_and_invalid_and_expired(repo):
+    from datetime import timedelta
+
+    from fabrikant import config
+
+    store = runartifacts.configured_store()
+    store.put_branch(
+        PROJECT, "feature/branch", runartifacts.step_kind("coverage"), step_artifacts._encode("deadbeef", b"x")
+    )
+    res, logs = _consume_with_ctx(repo, "run-2", {"push_branch": "feature/branch"})
+    assert "ABSENT" in res["output"]
+    assert any(
+        t(
+            "steps.shell.input_absent_branch",
+            kind="coverage",
+            path="coverage.xml",
+            branch="feature/branch",
+            reason="tree-changed",
+        )
+        in line
+        for line in logs
+    )
+
+    store.put_branch(PROJECT, "feature/branch", runartifacts.step_kind("coverage"), b"garbage")
+    res, logs = _consume_with_ctx(repo, "run-2", {"push_branch": "feature/branch"})
+    assert "ABSENT" in res["output"]
+    assert any(
+        t(
+            "steps.shell.input_absent_branch",
+            kind="coverage",
+            path="coverage.xml",
+            branch="feature/branch",
+            reason="invalid",
+        )
+        in line
+        for line in logs
+    )
+
+    store.delete_branch(PROJECT, "feature/branch", runartifacts.step_kind("coverage"))
+    expired = config.utcnow() - runartifacts.BRANCH_ARTIFACT_TTL - timedelta(days=1)
+    _put_branch(repo, "feature/branch", b"old", created_at=expired)
+    res, logs = _consume_with_ctx(repo, "run-2", {"push_branch": "feature/branch"})
+    assert "ABSENT" in res["output"]
+    assert any(
+        t(
+            "steps.shell.input_absent_branch",
+            kind="coverage",
+            path="coverage.xml",
+            branch="feature/branch",
+            reason="expired",
+        )
+        in line
+        for line in logs
+    )
+
+
+def test_branch_unresolved_and_provider_failure_leave_absent(repo, monkeypatch):
+    from fabrikant import hosting
+
+    res, logs = _consume_with_ctx(repo, "run-2", {"pr_number": "7"})
+    assert res["ok"] is True
+    assert "ABSENT" in res["output"]
+    assert any("branch could not be resolved" in line and "repository" in line for line in logs)
+
+    def boom(*a, **k):
+        raise RuntimeError("host down")
+
+    monkeypatch.setattr(hosting, "get_provider", boom)
+    res, logs = _consume_with_ctx(repo, "run-2", {"repository": "o/r", "pr_number": "7"})
+    assert res["ok"] is True
+    assert "ABSENT" in res["output"]
+    assert any("branch could not be resolved" in line and "provider lookup failed" in line for line in logs)
+    assert not (repo / "coverage.xml").exists()
+
+
+def test_provider_resolves_pr_head_and_hits_branch_scope(repo, monkeypatch):
+    from types import SimpleNamespace
+
+    from fabrikant import hosting
+
+    _put_branch(repo, "pr-head", b"provider-data")
+    calls: list[tuple] = []
+
+    class Host:
+        def get_pr(self, ref, number):
+            calls.append((ref, number))
+            return SimpleNamespace(head_ref="pr-head")
+
+    monkeypatch.setattr(hosting, "get_provider", lambda *a, **k: Host())
+    res, logs = _consume_with_ctx(repo, "run-2", {"repository": "o/r", "pr_number": "7"})
+    assert "provider-data" in res["output"]
+    assert calls == [("o/r", 7)]
+    assert any(
+        t("steps.shell.input_restored_branch", kind="coverage", path="coverage.xml", branch="pr-head") in line
+        for line in logs
+    )
+
+    (repo / "coverage.xml").unlink()
+    step = {
+        "type": "shell",
+        "cmd": "if [ -f coverage.xml ]; then cat coverage.xml; else echo ABSENT; fi",
+        "inputs": [{"kind": "coverage", "path": "coverage.xml"}],
+        "repo": "o/r",
+        "pr": "7",
+    }
+    res = _step_shell(_ctx(repo, run_id="run-3"), step, logs.append)
+    assert "provider-data" in res["output"]
+
+
+def test_pr_head_in_context_beats_provider_and_bound_branch_beats_both(repo, monkeypatch):
+    from fabrikant import hosting, pushtarget
+
+    _put_branch(repo, "pr-head", b"pr-data")
+    _put_branch(repo, "bound-branch", b"bound-data")
+    monkeypatch.setattr(hosting, "get_provider", lambda *a, **k: pytest.fail("provider must not be consulted"))
+    res, logs = _consume_with_ctx(
+        repo,
+        "run-2",
+        {"repository": "o/r", "pr_number": "7", "pr_head_ref": "pr-head"},
+    )
+    assert "pr-data" in res["output"]
+
+    (repo / "coverage.xml").unlink()
+    target = pushtarget.RunTarget(PROJECT, "run-2", "{branch}", {"push_branch": "bound-branch"})
+    with pushtarget.run_context(target):
+        res, logs = _consume_with_ctx(
+            repo,
+            "run-2",
+            {"repository": "o/r", "pr_number": "7", "pr_head_ref": "pr-head"},
+        )
+    assert "bound-data" in res["output"]
+    assert any(
+        t("steps.shell.input_restored_branch", kind="coverage", path="coverage.xml", branch="bound-branch") in line
+        for line in logs
+    )
+
+
+def test_branch_scope_sandboxed_consumer_receives_input(repo, monkeypatch):
+    _put_branch(repo, "feature/branch", b"sandbox-branch")
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+
+    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None):
+        return subprocess.run(["sh", "-c", cmd], cwd=workdir, capture_output=True, text=True)
+
+    monkeypatch.setattr("fabrikant.sandbox.run_shell", fake)
+    res, logs = _consume_with_ctx(repo, "run-2", {"push_branch": "feature/branch"}, sandboxed=True)
+    assert res["ok"] is True
+    assert "sandbox-branch" in res["output"]
+    assert any(
+        t("steps.shell.input_restored_branch", kind="coverage", path="coverage.xml", branch="feature/branch") in line
+        for line in logs
+    )
+
+
+def test_resolve_branch_validation_and_zero_entries(repo, monkeypatch):
+    from fabrikant import hosting
+
+    assert step_artifacts.resolve_branch(branch="x") == ("x", "")
+    branch, reason = step_artifacts.resolve_branch(branch="")
+    assert branch == "" and "could not be resolved" in reason
+    branch, reason = step_artifacts.resolve_branch({"pr_number": "abc"}, {"repo": "o/r"})
+    assert branch == "" and "invalid PR number" in reason
+    assert step_artifacts.resolve_branch({}, {}, branch="  ")[0] == ""
+
+    class Host:
+        def get_pr(self, ref, number):
+            return type("PR", (), {"head_ref": ""})()
+
+    monkeypatch.setattr(hosting, "get_provider", lambda *a, **k: Host())
+    branch, reason = step_artifacts.resolve_branch({"pr_url": "https://x/pull/9"}, {"repo": "o/r"})
+    assert branch == "" and "no head branch" in reason
+    assert step_artifacts.load_inputs(PROJECT, RUN_ID, str(repo), [], lambda _m: None) == []

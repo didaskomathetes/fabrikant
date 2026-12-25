@@ -26,8 +26,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from . import runartifacts
+from . import cancellation, hosting, pushtarget, runartifacts
 from .config import HARNESS_DIR, HARNESS_PRIVATE_DIR
+from .context import _substitute
 from .gitops import stage as gitstage
 from .i18n import t
 
@@ -234,11 +235,119 @@ def store_outputs(
         emit(f"  ℹ {t('steps.shell.artifact_stored', kind=entry.kind, path=entry.path)}")
 
 
-def load_inputs(project: str, run_id: str, workdir: str, entries: list[StepArtifact], emit) -> list[tuple[str, bytes]]:
+def _first_text(mapping: Mapping[str, object] | None, keys: Iterable[str]) -> str:
+    """The first non-empty string value among ``keys`` (stripped), or ``""``."""
+    for key in keys:
+        value = (mapping or {}).get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _step_value(step: Mapping[str, object] | None, keys: Iterable[str], ctx: Mapping[str, object]) -> str:
+    """A step field substituted from the run context; unresolved placeholders count as absent."""
+    raw = _first_text(step, keys)
+    if not raw:
+        return ""
+    value = _substitute(raw, dict(ctx)).strip()
+    return "" if not value or ("{" in value and "}" in value) else value
+
+
+def get_provider(*args, **kwargs):
+    """The code-host provider for a repository (thin wrapper over :func:`fabrikant.hosting.get_provider`)."""
+    return hosting.get_provider(*args, **kwargs)
+
+
+def _provider_head(repo: str, number: str) -> str:
+    """Head branch of PR ``number`` in ``repo`` through the code-host provider (best effort)."""
+    try:
+        provider = get_provider(repo)
+        return str(provider.get_pr(repo, int(number)).head_ref or "").strip()
+    except cancellation.RunCanceled:
+        raise
+    except Exception as e:  # noqa: BLE001 - artifact fallback never fails a step
+        raise LookupError(f"provider lookup failed: {e}") from e
+
+
+def resolve_branch(
+    ctx: Mapping[str, object] | None = None,
+    step: Mapping[str, object] | None = None,
+    *,
+    branch: str | None = None,
+) -> tuple[str, str]:
+    """Resolve the branch scope for a consumer step's input fallback; ``(branch, unresolved_reason)``.
+
+    Order: the run's own bound push branch; the PR head branch already in the run context
+    (``pr_head_ref``/``pr_head_branch``); the PR head branch through the provider from the repository
+    and PR number supplied by the step or run context. Any missing value or lookup failure returns
+    ``("", reason)`` and never raises (a cancelled run is re-raised)."""
+    context = ctx or {}
+    if branch is not None:
+        return (branch.strip(), "") if branch.strip() else ("", "branch could not be resolved: empty branch")
+    target = pushtarget.current()
+    bound = ""
+    if target is not None:
+        bound = target.branch
+        if not bound:
+            with contextlib.suppress(Exception):
+                bound = pushtarget.run_branch(target.project, target.run_id)
+    bound = bound or _first_text(context, ("push_branch",))
+    if bound:
+        return bound, ""
+    head = _first_text(context, ("pr_head_ref", "pr_head_branch"))
+    if head:
+        return head, ""
+    repo = _step_value(step, ("repo", "repository"), context) or _first_text(context, ("repository", "repo", "github"))
+    if not repo:
+        spec = hosting.current_spec()
+        repo = str(spec.get("github") or "").strip() if isinstance(spec, Mapping) else ""
+    number = _step_value(step, ("pr", "pr_number"), context) or _first_text(context, ("pr_number", "pr"))
+    if not number:
+        url = _first_text(context, ("pr_url",))
+        match = re.search(r"/(?:pull|merge_requests)/(\d+)(?:[/?#]|$)", url)
+        number = match.group(1) if match else ""
+    if not repo or not number:
+        missing = "repository" if not repo else "PR number"
+        return "", f"not-stored; branch could not be resolved: missing {missing}"
+    if not number.isdigit():
+        return "", f"branch could not be resolved: invalid PR number {number!r}"
+    try:
+        resolved = _provider_head(repo, number)
+    except LookupError as e:
+        return "", f"branch could not be resolved: {e}"
+    if not resolved:
+        return "", f"branch could not be resolved: provider returned no head branch for {repo}#{number}"
+    return resolved, ""
+
+
+def _validate_payload(payload: bytes, current: str) -> tuple[str, bytes | None]:
+    """Decode an artifact payload and check its tree hash; ``(error_reason, data)``."""
+    decoded = _decode(payload)
+    if decoded is None:
+        return "invalid", None
+    tree, data = decoded
+    if tree != current:
+        return "tree-changed", None
+    return "", data
+
+
+def load_inputs(
+    project: str,
+    run_id: str,
+    workdir: str,
+    entries: list[StepArtifact],
+    emit,
+    *,
+    ctx: Mapping[str, object] | None = None,
+    step: Mapping[str, object] | None = None,
+    branch: str | None = None,
+) -> list[tuple[str, bytes]]:
     """Place declared input artifacts into the workdir when their tree hash matches the current tree.
 
-    An absent, stale (different tree) or malformed artifact leaves the destination file absent and
-    logs why (best effort: never fails the step). Returns the restored ``(path, bytes)`` pairs."""
+    The run-scoped entry is tried first; only a run-scoped miss falls back to the branch scope resolved
+    by :func:`resolve_branch` (bound push branch, PR head in context, provider lookup). An absent,
+    stale (different tree), invalid, expired or unresolvable artifact leaves the destination file absent
+    and logs why (best effort: never fails the step). Returns the restored ``(path, bytes)`` pairs."""
     restored: list[tuple[str, bytes]] = []
     if not entries:
         return restored
@@ -248,6 +357,7 @@ def load_inputs(project: str, run_id: str, workdir: str, entries: list[StepArtif
     except (OSError, runartifacts.ArtifactError) as e:
         emit(f"  ⚠ {t('steps.shell.input_absent', kind=', '.join(e.kind for e in entries), reason=e)}")
         return restored
+    branch_resolved: tuple[str, str] | None = None
     for entry in entries:
         try:
             target = _checked_target(workdir, entry.path)
@@ -256,21 +366,47 @@ def load_inputs(project: str, run_id: str, workdir: str, entries: list[StepArtif
             continue
         if (target.exists() or target.is_symlink()) and not target.is_dir():
             target.unlink()
+        kind = runartifacts.step_kind(entry.kind)
+        source = "run"
+        branch_name = ""
         try:
-            payload = store.get(project, run_id, runartifacts.step_kind(entry.kind))
+            payload = store.get(project, run_id, kind)
         except runartifacts.ArtifactNotFound:
-            emit(f"  ⚠ {t('steps.shell.input_absent_reason', kind=entry.kind, path=entry.path, reason='not-stored')}")
-            continue
+            if branch_resolved is None:
+                branch_resolved = resolve_branch(ctx, step, branch=branch)
+            branch_name, unresolved = branch_resolved
+            if not branch_name:
+                emit(f"  ⚠ {t('steps.shell.input_absent_reason', kind=entry.kind, path=entry.path, reason=unresolved)}")
+                continue
+            try:
+                payload = store.get_branch(project, branch_name, kind)
+            except runartifacts.ArtifactExpired:
+                emit(
+                    f"  ⚠ {t('steps.shell.input_absent_branch', kind=entry.kind, path=entry.path, branch=branch_name, reason='expired')}"
+                )
+                continue
+            except runartifacts.ArtifactNotFound:
+                emit(
+                    f"  ⚠ {t('steps.shell.input_absent_branch', kind=entry.kind, path=entry.path, branch=branch_name, reason='not-stored')}"
+                )
+                continue
+            except (OSError, runartifacts.ArtifactError) as e:
+                emit(
+                    f"  ⚠ {t('steps.shell.input_absent_branch', kind=entry.kind, path=entry.path, branch=branch_name, reason=e)}"
+                )
+                continue
+            source = "branch"
         except (OSError, runartifacts.ArtifactError) as e:
             emit(f"  ⚠ {t('steps.shell.input_absent', kind=entry.kind, reason=e)}")
             continue
-        decoded = _decode(payload)
-        if decoded is None:
-            emit(f"  ⚠ {t('steps.shell.input_absent_reason', kind=entry.kind, path=entry.path, reason='invalid')}")
-            continue
-        tree, data = decoded
-        if tree != current:
-            emit(f"  ⚠ {t('steps.shell.input_absent_reason', kind=entry.kind, path=entry.path, reason='tree-changed')}")
+        reason, data = _validate_payload(payload, current)
+        if reason or data is None:
+            if source == "branch":
+                emit(
+                    f"  ⚠ {t('steps.shell.input_absent_branch', kind=entry.kind, path=entry.path, branch=branch_name, reason=reason)}"
+                )
+            else:
+                emit(f"  ⚠ {t('steps.shell.input_absent_reason', kind=entry.kind, path=entry.path, reason=reason)}")
             continue
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -279,7 +415,10 @@ def load_inputs(project: str, run_id: str, workdir: str, entries: list[StepArtif
             emit(f"  ⚠ {t('steps.shell.input_absent', kind=entry.kind, reason=e)}")
             continue
         restored.append((entry.path, data))
-        emit(f"  ℹ {t('steps.shell.input_restored', kind=entry.kind, path=entry.path)}")
+        if source == "branch":
+            emit(f"  ℹ {t('steps.shell.input_restored_branch', kind=entry.kind, path=entry.path, branch=branch_name)}")
+        else:
+            emit(f"  ℹ {t('steps.shell.input_restored', kind=entry.kind, path=entry.path)}")
     return restored
 
 

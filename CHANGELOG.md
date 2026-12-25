@@ -32,6 +32,7 @@ All notable changes to fabrikant are documented here. The format follows
 ### Added
 
 - Step artifacts of a terminally finished run with a push branch are retained in a branch-scoped namespace for 30 days before the run-scoped copies are deleted; paused runs keep them run-scoped until they end (#1128).
+- Consumer steps fall back to branch-scoped step artifacts when their run-scoped entry is missing: the branch is resolved from the run's bound push branch, the PR head branch in context, or the code-host provider; the run log names the source and validation stays bound to the exact tree hash (#1129).
 - Opt-in shell-step progress sampling (`FABRIKANT_STEP_PROGRESS_INTERVAL`, default `0` = off) emits `step.progress` events with output byte counts/output age and CPU rate, exposed as live Prometheus gauges `fabrikant_step_last_output_age_seconds` and `fabrikant_step_cpu_rate` (ADR 0091/0088, #673). No output text is stored in events; an unavailable CPU source is reported as unknown, never zero. The series are removed when a step ends; under `FABRIKANT_LAUNCHER=k8s-job` they stay in the run Job process and are not visible in the server's `/api/metrics` (see `docs/metrics.md`).
 - `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:
   `api_key` sends it as `ANTHROPIC_API_KEY` (the secret must start `sk-ant-api…`), `subscription` as
