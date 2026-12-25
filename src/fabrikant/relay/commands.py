@@ -22,9 +22,7 @@ from typing import Protocol
 
 from .. import httpsafe, procs, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
-from ..gitops import GITHUB_TOKEN_VARS, IDENTITY_ENV_VARS, process_env
-from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
-from ..hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
+from ..gitops import IDENTITY_ENV_VARS, cleared_tokens, process_env
 from ..hosting.gitlab import TOKEN_FILE_ENV as GITLAB_TOKEN_FILE_ENV
 from ..i18n import t
 from ..runmodel import FailureKind, Run, RunStatus, StepStatus
@@ -378,25 +376,13 @@ def checkout(ctx: RelayContext, issue: int) -> str:
     return f"relay #{issue} s{plan.session}/{plan.max_sessions}: Checkout ({detail}) · end {plan.hard_deadline}"
 
 
-# Variables the host verify path drops: no hosting token (GitHub or GitLab, general or role)
-# and no token file location — the same absence the sandbox path gives the command.
-_VERIFY_HOST_DROP_ENV = frozenset(
-    {
-        *GITHUB_TOKEN_VARS,
-        GITLAB_TOKEN_ENV,
-        *GITLAB_ROLE_TOKEN_ENV.values(),
-        *IDENTITY_ENV_VARS,
-        GITLAB_TOKEN_FILE_ENV,
-    }
-)
-
-
 def _verify_host_env() -> dict[str, str]:
-    """Host env for verify: `process_env()` without hosting token or token-file variables."""
-    env = process_env()
-    for key in _VERIFY_HOST_DROP_ENV:
-        env.pop(key, None)
-    return env
+    """Host env for verify: `process_env()` without hosting tokens or token-file variables.
+
+    Uses `cleared_tokens()` so the host path drops the same hosting tokens as the sandbox path.
+    """
+    drop = {*cleared_tokens(), *IDENTITY_ENV_VARS, GITLAB_TOKEN_FILE_ENV}
+    return {k: v for k, v in process_env().items() if k not in drop}
 
 
 def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
