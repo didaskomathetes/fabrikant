@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -350,6 +351,45 @@ def _boundary_commit(workdir: str, merge_base: str) -> str:
     return _s()._git(workdir, "commit-tree", tree, "-m", msg, env=_s()._GIT_IDENTITY).stdout.decode().strip()
 
 
+_IDENT_KINDS = ("author", "committer")
+# Characters Git strips from names and emails; a value made only of these is refused.
+_IDENT_CRUD = frozenset(".,:;<>\"\\'")
+_IDENT_DATE_RE = re.compile(r"-?\d+ [+-]\d{4}")
+
+
+def _sandbox_date(workdir: str, kind: str) -> str:
+    """Current date and timezone Git would give the sandbox identity for ``kind``."""
+    out = _s()._git(workdir, "var", f"GIT_{kind.upper()}_IDENT", env=_s()._GIT_IDENTITY)
+    _, date, tz = out.stdout.decode(errors="surrogateescape").strip().rsplit(" ", 2)
+    return f"{date} {tz}"
+
+
+def _identity_line(workdir: str, kind: str, value: str) -> bytes:
+    """One ``author``/``committer`` header line for a rebuilt commit.
+
+    A part that cannot be read or that Git refuses (empty/disallowed name or email, bad date)
+    falls back to the sandbox identity — or the current time for a date. Names keep their
+    original bytes (``surrogateescape``), which Git would otherwise re-encode."""
+    try:  # "Name <email> <epoch> <tz>"
+        who, date, tz = value.rsplit(" ", 2)
+        date_tz = f"{date} {tz}"
+    except ValueError:
+        who, date_tz = "", ""
+    name, sep, email = who.rpartition(" <")
+    if not sep or not email.endswith(">"):
+        name, email = "", ""
+    else:
+        email = email[:-1]
+    sandbox = _s()._GIT_IDENTITY
+    if not any(not ch.isspace() and ch not in _IDENT_CRUD for ch in name):
+        name = sandbox[f"GIT_{kind.upper()}_NAME"]
+    if not any(not ch.isspace() and ch not in _IDENT_CRUD for ch in email):
+        email = sandbox[f"GIT_{kind.upper()}_EMAIL"]
+    if not _IDENT_DATE_RE.fullmatch(date_tz):
+        date_tz = _sandbox_date(workdir, kind)
+    return f"{kind} {name} <{email}> {date_tz}\n".encode("utf-8", errors="surrogateescape")
+
+
 def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
     """Rebuild `commits` (a `git rev-list --reverse --topo-order` list) onto `boundary` (#148).
 
@@ -369,25 +409,22 @@ def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
                 tree = value
             elif key == "parent":
                 parents.append(value)
-            elif key in ("author", "committer"):
+            elif key in _IDENT_KINDS:
                 identities[key] = value
             # gpgsig lines and their indented continuations are dropped: a rebuilt commit cannot
             # keep a valid signature.
-        env = dict(_s()._GIT_IDENTITY)
-        for prefix, value in identities.items():
-            try:  # "Name <email> <epoch> <tz>" — kept so `git log`/`git blame` stay meaningful
-                who, date, tz = value.rsplit(" ", 2)
-                name, sep, email = who.rpartition(" <")
-                if sep:
-                    env[f"{prefix}_NAME"], env[f"{prefix}_EMAIL"] = name, email.removesuffix(">")
-                env[f"{prefix}_DATE"] = f"{date} {tz}"
-            except ValueError:
-                pass  # unparseable identity: the sandbox identity stays
-        args = ["commit-tree", tree]
+        parts = [f"tree {tree}\n".encode()]
         for parent in parents:
-            args += ["-p", rebuilt.get(parent, boundary)]
+            parts.append(f"parent {rebuilt.get(parent, boundary)}\n".encode())
+        parts += [_identity_line(workdir, kind, identities.get(kind, "")) for kind in _IDENT_KINDS]
+        parts.append(b"\n")
+        parts.append(message.encode("utf-8", errors="surrogateescape"))
+        # `hash-object` instead of `commit-tree`: commit-tree re-encodes non-UTF-8 identities.
         rebuilt[commit] = tip = (
-            _s()._git(workdir, *args, env=env, stdin=message.encode(errors="surrogateescape")).stdout.decode().strip()
+            _s()
+            ._git(workdir, "hash-object", "-t", "commit", "-w", "--stdin", stdin=b"".join(parts))
+            .stdout.decode()
+            .strip()
         )
     return tip
 

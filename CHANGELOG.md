@@ -61,6 +61,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
+  and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without
   `fix_model`, the model comes from that backend's default connection (else the server's configuration);
   `fix_model`/`fix_variant` still win (#1107).
