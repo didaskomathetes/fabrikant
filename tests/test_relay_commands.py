@@ -1283,7 +1283,7 @@ def test_verify_on_host_gets_no_hosting_credentials_also_with_github_env_file(tm
     assert env["FABRIKANT_HOSTING"] == hosting
 
 
-def test_verify_on_host_keeps_the_whole_environment_with_host_tokens(tmp_path, monkeypatch):
+def test_verify_on_host_keeps_only_the_general_tokens_with_host_tokens(tmp_path, monkeypatch):
     monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
     monkeypatch.setenv("GITHUB_TOKEN", "dev-token-1234")
     assert commands._execute_verify('test -n "$GITHUB_TOKEN"', tmp_path, 5, host_tokens=True).returncode == 0

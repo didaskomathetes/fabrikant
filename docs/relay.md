@@ -56,9 +56,10 @@ scope: src/my_import/**, docs/my_import.md
   on the host with the host environment, but also with no GitHub or GitLab token and no token-file
   variable (not even the project's `github_env_file`); `PATH`, `HOME` and the hosting selection stay
   available. `verify_host_tokens: true` in the `relay:` block keeps the general tokens and the token-file
-  variables (GitLab role tokens are always removed); the command runs files the agent wrote, so set it only if
-  the command needs them. A command that fails there does not fail the step: the error becomes the progress evidence, and if it stays the same,
-  stall detection blocks the task.
+  variables; GitLab role tokens are always removed, and on a GitLab project the GitHub tokens too. The command
+  runs files the agent wrote, so set it only if the command needs the tokens. A command that fails there does
+  not fail the step: the error becomes the progress evidence, and if it stays the same, stall detection blocks
+  the task.
 - **Lint:** fabrikant writes `.fabrikant/relay/<N>/ruff.toml` (`exclude = ["*"]`) so worker scripts and audit
   evidence stay byte-for-byte and don't fail the target repo's ruff check. An existing file is kept.
 - **`scope`**: paths a session may commit in addition to `.fabrikant/relay/<N>/`. Everything else

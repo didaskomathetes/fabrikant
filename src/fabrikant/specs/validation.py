@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import yaml
 from jsonschema import Draft202012Validator
 
 from .. import (
@@ -447,20 +448,22 @@ def _hotfix_approval_warnings(spec: dict) -> list[str]:
     0.4.2 with the template's tier 2, but tier 1 (the default since 0.5.0) leaves a non-critical merge unapproved.
     Reads the spec file, because the expanded loop no longer tells whose ``tier`` it has."""
     path = spec.get("_path")
-    if not isinstance(path, str) or not path:
-        return []
+    if spec.get("_error") or not isinstance(path, str) or not path:
+        return []  # a spec that did not load is reported as such
     try:
         raw = load_yaml(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []  # an unreadable spec is reported where it is loaded
+    except (OSError, ValueError, yaml.YAMLError):
+        return []  # changed since it was loaded; the next load reports it
     declared = raw.get("loops") if isinstance(raw, dict) else None
     found: list[str] = []
     for name, ldef in declared.items() if isinstance(declared, dict) else ():
         if not isinstance(ldef, dict) or ldef.get("use") != "hotfix" or "tier" in ldef:
             continue
         loop = (spec.get("loops") or {}).get(name) or {}
-        gates = [st for st in loop.get("steps") or [] if st.get("type") == "human_gate"]
-        if loop.get("tier") == 1 and gates and all(st.get("always") is False for st in gates):
+        steps = loop.get("steps") or []
+        gates = [st for st in steps if st.get("type") == "human_gate"]
+        asks = any(st.get("approval") is True for st in steps) or any(st.get("always") is not False for st in gates)
+        if loop.get("tier") == 1 and gates and not asks:
             found.append(_t("specs.hotfix_without_approval", loop=name))
     return found
 

@@ -109,6 +109,37 @@ def test_hotfix_without_any_approval_warns(tmp_path, monkeypatch, extra, spec_va
     assert any("loop fast" in w and "tier: 2" in w for w in warnings) is warned
 
 
+def _hotfix_spec(tmp_path, **loop_keys):
+    (tmp_path / "p.md").write_text("fix it")
+    path = tmp_path / "good.fabrikant.yaml"
+    loop = {"use": "hotfix", "with": {**SAMPLE_PARAMS["hotfix"], "gate_always": False}, **loop_keys}
+    path.write_text(yaml.safe_dump({"name": "good", "root": str(tmp_path), "loops": {"fast": loop}}))
+    return path
+
+
+def test_a_spec_with_a_yaml_error_does_not_stop_the_others(tmp_path, monkeypatch):
+    good, bad = _hotfix_spec(tmp_path), tmp_path / "bad.fabrikant.yaml"
+    bad.write_text("loops: [1")
+    monkeypatch.setattr(specs.sources, "spec_files", lambda: [bad, good])
+    projects = specs.load_projects()
+    assert set(projects) == {"bad", "good"} and projects["bad"]["_error"] and "_error" not in projects["good"]
+
+
+def test_hotfix_warning_ignores_a_spec_broken_after_loading(tmp_path):
+    path = _hotfix_spec(tmp_path)
+    spec = specs.load_spec(path)
+    path.write_text("loops: [1")
+    assert not any("loop fast" in w for w in specs.identity_warnings(spec, check_push=False))
+
+
+def test_hotfix_with_an_approval_step_gets_no_warning(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    after_gate = {"name": "ask", "type": "shell", "cmd": "true", "approval": True}
+    path = _hotfix_spec(tmp_path, insert=[{"after": "gate", "steps": [after_gate]}])
+    warnings = specs.identity_warnings(specs.load_spec(path), check_push=False)
+    assert not any("loop fast" in w for w in warnings)
+
+
 def test_list_templates_reports_required_params():
     by_name = {t.name: t for t in templates.list_templates()}
     assert by_name["develop"].required and "repo" in by_name["develop"].required
