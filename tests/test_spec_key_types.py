@@ -22,7 +22,7 @@ TRIGGER = docgen.schema_definition("trigger")
 
 #: Types that start an agent session and hand their step mapping to the backend.
 SESSION_TYPES = ("agent", "review", "pr_review")
-#: Step type → the modules that implement it. ``report`` is inline in the engine's dispatch.
+#: Step type → the modules that implement it. ``report`` is inline in the step dispatch.
 STEP_MODULES = {
     **{t: (f"steps.{t}",) for t in config.STEP_TYPES if t not in ("report", "pr_review", "pr_merge")},
     # pr_merge is split across a facade and internal modules (see test_pr_merge_split.py).
@@ -110,11 +110,11 @@ def module_keys(module_name: str, names: set[str]) -> set[str]:
 
 
 def _inline_report_keys() -> set[str]:
-    source = (config.PACKAGE_DIR / "engine.py").read_text(encoding="utf-8")
-    dispatch = next(
-        n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == "_dispatch_step"
+    source = (config.PACKAGE_DIR / "engine_step.py").read_text(encoding="utf-8")
+    handler = next(
+        n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef) and n.name == "_dispatch_report"
     )
-    return keys_read(ast.unparse(dispatch), _STEP_NAMES) - {"type"}
+    return keys_read(ast.unparse(handler), _STEP_NAMES) - {"type"}
 
 
 def step_keys_by_type() -> dict[str, set[str]]:
