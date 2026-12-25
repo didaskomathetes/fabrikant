@@ -30,8 +30,9 @@ Two findings shape this ADR:
   hand-off edges at all. Their items would show runs on nodes and nothing in between. The overlay also breaks at
   every spec change that renumbers a step or a trigger, because it may only match ids of an unchanged spec version.
 - **A per-item timeline works for every spec.** It needs no edges, only "which runs worked on this item". And the run
-  store already keeps which spec a run ran with: a snapshot of the expanded spec and of the prompt files and scripts
-  it names (ADR 0075, table `spec_snapshots`), with a hash over all of that inside the snapshot. So a spec change
+  store already keeps which spec a run ran with: a snapshot of the expanded spec and of the deployment's own prompt
+  files and scripts it names (ADR 0075, table `spec_snapshots`), with a hash over all of that inside the snapshot.
+  Prompts and helper scripts that ship with fabrikant are left out on purpose (5.3 names the gap). So a spec change
   between two runs is a fact the timeline can show and link to, not a break in the picture. The run's `spec_hash`
   field is not enough for this: it covers only the spec file, neither templates nor prompts (ADR 0085). Runs older
   than the snapshot table have no snapshot.
@@ -67,7 +68,8 @@ A work item is identified by **(port, host, repository, kind, number)**:
   differ (ADR 0076 decision 1, `issues:` in the spec).
 - A run's host comes from the hosting configured in the run's own spec snapshot, never from the current spec. The
   repository is the one of the trigger that fired, which the engine records at run start (decision 4). For older runs
-  it comes from `trigger_key`, and only if the loop has a single trigger of that type.
+  it comes from `trigger_key`, and only if the loop has a single trigger of that type. An older run without a
+  `trigger_key` takes it from the `github` field of its own spec snapshot; without one it is skipped.
 
 The key is normalized by the hosting layer. The core never builds or parses a host URL to obtain it (ADR 0076
 decision 2).
@@ -90,7 +92,8 @@ For an **issue**, the history also contains the history of every change request 
 issue's timeline continues from the run that opened its change request into the review, reply and merge runs of that
 change request.
 
-The `issue` action `create_from_file` creates several issues at once and records a `created` row for each. `ci_run`
+The `issue` action `create_from_file` creates several issues at once and records a `created` row for each. The parent
+and child relation between them is not used for the history. `ci_run`
 changes no item and records none. Alert issues that `notify` opens for failed runs are not part of an item's history.
 
 Nothing else counts. A run that only mentions the item in a note, a prompt or its output is not part of its history.
@@ -130,13 +133,15 @@ link is shown with its source, so an operator sees why two items are joined.
 - **Backfill** for existing runs uses only facts the run record proves. The record does not keep the start variables
   apart: `record["vars"]` holds the final values, and a step may have overwritten them. For example, `issue` with
   `action: create` puts the **new** issue into `issue_number`, and `pr_number` may come from the trigger, from a new
-  change request or from a reused one. So the backfill takes the subject from `trigger_key` or from the item key the
-  engine records from the start variables for run deduplication (`_fabrikant_claim_dedupe_key`). For loops whose
-  variable has another name, the command takes an **operator-given mapping** (loop → variable → item kind) and applies
-  it only where no step of the run writes that variable. `created` rows come from `created_issues` entries that name a
-  repository, without a step index. Ambiguous runs are skipped and counted in the command's output. Old runs get no
-  `changed` rows and no trigger index. Where an old run's host can't be resolved from its spec snapshot, the backfill
-  skips it rather than assuming the current hosting.
+  change request or from a reused one. So the backfill takes the subject from `trigger_key`. For runs without one, the
+  command takes an **operator-given mapping** (loop → variable → item kind). The key the engine records for run
+  deduplication (`_fabrikant_claim_dedupe_key`) comes from the start variables, but it is built from fixed variable
+  names (`config.DEDUPE_VARS`), so it counts only for loops that the mapping confirms. For a mapped variable with
+  another name, the final value counts only where no step of the run writes that variable. `created` rows come from
+  `created_issues` entries that name a repository, without a step index; the `pr` step does not write there. Ambiguous
+  runs are skipped and counted in the command's output. Old runs get no `changed` rows and no trigger index. Where an
+  old run's host can't be resolved from its spec snapshot, the backfill skips it rather than assuming the current
+  hosting.
 
 ### 5. The item views
 
@@ -151,18 +156,21 @@ The list answers "what is being worked on, and what needs me":
   open. "Open" is the item's state as the hosting layer reports it, never inferred from labels. The filter and the
   counts need the state of every item in the window, not only of one page, and today's `Provider` reads items one by
   one or as paged lists. So the server reads the open items per repository, intersects them with the index and stores
-  the last seen state with its time. If the host can't be reached, the list shows that stored state and its age. A
-  change request linked to an issue (decision 3) is shown under that issue; an unlinked change request is its own row.
+  the last seen state with its time (decision 6). The lists don't say why an item is no longer open: when a linked
+  change request drops out of them, the server reads it once (`get_pr`, `PullRequest.merged`) and stores "merged" or
+  "closed". If the host can't be reached, the list shows that stored state and its age. A change request linked to an
+  issue (decision 3) is shown under that issue; an unlinked change request is its own row.
 - **Now:** derived from all runs that have the item, or a change request linked to it, as their `subject`. Runs that
   only created or changed the item don't count. The first matching state applies: *waiting* (a run waits at a gate,
-  with a link to its decision request), *running* (a run is running, with its current step, or queued, or a retry is
-  pending), *stopped* (the latest finished run failed, or was rejected or canceled), *idle* (it passed). So a later
-  run that passes never hides a waiting gate.
+  with a link to its decision request), *running* (a run is running, with its current step, or queued, or approved and
+  waiting for a slot, or a retry is pending), *stopped* (the latest finished run failed, or was rejected or canceled),
+  *idle* (it passed), *not started* (no run has the item as its subject, for example an issue that a run only
+  created). So a later run that passes never hides a waiting gate.
 - **Per row:** the item and its linked change requests, "now", the progress bar (5.2), a strip of its runs' results in
   start order (the latest twelve), the snapshot hash of its latest run with a note when it's older than the active
   version, and the last activity.
-- **Order and filters:** waiting first, then running, stopped and idle, each by last activity. Counts per state head
-  the list and work as filters.
+- **Order and filters:** waiting first, then running, stopped, idle and not started, each by last activity. Counts per
+  state head the list and work as filters.
 - Each row opens the item's timeline (5.3).
 
 #### 5.2 Progress bar
@@ -189,8 +197,8 @@ time axis, with long quiet stretches folded:
   status and verdict, the failing step of a failed run, the effects its producer steps recorded (labels set, change
   request opened, merged, issues created), and links to the run view and to the item on its host. Item links come from
   the hosting layer (`issue_url`, the change request URL), never from a URL pattern in the UI.
-- **Where it stands:** a waiting run shows its gate with a link to the decision request. The last entry says whether
-  the item is still being worked on, waits for a decision, or stopped (the last run failed and none followed).
+- **Where it stands:** a waiting run shows its gate with a link to the decision request, wherever it is in the
+  timeline. The head of the timeline shows the item's state as defined under "Now" in 5.1.
 - **Spec version per run:** each entry shows the short form of the run's snapshot hash, which phase 1 copies from the
   snapshot into a column of the run, and links to the spec this run ran with. Today that is the stored snapshot
   (ADR 0075). The snapshot table is a stop-gap that the version tables of ADR 0085 replace in 1.0.0; the endpoint is
@@ -200,6 +208,8 @@ time axis, with long quiet stretches folded:
   change. The mark says whether the run's own loop changed (its entry under the loop's key, or a prompt file or script
   that entry names, differs between the two snapshots) or only other parts of the spec. It links to a diff of the two
   snapshots. The comparison uses the loop key and the snapshots only, never step names across versions.
+  Files listed under the top-level `snapshot_files` belong to no loop and count as other parts of the spec. **Gap:** a
+  fabrikant upgrade that changes a bundled prompt or helper script leaves the hash unchanged and shows no mark.
 - **Memories** bound to or tagged with the item are listed beside the timeline (ADR 0092 §6).
 - **Retention:** when a run has no snapshot (any more), the entry shows the hash, if there is one, without a link.
   When a run is gone, the entry is gone (decision 6).
@@ -211,8 +221,9 @@ and for specs whose loops trigger each other.
 
 - The index lives in the run store: one table for item rows and one for change-request-to-issue links, both keyed by
   the normalized item key of decision 1, with no host-specific columns. Every row references its run, so deleting a
-  run deletes its rows. It must work on SQLite and PostgreSQL. The migration and the backfill are phases 1 and 2
-  (decision 9).
+  run deletes its rows. A third table, keyed by the item, holds the last seen state of 5.1 with its time; its row goes
+  when the item's last index row goes. It must work on SQLite and PostgreSQL. The migration and the backfill are
+  phases 1 and 2 (decision 9).
 - **Part of the index can't be rebuilt** from today's run records: `changed` rows, the trigger index, a subject named
   in the start request, `closing_reference` links and the operator's mapping. So the backfill command only adds
   missing rows; it never clears the index and never replaces a recorded row. Whether these facts are also stored with
@@ -270,12 +281,12 @@ records or shows. The slice issues of #624 are rescoped to match once this ADR i
 
 | Phase | Scope | Usable result | Issue |
 |---|---|---|---|
-| 1. Record | Index tables and migration; the snapshot hash as a column of the run; `subject` rows from the trigger that fired, from the start request and from a loop's `subject` declaration (declared in the bundled templates); `created` rows from the `pr` step and `created_issues`; `changed` rows from `pr_merge`; `opening_run` links; trigger index and trigger repository on runs. May be split into two PRs: recording, and the `subject` declaration | New runs are attributed; a CLI command prints an item's runs as plain text | #727 |
-| 2. Backfill | Command that adds missing rows, with the operator-given mapping for old manual runs | Existing history appears for retained runs | #727 |
+| 1. Record | Index tables and migration; the snapshot hash as a column of the run; `subject` rows from the trigger that fired, from the start request and from a loop's `subject` declaration (declared in the bundled templates); `created` rows from the `pr` step and `created_issues`; `changed` rows from `pr_merge` and from a `pr` step that reuses an open change request; `opening_run` links; trigger index and trigger repository on runs. May be split into two PRs: recording, and the `subject` declaration | New runs are attributed; a CLI command prints an item's runs as plain text | #727 |
+| 2. Backfill | Command that adds missing rows, with the operator-given mapping for old manual runs | Retained runs appear under the item they were started for. Old runs have no change request row and no `opening_run` link, so an old issue's timeline ends at its develop run | #727 |
 | 3. Items in progress | Reading and storing the items' open state (5.1); list API with counts; Items view with "now", progress bar, run strip and filters (5.1, 5.2) | One place that shows what is being worked on and what waits for a decision | #728, #729 |
 | 4. Timeline | Timeline API; item view with table and swimlanes, status, failing step, waiting gate and decision request link; "history of this item" links from the run view and item references | The timeline of 5.3, without spec marks and effects | #728, #729, #730 |
 | 5. Spec versions | Read endpoint for a run's spec snapshot and the diff of two; hash link, version id and change marks in the timeline | Spec changes visible and explained per entry | new slice |
-| 6. Effects and links | `changed` rows from all producer steps (pinned by a test per step type and action); effects shown per entry; optional closing-reference capability, first in the GitHub adapter (moves the existing query of `scripts/_pr_status_replies.py` there and adds the repository) | Labels, merges and closes visible; change requests opened by hand link to their issues where the host records it | new slice |
+| 6. Effects and links | `changed` rows from all producer steps (pinned by a test per step type and action); effects shown per entry; optional closing-reference capability, first in the GitHub adapter (with a query of its own that also returns the repository; the helper `src/fabrikant/scripts/_pr_status_replies.py` keeps its copy until ADR 0076 stage 3 decides how it reaches the ports) | Labels, merges and closes visible; change requests opened by hand link to their issues where the host records it | new slice |
 | 7. Overlay (optional) | The flow map overlay of decision 7 | Taken hand-offs on the map, for specs that declare them | new slice, only if wanted |
 
 Phases 1 and 2 can ship in one release. Phase 3 needs phase 1; it comes first among the views because it shows
