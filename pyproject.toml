@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fabrikant"
-version = "0.4.0"
+version = "0.4.1"
 description = "fabrikant — a local software factory: agentic development loops as YAML specs"
 dynamic = ["readme"]
 requires-python = ">=3.11"
@@ -118,7 +118,7 @@ dev = [
 # --reports land as external issues (Sonar drops them on files outside sources).
 projectKey = "fabrikant:fabrikant"
 projectName = "Fabrikant"
-projectVersion = "0.4.0"
+projectVersion = "0.4.1"
 sources = "src,scripts,deploy,.github,Dockerfile,compose.yaml"
 test = "tests"
 # SonarQube issue exclusion (issue #757): python:S5332 (clear-text http://) does not apply to the Kubernetes

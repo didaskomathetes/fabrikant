@@ -6,6 +6,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-25
+
 ### Changed
 
 - With the Kubernetes sandbox, the server exits with an error that names the API endpoint and likely causes when the
@@ -1102,7 +1104,8 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.1
 [0.4.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.0
 [0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4
