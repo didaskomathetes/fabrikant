@@ -110,6 +110,14 @@ class DockerRuntime:
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
         return sandbox.docker_cli_env(env)
 
+    def cpu_source(self, session_id: str):
+        """CPU source of a running container: its cgroup ``cpu.stat`` (``None`` when unavailable)."""
+        from ..step_progress import CommandCgroupCpuSource
+
+        return CommandCgroupCpuSource(
+            [DOCKER_CLI, "exec", sandbox.container_name(session_id), "cat", "/sys/fs/cgroup/cpu.stat"]
+        )
+
     def stop_agent(self, session_id: str, timeout: float) -> None:
         """Signal the entrypoint inside the container to stop the agent and still export the result."""
         try:

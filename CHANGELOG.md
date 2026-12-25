@@ -21,6 +21,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Opt-in shell-step progress sampling (`FABRIKANT_STEP_PROGRESS_INTERVAL`, default `0` = off) emits `step.progress` events with output byte counts/output age and CPU rate, exposed as live Prometheus gauges `fabrikant_step_last_output_age_seconds` and `fabrikant_step_cpu_rate` (ADR 0091/0088, #673). No output text is stored in events; an unavailable CPU source is reported as unknown, never zero. The series are removed when a step ends; under `FABRIKANT_LAUNCHER=k8s-job` they stay in the run Job process and are not visible in the server's `/api/metrics` (see `docs/metrics.md`).
 - `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:
   `api_key` sends it as `ANTHROPIC_API_KEY` (the secret must start `sk-ant-api…`), `subscription` as
   `CLAUDE_CODE_OAUTH_TOKEN` (the secret must not). The mode is stated on the connection (Settings → Connections)
