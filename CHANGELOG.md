@@ -61,6 +61,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Shallow sandbox exchanges keep the author and committer name, email and date of each rebuilt
+  commit (#1114). Git only reads `GIT_AUTHOR_*`/`GIT_COMMITTER_*`; an identity that cannot be read
+  or that Git refuses falls back to the sandbox identity.
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without
   `fix_model`, the model comes from that backend's default connection (else the server's configuration);
   `fix_model`/`fix_variant` still win (#1107).

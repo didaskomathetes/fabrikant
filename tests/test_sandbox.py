@@ -472,6 +472,240 @@ def test_grafted_exchange_keeps_only_the_history_above_the_merge_base(tmp_path):
         sandbox.discard_exchange(ex, str(repo))
 
 
+def _ident(repo: Path, rev: str) -> str:
+    return _sh(repo, "git", "show", "-s", "--date=raw", "--format=%an|%ae|%ad|%cn|%ce|%cd", rev).strip()
+
+
+def _commit_as(
+    repo: Path,
+    message: str,
+    author_name: str,
+    author_email: str,
+    author_date: str,
+    committer_name: str,
+    committer_email: str,
+    committer_date: str,
+) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": author_name,
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_AUTHOR_DATE": author_date,
+        "GIT_COMMITTER_NAME": committer_name,
+        "GIT_COMMITTER_EMAIL": committer_email,
+        "GIT_COMMITTER_DATE": committer_date,
+    }
+    (repo / "f.txt").write_text(message)
+    _sh(repo, "git", "add", "-A")
+    subprocess.run(
+        ["git", "commit", "-q", "-m", message],
+        cwd=repo,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+    return _sh(repo, "git", "rev-parse", "HEAD").strip()
+
+
+def _raw_commit(repo: Path, tree: str, parent: str, author: bytes, committer: bytes, message: bytes) -> str:
+    raw = b"tree " + tree.encode() + b"\nparent " + parent.encode() + b"\n"
+    raw += b"author " + author + b"\ncommitter " + committer + b"\n\n" + message + b"\n"
+    return (
+        subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+            cwd=repo,
+            input=raw,
+            capture_output=True,
+            check=True,
+        )
+        .stdout.decode()
+        .strip()
+    )
+
+
+def test_grafted_exchange_keeps_author_and_committer_identity(tmp_path):
+    """#1114: rebuilt commits keep each original author and committer, dates included."""
+    repo = tmp_path / "ident"
+    repo.mkdir()
+    _sh(repo, "git", "init", "-q", "-b", "main")
+    _sh(repo, "git", "config", "user.name", "t")
+    _sh(repo, "git", "config", "user.email", "t@t")
+    _commit_as(
+        repo,
+        "base",
+        "Base",
+        "base@example.com",
+        "1700000000 +0100",
+        "C0",
+        "c0@example.com",
+        "1700000001 +0100",
+    )
+    _sh(repo, "git", "checkout", "-q", "-b", "side")
+    side = _commit_as(
+        repo,
+        "side",
+        "Alice",
+        "alice@example.com",
+        "1700001000 +0200",
+        "Bob",
+        "bob@example.com",
+        "1700001001 +0200",
+    )
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", side)
+    _sh(repo, "git", "checkout", "-q", "main")
+    main = _commit_as(
+        repo,
+        "main",
+        "Carol",
+        "carol@example.com",
+        "1700002000 -0300",
+        "Dave",
+        "dave@example.com",
+        "1700002001 -0300",
+    )
+    ex = sandbox.prepare_exchange("ident", str(repo), ("refs/remotes/origin/main",))
+    try:
+        assert _ident(repo, ex.base) == _ident(repo, main)
+        assert _sh(repo, "git", "show", "-s", "--format=%s", ex.base).strip() == "main"
+        boundary = _sh(repo, "git", "rev-parse", ex.base + "^").strip()
+        assert _sh(repo, "git", "rev-list", "--parents", "-n", "1", boundary).strip() == boundary
+        boundary_ident = _ident(repo, boundary).split("|")
+        assert boundary_ident[0] == sandbox._GIT_NAME and boundary_ident[3] == sandbox._GIT_NAME
+        assert boundary_ident[1] == sandbox._GIT_EMAIL and boundary_ident[4] == sandbox._GIT_EMAIL
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/origin/main:refs/remotes/origin/main",
+        )
+        assert _ident(clone, "refs/remotes/origin/main") == _ident(repo, side)
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_grafted_exchange_falls_back_on_an_empty_author_name(tmp_path):
+    """#1114: git refuses an empty ident name; only that side uses the sandbox identity."""
+    repo = tmp_path / "empty-author"
+    repo.mkdir()
+    _sh(repo, "git", "init", "-q", "-b", "main")
+    _sh(repo, "git", "config", "user.name", "t")
+    _sh(repo, "git", "config", "user.email", "t@t")
+    base = _commit_as(
+        repo,
+        "base",
+        "Base",
+        "base@example.com",
+        "1700000100 +0000",
+        "Base",
+        "base@example.com",
+        "1700000100 +0000",
+    )
+    tree = _sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    bad = _raw_commit(
+        repo,
+        tree,
+        base,
+        b" <bad@example.com> 1700000200 +0000",
+        b"Committer <committer@example.com> 1700000201 +0000",
+        b"empty author",
+    )
+    _sh(repo, "git", "update-ref", "refs/heads/main", bad)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", base)
+    ex = sandbox.prepare_exchange("empty-author", str(repo), ("refs/remotes/origin/main",))
+    try:
+        rebuilt = _ident(repo, ex.base).split("|")
+        assert rebuilt[0] == sandbox._GIT_NAME
+        assert rebuilt[1] == sandbox._GIT_EMAIL
+        assert rebuilt[3:] == ["Committer", "committer@example.com", "1700000201 +0000"]
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_grafted_exchange_falls_back_when_git_refuses_a_date(tmp_path):
+    """#1114: git rejects an out-of-range date; only that side uses the sandbox identity."""
+    repo = tmp_path / "bad-date"
+    repo.mkdir()
+    _sh(repo, "git", "init", "-q", "-b", "main")
+    _sh(repo, "git", "config", "user.name", "t")
+    _sh(repo, "git", "config", "user.email", "t@t")
+    base = _commit_as(
+        repo,
+        "base",
+        "Base",
+        "base@example.com",
+        "1700000100 +0000",
+        "Base",
+        "base@example.com",
+        "1700000100 +0000",
+    )
+    tree = _sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    bad = _raw_commit(
+        repo,
+        tree,
+        base,
+        b"Author <author@example.com> 9999999999 +0000",
+        b"Committer <committer@example.com> 1700000501 +0000",
+        b"bad date",
+    )
+    _sh(repo, "git", "update-ref", "refs/heads/main", bad)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", base)
+    ex = sandbox.prepare_exchange("bad-date", str(repo), ("refs/remotes/origin/main",))
+    try:
+        rebuilt = _ident(repo, ex.base).split("|")
+        assert rebuilt[0] == sandbox._GIT_NAME
+        assert rebuilt[1] == sandbox._GIT_EMAIL
+        assert rebuilt[3:] == ["Committer", "committer@example.com", "1700000501 +0000"]
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows env cannot carry raw non-UTF-8 bytes")
+def test_grafted_exchange_keeps_a_non_utf8_author_name(tmp_path):
+    """#1114: non-UTF-8 bytes in an author name survive the rebuild."""
+    repo = tmp_path / "non-utf8"
+    repo.mkdir()
+    _sh(repo, "git", "init", "-q", "-b", "main")
+    _sh(repo, "git", "config", "user.name", "t")
+    _sh(repo, "git", "config", "user.email", "t@t")
+    base = _commit_as(
+        repo,
+        "base",
+        "Base",
+        "base@example.com",
+        "1700000300 +0000",
+        "Base",
+        "base@example.com",
+        "1700000300 +0000",
+    )
+    tree = _sh(repo, "git", "rev-parse", "HEAD^{tree}").strip()
+    raw = _raw_commit(
+        repo,
+        tree,
+        base,
+        b"J\xf6rg <jorg@example.com> 1700000400 +0000",
+        b"Committer <committer@example.com> 1700000401 +0000",
+        b"non-utf8 author",
+    )
+    _sh(repo, "git", "update-ref", "refs/heads/main", raw)
+    _sh(repo, "git", "update-ref", "refs/remotes/origin/main", base)
+    ex = sandbox.prepare_exchange("non-utf8", str(repo), ("refs/remotes/origin/main",))
+    try:
+        rebuilt = ex.base
+        commit = subprocess.run(
+            ["git", "cat-file", "commit", rebuilt], cwd=repo, capture_output=True, check=True
+        ).stdout
+        assert b"\nauthor J\xf6rg <jorg@example.com> 1700000400 +0000\n" in commit
+        assert b"\ncommitter Committer <committer@example.com> 1700000401 +0000\n" in commit
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
 def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
     """A ref with no shared history with the state cannot be grafted: it travels as it is (with
     its whole history), the state stays shallow."""

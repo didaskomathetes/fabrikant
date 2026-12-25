@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -47,6 +48,9 @@ def _s() -> ModuleType:
 
 
 log = logging.getLogger("fabrikant.sandbox")
+
+#: Raw commit identity header: "Name <email> <epoch> <tz>".
+_IDENT_RE = re.compile(r"^(?P<name>.*) <(?P<email>.*)> (?P<date>[0-9]+) (?P<tz>[+-][0-9]{4})$")
 
 
 def entrypoint_script(
@@ -356,6 +360,24 @@ def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
     Every commit keeps its tree, message and author/committer; a parent inside the rebuilt set
     becomes its rebuilt commit, a parent below the cut becomes `boundary`. Returns the rebuilt tip
     (the last listed commit) — or `boundary` itself when the list is empty."""
+
+    def commit_tree(args: list[str], env: dict[str, str], message: str) -> str:
+        return (
+            _s()._git(workdir, *args, env=env, stdin=message.encode(errors="surrogateescape")).stdout.decode().strip()
+        )
+
+    def sandbox_identity(base: dict[str, str], prefixes: list[str]) -> dict[str, str]:
+        candidate = dict(base)
+        for prefix in prefixes:
+            for part in ("NAME", "EMAIL", "DATE"):
+                key = f"{prefix}_{part}"
+                default = _s()._GIT_IDENTITY.get(key)
+                if default is None:
+                    candidate.pop(key, None)
+                else:
+                    candidate[key] = default
+        return candidate
+
     rebuilt: dict[str, str] = {}
     tip = boundary
     for commit in commits.split():
@@ -374,21 +396,36 @@ def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
             # gpgsig lines and their indented continuations are dropped: a rebuilt commit cannot
             # keep a valid signature.
         env = dict(_s()._GIT_IDENTITY)
-        for prefix, value in identities.items():
-            try:  # "Name <email> <epoch> <tz>" — kept so `git log`/`git blame` stay meaningful
-                who, date, tz = value.rsplit(" ", 2)
-                name, sep, email = who.rpartition(" <")
-                if sep:
-                    env[f"{prefix}_NAME"], env[f"{prefix}_EMAIL"] = name, email.removesuffix(">")
-                env[f"{prefix}_DATE"] = f"{date} {tz}"
-            except ValueError:
-                pass  # unparseable identity: the sandbox identity stays
+        overridden: list[str] = []
+        for kind, value in identities.items():
+            match = _IDENT_RE.match(value)
+            if match is None or not match["name"].strip():
+                continue  # unreadable or empty identity: env keeps the sandbox identity for this side
+            prefix = f"GIT_{kind.upper()}"
+            env[f"{prefix}_NAME"] = match["name"]
+            env[f"{prefix}_EMAIL"] = match["email"]
+            env[f"{prefix}_DATE"] = f"{match['date']} {match['tz']}"
+            overridden.append(prefix)
         args = ["commit-tree", tree]
         for parent in parents:
             args += ["-p", rebuilt.get(parent, boundary)]
-        rebuilt[commit] = tip = (
-            _s()._git(workdir, *args, env=env, stdin=message.encode(errors="surrogateescape")).stdout.decode().strip()
-        )
+
+        try:
+            rebuilt[commit] = tip = commit_tree(args, env, message)
+        except _s().SandboxError as error:
+            # Git refused a parsed identity (e.g. a date outside its range): use
+            # the sandbox identity for the side concerned.
+            candidates = [sandbox_identity(env, [prefix]) for prefix in overridden]
+            if len(overridden) > 1:
+                candidates.append(sandbox_identity(env, overridden))
+            for candidate in candidates:
+                try:
+                    rebuilt[commit] = tip = commit_tree(args, candidate, message)
+                    break
+                except _s().SandboxError:
+                    continue
+            else:
+                raise error
     return tip
 
 
