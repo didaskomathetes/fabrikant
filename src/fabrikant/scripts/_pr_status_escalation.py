@@ -226,7 +226,9 @@ def hosting_kind(repo: str) -> str:
         host = ref.partition("@")[2].partition(":")[0].lower()
     elif "://" in ref:
         try:
-            host = urllib.parse.urlsplit(ref).hostname
+            parts = urllib.parse.urlsplit(ref)
+            host = parts.hostname
+            _ = parts.port  # an invalid port raises: the host is then not the real one
         except ValueError:
             host = None
         if not host:
