@@ -30,7 +30,11 @@ class AgentBackend(Protocol):
     band that the command never started (#1016; Kubernetes only today, read through the optional
     execution capability, never inferred from command output or the exit code alone).
     Optional: `billing() -> fabrikant.billing.Billing` (billing mode derived from the given auth);
-    if absent, `unknown` applies.
+    if absent, `unknown` applies. One-shot CLI backends also offer
+    `salvage_timeout(session_id, directory, cancel_requested=None) -> str | None`, which on an agent
+    step timeout tries to stop only the sandbox agent and take over its work (returning a warning for
+    the run log when that fails, #1077); a cancel request seen before the host applies the result
+    discards it instead, and without this hook a timeout cancels and discards as before.
 
     """
 

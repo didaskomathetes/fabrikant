@@ -1,6 +1,6 @@
 # ADR 0094: The review marker carries the posting run's id
 
-**Status:** Proposed (2026-12-17; would amend ADR 0024, ADR 0071 §2; fixes #608; amended 2026-12-17: agent steps pass the run id too — one-shot CLI backends via `FABRIKANT_RUN_ID`, shared `opencode serve` via the prompt's `--run` (#623))
+**Status:** Accepted (2026-12-25, shipped in 0.4.0; proposed 2026-12-17; amends ADR 0024, ADR 0071 §2; fixes #608; amended 2026-12-17: agent steps pass the run id too — one-shot CLI backends via `FABRIKANT_RUN_ID`, shared `opencode serve` via the prompt's `--run` (#623))
 **Amends:** ADR 0024 (verdict marker), ADR 0071 §2 (`pr_review` posting)
 
 ## Context

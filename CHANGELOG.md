@@ -56,6 +56,9 @@ All notable changes to fabrikant are documented here. The format follows
   ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).
 - `FABRIKANT_AGENT_PASSWORD` reaches the `opencode` backend only. With another backend in `FABRIKANT_AGENT_BACKEND` it
   is ignored.
+- The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
+  option and the loop runs at tier 1, so a non-critical change still pauses and a critical change asks once
+  before the merge (naming its reasons) instead of again at the tier gate after it.
 - Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
 - `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
   instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
