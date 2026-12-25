@@ -151,10 +151,15 @@ def test_alert_text_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_alert_text_failsafe(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    def _boom(_: str) -> str:
-        raise ValueError("broken")
+    secret_text = "token=abc12345"
+
+    def _boom(text: str) -> str:
+        raise ValueError(f"broken: {text}")
 
     monkeypatch.setattr(secrets, "redact_text", _boom)
     with caplog.at_level(logging.WARNING, logger="fabrikant.secrets"):
-        assert secrets.redact_alert_text("token=abc12345") == "token=abc12345"
-    assert "unredigiert" in caplog.text
+        out = secrets.redact_alert_text(secret_text)
+    assert out == secrets.t("secrets.alert_text_withheld")
+    assert "abc12345" not in out
+    assert secrets.t("secrets.alert_text_redaction_failed") in caplog.text
+    assert "abc12345" not in caplog.text
