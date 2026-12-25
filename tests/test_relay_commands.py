@@ -16,6 +16,7 @@ from helpers import http_error, not_none
 from fabrikant import runs, sandbox
 from fabrikant.config import HARNESS_LOCAL_FILE
 from fabrikant.failures import EX_CONFIG, EX_TEMPFAIL, ConfigError
+from fabrikant.gitops import process_env, project_github
 from fabrikant.relay import __main__ as relay_main
 from fabrikant.relay import commands
 from fabrikant.relay import workspace as workspace_mod

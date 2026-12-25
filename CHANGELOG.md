@@ -6,8 +6,28 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- With the Kubernetes sandbox, the server exits with an error that names the API endpoint and likely causes when the
+  Kubernetes API is unreachable at startup, instead of hanging without a log line (#565).
+
 ### Fixed
 
+- An alert text whose redaction fails is withheld instead of sent unredacted (#1088).
+- `reply-pr` runs take part in the durable checkpoint, so work on a pull request branch survives a failed or killed
+  run (#590).
+- A run that pauses no longer overwrites shared agent state that another run changed in the meantime (#50).
+- A run resumed after an approved push continues on the pushed state of the branch (#339).
+- Runs waiting while a project is paused keep their trigger claim (#63) and their priority (#1043).
+- A trigger outage that lasts longer than 30 days stays visible (#1037).
+- A timeout ends the whole process group of network git commands (#976) and of relay's verify command on the
+  host (#975).
+- A nested git repository without commits no longer breaks staging; it is skipped and reported (#66).
+- `labels: "a,b"` on a `pr` step is read as two labels instead of single characters (#1071).
+- `codex exec` runs with an explicit approval policy (`never`), so unattended runs do not wait for an approval (#1059).
+- `fabrikant egress status` reports the filter of the running proxy and says when it differs from the
+  configuration (#59).
+- Global memory scopes are labelled as applying to every project in the web UI (#437).
 - Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already
   exists at the start revision instead of always `create`, which GitLab refused (#372).
 - The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
