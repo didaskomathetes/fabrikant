@@ -986,6 +986,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",
         internal=True,
     ),
+    EnvVar(
+        "FABRIKANT_SANDBOX_AGENT_ID",
+        _X,
+        "Marker of one sandbox run on the agent's processes, used to stop all of them",
+        internal=True,
+    ),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
     EnvVar(
         "FABRIKANT_SANDBOX_IMAGE_<NAME>",
