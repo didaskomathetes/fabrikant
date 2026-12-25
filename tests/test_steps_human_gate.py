@@ -119,6 +119,48 @@ def test_not_critical_passes(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("lang", "what", "prefix", "summary"),
+    [
+        ("en", "This loop always asks for human approval", "  ⚠ approval: ", "human_gate: PR #7 always asks — pause"),
+        (
+            "de",
+            "Dieser Loop fragt immer nach menschlicher Freigabe",
+            "  ⚠ Freigabe: ",
+            "human_gate: PR #7 fragt immer — Pause",
+        ),
+    ],
+)
+def test_always_pauses_when_not_critical(monkeypatch, lang, what, prefix, summary):
+    monkeypatch.setenv("FABRIKANT_LANG", lang)
+    calls = _patch(monkeypatch, FILES_SMALL, llm={"gate_critical": False, "gate_reason": "ok"})
+    ctx = _ctx()
+    emits: list[str] = []
+    res = human_gate._step_human_gate(ctx, {"repo": "o/r", "always": True}, emits.append)
+    assert res["ok"] is True and res["needs_approval"] is True
+    assert res["approval"] == {"reason": "criticality", "what": what}
+    assert res["summary"] == summary
+    assert len(emits) == 1 and emits[0].startswith(prefix) and what in emits[0]
+    assert ctx["human_gate_passed"] == "true"
+    assert calls["llm"] == 1  # the check still runs as today
+
+
+def test_always_critical_names_reasons_not_the_always_text(monkeypatch):
+    _patch(monkeypatch, FILES_ADR, llm={"gate_critical": False})
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r", "always": True}, lambda m: None)
+    assert res["needs_approval"] is True
+    assert "ADR" in res["approval"]["what"]
+    assert "always" not in res["approval"]["what"].lower()
+    assert res["summary"].endswith(("critical — pause", "kritisch — Pause"))
+
+
+def test_always_check_failure_still_fails(monkeypatch):
+    _patch(monkeypatch, FILES_SMALL, llm=None, llm_ok=False)
+    res = human_gate._step_human_gate(_ctx(), {"repo": "o/r", "always": True}, lambda m: None)
+    assert res["ok"] is False
+    assert "LLM check failed" in res["summary"] or "LLM-Prüfung fehlgeschlagen" in res["summary"]
+
+
+@pytest.mark.parametrize(
     ("lang", "summary"),
     [
         ("en", "human_gate: LLM check failed (fail-closed): provider down"),
