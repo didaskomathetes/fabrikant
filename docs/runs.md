@@ -196,9 +196,9 @@ API and MCP cannot create one.
 
 - **What is decided** is the request's subject: the run, loop, step and its position, why the run waits (`gate`:
   `approval`, `approval_when` with the configured expression and the values that matched it, `dynamic`, `human_gate`
-  with its critical reasons, `tier`), the step's `approval_reason` and permissions, the tier, the trigger and the
-  run's issue/PR. The run's approval record holds only a reference: `{reason, step, decision_request}`; the run view
-  shows the request's summary and links it.
+  (critical reasons, or that the loop always asks), `tier`), the step's `approval_reason` and permissions, the tier,
+  the trigger and the run's issue/PR. The run's approval record holds only a reference:
+  `{reason, step, decision_request}`; the run view shows the request's summary and links it.
 - **Deciding:** on the request's page in the inbox (approve, or reject with a note), `fabrikant approve <run>
   [--note …]` / `fabrikant reject <run> --note …`, `fabrikant requests approve|reject <id>`, or `POST /api/approve`
   / `/api/reject` `{project, run_id, note}`. Only a human operator decides; `FABRIKANT_TOKEN`, agents, MCP and the
