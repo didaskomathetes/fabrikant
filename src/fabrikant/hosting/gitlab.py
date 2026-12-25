@@ -47,7 +47,7 @@ from typing import Any
 
 from .. import httpsafe, netretry, secrets
 from ..failures import is_auth_rejection
-from ..gitenv import basic_auth_headers
+from ..gitops.env import basic_auth_headers
 from .base import (
     Comment,
     Commit,

@@ -45,8 +45,8 @@ from pathlib import Path
 
 from . import gitops, netretry, pushpolicy
 from .failures import GitError, GitPermissionRefused, classify_exception, exit_code, git_permission_refusal
-from .gitauth import remote_env
-from .gitenv import hardened_git_env
+from .gitops.auth import remote_env
+from .gitops.env import hardened_git_env
 from .hosting import HostingNotSupported, current_spec, is_github_host, repo_host
 from .hosting.select import HOSTING_KEY
 from .i18n import t

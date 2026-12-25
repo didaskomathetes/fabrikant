@@ -53,7 +53,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
-from . import gitstage
+from .gitops import stage as gitstage
 from .i18n import t
 from .sandbox_config import (
     _ENTRYPOINT_GIT,
@@ -244,7 +244,7 @@ class Exchange:
 def _run_git(
     workdir: str, *args: str, env: Mapping[str, str] | None = None, stdin: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    """git in the host worktree, unchecked; repository hooks off (:func:`~fabrikant.gitenv.hardened_git_env`)."""
+    """git in the host worktree, unchecked; repository hooks off (:func:`~fabrikant.gitops.env.hardened_git_env`)."""
     return subprocess.run(
         ["git", *_s()._GIT_QUIET_CONFIG, *args],
         cwd=workdir,
