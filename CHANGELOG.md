@@ -75,6 +75,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Relay's verify command on the host (without the sandbox) no longer sees GitHub or GitLab tokens or any
+  token-file variable, also not with a project `github_env_file`; it matches the sandbox path and keeps
+  `PATH`, `HOME` and the hosting selection (#1106).
 - Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
   and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without
