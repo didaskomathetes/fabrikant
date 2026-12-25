@@ -457,6 +457,13 @@ def test_review_pr_runs_no_fix_rounds_and_does_not_escalate_them():
     assert step["max_rounds"] == 0 and "escalate_on_fix_failure" not in step
 
 
+def test_review_pr_escalation_check_runs_as_reviewer():
+    steps = {s["name"]: s for s in _expanded_steps("review-pr")}
+    step = steps["escalation-check"]
+    assert step["type"] == "shell" and step["github_identity"] == "reviewer"
+    assert step.get("sandboxed") is not True
+
+
 @pytest.mark.parametrize("human_label", [None, "ask me"])
 def test_fix_failure_label_is_the_one_the_escalation_template_waits_for(human_label):
     extra = {"human_label": human_label} if human_label else {}

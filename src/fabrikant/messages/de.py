@@ -767,6 +767,8 @@ MESSAGES: dict[str, str] = {
     "specs.pr_review_without_repo_owner": "{where}: pr_review ohne repo (owner/name)",
     "specs.pr_review_without_model_required": "{where}: pr_review ohne model (Pflicht, ≠ Builder-Modell)",
     "specs.review_model_equals_builder_model_warning": "{where}: Review-Modell ist dasselbe wie das Builder-Modell des letzten Agent-Steps ({model}) — der Cold Critic braucht ein anderes Modell (ADR 0003)",
+    "specs.gitlab_role_token_fallback_warning": "{missing} ist nicht gesetzt: die Rolle {role} handelt mit dem allgemeinen GitLab-Token (FABRIKANT_GITLAB_TOKEN); setze {missing} für ihr eigenes Projekt-Access-Token",
+    "specs.gitlab_sandbox_static_token_warning": "{where}: github_identity mit allow_agent_token: true gibt der Sandbox das statische GitLab-Token; es bleibt gültig, bis jemand es rotiert",
     "specs.root_missing_or_does_not": "root fehlt oder existiert nicht: {v1!r}",
     "specs.must_be_a_path_string": "{v1} muss ein Pfad (String) sein (ist {gef!r})",
     "specs.max_parallel_must_be_int": "max_parallel muss int >= 1 sein (ist {mp!r})",
