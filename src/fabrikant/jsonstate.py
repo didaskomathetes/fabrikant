@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from .atomicfile import write_atomic
+
 
 def load(path: Path) -> dict:
     """The stored mapping; a missing, unreadable or malformed file is empty."""
@@ -17,7 +19,4 @@ def load(path: Path) -> dict:
 
 def save(path: Path, data: dict) -> None:
     """Replace the file atomically (no half-written state after a crash)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data), encoding="utf-8")
-    tmp.replace(path)
+    write_atomic(path, json.dumps(data))

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
 from . import config
+from .atomicfile import write_atomic
 from .i18n import t
 
 VIEWER, OPERATOR, ADMIN = "viewer", "operator", "admin"
@@ -158,12 +159,7 @@ def load_users() -> dict[str, UserEntry]:
 
 
 def _save_users(users: dict[str, UserEntry]) -> None:
-    path = _users_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(users, indent=1), encoding="utf-8")
-    tmp.chmod(0o600)
-    tmp.replace(path)
+    write_atomic(_users_path(), json.dumps(users, indent=1), mode=0o600)
 
 
 def _check_role(role: str) -> None:

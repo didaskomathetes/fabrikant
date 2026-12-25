@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import config
+from .atomicfile import write_atomic
 from .failures import AUTH_HTTP_STATUSES
 from .hosting.base import HostingRefused
 
@@ -117,11 +118,7 @@ def _prune(data: dict[str, dict]) -> dict[str, dict]:
 
 
 def _save(data: dict[str, dict]) -> None:
-    path = state_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)  # atomic: no half-written state after a crash
+    write_atomic(state_path(), json.dumps(data, indent=1, ensure_ascii=False))
 
 
 def _persist(data: dict[str, dict]) -> None:
