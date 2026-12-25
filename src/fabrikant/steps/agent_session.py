@@ -22,6 +22,7 @@ from ..backends import AgentBackend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
+from ..connections import InvalidConnection
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..failures import (
     ConfigError,
@@ -987,7 +988,11 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
     if (config_failure := _validate_agent_backend_config(backend_name, endpoint, model)) is not None:
         return config_failure
-    be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
+    try:
+        be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
+    except InvalidConnection as e:
+        # A claude_code secret without an explicit auth_mode (or unfit for it) fails before any session starts.
+        return failed(str(e), FailureKind.ENVIRONMENT)
     identity_role = str(step.get("github_identity") or "").strip()
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)
     prompt += _apply_run_id(be, ctx)  # after the identity: it may replace `extra_env`

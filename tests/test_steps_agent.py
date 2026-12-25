@@ -246,6 +246,33 @@ def test_agent_silent_timeout_emits_zero_byte_liveness(monkeypatch):
     assert "idle_s" not in res and "output_bytes" not in res
 
 
+def test_agent_claude_code_secret_without_auth_mode_fails_before_any_session(monkeypatch):
+    """A direct claude_code password without auth_mode fails as environment before health or a session."""
+    from fabrikant.backends.claude_code import ClaudeCodeBackend
+
+    called = []
+    monkeypatch.setattr(ClaudeCodeBackend, "health", lambda self: called.append("health") or True)
+    monkeypatch.setattr(ClaudeCodeBackend, "create_task", lambda self, *a, **k: called.append("session") or "sid")
+    secret = "sk-ant-oat01-direct-secret"
+    emits = []
+    res = agent_step._step_agent(
+        {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"},
+        {
+            "name": "claude-direct",
+            "backend": "claude_code",
+            "prompt": "hello",
+            "model": "sonnet",
+            "password": secret,
+            "timeout": 900,
+        },
+        emits.append,
+    )
+    assert called == []
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.ENVIRONMENT.value
+    assert "claude-direct" in res["summary"] and "auth_mode" in res["summary"]
+    assert secret not in res["summary"] and secret not in "\n".join(emits)
+
+
 def test_agent_silent_timeout_respects_staleness_opt_out(monkeypatch):
     """A backend that opts out of staleness in `poll` (`_stale_after() is None`, step
     `stale_after: 0`) is not restarted early, but at the step timeout its byte evidence
@@ -2379,12 +2406,19 @@ def test_agent_exception_aborts_session_and_ignores_cancel_failure(monkeypatch):
     assert cancels == ["ses_fake", "ses_fake"]
 
 
-def test_auth_failure_is_logged_and_not_retried(monkeypatch):
-    """Issue #543: an auth failure names the fix and is never restarted."""
+@pytest.mark.parametrize("connection_auth", [False, True])
+def test_auth_failure_is_logged_and_not_retried(monkeypatch, connection_auth):
+    """Issue #543: an auth failure names the fix and is never restarted; a connection secret
+    failure points to the connection instead of the server's Claude variables."""
     from fabrikant.runmodel import FailureKind
 
     events = []
     calls = []
+    hint = (
+        "Claude Code authentication failed with the connection's secret; update the agent connection's secret"
+        if connection_auth
+        else "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY"
+    )
 
     class AuthBackend:
         name = "claude_code"
@@ -2405,8 +2439,9 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
         def poll(self, *a):
             return {
                 "status": "failed",
-                "text": "Claude Code authentication failed; re-login Claude Code or set ANTHROPIC_API_KEY",
+                "text": hint,
                 "failure_kind": "auth",
+                **({"connection_auth": True} if connection_auth else {}),
             }
 
         def transcript(self, *a):
@@ -2415,6 +2450,7 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
         def cancel(self, *a):
             pass
 
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
     monkeypatch.setattr(agent_step, "known_backends", lambda: ["claude_code"])
     monkeypatch.setattr(agent_step, "create_backend", lambda *a: AuthBackend())
     step = {"name": "agent", "type": "agent", "backend": "claude_code", "model": "opus", "prompt": "hi", "retries": 2}
@@ -2423,10 +2459,12 @@ def test_auth_failure_is_logged_and_not_retried(monkeypatch):
     )
     assert res["ok"] is False and res["failure_kind"] == FailureKind.AUTH.value
     assert len(calls) == 1  # no retry
-    assert any(
-        "ANTHROPIC_API_KEY" in line and "authentication failed" in line.lower() or "authentifizierung" in line.lower()
-        for line in events
-    )
+    log = "\n".join(events)
+    if connection_auth:
+        assert "agent authentication failed with the connection's secret" in log
+        assert "ANTHROPIC_API_KEY" not in log
+    else:
+        assert "re-login Claude Code or set ANTHROPIC_API_KEY" in log
 
 
 def _agent_run(ctx: dict) -> agent_step._AgentRun:

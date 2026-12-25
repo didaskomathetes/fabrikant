@@ -48,7 +48,7 @@ Agent steps (`backend:` in the step) use a pluggable backend interface, the stru
 
   | Backend | `api` when | `subscription` when |
   |---|---|---|
-  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode) | only `CLAUDE_CODE_OAUTH_TOKEN` |
+  | `claude_code` | `ANTHROPIC_API_KEY` passed (wins in `-p` mode), or the connection's secret has `auth_mode: api_key` | only `CLAUDE_CODE_OAUTH_TOKEN`, or the connection's secret has `auth_mode: subscription` |
   | `codex` | only `OPENAI_API_KEY` | only `CODEX_AUTH_JSON_B64` (ChatGPT login) |
   | `copilot` | – | always (premium requests) |
   | `opencode` (sandbox CLI) | connection has a secret (pay-as-you-go key) | endpoint is opencode Go (`/inference/go`) or the env declares the opencode account subscription (`FABRIKANT_LLM_<NAME>_SUBSCRIPTION`) |
@@ -135,6 +135,40 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     allowed_tools: [Read, Grep, Glob, "Edit(/.fabrikant-session/review/review.json)"]
   ```
 - **`endpoint` is ignored** (interface compatibility) — only `model` is needed.
+- **Auth:** by default the CLI gets the server's Claude auth: `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`
+  plus whatever `FABRIKANT_AGENT_ENV_EXTRA` adds (e.g. `CLAUDE_CODE_USE_BEDROCK` and AWS credentials for
+  [Amazon Bedrock](#amazon-bedrock)). An agent connection with driver `claude_code` and a **secret** gives its
+  steps their own credential instead, so one deployment can run e.g. Bedrock by default and a Claude
+  subscription for selected loops (for the fix rounds of `pr_review` see
+  [Connection of a fix round](#connection-of-a-fix-round)):
+  - the connection states an explicit `auth_mode`; the kind is never derived from the secret's shape:
+    `api_key` sends the secret as `ANTHROPIC_API_KEY` and requires the Anthropic API key prefix
+    `sk-ant-api`; `subscription` sends it as `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` OAuth token)
+    and refuses a secret with that API key prefix. A `claude_code` connection with a secret but without
+    `auth_mode` is refused when saved, and steps using such an existing connection fail as `environment`
+    before any session starts. A step's own `auth_mode` applies only to a `password` set on the step itself
+    (a blank password counts as unset); when the secret comes from the connection, the connection's
+    `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
+    refused — enter a new secret or clear the old one;
+  - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
+    lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
+    `CLAUDE_CODE_SUBAGENT_MODEL`, the provider switches `CLAUDE_CODE_USE_*` (Bedrock, Vertex, Foundry) and
+    `AWS_BEARER_TOKEN_BEDROCK`. Other variables (e.g. `AWS_REGION` and AWS access keys listed in
+    `FABRIKANT_AGENT_ENV_EXTRA`, such as `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`) are kept and remain
+    readable by the agent process, but no longer select the route;
+  - set the connection's `model` to an Anthropic API model name or alias (`sonnet`, `opus`), not a
+    Bedrock/Vertex model id; billing is recorded as `api` for `api_key` or `subscription` for `subscription`;
+  - the CLI talks to `api.anthropic.com`, which is on the built-in egress allowlist (Docker and Kubernetes).
+
+  The secret travels like every agent credential (ADR 0050): in the process env of the sandbox client,
+  never in the argv, the pod spec, the step intent or the run record, and it is masked in logs. Select the
+  connection per step with `connection: <name>`; marking it as the default connection applies it to every
+  `claude_code` step without its own `connection:`. Under `FABRIKANT_EXECUTION=dispatcher` the run Job
+  resolves the connection from the store and needs `FABRIKANT_SECRET_KEY` in `dispatcher.runJobSecretKeys`.
+
+  ```yaml
+  - {type: agent, name: implement, backend: claude_code, connection: claude-subscription, prompt_file: prompts/develop.md}
+  ```
 - **Staleness:** byte-level (ADR 0081): no output byte for `stale_after` seconds (default 900 s) fails the
   session `retryable` and the agent step restarts it; `stale_after: 0` disables the check. The step timeout
   is the backstop. A long tool execution (or a slow first token) is silent while working, so the effective
@@ -158,6 +192,11 @@ forwards the variables named there from `existingSecret` to the run-Job pods). I
 `egressProxy.allowlist` on Kubernetes). Claude Code also tries the control-plane host
 `bedrock.<region>.amazonaws.com`; the proxy refuses it and the session still works, so the control plane can stay
 blocked.
+
+A `claude_code` agent connection with its own **secret** overrides this route for its steps: the connection's
+credential is sent to the Anthropic API and the Bedrock routing stays out of the step env (see the Auth bullet
+under [claude_code](#claude_code)). AWS access keys listed in `FABRIKANT_AGENT_ENV_EXTRA` remain readable by the
+agent process, but no longer select the route on such a step.
 
 Pitfalls:
 
@@ -251,6 +290,25 @@ deny rules (keep MCP servers out of a serve process that reviews untrusted PRs);
 (read-only, sandboxed) and loads the MCP servers of the operator's `~/.codex/config.toml`. A read-only reviewer can
 still read files the CLI process can reach and put them into its review text — the per-run sandbox (ADR 0054)
 is what keeps host secrets out of reach.
+
+## Connection of a fix round
+
+A `pr_review` fix round continues the builder's work, so it runs on the connection the last `agent` step used. The run
+records only the connection's name; the fix round looks it up again. The first matching case applies:
+
+| Case | The fix round uses |
+|---|---|
+| `fix_backend` names another backend than the builder's (without an `agent` step: than the reviewer's) | the default connection of that backend, or the server's own configuration |
+| the last `agent` step ran on a connection | that connection |
+| the last `agent` step ran without a connection, and the reviewer names one or uses another backend | the server's own configuration |
+| otherwise, e.g. a loop without an `agent` step | the reviewer's connection or the values the `pr_review` step sets |
+
+- If the builder's connection was deleted or has another driver by then, the round fails as `environment`. It never
+  falls back to another account.
+- An `agent` step that sets its own `endpoint`, `username` or `password` counts as running without a connection (for
+  `claude_code` only `password` counts; it ignores the other two). Set the same values on the `pr_review` step.
+- Without an `agent` step, `FABRIKANT_AGENT_BACKEND` selects the backend of the fix round before the reviewer's; if the
+  two differ, the first case applies.
 
 ## Security layers for agent processes
 

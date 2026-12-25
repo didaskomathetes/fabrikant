@@ -42,8 +42,11 @@ applies to a session that exited non-zero but delivered prose without an error e
 `outcome`, not `unknown`. A backend error is not retried (own retry logic, ADR 0012).
 
 The fix rounds are written by the **builder** (ADR 0010), not the reviewer:
-backend/model/variant of the last agent step (`last_agent_backend`/`last_agent_model`/
-`last_agent_variant`), overridable via `fix_backend`/`fix_model`/`fix_variant`.
+backend/model/variant/connection of the last agent step (`last_agent_backend`/`last_agent_model`/
+`last_agent_variant`/`last_agent_connection`), overridable via
+`fix_backend`/`fix_model`/`fix_variant`. The builder's connection name (never its secret) is
+recorded by the engine; a `fix_backend` selecting another backend resolves that backend's own
+connection instead.
 
 If issue context is present (`issue_number`/`issue_title`/`issue_body`), the
 reviewer checks the diff against the acceptance criteria — without it it only judges the

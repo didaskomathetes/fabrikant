@@ -505,7 +505,10 @@ def _session_failed(
         )
     )
     if failure.kind is FailureKind.AUTH:
-        emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))
+        if last.get("connection_auth"):
+            emit(_t("steps.agent.agent_connection_auth_failed", detail=_redact(_failure_tail(text))))
+        else:
+            emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))
     if last.get("prose_failure"):
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
     return failed(

@@ -17,7 +17,8 @@ a crash (CLI crash banner, Python traceback) the cause is at the end. A failed r
 before `finish()`, proves out of band that the runtime never started the command (#1016) and the
 result's exit code is `EX_UNAVAILABLE`; command output and other exit codes are never trusted for it.
 
-Optional hooks: `_env()` (additional process env), `_sid_prefix()`,
+Optional hooks: `_env()` (additional process env), `_env_drop()` (server-wide names to
+keep out of it), `_sid_prefix()`,
 `_stale_after()` (the step's `stale_after`; ≤ 0 disables the staleness check).
 `extra_env` (set by the agent step, e.g. the GitHub identity) overlays
 the process env of all adapters.
@@ -385,6 +386,12 @@ class OneShotCliBackend:
         provides the base."""
         return None
 
+    def _env_drop(self) -> Callable[[str], bool] | None:
+        """Names to keep out of the server-wide part of the agent env (``build_agent_env(drop=…)``), even when
+        ``FABRIKANT_AGENT_ENV_EXTRA`` lists them; None = keep the allowlist as is. ``_env()`` and
+        ``extra_env`` are laid over afterwards and are not affected."""
+        return None
+
     def _sid_prefix(self) -> str:
         return f"{self.name}-"
 
@@ -497,7 +504,7 @@ class OneShotCliBackend:
             "stderr": subprocess.PIPE,
             "start_new_session": True,  # own process group — cancel() can kill the group
         }
-        env = build_agent_env({**(self._env() or {}), **self.extra_env})
+        env = build_agent_env({**(self._env() or {}), **self.extra_env}, drop=self._env_drop())
         # Sandbox runtime port (ADR 0075): on the host directly in `directory`, or isolated (ADR 0054) in a
         # hardened container or pod; the worktree state goes in via git bundle and the result comes back
         # in poll() (no mount of the worktree).

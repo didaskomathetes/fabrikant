@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from fabrikant.agentenv import AGENT_ENV_ALLOWLIST, build_agent_env, passthrough
+from fabrikant.agentenv import (
+    AGENT_ENV_ALLOWLIST,
+    build_agent_env,
+    claude_auth_env,
+    is_claude_routing_var,
+    passthrough,
+)
 
 
 @pytest.fixture
@@ -84,3 +90,54 @@ def test_backends_pass_only_their_own_auth(monkeypatch):
     assert ClaudeCodeBackend()._env() == {"ANTHROPIC_API_KEY": "a"}
     assert CodexBackend()._env() == {"OPENAI_API_KEY": "o"}
     assert CopilotBackend()._env() == {"COPILOT_AUTO_UPDATE": "false", "COPILOT_GITHUB_TOKEN": "c"}
+
+
+def test_drop_filters_only_the_server_wide_part(secret_env, monkeypatch):
+    """`drop` keeps names out even when FABRIKANT_AGENT_ENV_EXTRA lists them; `extra` is never filtered."""
+    monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", "CLAUDE_CODE_USE_BEDROCK,AWS_REGION")
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("AWS_REGION", "eu-central-1")
+    env = build_agent_env({"ANTHROPIC_API_KEY": "own"}, drop=is_claude_routing_var)
+    assert "CLAUDE_CODE_USE_BEDROCK" not in env
+    assert env["AWS_REGION"] == "eu-central-1"
+    assert env["ANTHROPIC_API_KEY"] == "own"
+
+
+@pytest.mark.parametrize(
+    ("mode", "secret", "var"),
+    [
+        ("api_key", "sk-ant-api03-abc", "ANTHROPIC_API_KEY"),
+        ("subscription", "sk-ant-oat01-abc", "CLAUDE_CODE_OAUTH_TOKEN"),
+        ("subscription", "some-other-token", "CLAUDE_CODE_OAUTH_TOKEN"),
+        # The explicit mode decides, never the secret's prefix (the connection validator checks the fit).
+        ("subscription", "sk-ant-api03-abc", "CLAUDE_CODE_OAUTH_TOKEN"),
+    ],
+)
+def test_claude_auth_env_uses_the_explicit_mode(mode, secret, var):
+    assert claude_auth_env(mode, secret) == {var: secret}
+
+
+@pytest.mark.parametrize("mode", ["", "nope", None])
+def test_claude_auth_env_rejects_an_unknown_mode(mode):
+    with pytest.raises(ValueError):
+        claude_auth_env(mode, "secret")
+
+
+@pytest.mark.parametrize(
+    ("name", "routing"),
+    [
+        ("CLAUDE_CODE_USE_BEDROCK", True),
+        ("CLAUDE_CODE_USE_VERTEX", True),
+        ("CLAUDE_CODE_USE_FOUNDRY", True),
+        ("AWS_BEARER_TOKEN_BEDROCK", True),
+        ("ANTHROPIC_BASE_URL", True),
+        ("ANTHROPIC_API_KEY", True),
+        ("CLAUDE_CODE_OAUTH_TOKEN", True),
+        ("CLAUDE_CODE_SUBAGENT_MODEL", True),
+        ("AWS_REGION", False),
+        ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", False),
+        ("PATH", False),
+    ],
+)
+def test_claude_routing_vars(name, routing):
+    assert is_claude_routing_var(name) is routing
