@@ -3,7 +3,8 @@
 Loading or creating the run record (including resume and spec snapshots), building the
 variable context (worktree, restored variables, spec env, trigger variables) and the
 metadata bundle a run executes with. Patching through :mod:`fabrikant.engine` reaches
-these helpers' engine-level collaborators via the lazy engine lookup.
+these helpers' engine-level collaborators via the lazy engine lookup. Names this module imports itself
+(``WorktreeLease``, ``run_worktree_path``, ``wait_for_lease_release``, …) are not forwarded: patch them here.
 """
 
 from __future__ import annotations
@@ -200,7 +201,7 @@ def _resume_record(spec: dict, loop: dict, start: RunStart) -> tuple[dict, int, 
     """Load a ``needs_approval`` record for continuation; returns ``(record, start_i, expected_status)``."""
     project_name = start.project_name
     resume_id = start.resume_id
-    assert resume_id is not None
+    assert resume_id is not None  # nosec B101 # internal invariant, not input validation
     record = _eng().get_run(resume_id, project_name)
     if not record:
         raise RuntimeError(_t("engine.resume_run_not_found", resume_id=resume_id))
@@ -439,12 +440,13 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     spec = rn.spec
     recovered = _prepare_base_dir(rn, loop_name, resume, initial_vars)
     base = rn.base
-    assert base is not None
+    assert base is not None  # nosec B101 # internal invariant, not input validation
     # Freshly derived values (base keys, env, workdir, branch, head) deliberately win over resume vars.
     ctx: dict = _resume_vars(rn) if resume else {}
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(_base_ctx(rn, loop_name, note, base))
     ctx.update(_spec_env_vars(spec))
+    ctx["root"] = str(spec["root"])  # a spec `env.root` never moves the project root (path checks use it)
     ctx.update(_caller_vars(initial_vars))
     if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
         # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the

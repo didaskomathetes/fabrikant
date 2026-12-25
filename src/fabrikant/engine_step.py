@@ -407,7 +407,7 @@ def _handle_step_error(rn: Any, step: dict, step_record: dict, sname: str, e: Ex
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="error")
     rn.emit(_t("engine.error", sname=sname, e=e), Level.ERROR)
     # Traceback into the log: "Error: <msg>" alone does not say WHERE it hangs.
-    rn.emit(traceback.format_exc(limit=5), Level.ERROR)
+    rn.emit(traceback.format_exc(limit=7), Level.ERROR)
     return "error"
 
 

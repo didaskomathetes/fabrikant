@@ -1050,7 +1050,7 @@ def _execute_run(
         record["error"] = str(e)
         rn.abort_failure = classify_exception(e)
         emit(_t(_MSG_RUN_ABORTED, e=e), Level.ERROR)
-        emit(traceback.format_exc(limit=3), Level.ERROR)
+        emit(traceback.format_exc(limit=5), Level.ERROR)
         return None
 
 

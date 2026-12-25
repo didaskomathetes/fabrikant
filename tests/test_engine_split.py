@@ -6,6 +6,9 @@ helpers through the engine module (so ``engine._merge_agent_state`` patches appl
 """
 
 from types import SimpleNamespace
+from typing import Any
+
+import pytest
 
 from fabrikant import engine, engine_checkpoint, engine_intent, engine_worker
 
@@ -289,3 +292,52 @@ def test_caller_vars_filter_engine_only_keys():
             "issue_number": 42,
         }
     ) == {"issue_number": "42"}
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_spec_env_root_does_not_move_the_project_root(monkeypatch, tmp_path, resume):
+    from fabrikant import engine_setup
+
+    monkeypatch.setattr(engine_setup.config, "SCRATCH_DIR", tmp_path / "scratch")
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: None)
+    project_root = tmp_path / "project"
+    spec = {
+        "root": project_root,
+        "env": {"root": str(tmp_path / "elsewhere"), "OTHER": "1"},
+        "loops": {"l": {"steps": []}},
+    }
+    rn: Any = SimpleNamespace(
+        spec=spec,
+        project="p",
+        run_id="r1",
+        trigger="manual",
+        record={"vars": {"root": str(tmp_path / "stale")}},
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda *a, **k: None,
+        worktree=False,
+    )
+    ctx = engine_setup._build_ctx(rn, "l", "", resume, None)
+    assert ctx["root"] == str(project_root)  # the report and state steps check their paths against it
+    assert ctx["OTHER"] == "1"
+
+
+def test_step_error_traceback_reaches_the_failing_function(monkeypatch):
+    from fabrikant import engine_step
+
+    def failing_git_step(_ctx, _step):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(engine, "_step_git", failing_git_step)
+    lines = []
+    rn = SimpleNamespace(
+        spec={},
+        project="p",
+        run_id="r1",
+        ctx={},
+        record={"steps": []},
+        agent_sessions=[],
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda msg, *a: lines.append(msg),
+    )
+    assert engine_step._execute_step(rn, {"name": "ship", "type": "git"}, 1) == "error"
+    assert any("failing_git_step" in line and "Traceback" in line for line in lines)
