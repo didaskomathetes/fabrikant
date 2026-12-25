@@ -53,6 +53,30 @@ def test_worker_singletons_are_stored_on_engine(monkeypatch):
     assert engine._launcher is None
 
 
+def test_finish_workdir_pause_merges_before_saving_artifacts(monkeypatch):
+    """The pause bundle saves state/ with the updated snapshot: merge runs before artifact save (issue #50)."""
+    from fabrikant import engine_checkpoint
+
+    calls = []
+    monkeypatch.setattr(engine, "_merge_agent_state", lambda rn: calls.append("merge") or None)
+    monkeypatch.setattr(engine, "_save_pause_artifacts", lambda rn: calls.append("save") or True)
+    monkeypatch.setattr(engine_checkpoint, "_release_paused_branch", lambda rn, saved: calls.append(("release", saved)))
+    rn = SimpleNamespace(
+        worktree=True,
+        run_id="r1",
+        project="p",
+        spec={"repo": "o/r"},
+        record={},
+        emit=lambda _msg: None,
+        lease=None,
+        base=None,
+        state_snapshot={},
+        log=SimpleNamespace(event=lambda *a, **k: None),
+    )
+    engine._finish_workdir(rn, paused=True)  # type: ignore[arg-type]
+    assert calls == ["merge", "save", ("release", True)]
+
+
 def test_finish_workdir_uses_engine_patched_helpers(monkeypatch):
     """``engine._merge_agent_state``/``engine._cleanup_scratch`` patches reach the moved glue."""
     calls = []
