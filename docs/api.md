@@ -3,7 +3,7 @@
 # HTTP API
 
 Served by `fabrikant serve` (default `127.0.0.1:8321`). The table is generated from the server's route table
-(`fabrikant.server.ROUTES`). Every other `GET` path serves a file of the web UI.
+(`fabrikant.server.handler.ROUTES`). Every other `GET` path serves a file of the web UI.
 
 **Role** is the minimum role with login on (`FABRIKANT_AUTH=local` or `oidc`, [auth.md](auth.md)): `viewer` <
 `operator` < `admin`. `public` needs no login. `signature` routes ignore session and token: they verify an HMAC

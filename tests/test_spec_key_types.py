@@ -63,7 +63,7 @@ TRIGGER_MODULES = (
     "retry.triggers",
     "scheduler",
     "scheduler_poll",
-    "server",
+    "server.endpoints_decisions",
     "datadog",
     "slack",
     "specs.validation",
