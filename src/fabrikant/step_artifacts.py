@@ -240,11 +240,11 @@ def store_outputs(
 
 
 def _first_text(mapping: Mapping[str, object] | None, keys: Iterable[str]) -> str:
-    """The first non-empty string value among ``keys`` (stripped), or ``""``."""
+    """The first non-empty text or integer among ``keys`` (stripped), or ``""``."""
     for key in keys:
         value = (mapping or {}).get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and (text := str(value).strip()):
+            return text
     return ""
 
 
@@ -260,13 +260,7 @@ def _step_value(step: Mapping[str, object] | None, keys: Iterable[str], ctx: Map
 def _bound_branch() -> str:
     """The push branch this run is bound to (its record), or ``""``."""
     target = pushtarget.current()
-    if target is None:
-        return ""
-    if target.branch:
-        return target.branch
-    with contextlib.suppress(Exception):
-        return pushtarget.run_branch(target.project, target.run_id)
-    return ""
+    return target.branch if target is not None else ""
 
 
 def _provider_branch(context: Mapping[str, object], step: Mapping[str, object] | None) -> tuple[str, str]:
@@ -298,8 +292,9 @@ def resolve_branch(
 
     Order: the run's own bound push branch; the PR head branch already in the run context
     (``pr_head_ref``/``pr_head_branch``); the PR head branch through the provider from the repository
-    and PR number supplied by the step or run context. Any missing value or lookup failure returns
-    ``("", reason)`` and never raises (a cancelled run is re-raised)."""
+    and PR number supplied by the step or run context, else the project's ``github`` and the number in
+    ``pr_url``. Any missing value or lookup failure returns ``("", reason)`` and never raises (a cancelled
+    run is re-raised)."""
     context = ctx or {}
     known = _bound_branch() or _first_text(context, ("pr_head_ref", "pr_head_branch"))
     return (known, "") if known else _provider_branch(context, step)

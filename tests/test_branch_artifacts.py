@@ -96,7 +96,7 @@ def test_branch_entry_aged_out_reads_absent_and_is_removed(store, tmp_path):
         os.utime(path, (old, old))
     else:
         _age_database_entry(PROJECT, "fix/1", KIND, runartifacts.BRANCH_ARTIFACT_MAX_AGE_DAYS + 1)
-    with pytest.raises(runartifacts.ArtifactNotFound):
+    with pytest.raises(runartifacts.ArtifactExpired):
         store.get_branch(PROJECT, "fix/1", KIND)
     assert not store.exists_branch(PROJECT, "fix/1", KIND)
     if store.name is runartifacts.StoreName.DIRECTORY:
@@ -121,7 +121,7 @@ def test_branch_latest_producer_wins_by_created_at(store):
 def test_branch_ttl_counts_from_producer_time(store):
     old = runartifacts.config.utcnow() - timedelta(days=runartifacts.BRANCH_ARTIFACT_MAX_AGE_DAYS + 1)
     store.put_branch(PROJECT, "fix/1", KIND, b"old", created_at=old)
-    with pytest.raises(runartifacts.ArtifactNotFound):
+    with pytest.raises(runartifacts.ArtifactExpired):
         store.get_branch(PROJECT, "fix/1", KIND)
 
 

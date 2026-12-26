@@ -102,7 +102,7 @@ from ..spec_sources import resolve_helper_paths, resolve_script_references
 from ..step_progress import (
     CURRENT_STEP_CTX,
     DEFAULT_REPORT_LOG_PATH,
-    REPORT_LOG_KEYS,
+    REPORT_LOG_KEY,
     STEP_PROGRESS_KIND,
     ReportLogSource,
     StepProgressSampler,
@@ -189,30 +189,19 @@ def _execute(
     return run_execution(runtime_for(isolated=False), request, timeout, **options)
 
 
-def _report_log_entry(step: dict) -> tuple[str | None, object]:
-    """The first structured-report key present on the step and its raw value, if any."""
-    return next(((key, step[key]) for key in REPORT_LOG_KEYS if key in step), (None, None))
-
-
-def _requested_report_log_key(step: dict) -> str | None:
-    """The step's structured-report key when it is enabled (present and not explicitly false)."""
-    key_used, raw = _report_log_entry(step)
-    return key_used if key_used is not None and raw is not False else None
-
-
 def _report_log_source(step: dict, workdir: str) -> ReportLogSource | None:
     """Structured test-progress source for an explicitly opted-in shell step (``report_log``)."""
-    key_used, raw = _report_log_entry(step)
-    if key_used is None or raw is False:
+    raw = step.get(REPORT_LOG_KEY, False)
+    if raw is False:
         return None
     if raw is True:
         raw = DEFAULT_REPORT_LOG_PATH
     if not isinstance(raw, str) or not raw.strip():
-        _logger.warning("%s", t("steps.shell.report_log_invalid_path", key=key_used, path=raw))
+        _logger.warning("%s", t("steps.shell.report_log_invalid_path", key=REPORT_LOG_KEY, path=raw))
         return None
     raw = raw.strip()
     if "\x00" in raw or "\\" in raw:
-        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=key_used, path=raw))
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=REPORT_LOG_KEY, path=raw))
         return None
     target = Path(raw)
     if not target.is_absolute():
@@ -221,7 +210,7 @@ def _report_log_source(step: dict, workdir: str) -> ReportLogSource | None:
     real_wd = os.path.realpath(workdir)
     real_target = os.path.realpath(target)
     if real_target == real_wd or os.path.commonpath((real_wd, real_target)) != real_wd:
-        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=key_used, path=raw))
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=REPORT_LOG_KEY, path=raw))
         return None
     return ReportLogSource(target)
 
@@ -231,8 +220,8 @@ def _progress_sampler(ctx: dict, step: dict, emit, *, sandboxed: bool = False) -
 
     A sandboxed step runs in a container whose file writes never reach the host worktree, so its
     ``report_log`` is ignored with a warning instead of reading a stale file on the host."""
-    if sandboxed and (key := _requested_report_log_key(step)) is not None:
-        emit(f"  ⚠ {t('steps.shell.report_log_sandbox_unsupported', key=key)}")
+    if sandboxed and step.get(REPORT_LOG_KEY, False) is not False:
+        emit(f"  ⚠ {t('steps.shell.report_log_sandbox_unsupported', key=REPORT_LOG_KEY)}")
     event_emit = getattr(emit, "event", None)
     if not callable(event_emit):
         return None

@@ -158,18 +158,16 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
 
 
 def _validate_report_log(st: dict, where: str) -> list[str]:
-    """Structured shell-step progress report (``report_log`` and aliases): shell only, boolean or path."""
-    errs: list[str] = []
-    for key in step_progress.REPORT_LOG_KEYS:
-        if key not in st:
-            continue
-        if st.get("type") != "shell":
-            errs.append(_t("specs.report_log_only_applies_to", where=where, key=key, v2=st.get("type")))
-            continue
-        value = st[key]
-        if not isinstance(value, bool) and not (isinstance(value, str) and value.strip()):
-            errs.append(_t("specs.report_log_invalid", where=where, key=key, value=value))
-    return errs
+    """Structured shell-step progress report (``report_log``): shell only, boolean or path."""
+    key = step_progress.REPORT_LOG_KEY
+    if key not in st:
+        return []
+    if st.get("type") != "shell":
+        return [_t("specs.report_log_only_applies_to", where=where, key=key, v2=st.get("type"))]
+    value = st[key]
+    if not isinstance(value, bool) and not (isinstance(value, str) and value.strip()):
+        return [_t("specs.report_log_invalid", where=where, key=key, value=value)]
+    return []
 
 
 def _validate_helpers(st: dict, where: str) -> list[str]:

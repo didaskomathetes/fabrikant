@@ -338,11 +338,11 @@ def test_shell_report_log_source_paths_and_warnings(tmp_path, tmp_path_factory, 
     # No key / disabled.
     assert shell_step._report_log_source({"type": "shell"}, str(tmp_path)) is None
     assert shell_step._report_log_source({"type": "shell", "report_log": False}, str(tmp_path)) is None
-    # true selects the default in .fabrikant-session; aliases and absolute paths inside the workdir work.
+    # true selects the default in .fabrikant-session; relative and absolute paths inside the workdir work.
     default_src = shell_step._report_log_source({"type": "shell", "report_log": True}, str(tmp_path))
     assert default_src is not None and default_src.path == tmp_path / step_progress.DEFAULT_REPORT_LOG_PATH
     rel_src = shell_step._report_log_source(
-        {"type": "shell", "progress_report": ".fabrikant-session/r.jsonl"}, str(tmp_path)
+        {"type": "shell", "report_log": ".fabrikant-session/r.jsonl"}, str(tmp_path)
     )
     assert rel_src is not None and rel_src.path == tmp_path / ".fabrikant-session/r.jsonl"
     bare_src = shell_step._report_log_source({"type": "shell", "report_log": "r.jsonl"}, str(tmp_path))
@@ -569,7 +569,14 @@ def test_pytest_plugin_xdist_reports_several_running_nodeids(tmp_path):
     assert sum(entry["event"] == "test_end" and "duration" in entry for entry in entries) == 2
 
 
-def test_validation_and_schema_know_report_log_keys(tmp_path):
+@pytest.mark.parametrize("name", ["progress_report", "progress_log", "test_progress"])
+def test_report_log_has_no_other_name(tmp_path, name):
+    step = {"type": "shell", "cmd": "x", name: ".fabrikant-session/r.jsonl"}
+    found = unknown_keys({"name": "p", "root": str(tmp_path), "loops": {"l": {"steps": [step]}}})
+    assert len(found) == 1 and name in found[0]
+
+
+def test_validation_and_schema_know_report_log_key(tmp_path):
     step = {"type": "shell", "cmd": "x", "report_log": ".fabrikant-session/r.jsonl"}
     spec = {
         "name": "p",
