@@ -363,6 +363,7 @@ loops:
     use: develop
     description: "Issue development (dual-identity, ADR 0010): refined issues → PR → LLM review (PAT) → merge (human only for critical changes)"
     with:
+      breaking_mismatch: ask  # the PR title decides the version number
       title_prefix: "{issue_commit_type}"  # PR titles must follow Conventional Commits
       prompt_file: prompts/fabrikant-develop.prompt.md
       builder_model: "{builder_model}"
@@ -682,5 +683,6 @@ loops:
         type: pr_merge
         repo: "{repo}"
         method: squash
+        breaking_mismatch: ask  # the PR title decides the version number
         approval: true
         approval_reason: "{pr_title}"
