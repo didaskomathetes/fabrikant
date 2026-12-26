@@ -415,7 +415,7 @@ loops:
             env:
               SONAR_PROJECT_DIR: "."
               SONAR_COVERAGE_STAMP: .fabrikant/coverage.tree
-            cmd: "[ ! -f .fabrikant-session/coverage.xml ] || mv -f .fabrikant-session/coverage.xml coverage.xml; bash scripts/sonar-scan.sh --tree-hash"
+            cmd: "{ [ ! -f .fabrikant-session/coverage.xml ] || mv -f .fabrikant-session/coverage.xml coverage.xml; } && bash scripts/sonar-scan.sh --tree-hash"
             timeout: 60
             artifacts:
               - {kind: coverage, path: coverage.xml}
@@ -672,7 +672,8 @@ loops:
         timeout: 60
       - name: gate
         type: shell
-        cmd: python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["status"]; print("Quality Gate:", s); sys.exit(s != "OK")' .fabrikant/sonar/report.json
+        # -I: the worktree is the PR head, its modules must not shadow the standard library.
+        cmd: python3 -I -c 'import json,sys; s=json.load(open(sys.argv[1]))["status"]; print("Quality Gate:", s); sys.exit(s != "OK")' .fabrikant/sonar/report.json
         failure_kind: outcome
 
   # ── 7c. Escalation (ADR 0057): PR with 'needs human' → gate run; resuming removes the label ──

@@ -123,6 +123,7 @@ def test_coverage_of_a_sandboxed_test_step_reaches_the_store(tmp_path, monkeypat
     steps = _steps()
     _git(repo, "checkout", "-q", BRANCH)
     pytest_cmd, separator, copy_cmd = steps["test"]["cmd"].partition(" && ")
+    assert steps["test"]["sandboxed"] is True
     assert separator and pytest_cmd.endswith("--cov-report=xml:coverage.xml")
     exchange = sandbox.prepare_exchange("cov-1", str(repo))
     done = _run_container(exchange, tmp_path, f"echo '<coverage/>' > coverage.xml && {copy_cmd}")

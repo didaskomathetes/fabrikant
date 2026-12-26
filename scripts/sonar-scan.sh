@@ -182,13 +182,53 @@ ADMIN_USER="${SONAR_ADMIN_USER:-admin}"
 ADMIN_PASS="${SONAR_ADMIN_PASSWORD:-admin}"
 COMPOSE_FILE="${SONAR_COMPOSE_FILE:-$FABRIKANT_DIR/compose.yaml}"
 PROJECT_DIR="$(cd "${SONAR_PROJECT_DIR:-$FABRIKANT_DIR}" && pwd)"
+
+# PR mode (advisory, CLI): --pr <n> [--post] [--base <branch>] — native PR analysis, report instead of gate.
+# Reuses the SONAR_PR analysis path: the community branch plugin diffs the PR head against the base
+# branch (sonar.pullrequest.*), so the analysis is scoped to the PR's changes (no throwaway key).
+CLI_PR=""
+POST=""
+BASE="main"
+TREE_HASH_ONLY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pr)
+      [ $# -ge 2 ] || { echo "[sonar-scan] --pr expects a PR number" >&2; exit 2; }
+      CLI_PR="$2"; shift 2 ;;
+    --post) POST="--post"; shift ;;
+    --base)
+      [ $# -ge 2 ] || { echo "[sonar-scan] --base expects a branch name" >&2; exit 2; }
+      BASE="$2"; shift 2 ;;
+    --tree-hash) TREE_HASH_ONLY=1; shift ;;
+    *) echo "[sonar-scan] unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+if [ -n "$CLI_PR" ] && ! [[ "$CLI_PR" =~ ^[0-9]+$ ]]; then
+  echo "[sonar-scan] --pr expects a PR number (got: $CLI_PR)" >&2
+  exit 2
+fi
+# Handled before anything else: a producer step on the host needs git only, no code of the scanned project.
+if [ -n "$TREE_HASH_ONLY" ]; then
+  tree="$(current_tree_hash)"
+  printf '%s\n' "$tree"
+  if [ -n "${SONAR_COVERAGE_STAMP:-}" ]; then
+    case "$SONAR_COVERAGE_STAMP" in
+      /*) stamp_file="$SONAR_COVERAGE_STAMP" ;;
+      *) stamp_file="$PROJECT_DIR/$SONAR_COVERAGE_STAMP" ;;
+    esac
+    mkdir -p "$(dirname "$stamp_file")"
+    printf '%s\n' "$tree" > "$stamp_file"
+  fi
+  exit 0
+fi
+
 # Project key of the API queries (gate, measures, issues, dashboard): SONAR_PROJECT_KEY
 # overrides, otherwise [tool.sonar] projectKey of the project's pyproject.toml — the same
 # source the scanner (pysonar) reads, so the queries cannot drift from the uploaded
 # project (wrong key = 404 = gate UNKNOWN). Fallback: fabrikant.
 PROJECT_KEY="${SONAR_PROJECT_KEY:-}"
 if [ -z "$PROJECT_KEY" ]; then
-  PROJECT_KEY="$(python3 -c 'import sys, tomllib
+  PROJECT_KEY="$(python3 -I -c 'import sys, tomllib
 with open(sys.argv[1], "rb") as f:
     print(tomllib.load(f).get("tool", {}).get("sonar", {}).get("projectKey", ""))' \
     "$PROJECT_DIR/pyproject.toml" 2>/dev/null || true)"
@@ -204,8 +244,10 @@ DEFAULT_BROWSER_TEST_CMD='uv run pytest -m "browser and not perf" -n 4 --dist wo
 DEFAULT_TEST_CMD="$DEFAULT_PYTHON_TEST_CMD && $DEFAULT_BROWSER_TEST_CMD"
 # Deterministic Playwright Chromium probe (does not launch a browser): the executable path the
 # installed Playwright version expects must be present and executable.
+# -I here and in every inline Python below: the current directory is the scanned project, and without it a
+# playwright/ or json.py there would be imported and run with this script's environment.
 browser_available() {
-  (cd "$PROJECT_DIR" && uv run --no-sync python -c 'from pathlib import Path
+  (cd "$PROJECT_DIR" && env "${SECRET_ENV_UNSET[@]}" uv run --no-sync python -I -c 'from pathlib import Path
 from playwright.sync_api import sync_playwright
 with sync_playwright() as p:
     exe = Path(p.chromium.executable_path)
@@ -258,44 +300,6 @@ REPORT_MAX_ISSUES=100
 # Unresolved spec placeholders (`{pr_number}` in a cron run) mean "unset".
 case "$BRANCH" in "{"*) BRANCH="" ;; esac
 case "$PR" in "{"*) PR="" ;; esac
-
-# PR mode (advisory, CLI): --pr <n> [--post] [--base <branch>] — native PR analysis, report instead of gate.
-# Reuses the SONAR_PR analysis path: the community branch plugin diffs the PR head against the base
-# branch (sonar.pullrequest.*), so the analysis is scoped to the PR's changes (no throwaway key).
-CLI_PR=""
-POST=""
-BASE="main"
-TREE_HASH_ONLY=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --pr)
-      [ $# -ge 2 ] || { echo "[sonar-scan] --pr expects a PR number" >&2; exit 2; }
-      CLI_PR="$2"; shift 2 ;;
-    --post) POST="--post"; shift ;;
-    --base)
-      [ $# -ge 2 ] || { echo "[sonar-scan] --base expects a branch name" >&2; exit 2; }
-      BASE="$2"; shift 2 ;;
-    --tree-hash) TREE_HASH_ONLY=1; shift ;;
-    *) echo "[sonar-scan] unknown option: $1" >&2; exit 2 ;;
-  esac
-done
-if [ -n "$CLI_PR" ] && ! [[ "$CLI_PR" =~ ^[0-9]+$ ]]; then
-  echo "[sonar-scan] --pr expects a PR number (got: $CLI_PR)" >&2
-  exit 2
-fi
-if [ -n "$TREE_HASH_ONLY" ]; then
-  tree="$(current_tree_hash)"
-  printf '%s\n' "$tree"
-  if [ -n "${SONAR_COVERAGE_STAMP:-}" ]; then
-    case "$SONAR_COVERAGE_STAMP" in
-      /*) stamp_file="$SONAR_COVERAGE_STAMP" ;;
-      *) stamp_file="$PROJECT_DIR/$SONAR_COVERAGE_STAMP" ;;
-    esac
-    mkdir -p "$(dirname "$stamp_file")"
-    printf '%s\n' "$tree" > "$stamp_file"
-  fi
-  exit 0
-fi
 
 # PR mode: stdout carries only the PR report → intermediate command output (server start,
 # tests, analyzer reports) goes to stderr. Main/branch modes keep everything on stdout.
@@ -362,7 +366,7 @@ else
       if [ "$rc" -eq 22 ]; then exit "$EX_CONFIG"; fi
       exit "$EX_TEMPFAIL"
     fi
-    if ! TOKEN="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
+    if ! TOKEN="$(printf '%s' "$resp" | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["token"])' 2>/dev/null)"; then
       log "ERROR: the token generation response contains no token"
       exit "$EX_CONFIG"
     fi
@@ -386,7 +390,7 @@ for i in $(seq 1 "$READY_TIMEOUT"); do
     log "ERROR: scanner token rejected (HTTP $http_code) — check SONAR_TOKEN or $TOKEN_FILE"
     exit "$EX_CONFIG"
   fi
-  status="$(python3 -c 'import sys,json; print(json.load(open(sys.argv[1])).get("health",""))' "$HEALTH_FILE" 2>/dev/null || true)"
+  status="$(python3 -I -c 'import sys,json; print(json.load(open(sys.argv[1])).get("health",""))' "$HEALTH_FILE" 2>/dev/null || true)"
   if [ "$status" = "GREEN" ]; then
     log "SonarQube is ready (GREEN)"
     break
@@ -631,7 +635,7 @@ log "Waiting for analysis completion (CE task $TASK_ID) …"
 task_status=""
 for i in $(seq 1 300); do
   task_status="$(sonar_api "$HOST_URL/api/ce/task?id=$TASK_ID" --max-time 10 \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin)["task"]["status"])' 2>/dev/null || echo UNKNOWN)"
+    | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["task"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$task_status" in SUCCESS|FAILED|CANCELED) break ;; esac
   sleep 1
 done
@@ -682,7 +686,7 @@ gate="UNKNOWN"
 for i in $(seq 1 60); do
   gate="$(sonar_api "$HOST_URL/api/qualitygates/project_status?projectKey=$PROJECT_KEY$GATE_QUERY" \
     --max-time 10 \
-    | python3 -c 'import sys,json; print(json.load(sys.stdin)["projectStatus"]["status"])' 2>/dev/null || echo UNKNOWN)"
+    | python3 -I -c 'import sys,json; print(json.load(sys.stdin)["projectStatus"]["status"])' 2>/dev/null || echo UNKNOWN)"
   case "$gate" in OK|ERROR|WARN) break ;; esac
   sleep 1
 done
@@ -704,7 +708,7 @@ if [ -n "$REPORT_FILE" ]; then
   # known_metrics() in scripts/sonar-pr-report.py: an unreadable, empty or truncated list -> all.
   metrics="$REPORT_METRICS"
   if sonar_get metrics "metrics/search?ps=$REPORT_METRIC_SEARCH_PS"; then
-    metrics="$(python3 - "$RAW_DIR/metrics.json" "$REPORT_METRICS" <<'PY' 2>/dev/null || printf '%s' "$REPORT_METRICS"
+    metrics="$(python3 -I - "$RAW_DIR/metrics.json" "$REPORT_METRICS" <<'PY' 2>/dev/null || printf '%s' "$REPORT_METRICS"
 import json, sys
 with open(sys.argv[1]) as f:
     data = json.load(f)
