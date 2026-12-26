@@ -151,7 +151,7 @@ def memory_dir(workdir: str | os.PathLike[str]) -> Path:
     return Path(workdir) / MEMORY_DIR
 
 
-#: The fixed English prompt text naming the gateway's read tools while reading is available.
+#: The fixed English prompt text naming the gateway's read tools, for a session that has them (:func:`read_tools_note`).
 PROMPT_READ_TOOLS = (
     "\n\nThe memory gateway (`fabrikant-memory` MCP server) also offers these read tools: {tools}. "
     "They return approved project and global memories; `memory_proposed_in_run` returns this run's unapproved "
@@ -162,12 +162,13 @@ PROMPT_READ_TOOLS = (
 def prompt_note() -> str:
     from .model import KINDS
 
-    note = PROMPT_NOTE.format(requests=f"{MEMORY_DIR}/{REQUESTS_FILE}", limit=PROPOSALS_MAX, kinds=", ".join(KINDS))
-    from . import gateway
+    return PROMPT_NOTE.format(requests=f"{MEMORY_DIR}/{REQUESTS_FILE}", limit=PROPOSALS_MAX, kinds=", ".join(KINDS))
 
-    if gateway.read_allowed():
-        note += PROMPT_READ_TOOLS.format(tools=", ".join(f"`{name}`" for name in TOOLS))
-    return note
+
+def read_tools_note() -> str:
+    """The prompt text naming the read tools. The backend that registers the gateway for a session adds it, so the
+    prompt never names tools the session does not have."""
+    return PROMPT_READ_TOOLS.format(tools=", ".join(f"`{name}`" for name in TOOLS))
 
 
 def prepare(workdir: str) -> str:

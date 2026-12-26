@@ -98,7 +98,10 @@ hosted inference provider (`<provider>/<model>`). API keys belong in a file outs
 registers the memory gateway as the remote MCP server `fabrikant-memory` (`<FABRIKANT_MEMORY_GATEWAY_URL>/mcp`) while
 reading is allowed (`memory_gateway.session()` yields a session id). Only the opaque session id goes into the
 `X-Fabrikant-Memory-Session` header; the gateway credential and run token never enter the sandbox config. Without a
-configured gateway, with `memory: false` or `access: {memory-read: forbidden}` no MCP entry is written.
+configured gateway, with `memory: false` or `access: {memory-read: forbidden}` no MCP entry is written. The prompt
+names the read tools only in a session that has the entry. The sandbox uses the URL as it is configured, so it must be
+reachable from the sandbox too: a loopback address points at the container itself, and the gateway's host must be on
+the egress allowlist.
 
 ## claude_code
 

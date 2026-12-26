@@ -44,7 +44,7 @@ from .. import connections, egress, llm
 from ..billing import Billing
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_runtime
 from ..i18n import t as _t
-from ..memory import gateway
+from ..memory import gateway, run_proposals
 from ..sandbox import SandboxError
 from ..tokens import TokenCounts
 from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend
@@ -441,6 +441,12 @@ class OpenCodeCliBackend(OneShotCliBackend):
         if self._target is None:
             self._target = ModelTarget.resolve(self.model)
         return self._target
+
+    def send_prompt(self, session_id: str, prompt: str, directory: str) -> None:
+        # Same condition as the config's MCP entry: the prompt names the read tools only when they are registered.
+        if memory_mcp_config():
+            prompt += run_proposals.read_tools_note()
+        super().send_prompt(session_id, prompt, directory)
 
     # ------------------------------------------------------------------ Hooks
     def _cli(self) -> str:
