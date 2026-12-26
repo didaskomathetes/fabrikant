@@ -8,11 +8,6 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Breaking changes
 
-- `claude_code` connections with a stored secret now need an explicit `auth_mode` (`api_key` or
-  `subscription`): existing connections that already have a secret fail as `environment` until an admin sets
-  the mode or removes the secret. The mode is never derived from the secret's shape.
-- A `password` set on a `claude_code` step was ignored and is now used as its login; it needs `auth_mode` on
-  the step (`api_key` or `subscription`), otherwise the step fails as `environment`.
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM
   connections (e.g. from `http` to a CLI driver); enter a new secret or clear the stored one.
 - Security: the `env:` of a shell step can no longer set `FABRIKANT_GH_IDENTITY`, `FABRIKANT_ENV_FILE` or
@@ -41,7 +36,7 @@ All notable changes to fabrikant are documented here. The format follows
 - `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:
   `api_key` sends it as `ANTHROPIC_API_KEY` (the secret must start `sk-ant-api…`), `subscription` as
   `CLAUDE_CODE_OAUTH_TOKEN` (the secret must not). The mode is stated on the connection (Settings → Connections)
-  and never guessed from the secret; saving refuses a missing mode or a secret that does not fit. For those steps
+  and never guessed from the secret; saving refuses a secret that does not fit. For those steps
   the server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
   `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the mode
   (`api` or `subscription`). Steps without a connection secret keep the server's auth
@@ -82,25 +77,26 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- Three defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
+- Five defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
   chooses either behaviour now:
   - `pr_merge`: when a commit marks a breaking change and the pull request text does not, `breaking_mismatch: ask`
     lets a person decide before the merge. The default is `host`, the old behaviour: merge, list the commits in the
     run log, and let the host write the squash text. With `pr`, `ask` and `commits` a direct squash merge uses the
     title and body of the pull request as its text; if the repository takes the squash text from the commits, their
-    breaking markers no longer reach the base branch. The `develop` and `hotfix` templates take the setting as a
+    breaking markers then only reach the base branch with `commits`. The `develop` and `hotfix` templates take the setting as a
     parameter (#994).
   - Session cookie: `FABRIKANT_COOKIE_NAME` sets the name, for example one per installation on the same host. With
     `FABRIKANT_COOKIE_SECURE=1`, `__Host-fabrikant_session` is recommended and becomes the default (#1126).
   - `run_loop` called from Python: `claim=True` takes a run slot for the call and raises `RunRefusedError` (exported
     from `fabrikant`) without a free one. Callers that already hold a claim pass `claim_held=True` (#72).
-- Bundled loop templates now carry default retry policies: `develop` and `hotfix` retry failed runs up to 3 more
-  times (`backoff: [5m, 30m, 2h]`), `docs` and `dogfood` once (`[5m]`), for `interrupted`/`transient` failures with
-  `max_wait: 24h`; `review-pr`, `bugfix-hitm` and `escalation` keep no retry. Existing specs using these templates
-  start retrying after the upgrade (each retry can cost additional model usage), and `fabrikant retry-backfill`
-  now also covers their failed triggers; set `retry: {max: 0}` on a loop or project to switch it off. A loop or
-  project `retry:` block replaces the template default as a whole, cron-triggered loops get no default, and
-  attempts re-check trigger label conditions and blockers (#68; [docs/templates.md](docs/templates.md#default-retry-policy)).
+  - Template retries: with `template_retry: true` in the project, loops of the bundled templates repeat runs that
+    failed as `interrupted` or `transient`: `develop` and `hotfix` up to 3 more times, `docs` and `dogfood` once. Each
+    retry can cost additional model usage. `fabrikant retry-backfill` then covers their failed triggers too. A
+    `retry:` block of the loop or project replaces the default, and loops with a cron trigger get none
+    ([docs/templates.md](docs/templates.md#default-retry-policy), #68).
+  - `auth_mode` for a `claude_code` secret (`api_key` or `subscription`), on a connection or next to a step's
+    `password`: without it the secret stays unused and the server's Claude login applies, as before. From 0.6.0 a
+    secret without it is an error (#878).
 
 ### Fixed
 

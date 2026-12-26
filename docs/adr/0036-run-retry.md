@@ -292,6 +292,9 @@ to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what 
 Decision 7 of this ADR itself is unchanged: `reconcile` starts no second run for a trigger that already had one. Triggers that failed before
 the upgrade are not retried by themselves either; only `fabrikant retry-backfill`, started by hand, creates chains for them.
 
+**Rollout.** In 0.5.0 the default policy applies only if the project sets `template_retry: true`. While the setting is
+missing, nothing is retried and a warning names the affected loops. In 0.6.0 the setting defaults to `true`.
+
 **Consequences.**
 
 - (+) Template loops recover from restarts and short outages without any setting.

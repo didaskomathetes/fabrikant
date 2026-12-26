@@ -151,6 +151,11 @@ def _load_template_with_path(name: str, spec_path: Path | None) -> tuple[dict, P
     return data, f
 
 
+def is_bundled(template: Path) -> bool:
+    """Whether a template file is one of the bundled ones, not a project's or user's own."""
+    return template.parent.resolve() == Path(config.TEMPLATES_DIR).resolve()
+
+
 def _load_template(name: str, spec_path: Path | None) -> dict:
     return _load_template_with_path(name, spec_path)[0]
 
@@ -213,11 +218,7 @@ def _expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None
         loop["steps"] = _insert_steps(loop.get("steps") or [], substitute(ldef["insert"], mapping), where)
     loop.update({k: v for k, v in ldef.items() if k not in _USE_KEYS})
     default = None
-    if (
-        tpl_file.parent.resolve() == Path(config.TEMPLATES_DIR).resolve()
-        and "insert" not in ldef
-        and "steps" not in ldef
-    ):
+    if is_bundled(tpl_file) and "insert" not in ldef and "steps" not in ldef:
         default = tpl.get(config.TEMPLATE_RETRY_DEFAULT_KEY)
         if default is not None:
             default = substitute(default, mapping)

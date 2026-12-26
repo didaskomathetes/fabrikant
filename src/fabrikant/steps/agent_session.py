@@ -1010,7 +1010,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     try:
         be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
     except InvalidConnection as e:
-        # A claude_code secret without an explicit auth_mode (or unfit for it) fails before any session starts.
+        # A claude_code secret that does not fit its auth_mode fails before any session starts.
         return failed(str(e), FailureKind.ENVIRONMENT)
     identity_role = str(step.get("github_identity") or "").strip()
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)

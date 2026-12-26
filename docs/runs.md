@@ -339,8 +339,8 @@ there — the same trust caveat as `done_marker` above ("only set this on truste
 
 Failed runs are optionally repeated automatically — one **retry chain** with backoff per
 `(project, loop, trigger)`. Enabled via a `retry:` block at project or loop level; a loop replaces the project
-block completely (`max: 0` turns it off). Bundled templates also carry a default retry policy for their loops
-(see [template library](templates.md#default-retry-policy)); loops without one have retry off unless their spec
+block completely (`max: 0` turns it off). Bundled templates also carry a default retry policy for their loops,
+used with `template_retry: true` (see [template library](templates.md#default-retry-policy)); loops without one have retry off unless their spec
 sets a `retry:` block:
 
 ```yaml

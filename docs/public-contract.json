@@ -814,6 +814,7 @@
   "spec/step-type/state/key": {"constraint": true, "required": true},
   "spec/step-type/verify": {},
   "spec/step-type/verify/checks": {"constraint": true, "required": true},
+  "spec/template_retry": {"types": ["boolean"]},
   "spec/trigger-type/cron": {},
   "spec/trigger-type/manual": {},
   "spec/trigger-type/on_alert": {},

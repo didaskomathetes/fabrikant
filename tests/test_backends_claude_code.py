@@ -615,13 +615,13 @@ def test_billing_follows_the_connection_mode(bedrock_server_env, secret, mode, e
     )
 
 
-def test_connection_secret_without_mode_is_refused_before_starting(bedrock_server_env):
-    """A claude_code secret without an explicit auth_mode never falls back to the server-wide login."""
+def test_secret_without_mode_is_not_used(bedrock_server_env, caplog):
     from fabrikant.connections import InvalidConnection
 
-    with pytest.raises(InvalidConnection) as err:
-        ClaudeCodeBackend.create({"password": _OAUTH_TOKEN}, "", "sonnet", 900)
-    assert "auth_mode" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
+    be = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN}, "", "sonnet", 900)
+    server = ClaudeCodeBackend.create({}, "", "sonnet", 900)
+    assert be._env() == server._env() and be._env_drop() is None and be.billing() == server.billing()
+    assert "auth_mode" in caplog.text and _OAUTH_TOKEN not in caplog.text
     with pytest.raises(InvalidConnection) as err:
         ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "api_key"}, "", "sonnet", 900)
     assert "sk-ant-api" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
