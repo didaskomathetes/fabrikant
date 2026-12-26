@@ -517,7 +517,7 @@ def test_http_flow_creates_session_with_role(oidc_url, idp):
 
 
 def test_http_flow_custom_cookie_name_and_logout(oidc_url, idp, monkeypatch):
-    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_oidc")
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__Host-fab_oidc")
     monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
     status, _, headers = _callback(oidc_url, idp, groups=["fab-view"])
     assert status == 302

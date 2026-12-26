@@ -1,21 +1,23 @@
-"""Issue #72: the exported ``run_loop`` claims and releases its own run slot, while explicit held and
+"""Issue #72: with ``claim=True`` the exported ``run_loop`` claims and releases its own run slot, while explicit held and
 nested-hotfix callers skip the claim."""
 
 from __future__ import annotations
 
+import functools
 import json
+import logging
 import threading
 
 import pytest
 from helpers import approve_gate
 
-from fabrikant import RunRefusedError, engine, engine_worker, runs
+from fabrikant import RunRefusedError, engine, engine_worker, replay, runs
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import service
-from fabrikant.engine import run_loop
 from fabrikant.failures import SetupError
 
 PROJECT = "claimloop"
+run_loop = functools.partial(engine.run_loop, claim=True)
 
 
 def _write_spec(projects_dir, tmp_path, loops: dict, *, name: str = PROJECT) -> str:
@@ -376,3 +378,30 @@ def test_wake_sync_prints_refusal_when_the_run_slot_is_occupied(runs_dir, projec
     assert "parallel-run limit reached" in out and "work" in out
     assert runs.get_run(paused["id"], PROJECT)["status"] == "needs_approval"
     assert [r["id"] for r in runs.list_runs(PROJECT)] == [paused["id"]]
+
+
+@pytest.mark.parametrize("claim", [None, False])
+def test_run_loop_without_claim_starts_at_a_full_limit(runs_dir, projects_dir, tmp_path, monkeypatch, caplog, claim):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    _write_spec(projects_dir, tmp_path, {"work": _work_loop(max_parallel=1)})
+    held = runs.claim_run(PROJECT, "work", {"pr_number": "7"})
+    assert held is not None
+    try:
+        with caplog.at_level(logging.WARNING, logger="fabrikant.engine"):
+            rec = engine.run_loop(PROJECT, "work", initial_vars={"pr_number": "7"}, claim=claim)
+    finally:
+        held.release()
+    assert rec["status"] == "pass"
+    assert any("claim=True" in r.getMessage() for r in caplog.records) is (claim is None)
+
+
+def test_replay_takes_a_slot(runs_dir, projects_dir, tmp_path):
+    _write_spec(projects_dir, tmp_path, {"work": _work_loop(max_parallel=1)})
+    original = run_loop(PROJECT, "work", initial_vars={"pr_number": "7"})
+    held = runs.claim_run(PROJECT, "work", {"pr_number": "8"})
+    assert held is not None
+    try:
+        with pytest.raises(RunRefusedError):
+            replay.replay_run(original["id"], project=PROJECT)
+    finally:
+        held.release()

@@ -75,3 +75,14 @@ def test_a_chosen_runtime_with_the_sandbox_off_fails_the_start(monkeypatch):
     monkeypatch.setattr(server, "ThreadingHTTPServer", lambda *a, **k: pytest.fail("the server was bound"))
     with pytest.raises(sandbox.SandboxError, match=sandbox.ENABLE_VAR):
         server.serve(port=0, host="127.0.0.1")
+
+
+def test_the_start_warns_about_the_unset_name_of_a_secure_cookie(monkeypatch, logs):
+    monkeypatch.setenv("FABRIKANT_AUTH", "local")
+    monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
+    monkeypatch.delenv("FABRIKANT_COOKIE_NAME", raising=False)
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv(registry.RUNTIME_VAR, "kubernetes")  # ends the start before the port is bound
+    with pytest.raises(sandbox.SandboxError):
+        server.serve(port=0, host="127.0.0.1")
+    assert "FABRIKANT_COOKIE_NAME" in logs()

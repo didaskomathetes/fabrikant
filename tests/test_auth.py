@@ -198,7 +198,9 @@ def test_session_cookie_name_default_custom_and_secure(monkeypatch):
     monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_two")
     assert auth.session_cookie_name() == "fab_two"
     monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
-    assert auth.session_cookie_name() == "__Host-fab_two"
+    assert auth.session_cookie_name() == "fab_two"
+    monkeypatch.delenv("FABRIKANT_COOKIE_NAME")
+    assert auth.session_cookie_name() == auth.COOKIE_NAME
     monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__Host-fab_two")
     assert auth.session_cookie_name() == "__Host-fab_two"
     monkeypatch.delenv("FABRIKANT_COOKIE_SECURE")
@@ -239,7 +241,7 @@ def test_session_cookie_name_handles_browser_prefix_case_insensitively_with_secu
     monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__hOsT-fab")
     assert auth.session_cookie_name() == "__hOsT-fab"
     monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__Secure-fab")
-    assert auth.session_cookie_name() == "__Host-__Secure-fab"
+    assert auth.session_cookie_name() == "__Secure-fab"
 
 
 def test_session_cookie_two_installations_isolated(monkeypatch):
@@ -259,12 +261,31 @@ def test_session_cookie_two_installations_isolated(monkeypatch):
 
 
 def test_secure_cookie_prefix_and_attributes(monkeypatch):
-    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "fab_tls")
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", "__Host-fab_tls")
     monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", "1")
     cookie = auth.set_cookie_header("sid")
     assert cookie.startswith("__Host-fab_tls=sid;")
     assert "Secure" in cookie and "Path=/" in cookie and "Domain" not in cookie
     assert "Max-Age=0" in auth.set_cookie_header("", clear=True)
+
+
+@pytest.mark.parametrize(
+    ("mode", "secure", "name", "warned"),
+    [
+        ("local", "1", "", True),
+        ("local", "1", "fabrikant_session", False),
+        ("local", "1", "__Host-fabrikant_session", False),
+        ("local", "0", "", False),
+        ("none", "1", "", False),
+    ],
+)
+def test_unset_name_of_a_secure_cookie_warns(monkeypatch, mode, secure, name, warned):
+    monkeypatch.setenv("FABRIKANT_AUTH", mode)
+    monkeypatch.setenv("FABRIKANT_COOKIE_SECURE", secure)
+    monkeypatch.setenv("FABRIKANT_COOKIE_NAME", name)
+    warning = auth.cookie_name_warning()
+    assert (warning is not None) is warned
+    assert warning is None or "__Host-fabrikant_session" in warning
 
 
 # ---------------------------------------------------------------- mode / bind

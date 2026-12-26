@@ -15,9 +15,12 @@ All notable changes to fabrikant are documented here. The format follows
   the step (`api_key` or `subscription`), otherwise the step fails as `environment`.
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM
   connections (e.g. from `http` to a CLI driver); enter a new secret or clear the stored one.
-- **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
-  `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
-  hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
+- Security: the `env:` of a shell step can no longer set `FABRIKANT_GH_IDENTITY`, `FABRIKANT_ENV_FILE` or
+  `FABRIKANT_PROJECT_ENV_FILE`; validation rejects such a spec. Remove them and choose the identity with
+  `github_identity` (#594).
+- The memory gateway answers an oversized request body with HTTP 413 instead of 400 (#638).
+- `compose.yaml` (local SonarQube) mounts the `postgresql` volume at another path, so an existing database is not
+  visible after the update. Dump it before and restore it after, see [docs/sonarqube.md](docs/sonarqube.md) (#530).
 - Four defaults that 0.4.2 announced with a warning now change; the setting in brackets keeps the old behaviour:
   - `hotfix` template: a person approves every merge, not only a critical change, and the loop is tier 1
     (`gate_always: false` with `tier: 2` on the loop; [docs/templates.md](docs/templates.md#hotfix)).
@@ -79,6 +82,18 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Three defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
+  chooses either behaviour now:
+  - `pr_merge`: when a commit marks a breaking change and the pull request text does not, `breaking_mismatch: ask`
+    lets a person decide before the merge. The default is `host`, the old behaviour: merge, list the commits in the
+    run log, and let the host write the squash text. With `pr`, `ask` and `commits` a direct squash merge uses the
+    title and body of the pull request as its text; if the repository takes the squash text from the commits, their
+    breaking markers no longer reach the base branch. The `develop` and `hotfix` templates take the setting as a
+    parameter (#994).
+  - Session cookie: `FABRIKANT_COOKIE_NAME` sets the name, for example one per installation on the same host. With
+    `FABRIKANT_COOKIE_SECURE=1`, `__Host-fabrikant_session` is recommended and becomes the default (#1126).
+  - `run_loop` called from Python: `claim=True` takes a run slot for the call and raises `RunRefusedError` (exported
+    from `fabrikant`) without a free one. Callers that already hold a claim pass `claim_held=True` (#72).
 - Bundled loop templates now carry default retry policies: `develop` and `hotfix` retry failed runs up to 3 more
   times (`backoff: [5m, 30m, 2h]`), `docs` and `dogfood` once (`[5m]`), for `interrupted`/`transient` failures with
   `max_wait: 24h`; `review-pr`, `bugfix-hitm` and `escalation` keep no retry. Existing specs using these templates
@@ -99,9 +114,6 @@ All notable changes to fabrikant are documented here. The format follows
   ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).
 - `FABRIKANT_AGENT_PASSWORD` reaches the `opencode` backend only. With another backend in `FABRIKANT_AGENT_BACKEND` it
   is ignored.
-- `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
-  instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
-  existing installs are migrated once via `docs/sonarqube.md` (#530).
 - An agent session that ends with exit 75 and no other stated cause (e.g. a lost Kubernetes sandbox) is `transient`
   and restarts within the step's `retries` instead of failing as `unknown`; steps with a `github_identity` are not
   restarted for it. A temporary DNS failure of the egress proxy host now exits with 75 instead of 125 (#1012).

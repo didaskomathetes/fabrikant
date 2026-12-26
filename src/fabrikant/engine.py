@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import shutil
 import subprocess
 import threading
@@ -796,8 +797,9 @@ def _dispatch_run_request(
     resume_id: str | None,
     nested_under: str,
     held_scope: str | None,
+    claim: bool | None,
 ) -> dict:
-    """Dispatch one run through the launcher, self-claiming its slot unless held or nested."""
+    """Dispatch one run through the launcher; ``claim``: take its slot unless held or nested."""
     from . import engine_worker
 
     if nested_under:
@@ -806,20 +808,26 @@ def _dispatch_run_request(
     if claim_held or _is_active_run(resume_id):
         request["claim_held"] = True
         return engine_worker.run_request(project_name, loop_name, **request)
-    claim = claim_run(
+    if not claim:
+        if claim is None:
+            logging.getLogger(__name__).warning(
+                _t("engine.run_loop_claim_default_changes", loop=loop_name, release=config.NEXT_DEFAULTS_RELEASE)
+            )
+        return engine_worker.run_request(project_name, loop_name, **request)
+    slot = claim_run(
         project_name,
         loop_name,
         request.get("initial_vars"),
         exclude_run_id=resume_id if resume_id else None,
     )
-    if claim is None:
+    if slot is None:
         raise RunRefusedError(_t("engine.no_free_slot"))
     try:
-        request["held_scope"] = held_scope if held_scope is not None else claim.scope
+        request["held_scope"] = held_scope if held_scope is not None else slot.scope
         request["claim_held"] = True
         return engine_worker.run_request(project_name, loop_name, **request)
     finally:
-        claim.release()
+        slot.release()
 
 
 def run_loop(  # nosec B107 # empty default: no lease token, not a password
@@ -840,6 +848,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     record_claimed: bool = False,
     claim_held: bool = False,
     nested_under: str = "",
+    claim: bool | None = None,
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -863,9 +872,11 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     record_claimed: the dispatcher already moved the queued record to ``running`` (also
     true for a remote orchestrator that acquired its own lease).
     claim_held: the caller already holds the run slot claim (no second claim, and the
-    entry point does not release it). When neither claim_held nor nested_under is set,
-    the entry point takes a non-blocking claim before starting and releases it when the
-    call returns; :class:`RunRefusedError` if none is available.
+    entry point does not release it).
+    claim: with neither claim_held nor nested_under, True takes a non-blocking claim before
+    starting and releases it when the call returns; :class:`RunRefusedError` if none is
+    available. False starts the run without a slot. Unset does the same and logs a warning:
+    the default becomes True in 0.6.0.
     nested_under: parent run id for the deliberate nested ``alert_route`` hotfix start
     (ADR 0045); marks the run as not taking a slot of its own. Refused unless that
     parent run is currently executing in this process (:func:`_is_executing_run`).
@@ -898,6 +909,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
             resume_id=resume_id,
             nested_under=nested_under,
             held_scope=held_scope,
+            claim=claim,
         )
     # Spec snapshot per run (ADR 0075 stage 2): a fresh run snapshots its expanded spec + referenced
     # files into the store (with the record, in _init_record) — the orchestrator job reads it from

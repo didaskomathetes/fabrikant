@@ -153,7 +153,7 @@ def _wake_sync(req: DecisionRequest) -> None:
             end_rejected_gate(project, run, req, lambda msg: _append_run_log(project, run["id"], msg))
         return
     try:
-        rec = run_loop(project, run["loop"], trigger="approve", resume_id=run["id"])
+        rec = run_loop(project, run["loop"], trigger="approve", resume_id=run["id"], claim=True)
         _print_steps(rec)
         print(f"■ {rec['status'].upper()} — {run['loop']}")
     except RunRefusedError:
