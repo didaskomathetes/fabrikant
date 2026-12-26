@@ -998,7 +998,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_merge.breaking_ask_approved_note": " (approved as-is: {note})",
     "steps.pr_merge.breaking_title_unmarked": "pr_merge: squash title {title!r} is not a Conventional Commit subject — left unchanged (could not mark it)",
     "steps.pr_merge.breaking_not_passed": "pr_merge: host cannot set a squash commit title/message — PR text not passed; breaking check still ran",
-    "steps.pr_merge.breaking_check_skipped": "pr_merge: PR commits could not be read ({detail}) — breaking check skipped, merging with the PR text",
+    "steps.pr_merge.breaking_check_skipped": "pr_merge: PR commits could not be read ({detail}) — breaking check skipped",
     "steps.pr_merge.queue_breaking_body_not_set": "pr_merge: the merge queue takes only the PR title as squash subject — the squash body and breaking-change footers could not be set",
     "steps.pr_merge.queue_breaking_title_edit_failed": "pr_merge: PR #{pr_number}: could not update the PR title to mark the breaking change ({detail}) — not queued",
     "steps.pr_merge.queue_never_refused": "pr_merge: PR #{pr_number}: the base branch requires a merge queue, and the step has `queue: never` — set `queue: auto` (or `always`) to add the PR to the queue",

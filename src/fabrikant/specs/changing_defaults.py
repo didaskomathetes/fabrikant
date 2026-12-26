@@ -88,13 +88,16 @@ def _checks_breaking(step: dict) -> bool:
 
 
 def _loops_with_unset_param(spec: dict, raw: dict, param: str) -> list[str]:
-    """Loops whose template declares ``param`` while neither ``with:`` nor ``vars:`` sets it. Own ``steps:``
+    """Loops whose bundled template declares ``param`` while neither ``with:`` nor ``vars:`` sets it. Own ``steps:``
     replace those of the template, so its parameter has no effect there."""
     names: list[str] = []
     for name, declared in _template_loops(raw).items():
         if "steps" in declared or param in (declared.get("with") or {}) or param in (raw.get("vars") or {}):
             continue
         try:
+            path = expand.find_template(declared["use"], Path(spec["_path"]))
+            if path is None or not expand.is_bundled(path):
+                continue  # the default of an own template does not change
             template = expand.load_template(declared["use"], Path(spec["_path"]))
         except (OSError, ValueError, yaml.YAMLError):
             continue

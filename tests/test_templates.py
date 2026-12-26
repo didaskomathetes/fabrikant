@@ -177,6 +177,20 @@ def test_unset_breaking_mismatch_warns(tmp_path, monkeypatch, loop, spec_vars, w
     assert len(warnings) == int(warned) and all("loop one" in w for w in warnings)
 
 
+def test_own_template_with_a_breaking_mismatch_parameter_gets_no_warning(tmp_path):
+    (tmp_path / "templates").mkdir()
+    (tmp_path / "templates" / "own.loop.yaml").write_text(
+        """params: {breaking_mismatch: ask}
+loop:
+  steps:
+    - {name: m, type: pr_merge, repo: o/r, pr: "7", breaking_mismatch: "{breaking_mismatch}"}
+"""
+    )
+    path = tmp_path / "t.fabrikant.yaml"
+    path.write_text(yaml.safe_dump({"name": "t", "root": str(tmp_path), "loops": {"one": {"use": "own"}}}))
+    assert not any("breaking_mismatch" in w for w in specs.identity_warnings(specs.load_spec(path), check_push=False))
+
+
 @pytest.mark.parametrize(
     ("project", "loop", "warned"),
     [

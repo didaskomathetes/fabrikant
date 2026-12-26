@@ -262,7 +262,7 @@ class _QueueMerge:
         )
         if result is not None:
             return _pm()._with_output(result, "\n".join(report)), "", summary_note
-        mode = str(self.step.get(_pm().BREAKING_MISMATCH_KEY) or _pm().BREAKING_MISMATCH_DEFAULT).strip().lower()
+        mode = _pm()._mismatch_mode(self.step)
         if mode == _pm().BREAKING_MISMATCH_COMMITS and (title != pr.title or body != pr.body):
             if title != pr.title:
                 try:
