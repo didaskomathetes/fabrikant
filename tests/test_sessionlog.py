@@ -316,6 +316,34 @@ def test_agent_events_landed(projects_dir, tmp_path, monkeypatch):
     assert sum(u.get("cost_usd", 0.0) for u in usages) == 0.001
 
 
+def test_the_logged_prompt_is_the_one_the_session_gets(projects_dir, tmp_path, monkeypatch):
+    """A backend may add to the prompt for its session (the memory read tools): the log shows that text too."""
+    import fabrikant.steps.agent as agent_mod
+    from fabrikant.backends import registry
+
+    sent: list[str] = []
+
+    class _Adding(_FakeOpenCode):
+        def session_prompt(self, prompt):
+            return prompt + " Added by the backend."
+
+        def send_prompt(self, sid, prompt, workdir):
+            sent.append(prompt)
+
+    monkeypatch.setitem(registry.ADAPTERS, "opencode", _Adding)
+    monkeypatch.setattr(agent_mod.time, "sleep", lambda s: None)
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        "agentproj2",
+        "- name: agent-step\n  type: agent\n  backend: opencode\n"
+        "  endpoint: http://127.0.0.1:9\n  model: fake-model\n  prompt: Do something\n",
+    )
+    rec = run_loop("agentproj2", "s", trigger="test")
+    assert sent[0].endswith("Added by the backend.")
+    assert [data["text"] for data in _event_data(rec["id"], "prompt")] == sent
+
+
 class _FlakyTranscriptOpenCode(_FakeOpenCode):
     """The transcript first delivers messages (with a tool part), then temporarily ``[]``."""
 

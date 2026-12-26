@@ -128,6 +128,8 @@ def _redact(text: str, *secrets_to_hide: str) -> str:
     return text
 
 
+#: Name an agent session knows the gateway's MCP server by (session config and prompt).
+MCP_SERVER_NAME = "fabrikant-memory"
 #: Path of the MCP endpoint on the gateway service.
 SERVICE_MCP_PATH = "/mcp"
 
