@@ -773,7 +773,9 @@ def test_branch_scope_sandboxed_consumer_receives_input(repo, monkeypatch):
         ({"pr_number": "7"}, {}, ("no_repository", {})),
         ({}, {"repo": "o/r"}, ("no_pr_number", {})),
         ({"pr_number": "abc"}, {"repo": "o/r"}, ("bad_pr_number", {"number": "abc"})),
-        ({}, {"repo": "o/r", "pr": 7}, ("no_head", {"repo": "o/r", "number": "7"})),
+        ({}, {"repo": "o/r", "pr": "7"}, ("no_head", {"repo": "o/r", "number": "7"})),
+        ({"repository": "o/r", "pr_number": 7}, {}, ("no_head", {"repo": "o/r", "number": "7"})),
+        ({"repository": "o/r", "pr_number": True}, {}, ("no_pr_number", {})),
         ({"pr_url": "https://x/pull/9"}, {"repo": "o/r"}, ("no_head", {"repo": "o/r", "number": "9"})),
     ],
 )

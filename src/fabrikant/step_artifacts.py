@@ -292,8 +292,9 @@ def resolve_branch(
 
     Order: the run's own bound push branch; the PR head branch already in the run context
     (``pr_head_ref``/``pr_head_branch``); the PR head branch through the provider from the repository
-    and PR number supplied by the step or run context, else the project's ``github`` and the number in ``pr_url``. Any missing value or lookup failure returns
-    ``("", reason)`` and never raises (a cancelled run is re-raised)."""
+    and PR number supplied by the step or run context, else the project's ``github`` and the number in
+    ``pr_url``. Any missing value or lookup failure returns ``("", reason)`` and never raises (a cancelled
+    run is re-raised)."""
     context = ctx or {}
     known = _bound_branch() or _first_text(context, ("pr_head_ref", "pr_head_branch"))
     return (known, "") if known else _provider_branch(context, step)

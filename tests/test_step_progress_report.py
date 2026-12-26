@@ -569,7 +569,14 @@ def test_pytest_plugin_xdist_reports_several_running_nodeids(tmp_path):
     assert sum(entry["event"] == "test_end" and "duration" in entry for entry in entries) == 2
 
 
-def test_validation_and_schema_know_report_log_keys(tmp_path):
+@pytest.mark.parametrize("name", ["progress_report", "progress_log", "test_progress"])
+def test_report_log_has_no_other_name(tmp_path, name):
+    step = {"type": "shell", "cmd": "x", name: ".fabrikant-session/r.jsonl"}
+    found = unknown_keys({"name": "p", "root": str(tmp_path), "loops": {"l": {"steps": [step]}}})
+    assert len(found) == 1 and name in found[0]
+
+
+def test_validation_and_schema_know_report_log_key(tmp_path):
     step = {"type": "shell", "cmd": "x", "report_log": ".fabrikant-session/r.jsonl"}
     spec = {
         "name": "p",
