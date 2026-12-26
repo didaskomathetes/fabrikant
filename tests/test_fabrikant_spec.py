@@ -225,6 +225,13 @@ def test_develop_checks_adr_numbers_before_tests_and_ship():
     assert step["cmd"].index("check-adr-numbers.py fix") < step["cmd"].index("check-adr-numbers.py check")
 
 
+#: What develop adds to the shared test command: the coverage report, and its copy that leaves the sandbox.
+DEVELOP_COVERAGE = (
+    " --cov=src --cov-report=xml:coverage.xml"
+    " && mkdir -p .fabrikant-session && cp coverage.xml .fabrikant-session/coverage.xml"
+)
+
+
 def _loop_steps(loop: str) -> dict[str, dict]:
     return {st["name"]: st for st in _spec()["loops"][loop]["steps"]}
 
@@ -489,16 +496,14 @@ def test_lint_test_commands_shared_between_develop_and_refactor():
     # refactor uses the global test_cmd; develop overrides it with coverage
     # (coverage.xml for the quality report in the review step, sonar-scan.sh --pr).
     assert _loop_steps("refactor")["test"]["cmd"] == spec["vars"]["test_cmd"]
-    assert (
-        _loop_steps("develop")["test"]["cmd"] == spec["vars"]["test_cmd"] + " --cov=src --cov-report=xml:coverage.xml"
-    )
+    assert _loop_steps("develop")["test"]["cmd"] == spec["vars"]["test_cmd"] + DEVELOP_COVERAGE
 
 
 def test_develop_review_fix_rounds_are_bounded_and_checked():
     spec = _spec()
     review = _loop_steps("develop")["review"]
     assert review["fix_timeout"] == 1800
-    develop_test_cmd = spec["vars"]["test_cmd"] + " --cov=src --cov-report=xml:coverage.xml"
+    develop_test_cmd = spec["vars"]["test_cmd"] + DEVELOP_COVERAGE
     assert review["fix_checks"] == ["true", spec["vars"]["lint_cmd"], develop_test_cmd]  # autofix_cmd default: no-op
     assert _loop_steps("develop")["merge"]["update_branch"] is True
 
@@ -523,16 +528,77 @@ def test_sonar_pr_trigger_reconciles_per_head_and_passes_pr_ref():
     on_pr = next(t for t in loop["triggers"] if t["type"] == "on_pr")
     assert on_pr["reconcile"] == "head"
     steps = _loop_steps("sonar-pr")
+    assert steps["checkout"] == {
+        "name": "checkout",
+        "type": "git",
+        "fetch": True,
+        "branch": "{pr_head_ref}",
+        "detach": True,
+    }
+    assert steps["scan"]["inputs"] == [
+        {"kind": "coverage", "path": "coverage.xml"},
+        {"kind": "coverage-tree", "path": ".fabrikant/coverage.tree"},
+    ]
     assert steps["scan"]["env"] == {
+        "SONAR_PROJECT_DIR": ".",
         "SONAR_PR_HEAD_REF": "{pr_head_ref}",
         "SONAR_PR": "{pr_number}",
         "SONAR_REPORT_FILE": ".fabrikant/sonar/report.json",
         "SONAR_COMMENT_FILE": ".fabrikant/sonar/comment.md",
         "SONAR_LINK_BASE": "https://github.com/didaskomathetes/fabrikant/blob/{pr_head_sha}",
+        "SONAR_COVERAGE_STAMP": ".fabrikant/coverage.tree",
     }
     # No LLM step; comment first, then judge the gate — a red gate should land in the PR.
-    assert list(steps) == ["scan", "post", "gate"]
+    assert list(steps) == ["checkout", "scan", "post", "gate"]
     assert steps["gate"]["failure_kind"] == "outcome"
+
+
+def test_develop_publishes_coverage_artifacts_after_test():
+    steps = _spec()["loops"]["develop"]["steps"]
+    names = [st["name"] for st in steps]
+    assert names == [
+        "prepare",
+        "changes",
+        "check-adr",
+        "autofix",
+        "lint",
+        "test",
+        "coverage-artifacts",
+        "ship",
+        "pr",
+        "review",
+        "gate",
+        "merge",
+    ]
+    producer = steps[names.index("coverage-artifacts")]
+    assert producer["type"] == "shell"
+    assert producer["env"] == {"SONAR_PROJECT_DIR": ".", "SONAR_COVERAGE_STAMP": ".fabrikant/coverage.tree"}
+    assert "--tree-hash" in producer["cmd"]
+    assert producer["artifacts"] == [
+        {"kind": "coverage", "path": "coverage.xml"},
+        {"kind": "coverage-tree", "path": ".fabrikant/coverage.tree"},
+    ]
+
+
+def test_coverage_wiring_adds_no_inputs_to_develop_or_review_pr():
+    spec = _spec()
+    for loop in ("develop", "review-pr"):
+        for step in spec["loops"][loop]["steps"]:
+            assert "inputs" not in step, (loop, step["name"])
+    # Same-run behaviour of develop is unchanged apart from the inserted producer step.
+    assert _loop_steps("develop")["test"]["cmd"] == (spec["vars"]["test_cmd"] + DEVELOP_COVERAGE)
+    assert "artifacts" not in _loop_steps("review-pr")["review"]
+
+
+def test_coverage_steps_on_the_host_run_the_trusted_scripts():
+    """These steps see the agent's or the pull request's worktree and run on the host (ADR 0054)."""
+    sonar = _loop_steps("sonar-pr")
+    for step in (_loop_steps("develop")["coverage-artifacts"], sonar["scan"], sonar["post"]):
+        assert "bash scripts/" in step["cmd"] and "$PWD" not in step["cmd"], step["name"]
+
+
+def test_shipped_spec_validates():
+    specs._validate_spec(_spec(), check_root=False)
 
 
 def _context_names(loop: str, step: str) -> list[str]:

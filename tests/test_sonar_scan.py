@@ -1445,6 +1445,64 @@ def test_provided_coverage_stamped_for_current_tree_is_reused(tmp_path, green_se
     assert not (repo / "tests-ran").exists()
 
 
+@pytest.mark.parametrize("chromium", [True, False])
+def test_reused_coverage_still_runs_the_default_browser_tests(tmp_path, green_server, chromium):
+    """The stamped report covers Python only; without the browser tests changed JavaScript would count as uncovered."""
+    repo = _coverage_repo(tmp_path)
+    (repo / "coverage.xml").write_text("<coverage/>")
+    calls = tmp_path / "pytest-calls"
+    calls.touch()
+    uv = f'case "$*" in *playwright.sync_api*) exit {0 if chromium else 1};; *) echo "$*" >> "{calls}"; exit 0;; esac'
+    env = {"SONAR_PROJECT_DIR": str(repo), "SONAR_SCANNER": "scanner", "SONAR_COVERAGE_TREE": _tree_hash(repo)}
+    bindir = _bindir_with(tmp_path, scanner="exit 1")
+    p = _run(tmp_path, token="tok", host_url=green_server, uv=uv, bindir=bindir, extra_env=env)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert "stamped for the current tree" in p.stdout
+    logged = calls.read_text()
+    assert "not browser" not in logged
+    assert ("browser and not perf" in logged) is chromium
+    assert (repo / "coverage.xml").read_text() == "<coverage/>"
+
+
+def _plant_modules(repo: Path) -> Path:
+    """Modules at the project root that shadow what the driver imports; each leaves a trace when it is run."""
+    trace = repo.parent / "planted-code-ran"
+    code = f"open({str(trace)!r}, 'a').write(__name__)\n"
+    (repo / "playwright").mkdir()
+    (repo / "playwright" / "__init__.py").write_text(code)
+    for name in ("json", "tomllib", "pathlib"):
+        (repo / f"{name}.py").write_text(code)
+    return trace
+
+
+def test_tree_hash_runs_no_code_of_the_project(tmp_path):
+    repo = _coverage_repo(tmp_path)
+    trace = _plant_modules(repo)
+    bindir = _bindir_with(tmp_path, uv=f'touch "{trace}"')
+    env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "SONAR_PROJECT_DIR": "."}
+    p = subprocess.run(["bash", str(SCRIPT), "--tree-hash"], cwd=repo, env=env, capture_output=True, text=True)
+    assert p.returncode == 0 and p.stdout.strip(), p.stderr
+    assert not trace.exists()
+
+
+def test_the_driver_imports_no_modules_of_the_project(tmp_path, green_server, monkeypatch):
+    """The browser probe runs in the scanned project: without the scanner token and without its modules."""
+    repo = _coverage_repo(tmp_path)
+    trace = _plant_modules(repo)
+    monkeypatch.chdir(repo)  # as in the loop: the step runs in the worktree
+    probe_env = tmp_path / "probe-env"
+    uv = (
+        f'case "$*" in *playwright.sync_api*) echo "token=${{SONAR_TOKEN:-none}}" > "{probe_env}"; '
+        f'shift 2; shift; exec "{sys.executable}" "$@";; *) exit 0;; esac'
+    )
+    bindir = _bindir_with(tmp_path, scanner="exit 1")
+    env = {"SONAR_PROJECT_DIR": str(repo), "SONAR_SCANNER": "scanner", "SONAR_TOKEN": "tok"}
+    p = _run(tmp_path, token="tok", host_url=green_server, uv=uv, bindir=bindir, extra_env=env)
+    assert p.returncode == EX_TEMPFAIL, p.stdout + p.stderr
+    assert probe_env.read_text().strip() == "token=none"
+    assert not trace.exists()
+
+
 def test_provided_coverage_via_tree_env_is_reused(tmp_path, green_server):
     repo = _coverage_repo(tmp_path)
     (repo / "coverage.xml").write_text("<coverage/>")
