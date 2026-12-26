@@ -28,6 +28,7 @@ from .. import (
     sandbox,
     slack,
     step_artifacts,
+    step_progress,
     webhook,
 )
 from ..backends import agent_backend_name, known_backends
@@ -154,6 +155,21 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
     if not isinstance(st["done_marker"], bool):
         return [_t("specs.done_marker_must_be_bool", where=where, value=st["done_marker"])]
     return []
+
+
+def _validate_report_log(st: dict, where: str) -> list[str]:
+    """Structured shell-step progress report (``report_log`` and aliases): shell only, boolean or path."""
+    errs: list[str] = []
+    for key in step_progress.REPORT_LOG_KEYS:
+        if key not in st:
+            continue
+        if st.get("type") != "shell":
+            errs.append(_t("specs.report_log_only_applies_to", where=where, key=key, v2=st.get("type")))
+            continue
+        value = st[key]
+        if not isinstance(value, bool) and not (isinstance(value, str) and value.strip()):
+            errs.append(_t("specs.report_log_invalid", where=where, key=key, value=value))
+    return errs
 
 
 def _validate_helpers(st: dict, where: str) -> list[str]:
@@ -854,6 +870,7 @@ def _validate_loop_step(spec: dict, lname: str, i: int, st: dict) -> list[str]:
         errs += _validate_failure_kind(st, where)
     if "done_marker" in st:
         errs += _validate_done_marker(st, where)
+    errs += _validate_report_log(st, where)
     if "fix_round" in st:
         errs += _validate_fix_round(st, where)
     stype = st.get("type")
