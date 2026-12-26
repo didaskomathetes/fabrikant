@@ -338,11 +338,11 @@ def test_shell_report_log_source_paths_and_warnings(tmp_path, tmp_path_factory, 
     # No key / disabled.
     assert shell_step._report_log_source({"type": "shell"}, str(tmp_path)) is None
     assert shell_step._report_log_source({"type": "shell", "report_log": False}, str(tmp_path)) is None
-    # true selects the default in .fabrikant-session; aliases and absolute paths inside the workdir work.
+    # true selects the default in .fabrikant-session; relative and absolute paths inside the workdir work.
     default_src = shell_step._report_log_source({"type": "shell", "report_log": True}, str(tmp_path))
     assert default_src is not None and default_src.path == tmp_path / step_progress.DEFAULT_REPORT_LOG_PATH
     rel_src = shell_step._report_log_source(
-        {"type": "shell", "progress_report": ".fabrikant-session/r.jsonl"}, str(tmp_path)
+        {"type": "shell", "report_log": ".fabrikant-session/r.jsonl"}, str(tmp_path)
     )
     assert rel_src is not None and rel_src.path == tmp_path / ".fabrikant-session/r.jsonl"
     bare_src = shell_step._report_log_source({"type": "shell", "report_log": "r.jsonl"}, str(tmp_path))
