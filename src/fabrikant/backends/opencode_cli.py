@@ -10,7 +10,9 @@ Configuration: the model is called `<LLM connection>/<model>` (ADR 0052, e.g.
 (:class:`OpenCodeConfig`): an OpenAI-compatible provider (endpoint without `/chat/completions`
 as `baseURL`, `apiKey` only if the connection has a secret) plus the step's permission rules.
 It goes into the container as `OPENCODE_CONFIG_CONTENT` — as `-e KEY` without a value in argv.
-The endpoint host must be on the egress allowlist.
+The endpoint host must be on the egress allowlist. While a memory gateway session is active
+(ADR 0095, #670), the config also registers the gateway as a remote MCP server with the
+opaque session id header — never the gateway credential or run token.
 
 Usage, cost and billing: token counts (input, output, cache read/write) are recorded for every
 run, whatever the billing. A `cost` is taken over only as far as the CLI reports one: opencode
@@ -42,6 +44,7 @@ from .. import connections, egress, llm
 from ..billing import Billing
 from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_runtime
 from ..i18n import t as _t
+from ..memory import gateway
 from ..sandbox import SandboxError
 from ..tokens import TokenCounts
 from ._oneshot import SILENT_TOOL_STALE_FLOOR_S, OneShotCliBackend
@@ -82,6 +85,8 @@ OPENCODE_BUILTIN_PROVIDER = "opencode"
 #: The built-in provider's API host (free models route through opencode.ai): it has no endpoint of its own, so
 #: this is the host the egress refusal hint (``403 Filtered``) names for it.
 OPENCODE_BUILTIN_HOST = egress.OPENCODE_API_HOST
+#: MCP server name of the memory gateway in the generated opencode config.
+MEMORY_MCP_SERVER = "fabrikant-memory"
 # Provider ids opencode 2.x carries built-in. A connection whose name is one of these would shadow the
 # built-in provider in the generated config and route through the wrong endpoint (issue #405), so it is
 # registered under a safe internal name instead (ADR 0052 amendment, decision 3).
@@ -234,6 +239,24 @@ class ModelTarget:
         return spec.list_price(tokens) if spec is not None else None
 
 
+def memory_mcp_config() -> dict[str, dict[str, object]]:
+    """The memory gateway as an opencode remote MCP server for the current session, or ``{}``.
+
+    Only the opaque session id goes into the header; the gateway credential and the run token never do.
+    Without an active gateway session (reading not allowed) or a configured service URL there is no entry."""
+    session_id = gateway.current_session_id()
+    url = gateway.mcp_url()
+    if not session_id or not url:
+        return {}
+    return {
+        MEMORY_MCP_SERVER: {
+            "type": "remote",
+            "url": url,
+            "headers": {gateway.SESSION_HEADER: session_id},
+        }
+    }
+
+
 @dataclass(frozen=True)
 class OpenCodeConfig:
     """Minimal opencode config for a run: one provider from an LLM connection + permissions."""
@@ -300,17 +323,19 @@ class OpenCodeConfig:
 
     def content(self) -> str:
         """JSON for `OPENCODE_CONFIG_CONTENT`."""
+        mcp = memory_mcp_config()
         if self.builtin:
             # Built-in opencode provider: no custom provider block — opencode routes the
             # `opencode/<model>` reference internally (free models use `apiKey: "public"`).
-            return json.dumps(
-                {
-                    "model": self.model_ref,
-                    "permission": self.permissions,
-                    "autoupdate": False,
-                    "share": "disabled",
-                }
-            )
+            data: dict[str, object] = {
+                "model": self.model_ref,
+                "permission": self.permissions,
+                "autoupdate": False,
+                "share": "disabled",
+            }
+            if mcp:
+                data["mcp"] = mcp
+            return json.dumps(data)
         options = {"baseURL": self.base_url} | ({"apiKey": self.api_key} if self.api_key else {})
         provider = {
             "npm": OPENAI_COMPATIBLE_PACKAGE,
@@ -318,15 +343,16 @@ class OpenCodeConfig:
             "options": options,
             "models": {self.model: {"name": self.model, "tool_call": True}},
         }
-        return json.dumps(
-            {
-                "provider": {self.provider: provider},
-                "model": self.model_ref,
-                "permission": self.permissions,
-                "autoupdate": False,
-                "share": "disabled",
-            }
-        )
+        data = {
+            "provider": {self.provider: provider},
+            "model": self.model_ref,
+            "permission": self.permissions,
+            "autoupdate": False,
+            "share": "disabled",
+        }
+        if mcp:
+            data["mcp"] = mcp
+        return json.dumps(data)
 
 
 def parse_events(out: str) -> tuple[str, dict[str, int], float, list[str], str, list[dict]]:

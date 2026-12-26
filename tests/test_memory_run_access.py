@@ -93,6 +93,23 @@ def _requests_file(workdir: Path, data: object) -> Path:
 # --------------------------------------------------------------------------- a. proposals
 
 
+def test_prompt_names_the_read_tools_only_when_reading_is_allowed(monkeypatch, tmp_path):
+    from fabrikant.memory.run_reads import TOOLS
+
+    monkeypatch.delenv(gateway.TOKEN_VAR, raising=False)
+    note = run_proposals.prompt_note()
+    assert "## Project memory proposals (fabrikant)" in note
+    assert all(name not in note for name in TOOLS)
+
+    monkeypatch.setenv(gateway.TOKEN_VAR, CREDENTIAL)
+    note = run_proposals.prompt_note()
+    assert all(f"`{name}`" in note for name in TOOLS)
+    assert "fabrikant-memory" in note
+
+    with gateway.loop_policy({"access": {"memory-read": "forbidden"}}):
+        assert all(name not in run_proposals.prompt_note() for name in TOOLS)
+
+
 def test_a_proposal_round_trips_without_empty_fields():
     raw = {"op": "update", "memory_id": "mem_x", "base_version": 2, "base_hash": "h", "memory": {"body": "b"}}
     assert run_proposals.Proposal.parse(raw).to_dict() == raw
@@ -472,6 +489,7 @@ def test_the_agent_step_proposes_and_gets_a_session_token(project, tmp_path, fak
     fake_session["write"] = [{"op": "create", "memory": CONTENT, "reason": "learned"}]
     _agent(tmp_path)
     assert "## Project memory proposals (fabrikant)" in fake_session["prompt"]
+    assert "`memory_list`" in fake_session["prompt"]
     assert fake_session["token"].startswith("fbk_run_")
     assert run_memory_store().token_run(fake_session["token"]) is None  # revoked with the session
     assert [p.step for p in run_memory_store().proposals([RUN])] == ["build"]

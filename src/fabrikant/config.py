@@ -900,7 +900,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_MEMORY_GATEWAY_URL",
         _L,
         "Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token "
-        "(#632)",
+        "(#632) and registering it as the opencode session's remote MCP server (`<url>/mcp`, #670)",
     ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(

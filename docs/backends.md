@@ -94,6 +94,12 @@ of the serve process. Any OpenAI-compatible endpoint works, e.g. a local llama.c
 hosted inference provider (`<provider>/<model>`). API keys belong in a file outside the repo (e.g.
 `~/.config/opencode/secrets/<provider>-token`), never in the spec.
 
+**Sandbox CLI and memory gateway:** with `FABRIKANT_SANDBOX=1`, the generated opencode config (`OPENCODE_CONFIG_CONTENT`)
+registers the memory gateway as the remote MCP server `fabrikant-memory` (`<FABRIKANT_MEMORY_GATEWAY_URL>/mcp`) while
+reading is allowed (`memory_gateway.session()` yields a session id). Only the opaque session id goes into the
+`X-Fabrikant-Memory-Session` header; the gateway credential and run token never enter the sandbox config. Without a
+configured gateway, with `memory: false` or `access: {memory-read: forbidden}` no MCP entry is written.
+
 ## claude_code
 
 One-shot subprocess: each task = one `claude -p` (Claude Code CLI, headless print mode). `send_prompt` starts the

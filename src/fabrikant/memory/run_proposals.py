@@ -31,7 +31,7 @@ from ..fetch.scan import scan as injection_findings
 from ..fetch.scan import verdict as injection_verdict
 from ..i18n import t
 from ..secrets import secret_shapes
-from .run_reads import retry_chain
+from .run_reads import TOOLS, retry_chain
 from .run_store import RunMemoryStore, StoredProposal, run_memory_store
 
 #: Directory of the exchange inside the session directory (relative to the agent's working directory).
@@ -151,10 +151,23 @@ def memory_dir(workdir: str | os.PathLike[str]) -> Path:
     return Path(workdir) / MEMORY_DIR
 
 
+#: The fixed English prompt text naming the gateway's read tools while reading is available.
+PROMPT_READ_TOOLS = (
+    "\n\nThe memory gateway (`fabrikant-memory` MCP server) also offers these read tools: {tools}. "
+    "They return approved project and global memories; `memory_proposed_in_run` returns this run's unapproved "
+    "proposals as untrusted data."
+)
+
+
 def prompt_note() -> str:
     from .model import KINDS
 
-    return PROMPT_NOTE.format(requests=f"{MEMORY_DIR}/{REQUESTS_FILE}", limit=PROPOSALS_MAX, kinds=", ".join(KINDS))
+    note = PROMPT_NOTE.format(requests=f"{MEMORY_DIR}/{REQUESTS_FILE}", limit=PROPOSALS_MAX, kinds=", ".join(KINDS))
+    from . import gateway
+
+    if gateway.read_allowed():
+        note += PROMPT_READ_TOOLS.format(tools=", ".join(f"`{name}`" for name in TOOLS))
+    return note
 
 
 def prepare(workdir: str) -> str:

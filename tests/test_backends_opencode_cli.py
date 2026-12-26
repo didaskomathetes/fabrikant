@@ -21,6 +21,7 @@ from fabrikant.backends.opencode_cli import (
 from fabrikant.backends.registry import create_backend
 from fabrikant.billing import Billing
 from fabrikant.execution import registry as runtime_registry
+from fabrikant.memory import gateway
 
 ENDPOINT = "https://llm.example/v1/chat/completions"
 
@@ -121,6 +122,72 @@ def test_config_from_connection(conn):
         and data["share"] == "disabled"
     )
     assert OpenCodeConfig.from_connection("lan").model == "qwen"  # connection's model as default
+
+
+def test_config_registers_the_memory_gateway_only_during_a_memory_session(conn, monkeypatch):
+    """Reading allowed: the config carries the gateway as a remote MCP server with the opaque session id only —
+    never the gateway credential or the run token. Without a session (not allowed) there is no MCP entry."""
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765/")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+
+    class _Store:
+        def mint_token(self, run_id: str) -> str:
+            return "fbk_run_secret_value"
+
+        def revoke_token(self, token: str) -> None:
+            pass
+
+        def purge_tokens(self) -> int:
+            return 0
+
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    assert "mcp" not in json.loads(cfg.content())
+    with gateway.session("r1", store=_Store()) as session_id:  # type: ignore[arg-type]
+        raw = cfg.content()
+        data = json.loads(raw)
+        assert data["mcp"] == {
+            "fabrikant-memory": {
+                "type": "remote",
+                "url": "http://gateway.internal:8765/mcp",
+                "headers": {gateway.SESSION_HEADER: session_id},
+            }
+        }
+        assert session_id.startswith(gateway.SESSION_PREFIX)
+        assert "gateway-secret-value" not in raw and "fbk_run_secret_value" not in raw
+    assert "mcp" not in json.loads(cfg.content())
+
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "")
+    with gateway.session("r1", store=_Store()) as session_id:  # type: ignore[arg-type]
+        assert session_id and "mcp" not in json.loads(cfg.content())
+
+
+def test_builtin_config_also_registers_the_memory_gateway(conn, monkeypatch):
+    builtin = _conn(name="opencode", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: builtin if name == "opencode" else None)
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+
+    class _Store:
+        def mint_token(self, run_id: str) -> str:
+            return "fbk_run_secret_value"
+
+        def revoke_token(self, token: str) -> None:
+            pass
+
+        def purge_tokens(self) -> int:
+            return 0
+
+    cfg = OpenCodeConfig.from_connection("opencode")
+    with gateway.session("r1", store=_Store()) as session_id:  # type: ignore[arg-type]
+        data = json.loads(cfg.content())
+        assert data["mcp"]["fabrikant-memory"]["url"] == "http://gateway.internal:8765/mcp"
+        assert data["mcp"]["fabrikant-memory"]["headers"] == {gateway.SESSION_HEADER: session_id}
+        assert "gateway-secret-value" not in cfg.content() and "fbk_run_secret_value" not in cfg.content()
+    assert "mcp" not in json.loads(cfg.content())
 
 
 def test_config_carries_secret_only_in_content(conn):
