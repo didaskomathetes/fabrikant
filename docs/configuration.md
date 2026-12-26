@@ -113,7 +113,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_MEMORY_GATEWAY_TOKEN` (secret) | — | Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent session; unset: agents cannot read memory during a run |
 | `FABRIKANT_MEMORY_GATEWAY_SERVER_URL` | `FABRIKANT_URL` | Memory gateway service: base URL of the fabrikant server it forwards reads to |
 | `FABRIKANT_MEMORY_GATEWAY_LISTEN` | — | Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on |
-| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) and registering it as the opencode session's remote MCP server (`<url>/mcp`, #670) |
+| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) and registering it as the opencode session's remote MCP server (`<url>/mcp`, #670); the sandbox uses the same URL, so it must be reachable from there too |
 
 ### Agent sandbox and egress proxy
 
