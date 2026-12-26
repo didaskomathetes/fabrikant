@@ -40,7 +40,8 @@
 #                         set empty = not passed (the project's sonar-project.properties applies)
 #   SONAR_COVERAGE_TREE   git tree hash the provided coverage report is stamped for (e.g. from the engine's
 #                         step artifact binding). Matches the current worktree → tests skipped; a stale stamp
-#                         never reuses data. Takes precedence over SONAR_COVERAGE_STAMP.
+#                         never reuses data. Takes precedence over SONAR_COVERAGE_STAMP. The default browser
+#                         tests still run (JavaScript coverage), if Playwright Chromium is installed.
 #   SONAR_COVERAGE_STAMP  path to a stamp file holding that tree hash (written by a producer step with
 #                         `sonar-scan.sh --tree-hash`); read when SONAR_COVERAGE_TREE is empty. --tree-hash
 #                         and a test run both write the current tree hash there (creating the parent dir).
@@ -477,6 +478,13 @@ if [ -n "$COVERAGE_TREE" ] && [ -f coverage.xml ]; then
   if [ -n "$current_tree" ] && [ "$current_tree" = "$COVERAGE_TREE" ]; then
     REUSE_COVERAGE=1
     log "Using provided coverage report (stamped for the current tree) — tests skipped"
+    # The report covers Python only. With the default commands the browser tests still run: without their LCOV
+    # report every changed line of JavaScript would count as uncovered.
+    if [ -z "${SONAR_TEST_CMD:-}" ] && [ -z "$BROWSER_TESTS_SKIPPED" ] && [ -n "$JS_COVERAGE_PATHS" ]; then
+      REUSE_COVERAGE=""
+      TEST_CMD="$DEFAULT_BROWSER_TEST_CMD"
+      log "Browser tests still run for the JavaScript coverage"
+    fi
   else
     log "WARNING: coverage report stamp does not match the current tree — ignoring stale report"
     rm -f coverage.xml

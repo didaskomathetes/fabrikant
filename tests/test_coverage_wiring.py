@@ -8,9 +8,10 @@ import subprocess
 from pathlib import Path
 
 import yaml
+from test_sandbox import _run_container
 from test_sonar_scan import _serve, _sonar_stub, _stub
 
-from fabrikant import runartifacts, spec_expand, step_artifacts
+from fabrikant import runartifacts, sandbox, spec_expand, step_artifacts
 from fabrikant.engine_checkpoint import _drop_step_artifacts
 from fabrikant.steps import _step_shell
 
@@ -34,8 +35,7 @@ def _repo(tmp_path: Path) -> tuple[Path, str]:
     (repo / "main.py").write_text("print('v1')\n")
     scripts = repo / "scripts"
     scripts.mkdir()
-    for name in ("sonar-scan.sh", "sonar_probe.py"):
-        shutil.copy(ROOT / "scripts" / name, scripts / name)
+    (scripts / "sonar-scan.sh").write_text("exit 99\n")  # the worktree's copy must never run on the host
     _git(repo, "add", ".")
     _git(repo, "commit", "-q", "-m", "init")
     origin = tmp_path / "origin.git"
@@ -53,7 +53,7 @@ def _steps() -> dict[str, dict]:
     develop = spec["loops"]["develop"]["steps"]
     test_i = next(i for i, st in enumerate(develop) if st["name"] == "test")
     sonar = {st["name"]: st for st in spec["loops"]["sonar-pr"]["steps"]}
-    return {"producer": develop[test_i + 1], "scan": sonar["scan"]}
+    return {"test": develop[test_i], "producer": develop[test_i + 1], "scan": sonar["scan"]}
 
 
 def _consumer_env(monkeypatch, tmp_path: Path, url: str, head: str) -> None:
@@ -114,6 +114,27 @@ def test_same_run_producer_and_consumer_wiring(tmp_path, monkeypatch):
     assert res["ok"] is True, res
     assert "<coverage/>" in res["output"]
     assert step_artifacts.tree_hash(str(repo), ["coverage.xml", ".fabrikant/coverage.tree"]) in res["output"]
+
+
+def test_coverage_of_a_sandboxed_test_step_reaches_the_store(tmp_path, monkeypatch):
+    """coverage.xml is ignored and stays in the container; the test command's copy in the session directory leaves it."""
+    _store_env(monkeypatch, tmp_path)
+    repo, _ = _repo(tmp_path)
+    steps = _steps()
+    _git(repo, "checkout", "-q", BRANCH)
+    pytest_cmd, separator, copy_cmd = steps["test"]["cmd"].partition(" && ")
+    assert separator and pytest_cmd.endswith("--cov-report=xml:coverage.xml")
+    exchange = sandbox.prepare_exchange("cov-1", str(repo))
+    done = _run_container(exchange, tmp_path, f"echo '<coverage/>' > coverage.xml && {copy_cmd}")
+    assert done.returncode == 0, done.stderr
+    assert sandbox.finish_exchange(exchange, str(repo)) is None
+    assert not (repo / "coverage.xml").exists()
+
+    logs: list[str] = []
+    res = _step_shell({"workdir": str(repo), "project": PROJECT, "run_id": "run-1"}, steps["producer"], logs.append)
+    assert res["ok"] is True, res
+    assert runartifacts.configured_store().exists(PROJECT, "run-1", runartifacts.step_kind("coverage")), logs
+    assert not (repo / ".fabrikant-session" / "coverage.xml").exists()
 
 
 def test_later_run_restores_branch_coverage_and_scan_reuses_it(tmp_path, monkeypatch):
