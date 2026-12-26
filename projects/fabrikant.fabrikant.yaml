@@ -401,6 +401,21 @@ loops:
             type: shell
             cmd: python3 scripts/check-adr-numbers.py fix && python3 scripts/check-adr-numbers.py check
             timeout: 300
+      # Coverage artifacts for the sonar-pr loop (docs/steps.md): the test step writes coverage.xml,
+      # this producer stamps the current tree and publishes report + stamp under the run's branch.
+      # Fix rounds that change the tree keep the old stamp, so the tree-hash binding misses and
+      # the later scan reruns the tests.
+      - after: test
+        steps:
+          - name: coverage-artifacts
+            type: shell
+            env:
+              SONAR_COVERAGE_STAMP: .fabrikant/coverage.tree
+            cmd: bash $PWD/scripts/sonar-scan.sh --tree-hash
+            timeout: 60
+            artifacts:
+              - {kind: coverage, path: coverage.xml}
+              - {kind: coverage-tree, path: .fabrikant/coverage.tree}
 
   # ── 2b. Deps backfill (one-off, ADR 0031): backlog from before the dependency check was introduced ──
   # Runs exactly once per open fabrikant issue (run records, ADR 0014) and only sets
@@ -622,17 +637,27 @@ loops:
         poll: 1800
         reconcile: head
     steps:
+      # Check out the PR head before the scan so the input restore hashes the PR tree, not the base.
+      - name: checkout
+        type: git
+        fetch: true
+        branch: "{pr_head_ref}"
+        detach: true
       - name: scan
         type: shell
         # Exit 1 WITH report = gate red → comment anyway (the gate step evaluates at the end);
         # exit 1 without report (tests red) and 75/78/127 abort here.
         cmd: bash $PWD/scripts/sonar-scan.sh || { rc=$?; [ "$rc" -eq 1 ] && [ -s .fabrikant/sonar/report.json ] || exit "$rc"; }
+        inputs:
+          - {kind: coverage, path: coverage.xml}
+          - {kind: coverage-tree, path: .fabrikant/coverage.tree}
         env:
-          SONAR_PR_HEAD_REF: "{pr_head_ref}"  # untrusted → env (ADR 0008); checkout in the script
+          SONAR_PR_HEAD_REF: "{pr_head_ref}"  # untrusted → env (ADR 0008); checkout in the script may stay
           SONAR_PR: "{pr_number}"
           SONAR_REPORT_FILE: .fabrikant/sonar/report.json
           SONAR_COMMENT_FILE: .fabrikant/sonar/comment.md
           SONAR_LINK_BASE: "https://github.com/{repo}/blob/{pr_head_sha}"
+          SONAR_COVERAGE_STAMP: .fabrikant/coverage.tree
         timeout: 900
         failure_kind: outcome
       - name: post

@@ -523,16 +523,71 @@ def test_sonar_pr_trigger_reconciles_per_head_and_passes_pr_ref():
     on_pr = next(t for t in loop["triggers"] if t["type"] == "on_pr")
     assert on_pr["reconcile"] == "head"
     steps = _loop_steps("sonar-pr")
+    assert steps["checkout"] == {
+        "name": "checkout",
+        "type": "git",
+        "fetch": True,
+        "branch": "{pr_head_ref}",
+        "detach": True,
+    }
+    assert steps["scan"]["inputs"] == [
+        {"kind": "coverage", "path": "coverage.xml"},
+        {"kind": "coverage-tree", "path": ".fabrikant/coverage.tree"},
+    ]
     assert steps["scan"]["env"] == {
         "SONAR_PR_HEAD_REF": "{pr_head_ref}",
         "SONAR_PR": "{pr_number}",
         "SONAR_REPORT_FILE": ".fabrikant/sonar/report.json",
         "SONAR_COMMENT_FILE": ".fabrikant/sonar/comment.md",
         "SONAR_LINK_BASE": "https://github.com/didaskomathetes/fabrikant/blob/{pr_head_sha}",
+        "SONAR_COVERAGE_STAMP": ".fabrikant/coverage.tree",
     }
     # No LLM step; comment first, then judge the gate — a red gate should land in the PR.
-    assert list(steps) == ["scan", "post", "gate"]
+    assert list(steps) == ["checkout", "scan", "post", "gate"]
     assert steps["gate"]["failure_kind"] == "outcome"
+
+
+def test_develop_publishes_coverage_artifacts_after_test():
+    steps = _spec()["loops"]["develop"]["steps"]
+    names = [st["name"] for st in steps]
+    assert names == [
+        "prepare",
+        "changes",
+        "check-adr",
+        "autofix",
+        "lint",
+        "test",
+        "coverage-artifacts",
+        "ship",
+        "pr",
+        "review",
+        "gate",
+        "merge",
+    ]
+    producer = steps[names.index("coverage-artifacts")]
+    assert producer["type"] == "shell"
+    assert producer["env"] == {"SONAR_COVERAGE_STAMP": ".fabrikant/coverage.tree"}
+    assert "--tree-hash" in producer["cmd"]
+    assert producer["artifacts"] == [
+        {"kind": "coverage", "path": "coverage.xml"},
+        {"kind": "coverage-tree", "path": ".fabrikant/coverage.tree"},
+    ]
+
+
+def test_coverage_wiring_adds_no_inputs_to_develop_or_review_pr():
+    spec = _spec()
+    for loop in ("develop", "review-pr"):
+        for step in spec["loops"][loop]["steps"]:
+            assert "inputs" not in step, (loop, step["name"])
+    # Same-run behaviour of develop is unchanged apart from the inserted producer step.
+    assert _loop_steps("develop")["test"]["cmd"] == (
+        spec["vars"]["test_cmd"] + " --cov=src --cov-report=xml:coverage.xml"
+    )
+    assert "artifacts" not in _loop_steps("review-pr")["review"]
+
+
+def test_shipped_spec_validates():
+    specs._validate_spec(_spec(), check_root=False)
 
 
 def _context_names(loop: str, step: str) -> list[str]:
