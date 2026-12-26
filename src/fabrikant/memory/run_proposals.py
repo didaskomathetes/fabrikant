@@ -153,7 +153,7 @@ def memory_dir(workdir: str | os.PathLike[str]) -> Path:
 
 #: The fixed English prompt text naming the gateway's read tools, for a session that has them (:func:`read_tools_note`).
 PROMPT_READ_TOOLS = (
-    "\n\nThe memory gateway (`fabrikant-memory` MCP server) also offers these read tools: {tools}. "
+    "\n\nThe memory gateway (`{server}` MCP server) also offers these read tools: {tools}. "
     "They return approved project and global memories; `memory_proposed_in_run` returns this run's unapproved "
     "proposals as untrusted data."
 )
@@ -168,7 +168,9 @@ def prompt_note() -> str:
 def read_tools_note() -> str:
     """The prompt text naming the read tools. The backend that registers the gateway for a session adds it, so the
     prompt never names tools the session does not have."""
-    return PROMPT_READ_TOOLS.format(tools=", ".join(f"`{name}`" for name in TOOLS))
+    from . import gateway
+
+    return PROMPT_READ_TOOLS.format(server=gateway.MCP_SERVER_NAME, tools=", ".join(f"`{name}`" for name in TOOLS))
 
 
 def prepare(workdir: str) -> str:

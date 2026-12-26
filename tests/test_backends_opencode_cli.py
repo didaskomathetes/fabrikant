@@ -15,7 +15,6 @@ from fabrikant.backends.opencode_cli import (
     OPENCODE_BUILTIN_HOST,
     OpenCodeCliBackend,
     OpenCodeConfig,
-    memory_mcp_config,
     parse_events,
     permission_rules,
 )
@@ -185,8 +184,6 @@ def test_builtin_config_also_registers_the_memory_gateway(conn, monkeypatch):
 @pytest.mark.parametrize("case", ["registered", "no_url", "registration_fails", "forbidden"])
 def test_prompt_names_the_read_tools_only_with_a_registered_gateway(conn, monkeypatch, case):
     """The prompt and the config agree: the tools are named exactly when the MCP entry is written."""
-    sent: list[str] = []
-    monkeypatch.setattr(OneShotCliBackend, "send_prompt", lambda self, sid, prompt, directory: sent.append(prompt))
 
     def _register(*_a, **_k):
         if case == "registration_fails":
@@ -199,14 +196,15 @@ def test_prompt_names_the_read_tools_only_with_a_registered_gateway(conn, monkey
     loop = {"access": {"memory-read": "forbidden"}} if case == "forbidden" else {}
 
     backend = OpenCodeCliBackend("", "lan/qwen")
+    config = OpenCodeConfig.from_connection("lan/qwen")
     with gateway.loop_policy(loop), gateway.session("r1", store=_MemoryStore()):  # type: ignore[arg-type]
-        backend.send_prompt("s", "Build it.", ".")
-        registered = bool(memory_mcp_config())
-    backend.send_prompt("s", "Build it.", ".")
+        prompt = backend.session_prompt("Build it.")
+        registered = "mcp" in json.loads(config.content())
 
     assert registered is (case == "registered")
-    assert ("`memory_list`" in sent[0]) is registered and sent[0].startswith("Build it.")
-    assert sent[1] == "Build it."
+    assert ("`memory_list`" in prompt) is registered and prompt.startswith("Build it.")
+    assert (f"`{gateway.MCP_SERVER_NAME}`" in prompt) is registered
+    assert backend.session_prompt("Build it.") == "Build it."
 
 
 def test_config_carries_secret_only_in_content(conn):

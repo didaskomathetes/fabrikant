@@ -797,14 +797,15 @@ def _start_agent_attempt(run: _AgentRun, number: int) -> _AgentAttempt:
         f"  agent({run.backend_name}): session {sid} model={run.model or '-'} cwd={run.workdir}"
         + (f" [attempt {number + 1}/{run.max_retries + 1}]" if run.max_retries else "")
     )
-    prompt = run.prompt
+    # Optional hook: what the backend adds for its session (tools it registers). Sent and logged alike.
+    full_prompt = prompt = getattr(run.be, "session_prompt", lambda text: text)(run.prompt)
     if number > 0 and run.identity_role and run.prior_session_started:
         prompt += EARLIER_SESSION_INTERRUPTED
     run.be.send_prompt(sid, prompt, run.workdir)
     if number == 0:
-        _emit_agent_prompt(run.emit, run.prompt)
+        _emit_agent_prompt(run.emit, full_prompt)
         if run.lg is not None:  # Full text for the transcript (UI), redacted in the SessionLog
-            run.lg.event("prompt", step_name=run.sname, step_type="agent", text=run.prompt)
+            run.lg.event("prompt", step_name=run.sname, step_type="agent", text=full_prompt)
     return _AgentAttempt(
         number, sid, started, _ToolCallCounter(run.backend_name, run.model), _Progress(started=started)
     )
