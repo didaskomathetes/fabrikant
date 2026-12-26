@@ -132,17 +132,19 @@ def _check_agent(conn: Connection) -> _Outcome:
     """Ask the backend for its health → a short note; raises if it is unhealthy. A backend that cannot
     see its CLI (sandbox image) passes unverified, and a one-shot CLI does not test the connection's
     secret in ``health()``, so a pass with one stays unverified too."""
+    # Such a secret is left out here as in a run; validate() has logged the warning already.
+    unused = conn.driver == CLAUDE_CODE_DRIVER and bool(conn.secret.strip()) and conn.auth_mode is None
     step = {
         "backend": conn.driver,
         "username": conn.username,
-        "password": conn.secret,
+        "password": "" if unused else conn.secret,
         "auth_mode": conn.auth_mode.value if conn.auth_mode is not None else "",
     }
     backend = create_backend(conn.driver, step, conn.endpoint, conn.model, AGENT_STALE_AFTER_S)
     if not backend.health():
         raise RuntimeError(backend.diagnose() or t("connection_check.backend_unhealthy", backend=conn.driver))
     verified = getattr(backend, "health_verified", lambda: True)()
-    if conn.driver == CLAUDE_CODE_DRIVER and conn.secret.strip() and conn.auth_mode is None:
+    if unused:
         subject = claude_connection_subject(conn.name)
         return _Outcome(
             t("connections.claude_code_secret_unused", subject=subject, release=config.NEXT_DEFAULTS_RELEASE),

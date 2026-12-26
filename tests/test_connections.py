@@ -830,6 +830,33 @@ def test_unused_claude_secrets_names_each_connection_and_step_once():
     assert "sk-ant" not in "".join(found)
 
 
+@pytest.mark.parametrize(
+    ("step", "named"),
+    [
+        ({"connection": "cc", "password": "sk-ant-oat01-own"}, ["'s'", "'cc'"]),  # both are left out at runtime
+        ({"password": "sk-ant-oat01-own", "auth_mode": "subscription"}, []),
+        ({}, ["'cc'"]),  # the default connection
+        ({"connection": "{conn}"}, []),  # only known at runtime
+        ({"backend": "codex"}, []),
+    ],
+)
+def test_unused_claude_secrets_matches_the_run(step, named):
+    legacy = _claude(name="cc", secret="sk-ant-oat01-legacy", auth_mode=None, is_default=True)
+    connections.save_connection(legacy, keep_auth_mode=True)
+    found = connections.unused_claude_secrets({"loops": {"l": {"steps": [{"type": "agent", "name": "s", **step}]}}})
+    assert len(found) == len(named) and all(name in text for name, text in zip(named, found, strict=True))
+
+
+def test_saving_a_secret_without_mode_warns_without_the_secret(caplog):
+    connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-new", auth_mode=None), keep_auth_mode=True)
+    assert "auth_mode" in caplog.text and "'cc'" in caplog.text and "sk-ant" not in caplog.text
+
+
+def test_a_blank_claude_secret_counts_as_none(caplog):
+    connections.validate_claude_auth("   ", None, subject="x")
+    assert "auth_mode" not in caplog.text
+
+
 @pytest.mark.parametrize("blank", ["", "   "])
 def test_resolve_step_blank_password_counts_as_not_set(blank):
     connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))

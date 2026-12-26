@@ -232,6 +232,7 @@ appears read-only (`env`); a UI connection with the same name overrides it.
   Anthropic API key, `subscription` for a `claude setup-token` OAuth token): the UI shows the selector only for
   that driver and does not save a secret without a mode or one that does not fit it. A connection whose secret has
   no mode, stored earlier or by an API client, runs on the server-wide Claude auth, with a warning in the log.
+  The same holds for a step's own `password` without `auth_mode`.
   The mode is never derived from the secret's shape.
 - Secrets (API key, server password) are stored Fernet-encrypted in the `connections` table of the state DB
   (`FABRIKANT_DB_URL`) and are never returned via the API. Key: `FABRIKANT_SECRET_KEY`, otherwise

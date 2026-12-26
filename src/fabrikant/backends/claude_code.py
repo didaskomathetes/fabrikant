@@ -225,7 +225,7 @@ class ClaudeCodeBackend(OneShotCliBackend):
         """The Claude Code CLI's auth (ADR 0050): the connection's secret if it has one, otherwise the
         server's own auth variables passed through explicitly."""
         if self._secret:
-            if self._auth_mode is None:
+            if self._auth_mode is None:  # __init__ rules this out; never guess the variable for a secret
                 raise InvalidConnection(t("connections.claude_code_auth_mode_required", subject=self._auth_subject))
             return claude_auth_env(self._auth_mode.value, self._secret)
         return passthrough(CLAUDE_AUTH_VARS)

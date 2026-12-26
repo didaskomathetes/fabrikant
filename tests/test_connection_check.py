@@ -234,7 +234,7 @@ def _claude_agent(auth_mode: AuthMode | None = AuthMode.SUBSCRIPTION) -> Connect
     )
 
 
-def test_oneshot_agent_connection_with_secret_without_mode_says_the_secret_is_unused(monkeypatch):
+def test_oneshot_agent_connection_with_secret_without_mode_says_the_secret_is_unused(monkeypatch, caplog):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
     monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
     monkeypatch.delenv("FABRIKANT_SANDBOX_RUNTIME", raising=False)
@@ -243,6 +243,7 @@ def test_oneshot_agent_connection_with_secret_without_mode_says_the_secret_is_un
     assert res.ok is True and res.verified is False
     assert "cc" in res.detail and "auth_mode" in res.detail and "not used" in res.detail
     assert _CLAUDE_SECRET not in res.detail
+    assert caplog.text.count("auth_mode is not set") == 1 and _CLAUDE_SECRET not in caplog.text
 
 
 def test_oneshot_agent_connection_with_secret_passes_unverified(monkeypatch):
