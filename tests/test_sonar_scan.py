@@ -122,6 +122,9 @@ def _run(
         _stub(bindir, "docker", f"exit {docker_exit}")
     if uv is not None:
         _stub(bindir, "uv", uv)
+    if not (bindir / "python3").exists():
+        # The script starts python3 many times: skip a version manager's slow shim (pyenv) on the PATH.
+        (bindir / "python3").symlink_to(os.path.realpath(sys.executable))
     token_file = tmp_path / "sonar-token.txt"
     if token is not None:
         token_file.write_text(token)
