@@ -486,10 +486,23 @@ def test_parse_retry_after():
     assert parse_retry_after(None) is None
 
 
+def test_retry_blocked_fields_only_when_true():
+    assert Failure(K.TRANSIENT, retry_blocked=True).fields() == {
+        "failure_kind": "transient",
+        "retry_blocked": True,
+    }
+    assert Failure(K.TRANSIENT, retry_blocked=False).fields() == {"failure_kind": "transient"}
+    res = failed("blocked", Failure(K.TRANSIENT, retry_blocked=True))
+    assert res["failure_kind"] == "transient" and res["retry_blocked"] is True
+
+
 def test_from_result():
     assert from_result({"ok": False}).kind is K.UNKNOWN
     res = {"ok": False, "failure_kind": "transient", "retry_after": NOW.isoformat()}
     assert from_result(res) == Failure(K.TRANSIENT, NOW)
+    blocked = from_result({"ok": False, "failure_kind": "transient", "retry_blocked": True})
+    assert blocked == Failure(K.TRANSIENT, retry_blocked=True)
+    assert from_result({"ok": False, "failure_kind": "transient", "retry_blocked": "true"}).retry_blocked is False
 
 
 # ---------------------------------------------------------------- Run class
@@ -530,6 +543,16 @@ def test_run_retry_after_is_latest_value():
 def test_run_retry_after_dropped_unless_transient():
     steps = [_step("fail", "transient", "2026-10-26T12:00:00+00:00"), _step("error", "environment")]
     assert run_failure(steps, aborted_by=1) == Failure(K.ENVIRONMENT)
+
+
+def test_run_retry_blocked_propagates_from_any_failed_step():
+    blocked = _step("fail", "transient") | {"retry_blocked": True}
+    steps = [blocked, _step("fail", "transient")]
+    failure = run_failure(steps, aborted_by=None)
+    assert failure == Failure(K.TRANSIENT, retry_blocked=True)
+    assert failure.fields()["retry_blocked"] is True
+    # Only an explicit True blocks; other values are ignored.
+    assert run_failure([_step("fail", "transient") | {"retry_blocked": "yes"}], aborted_by=None).retry_blocked is False
 
 
 @pytest.mark.parametrize(

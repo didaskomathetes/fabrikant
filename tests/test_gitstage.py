@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import gitstage
+from fabrikant.gitops import stage as gitstage
 
 
 def _git(cwd: Path, *args: str) -> str:

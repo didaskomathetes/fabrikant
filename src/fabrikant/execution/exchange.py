@@ -63,6 +63,40 @@ class ExchangeExecution:
             raise error
         return has_result
 
+    def finish_sandbox(self) -> bool:
+        """Stop the runtime once the result bundle is out; True when a result bundle exists.
+
+        The sandbox side of finishing: on a timeout takeover this is the bounded part. Does not
+        touch the host worktree and does not drop the exchange (the caller applies or discards it).
+
+        Raises:
+            SandboxError: the runtime could not be stopped."""
+        has_result = os.path.lexists(self.exchange.result_bundle)
+        if error := sandbox.stop_exchange(self.exchange, self.transport.stop):
+            raise error
+        return has_result
+
+    def finish_host(self) -> None:
+        """Check and apply the result bundle on the host, then drop the exchange.
+
+        Never time-limited on a timeout takeover: a started apply is not abandoned halfway; a
+        failed takeover leaves the worktree as it was.
+
+        Raises:
+            SandboxError: the result was rejected (ADR 0054 checks) or could not be applied."""
+        if error := sandbox.finish_host(self.exchange, self.top):
+            raise error
+
+    def stop_agent(self, timeout: float) -> None:
+        """Stop only the command inside the sandbox, leaving the entrypoint to export its result.
+
+        Optional transport capability (Docker, Kubernetes): raises when the transport cannot reach
+        the running sandbox. The caller bounds the wait and falls back to :meth:`discard`."""
+        fn = getattr(self.transport, "stop_agent", None)
+        if not callable(fn):
+            raise sandbox.SandboxError("the runtime cannot stop the agent alone")
+        fn(self.exchange.session_id, timeout)
+
     def discard(self) -> None:
         self.transport.stop(self.exchange.session_id)
         sandbox.discard_exchange(self.exchange, self.top)

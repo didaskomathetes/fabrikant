@@ -294,6 +294,148 @@ def test_record_failure_no_alert_when_trigger_entry_exists_but_repo_memory_absen
     assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401) is False
 
 
+def test_ongoing_outage_older_than_ttl_stays_one_outage_without_alert(monkeypatch, tmp_path):
+    """The TTL counts from the last failure, not from ``since``: an outage that keeps
+    failing past 30 days keeps its original start and does not alert again (ADR 0077)."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    since = (now - timedelta(days=40)).isoformat(timespec="seconds")
+    refreshed = (now - timedelta(days=1)).isoformat(timespec="seconds")
+    recent_alert = (now - timedelta(days=1)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": trigger_health.DegradedTrigger(
+                    project="p",
+                    loop="l",
+                    trigger="on_issue",
+                    repo="o/r",
+                    status=401,
+                    since=since,
+                    updated_at=refreshed,
+                ).to_dict(),
+                trigger_health.REPO_ALERTS_KEY: {"o/r": recent_alert},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    before = datetime.now(UTC).isoformat(timespec="seconds")
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 403) is False
+    [entry] = trigger_health.entries("p")
+    assert entry.since == since  # original outage start stays visible
+    assert entry.status == 403
+    assert entry.updated_at >= before  # last recorded failure refreshed
+    assert len(trigger_health.entries("p")) == 1
+
+
+def test_stale_entry_and_repo_alert_disappear_after_ttl_without_failure(monkeypatch, tmp_path):
+    """An entry with a fresh ``since`` but no recorded failure for 30 days is orphaned:
+    the TTL counts from ``updated_at`` and drops both it and its repo's alert memory."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    recent_since = (now - timedelta(days=1)).isoformat(timespec="seconds")
+    stale_update = (now - timedelta(days=31)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": trigger_health.DegradedTrigger(
+                    project="p",
+                    loop="l",
+                    trigger="on_issue",
+                    repo="o/r",
+                    status=401,
+                    since=recent_since,
+                    updated_at=stale_update,
+                ).to_dict(),
+                trigger_health.REPO_ALERTS_KEY: {"o/r": stale_update},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert trigger_health.entries("p") == []
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401) is True  # alerts again
+
+
+def test_old_state_without_updated_at_reads_and_updates_on_next_failure(monkeypatch, tmp_path):
+    """A state file from before ``updated_at`` exists stays readable: its ``since``
+    counts for the TTL, and the next failure records ``updated_at`` without moving start."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    since = (now - timedelta(days=10)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": {
+                    "project": "p",
+                    "loop": "l",
+                    "trigger": "on_issue",
+                    "repo": "o/r",
+                    "status": 401,
+                    "since": since,
+                },
+                trigger_health.REPO_ALERTS_KEY: {"o/r": since},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    [loaded] = trigger_health.entries("p")
+    assert loaded.since == since and loaded.updated_at == since
+
+    before = datetime.now(UTC).isoformat(timespec="seconds")
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401) is False
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    entry = raw["p/l/on_issue"]
+    assert entry["since"] == since  # outage start preserved
+    assert entry["updated_at"] >= before
+    assert raw[trigger_health.REPO_ALERTS_KEY]["o/r"] >= before
+
+
+def test_record_failure_refreshes_repo_alert_memory(monkeypatch, tmp_path):
+    """Per-repo alert memory is refreshed on every recorded failure while it exists,
+    so an ongoing outage does not lose its dedup marker at the 30-day mark."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    old_alert = (now - timedelta(days=20)).isoformat(timespec="seconds")
+    recent_update = (now - timedelta(days=1)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": trigger_health.DegradedTrigger(
+                    project="p",
+                    loop="l",
+                    trigger="on_issue",
+                    repo="o/r",
+                    status=401,
+                    since=recent_update,
+                    updated_at=recent_update,
+                ).to_dict(),
+                trigger_health.REPO_ALERTS_KEY: {"o/r": old_alert},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    before = datetime.now(UTC).isoformat(timespec="seconds")
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401) is False
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw[trigger_health.REPO_ALERTS_KEY]["o/r"] >= before
+
+
 def test_list_entries_exposes_degraded_project(monkeypatch):
     from fabrikant import cli
 

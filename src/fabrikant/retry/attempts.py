@@ -23,7 +23,7 @@ from ..gitops import SPEC_ENV_FILE_KEY, project_github
 from ..i18n import t as _t
 from ..runmodel import FAILED_RUN_STATUSES, InvalidTransition, RunStatus
 from ..runstore import STORE, RunStoreError, attempt_of
-from .chain_store import ChainState, RetryChain
+from .chain_store import ChainState, RetryChain, _parse_iso
 from .triggers import (
     _dedupe_vars,
     _is_update_trigger,
@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 # API error) is postponed by this time — otherwise every
 # scheduler tick (2 s) would claim it again and query GitHub each time.
 ATTEMPT_START_DEFER = timedelta(minutes=1)
+# A blocked issue can stay blocked for days: check it much less often (no budget consumed).
+BLOCKED_START_DEFER = timedelta(hours=1)
 _logger = logging.getLogger(__name__)
 
 
@@ -50,6 +52,20 @@ def _rc() -> ModuleType:
     from .. import retry_chains
 
     return retry_chains
+
+
+@dataclass(frozen=True, slots=True)
+class _AttemptVars:
+    """Outcome of checking an attempt's trigger (ADR 0036, gates before every attempt).
+
+    ``vars`` set → the attempt may start. Otherwise ``reason`` names why:
+    ``dismissed`` ends the chain (trigger gone, labels changed); ``blocked``
+    waits for unresolved blockers; otherwise a transient wait (code-host/API error)."""
+
+    vars: dict[str, Any] | None
+    reason: str = ""
+    dismissed: bool = False
+    blocked: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +99,13 @@ class _Attempt:
             return pause.manual_block_reason(c.project, c.loop)
         return pause.trigger_block_reason(c.project, c.loop)
 
-    def abort(self, reason: str) -> None:
+    def abort(self, reason: str, *, blocked: bool = False) -> None:
         """Attempt does not start: release the claim without consuming budget.
 
-        No-op on the chain if the claim no longer belongs to us."""
+        ``blocked``: the issue waits for unresolved blockers, so a scheduled
+        attempt is deferred by :data:`BLOCKED_START_DEFER` instead of
+        :data:`ATTEMPT_START_DEFER`. No-op on the chain if the claim no longer
+        belongs to us."""
         c = self.chain
         _logger.info(
             "%s", _t("retry_chains.fabrikant_retry_attempt_not_started", v1=self.run_id, v2=c.key, reason=reason)
@@ -99,12 +118,28 @@ class _Attempt:
             )
             self._record_not_started(reason)
         else:
-            store.release_claim(
-                c.project, c.loop, c.trigger_key, self.run_id, now, next_attempt_at=now + ATTEMPT_START_DEFER
-            )
+            delay = BLOCKED_START_DEFER if blocked else ATTEMPT_START_DEFER
+            store.release_claim(c.project, c.loop, c.trigger_key, self.run_id, now, next_attempt_at=now + delay)
 
-    def dismiss(self) -> None:
-        """Trigger no longer applies (issue/PR gone or closed)."""
+    def defer_blocked(self, reason: str) -> None:
+        """Dispatcher: a queued automatic attempt waits for blockers; keep its queued
+        record and claim, and move the chain's due time out by :data:`BLOCKED_START_DEFER`."""
+        c = self.chain
+        _logger.info(
+            "%s", _t("retry_chains.fabrikant_retry_attempt_not_started", v1=self.run_id, v2=c.key, reason=reason)
+        )
+        now = config.utcnow()
+        _rc().ChainStore().defer_claim(
+            c.project,
+            c.loop,
+            c.trigger_key,
+            self.run_id,
+            now,
+            next_attempt_at=now + BLOCKED_START_DEFER,
+        )
+
+    def dismiss(self, reason: str = "") -> None:
+        """Trigger no longer applies (issue/PR gone or closed, trigger labels changed)."""
         c = self.chain
         _rc().ChainStore().release_claim(
             c.project,
@@ -117,7 +152,7 @@ class _Attempt:
         )
         _logger.info("%s", _t("retry_chains.fabrikant_retry_chain_trigger_no", v1=c.key))
         if self.manual:
-            self._record_not_started(_t("retry_chains.trigger_no_longer_exists"))
+            self._record_not_started(reason or _t("retry_chains.trigger_no_longer_exists"))
 
     def _per_update(self) -> bool:
         """Was the retried run keyed per PR update (``on_pr:#N@u<stamp>``)? The attempt then
@@ -157,44 +192,45 @@ class _Attempt:
         except (OSError, RunStoreError) as e:
             _logger.warning("%s", _t("retry_chains.fabrikant_retry_attempt_record_not", v1=self.run_id, e=e))
 
-    def _prepare_attempt(self) -> tuple[dict | None, str | None, bool]:
+    def _prepare_attempt(self) -> _AttemptVars:
         """Check gates, load trigger variables, re-check claim ownership.
 
-        Returns ``(initial_vars, reason, dismissed)``: on success ``initial_vars`` is set;
-        otherwise no attempt starts, ``reason`` names why and ``dismissed`` distinguishes
-        a gone trigger (``dismiss``) from an abort (``abort``)."""
+        Returns :class:`_AttemptVars`: on success ``vars`` is set; otherwise no
+        attempt starts and ``reason``/``dismissed``/``blocked`` say why."""
         c = self.chain
         reason = self.blocked_reason()
         if reason:
-            return None, reason, False
+            return _AttemptVars(None, reason)
         with project_github({SPEC_ENV_FILE_KEY: self.github_env_file}):
-            initial_vars, api_error = _rc()._attempt_vars(
-                c.trigger_key, self.spec, accept_closed=self.accept_closed, accept_forks=self.accept_forks
+            result = _rc()._attempt_vars(
+                c.trigger_key,
+                self.spec,
+                accept_closed=self.accept_closed,
+                accept_forks=self.accept_forks,
+                loop_name=c.loop,
             )
-        if initial_vars is None:
-            if api_error:
-                return None, _t("retry_chains.github_not_reachable"), False
-            return None, _t("retry_chains.trigger_no_longer_exists"), True
+        if result.vars is None:
+            return result
         # The claim may have been released between claim and start
         # (discard/state change release it unconditionally): the chain
         # has then already ended — do not start.
         fresh = _rc().ChainStore().get(c.project, c.loop, c.trigger_key)
         if fresh is None or fresh.claimed_run_id != self.run_id:
-            return None, _t("retry_chains.claim_no_longer_held"), False
-        return initial_vars, None, False
+            return _AttemptVars(None, _t("retry_chains.claim_no_longer_held"))
+        return result
 
     def _prepare(self) -> dict | None:
         """Check gates, load trigger variables, re-check claim ownership.
 
         Returns the trigger variables; None if the attempt does not start
         (chain already filed/postponed/discarded)."""
-        initial_vars, reason, dismissed = self._prepare_attempt()
-        if initial_vars is not None:
-            return initial_vars
-        if dismissed:
-            self.dismiss()
-        elif reason is not None:
-            self.abort(reason)
+        result = self._prepare_attempt()
+        if result.vars is not None:
+            return result.vars
+        if result.dismissed:
+            self.dismiss(result.reason)
+        elif result.reason:
+            self.abort(result.reason, blocked=result.blocked)
         return None
 
     def _execute(self, scope: str, initial_vars: dict) -> None:
@@ -340,6 +376,22 @@ def abort_queued_attempt(record: dict, reason: str) -> None:
         attempt.abort(reason)
 
 
+def _chain_claim_deferred(attempt: _Attempt) -> bool:
+    """Dispatcher: is the chain claim of ``attempt`` deferred to a later due time?"""
+    chain = _rc().ChainStore().get(attempt.chain.project, attempt.chain.loop, attempt.chain.trigger_key)
+    if chain is None or chain.claimed_run_id != attempt.run_id:
+        return False
+    due = _parse_iso(chain.next_attempt_at)
+    return due is not None and due > config.utcnow()
+
+
+def queued_attempt_deferred(record: dict) -> bool:
+    """Dispatcher: does this queued retry record wait on its deferred chain claim
+    (e.g. unresolved blockers) and should therefore stay queued without an error record?"""
+    attempt = _attempt_for_record(record)
+    return attempt is not None and _chain_claim_deferred(attempt)
+
+
 def prepare_queued_attempt(record: dict) -> tuple[dict | None, str | None]:
     """Dispatcher: refresh the trigger variables of a queued retry attempt before executing.
 
@@ -347,22 +399,28 @@ def prepare_queued_attempt(record: dict) -> tuple[dict | None, str | None]:
     ``(updated_record, None)`` with refreshed ``queued_vars``/``trigger`` on success, or
     ``(None, failure_reason)`` when the attempt does not start — the chain is then
     aborted/postponed or dismissed like in-process `_Attempt.abort`/`dismiss` and the
-    caller fails the queued record."""
+    caller fails the queued record. An automatic attempt waiting for blockers keeps its
+    queued record and claim (:meth:`_Attempt.defer_blocked`); ``(None, None)`` means its
+    deferred due time has not arrived yet."""
     attempt = _attempt_for_record(record)
     if attempt is None:
         return record, None
-    initial_vars, reason, dismissed = attempt._prepare_attempt()
-    if initial_vars is None:
-        if dismissed:
-            attempt.dismiss()
+    if _chain_claim_deferred(attempt):
+        return None, None
+    result = attempt._prepare_attempt()
+    if result.vars is None:
+        if result.dismissed:
+            attempt.dismiss(result.reason)
+        elif result.blocked and not attempt.manual:
+            attempt.defer_blocked(result.reason)
         else:
-            attempt.abort(reason or "")
-        failure = reason or _t("retry_chains.trigger_no_longer_exists")
+            attempt.abort(result.reason, blocked=result.blocked)
+        failure = result.reason or _t("retry_chains.trigger_no_longer_exists")
         if attempt.manual:
             failure = _t("retry_chains.retry_not_started", reason=failure)
         return None, failure
-    trigger = _trigger_for_key(attempt.chain.trigger_key, initial_vars, per_update=attempt._per_update())
-    return {**record, "trigger": trigger, "queued_vars": dict(initial_vars)}, None
+    trigger = _trigger_for_key(attempt.chain.trigger_key, result.vars, per_update=attempt._per_update())
+    return {**record, "trigger": trigger, "queued_vars": dict(result.vars)}, None
 
 
 def _submit(attempt: _Attempt) -> None:

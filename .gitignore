@@ -1,4 +1,6 @@
 runs/
+!src/fabrikant/runs/
+!src/fabrikant/runs/**
 state/
 sessionlog.db
 sessionlog.db-shm

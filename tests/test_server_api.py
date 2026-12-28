@@ -657,7 +657,7 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 
 
 def test_post_chat(fabrikant_url, monkeypatch):
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "answer")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hello"})
@@ -721,7 +721,7 @@ def test_post_run_cancel_terminal_refused(fabrikant_url):
 
 
 def test_post_approve(fabrikant_url, monkeypatch):
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("ok-resume", True))
     status, body, _ = _req(f"{fabrikant_url}/api/approve", "POST", {"project": "uitest", "run_id": RUN_ID})
@@ -733,7 +733,7 @@ def test_post_approve(fabrikant_url, monkeypatch):
 
 def test_post_approve_lock_busy(fabrikant_url, monkeypatch):
     """Lock busy → resumed=False, the UI should not poll but show the reason."""
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     monkeypatch.setattr(
         srv, "decide_run_gate", lambda proj, rid, approve, note, actor: ("⚠ uitest is already running.", False)
@@ -749,7 +749,7 @@ def test_post_reject_missing(fabrikant_url):
 
 
 def test_post_reject(fabrikant_url, monkeypatch):
-    import fabrikant.server_endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
 
     seen = {}
 
@@ -1188,6 +1188,159 @@ def test_connections_put_without_secret_keeps_it_and_clear_removes_it(fabrikant_
 def test_connections_put_invalid_is_400(fabrikant_url):
     status, body, _ = _put_conn(fabrikant_url, "oc", {**CONN_BODY, "driver": "nope"})
     assert status == 400 and "unbekannt" in json.loads(body)["error"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "secret"),
+    [("api_key", "sk-ant-api03-api-key"), ("subscription", "sk-ant-oat01-sub-token")],
+)
+def test_connections_put_get_auth_mode_roundtrip_hides_secret(fabrikant_url, mode, secret):
+    body = {
+        "kind": "agent",
+        "driver": "claude_code",
+        "endpoint": "",
+        "model": "sonnet",
+        "secret": secret,
+        "auth_mode": mode,
+    }
+    status, resp, _ = _put_conn(fabrikant_url, "claude", body)
+    assert status == 200, resp
+    assert json.loads(resp)["connection"]["auth_mode"] == mode
+    status, resp, _ = _get(f"{fabrikant_url}/api/connections")
+    assert status == 200 and secret not in resp
+    got = next(c for c in json.loads(resp)["connections"] if c["name"] == "claude")
+    assert got["auth_mode"] == mode and got["secret_set"] is True
+
+
+def test_connections_put_claude_code_secret_needs_a_matching_auth_mode(fabrikant_url):
+    base = {
+        "kind": "agent",
+        "driver": "claude_code",
+        "endpoint": "",
+        "model": "sonnet",
+        "secret": "sk-ant-oat01-token",
+    }
+    status, resp, _ = _put_conn(fabrikant_url, "claude", base)
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "claude" in error and "auth_mode" in error and "sk-ant-oat01-token" not in error
+    status, resp, _ = _put_conn(fabrikant_url, "claude", {**base, "auth_mode": "api_key"})
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "sk-ant-api" in error and "sk-ant-oat01-token" not in error
+    status, resp, _ = _put_conn(
+        fabrikant_url, "claude", {**base, "secret": "sk-ant-api03-key", "auth_mode": "subscription"}
+    )
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "sk-ant-api" in error and "sk-ant-api03-key" not in error
+    status, resp, _ = _put_conn(fabrikant_url, "claude", {**base, "auth_mode": "bogus"})
+    error = json.loads(resp)["error"]
+    assert status == 400 and "auth_mode" in error and "bogus" not in error
+
+
+def test_connections_put_refuses_auth_mode_for_non_claude_code(fabrikant_url):
+    status, resp, _ = _put_conn(fabrikant_url, "oc", {**CONN_BODY, "auth_mode": "api_key"})
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "oc" in error and "auth_mode" in error and "pw-secret-123" not in error
+    llm_body = {
+        "kind": "llm",
+        "driver": "http",
+        "endpoint": "http://h/v1/chat/completions",
+        "model": "m",
+        "secret": "key-secret-123",
+        "auth_mode": "subscription",
+    }
+    status, resp, _ = _put_conn(fabrikant_url, "llm", llm_body)
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "auth_mode" in error and "key-secret-123" not in error
+
+
+def test_connections_update_keeping_stored_claude_secret_checks_the_submitted_auth_mode(fabrikant_url):
+    secret = "sk-ant-oat01-stored"
+    body = {
+        "kind": "agent",
+        "driver": "claude_code",
+        "endpoint": "",
+        "model": "sonnet",
+        "secret": secret,
+        "auth_mode": "subscription",
+    }
+    assert _put_conn(fabrikant_url, "claude", body)[0] == 200
+    update = {k: v for k, v in body.items() if k != "secret"} | {"auth_mode": "api_key"}
+    status, resp, _ = _put_conn(fabrikant_url, "claude", update)
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "sk-ant-api" in error and secret not in error
+    update = {k: v for k, v in body.items() if k not in ("secret", "auth_mode")}
+    status, resp, _ = _put_conn(fabrikant_url, "claude", update)
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "auth_mode" in error and secret not in error
+    # Updating the model while keeping the stored secret and mode works.
+    status, resp, _ = _put_conn(
+        fabrikant_url, "claude", {k: v for k, v in body.items() if k != "secret"} | {"model": "opus"}
+    )
+    assert status == 200
+    assert json.loads(resp)["connection"]["auth_mode"] == "subscription"
+    assert secret not in resp
+
+
+@pytest.mark.parametrize(
+    ("start", "change"),
+    [
+        (
+            {
+                "driver": "claude_code",
+                "endpoint": "",
+                "model": "sonnet",
+                "secret": "sk-ant-oat01-old",
+                "auth_mode": "subscription",
+            },
+            {"driver": "opencode", "endpoint": "http://127.0.0.1:4096", "model": "p/m", "auth_mode": ""},
+        ),
+        (
+            {"driver": "opencode", "endpoint": "http://127.0.0.1:4096", "model": "p/m", "secret": "pw-old-opencode"},
+            {"driver": "claude_code", "endpoint": "", "model": "sonnet", "auth_mode": "subscription"},
+        ),
+    ],
+    ids=["claude-to-opencode", "opencode-to-claude"],
+)
+def test_connections_put_driver_change_cannot_keep_the_stored_secret(fabrikant_url, start, change):
+    assert _put_conn(fabrikant_url, "c", {"kind": "agent", **start})[0] == 200
+    status, resp, _ = _put_conn(fabrikant_url, "c", {"kind": "agent", **change})
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "secret" in error.lower() and start["secret"] not in error
+    # Entering a new secret works.
+    new_secret = "sk-ant-api03-new" if change["driver"] == "claude_code" else "pw-new"
+    body = {"kind": "agent", **change, "secret": new_secret}
+    if change["driver"] == "claude_code":
+        body["auth_mode"] = "api_key"
+    assert _put_conn(fabrikant_url, "c", body)[0] == 200
+    # Clearing the old secret works too.
+    clear = {"kind": "agent", **change, "clear_secret": True}
+    assert _put_conn(fabrikant_url, "c", clear)[0] == 200
+
+
+def test_connections_put_llm_driver_change_cannot_keep_the_stored_secret(fabrikant_url):
+    start = {
+        "kind": "llm",
+        "driver": "http",
+        "endpoint": "http://h/v1/chat/completions",
+        "model": "m",
+        "secret": "key-secret-123",
+    }
+    assert _put_conn(fabrikant_url, "c", start)[0] == 200
+    change = {"kind": "llm", "driver": "claude", "endpoint": "", "model": "sonnet"}
+    status, resp, _ = _put_conn(fabrikant_url, "c", change)
+    assert status == 400
+    error = json.loads(resp)["error"]
+    assert "secret" in error.lower() and start["secret"] not in error
+    assert _put_conn(fabrikant_url, "c", {**change, "secret": "sk-ant-new"})[0] == 200
+    assert _put_conn(fabrikant_url, "c", {**change, "clear_secret": True})[0] == 200
 
 
 def test_connections_put_roundtrips_the_models_list(fabrikant_url):

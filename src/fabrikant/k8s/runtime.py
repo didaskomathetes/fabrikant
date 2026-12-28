@@ -19,7 +19,7 @@ from ..envvars import RUN_ID_ENV
 from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
-from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, SandboxError
+from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, STOP_AGENT_SCRIPT, SandboxError
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
@@ -71,6 +71,7 @@ class KubernetesRuntime:
             self.settings = settings or K8sSettings.from_env()
         except SettingsError as e:
             raise SandboxError(str(e)) from e
+        self._unreachable_at_start = False
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
         if request.egress not in ("", EGRESS_AGENT, EGRESS_CHAT):
@@ -118,6 +119,30 @@ class KubernetesRuntime:
         """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
         return ClientProcessEnv(client=client_env(), execution=env).to_environ()
 
+    def cpu_source(self, session_id: str):
+        """CPU source of a running pod: its cgroup ``cpu.stat`` (``None`` when unavailable)."""
+        from ..step_progress import CgroupCpuSource
+
+        def read() -> str | None:
+            import io
+
+            kube = runtime_api(self.settings)
+            pod = kube.pod(pod_name(session_id), manifests.CONTAINER)
+            out = io.BytesIO()
+            if pod.run(["cat", "/sys/fs/cgroup/cpu.stat"], {1: out}, 4096, timeout=2.0) != 0:
+                return None
+            return out.getvalue().decode(errors="replace")
+
+        return CgroupCpuSource(read)
+
+    def stop_agent(self, session_id: str, timeout: float) -> None:
+        """Signal the entrypoint in the pod to stop the agent and still export the result."""
+        kube = runtime_api(self.settings)
+        pod = kube.pod(pod_name(session_id), manifests.CONTAINER)
+        code = pod.run(["sh", "-c", STOP_AGENT_SCRIPT], {}, 4096, timeout=timeout)
+        if code != 0:
+            raise SandboxError(t("k8s.runtime.stop_agent_failed", session_id=session_id, code=code))
+
     def diagnostics(self, session_id: str) -> str:
         """Pod status (OOMKilled/restarts) of the session's pod (ADR 0081).
 
@@ -140,15 +165,20 @@ class KubernetesRuntime:
             retry.start()
 
     def sweep(self) -> int:
+        """Remove orphaned pods; skipped when :meth:`diagnose` found the API unreachable (it would only wait for the
+        same timeouts again and hold up the server start)."""
+        if self._unreachable_at_start:
+            return 0
         return self._delete(manifests.selector(self.settings))
 
     def diagnose(self) -> str | None:
         """Can this process reach the cluster and see pods in the namespace? Warns when isolation is off.
 
         Logs the endpoint and namespace before the first API request and uses the short startup
-        connect/read timeouts. Raises:
-            SandboxError: the API is unreachable or timed out at startup, so the server exits non-zero
-                with the cause in the process log instead of hanging until the startup probe kills it."""
+        connect/read timeouts. An unreachable API is a reported problem like any other with
+        ``FABRIKANT_K8S_API_REQUIRED=false``. Raises:
+            SandboxError: the API is required and unreachable or timed out at startup, so the server exits
+                non-zero with the cause in the process log."""
         if not self.settings.isolated:
             log.warning(t("k8s.runtime.isolation_off", var=ISOLATION_VAR))
         try:
@@ -166,16 +196,18 @@ class KubernetesRuntime:
             kube.can_list_pods()
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
             if cluster.is_unreachable(e):
-                raise SandboxError(
-                    t(
-                        "k8s.runtime.startup_unreachable",
-                        endpoint=endpoint,
-                        namespace=self.settings.namespace,
-                        error=e,
-                        connect=cluster.DIAGNOSE_CONNECT_TIMEOUT_S,
-                        read=cluster.DIAGNOSE_READ_TIMEOUT_S,
-                    )
-                ) from e
+                self._unreachable_at_start = True
+                problem = t(
+                    "k8s.runtime.startup_unreachable",
+                    endpoint=endpoint,
+                    namespace=self.settings.namespace,
+                    error=e,
+                    connect=cluster.DIAGNOSE_CONNECT_TIMEOUT_S,
+                    read=cluster.DIAGNOSE_READ_TIMEOUT_S,
+                )
+                if self.settings.api_required:
+                    raise SandboxError(problem) from e
+                return problem
             return t(
                 "k8s.runtime.unreachable",
                 endpoint=endpoint,

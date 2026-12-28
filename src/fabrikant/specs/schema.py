@@ -18,9 +18,12 @@ from __future__ import annotations
 import copy
 import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from jsonschema import Draft202012Validator
 
@@ -42,19 +45,57 @@ def _validator() -> Draft202012Validator:
     return validator
 
 
+# Bounded cache of schema validation results keyed by spec content (not file metadata): validation only
+# depends on the expanded spec structure and the fixed schema. Callers get a fresh list copy.
+_SCHEMA_CACHE_MAX = 64
+_SCHEMA_CACHE: OrderedDict[Any, tuple[str, ...]] = OrderedDict()
+_SCHEMA_CACHE_LOCK = threading.Lock()
+
+
+def _freeze(value: object) -> Any:
+    """Hashable canonical representation of a JSON/YAML value, independent of mapping key order."""
+    if isinstance(value, dict):
+        items = sorted(((_freeze(k), _freeze(v)) for k, v in value.items()), key=lambda item: repr(item[0]))
+        return ("dict", tuple(items))
+    if isinstance(value, (list, tuple)):
+        return ("list", tuple(_freeze(v) for v in value))
+    if isinstance(value, (set, frozenset)):
+        return ("set", tuple(sorted((_freeze(v) for v in value), key=repr)))
+    if isinstance(value, (str, int, float, bool, bytes, type(None))):
+        return (type(value).__name__, value)
+    return (type(value).__name__, repr(value))
+
+
+def _cached_schema_errors(public: dict) -> list[str]:
+    """Schema errors for ``public``, reusing the result for identical content."""
+    key = _freeze(public)
+    with _SCHEMA_CACHE_LOCK:
+        cached = _SCHEMA_CACHE.get(key)
+        if cached is not None:
+            _SCHEMA_CACHE.move_to_end(key)
+            return list(cached)
+    errors = [
+        f"{'/'.join(str(p) for p in err.absolute_path) or '<root>'}: {err.message}"
+        for err in sorted(_validator().iter_errors(public), key=lambda e: list(e.absolute_path))
+    ]
+    with _SCHEMA_CACHE_LOCK:
+        _SCHEMA_CACHE[key] = tuple(errors)
+        _SCHEMA_CACHE.move_to_end(key)
+        while len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX:
+            _SCHEMA_CACHE.popitem(last=False)
+    return errors
+
+
 def validate_spec(spec: dict) -> list[str]:
     """Check a spec against the JSON schema; returns a list of error messages.
 
     Empty list = valid. Paths are JSON-pointer-like (`loops/develop/steps/0`),
     so the message fits directly into the spec-invalid error lists. Internal
     bookkeeping keys (`_path`, …) are filtered out beforehand — the
-    schema describes the user format, not the runtime bookkeeping."""
+    schema describes the user format, not the runtime bookkeeping. Results are
+    cached by spec content in a bounded cache; every call returns a fresh list."""
     public = {k: v for k, v in spec.items() if not k.startswith("_")}
-    errors = [
-        f"{'/'.join(str(p) for p in err.absolute_path) or '<root>'}: {err.message}"
-        for err in sorted(_validator().iter_errors(public), key=lambda e: list(e.absolute_path))
-    ]
-    return errors
+    return _cached_schema_errors(public)
 
 
 # Schema keywords whose sub-schemas are conditions or alternatives, not the object's own key list:

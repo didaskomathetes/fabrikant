@@ -20,6 +20,8 @@ Addition 2026-12-11 to that amendment: a per-step `image:` on shell and agent st
 backend-specific); precedence step `image:` > `sandbox.image` > `FABRIKANT_SANDBOX_IMAGE`.
 Amendment 2026-12-16: the result check accepts descent from caller-named anchors as well as from the base commit (#581); see the amendment below.
 Amendment 2026-12-20: merges in the result are preserved as `MERGE_HEAD` for the next host commit (#832); see the amendment below.
+Clarified 2026-12-24: after an agent timeout the sandbox still hands over its result, and the container is stopped before
+the host reads it, as after a normal end (ADR 0082, #1077).
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -187,8 +189,8 @@ What the container gets, beyond the agent case:
 - **`/tmp` executable** (tmpfs `rw,exec`): test runners and build tools put executables there.
 
 The command runs in the step's subdirectory of the clone (`workdir` may be below the worktree root).
-A timeout stops the container and discards the exchange. A rejected or missing result bundle fails the
-step as `environment`, whatever the command's exit code: the entrypoint keeps a failing command's code
+A timeout of such a shell step stops the container and discards the exchange (agent steps: ADR 0082). A rejected
+or missing result bundle fails the step as `environment`, whatever the command's exit code: the entrypoint keeps a failing command's code
 even when the export fails, so only the bundle tells a red test from a broken exchange.
 
 **Consequences:** steps that need the network (package installs) go through the egress allowlist like

@@ -93,6 +93,18 @@ def _requests_file(workdir: Path, data: object) -> Path:
 # --------------------------------------------------------------------------- a. proposals
 
 
+def test_the_proposal_note_never_names_the_read_tools(monkeypatch):
+    """The step does not know whether the session gets the tools; the backend that registers them adds their names."""
+    from fabrikant.memory.run_reads import TOOLS
+
+    monkeypatch.setenv(gateway.TOKEN_VAR, CREDENTIAL)
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    note = run_proposals.prompt_note()
+    assert "## Project memory proposals (fabrikant)" in note
+    assert all(name not in note for name in TOOLS)
+    assert all(f"`{name}`" in run_proposals.read_tools_note() for name in TOOLS)
+
+
 def test_a_proposal_round_trips_without_empty_fields():
     raw = {"op": "update", "memory_id": "mem_x", "base_version": 2, "base_hash": "h", "memory": {"body": "b"}}
     assert run_proposals.Proposal.parse(raw).to_dict() == raw
@@ -187,6 +199,24 @@ def test_harvest_refuses_a_symlinked_memory_directory(tmp_path):
     directory.symlink_to(outside, target_is_directory=True)
     assert run_proposals.harvest(session).kept == []
     assert target.exists()  # never following the link to remove something outside
+
+
+def test_prepare_removes_the_requests_file_but_never_through_a_symlinked_memory_directory(tmp_path):
+    session = tmp_path / "session"
+    session.mkdir()
+    path = _requests_file(session, [])
+    run_proposals.prepare(str(session))
+    assert not path.exists()
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / run_proposals.REQUESTS_FILE
+    target.write_text("[]", encoding="utf-8")
+    directory = run_proposals.memory_dir(session)
+    directory.rmdir()
+    directory.symlink_to(outside, target_is_directory=True)
+    run_proposals.prepare(str(session))
+    assert target.exists()  # never unlinking something outside the workdir
 
 
 def test_take_stores_the_kept_proposals_and_survives_a_store_failure(project, tmp_path, monkeypatch):
@@ -354,7 +384,7 @@ def test_the_gateway_route_checks_credential_token_body_and_tool(project, monkey
     status, payload = _call(token, {"tool": "memory_search", "arguments": {"query": "router endpoint"}})
     assert status == 200 and payload["run_id"] == RUN and payload["replay"] is False
     assert payload["result"]["memories"][0]["memory_id"] == mid
-    assert _call(token, b"x" * (gateway.MAX_BODY_BYTES + 1))[0] == 400
+    assert _call(token, b"x" * (gateway.MAX_BODY_BYTES + 1))[0] == 413
 
 
 def test_the_http_route(project, fabrikant_url, monkeypatch):
@@ -454,6 +484,7 @@ def test_the_agent_step_proposes_and_gets_a_session_token(project, tmp_path, fak
     fake_session["write"] = [{"op": "create", "memory": CONTENT, "reason": "learned"}]
     _agent(tmp_path)
     assert "## Project memory proposals (fabrikant)" in fake_session["prompt"]
+    assert "`memory_list`" not in fake_session["prompt"]
     assert fake_session["token"].startswith("fbk_run_")
     assert run_memory_store().token_run(fake_session["token"]) is None  # revoked with the session
     assert [p.step for p in run_memory_store().proposals([RUN])] == ["build"]
@@ -510,6 +541,26 @@ class _CrashAfterCreate:
             self._crashed = True
             raise RuntimeError("crash after create")
         self._inner.mark_filed(run_id, seq, **kwargs)
+
+
+def test_filing_recovers_from_a_concurrent_duplicate_insert(project, monkeypatch):
+    store = run_memory_store()
+    store.add_proposals(RUN, "build", [({"op": "create", "memory": CONTENT}, "clean", [])])
+    deterministic_id = run_proposals.filing_request_id(RUN, 0)
+    existing = memory_change.propose(
+        Actor.agent(f"run:{RUN}"),
+        op="create",
+        memory=CONTENT,
+        project=project,
+        run_id=RUN,
+        request_id=deterministic_id,
+    )
+    monkeypatch.setattr(run_proposals, "_existing_request", lambda _request_id: None)
+    outcome = run_proposals.file_run_proposals(project, RUN, print)
+    assert outcome.filed == [deterministic_id]
+    assert len(_pending(project)) == 1
+    (stored,) = store.proposals([RUN])
+    assert stored.filed and stored.request_id == existing.id
 
 
 def test_filing_survives_a_crash_between_create_and_mark_filed(project):

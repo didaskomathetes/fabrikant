@@ -122,6 +122,10 @@ def _build_prompt(step: dict, ctx: dict) -> str:
     return prompt
 
 
+# Fixed English default system prompt (model prompts never depend on FABRIKANT_LANG).
+ANSWER_ONLY_WITH_VALID_JSON = "Answer ONLY with valid JSON. No markdown, no comments."
+
+
 def _complete(prov: dict, step: dict, prompt: str, model: str, emit, session_id: str = "") -> dict:
     """LLM call; on ``finish_reason=length`` one retry with multiplied
     ``max_tokens`` (usage of both calls summed). Exceptions propagate.
@@ -133,7 +137,7 @@ def _complete(prov: dict, step: dict, prompt: str, model: str, emit, session_id:
     def _call(budget: int) -> dict:
         return llm_registry.complete(
             prov,
-            step.get("system", _t("steps.llm.answer_only_with_valid_json")),
+            step.get("system", ANSWER_ONLY_WITH_VALID_JSON),
             prompt,
             model=model,
             temperature=float(step.get("temperature", 0.2)),

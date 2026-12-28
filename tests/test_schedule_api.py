@@ -238,7 +238,7 @@ def test_queue_shows_loop_limit(sched_url):
 
 def test_pool_queue_est_accounts_for_busy_workers(sched_url, monkeypatch):
     """Pool queue: `now` only while busy workers + FIFO position < pool size."""
-    from fabrikant import server_payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
+    from fabrikant.server import payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
 
     monkeypatch.setattr(server, "pool_status", lambda: {"workers": 2, "busy": 1, "queue": 2})
     monkeypatch.setattr(
@@ -260,7 +260,7 @@ def test_queue_trigger_snapshot_refines_persisted_queued_est(sched_url, monkeypa
     (no duplicate, no `slot` for a trigger run waiting in the pool)."""
     from helpers import put_run
 
-    from fabrikant import server_payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
+    from fabrikant.server import payloads as server  # pool_status/queued_trigger_snapshot live there (queue_payload)
 
     put_run(
         "sched",

@@ -1,5 +1,8 @@
 """Engine helpers: record persistence (store write: indentation + redaction) and abort-status mapping."""
 
+import json
+import logging
+
 import pytest
 from helpers import stored_run
 
@@ -72,7 +75,9 @@ def test_run_record_omits_sandbox_when_loop_image_unresolved(runs_dir, projects_
     monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
     monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE", "base:1")
     spec = {"sandbox": {"image": "node"}, "loops": {"l": {"steps": []}}}
-    rec, run_id, _ = engine._init_record(spec, "p", {"steps": []}, "l", "manual", "", None, "r1", tmp_path)
+    from fabrikant.engine import RunStart
+
+    rec, run_id, _ = engine._init_record(spec, {"steps": []}, RunStart("p", "l", run_id="r1"), tmp_path)
     assert run_id == "r1" and "sandbox" not in rec
     assert "sandbox" not in stored_run("r1", "p")
 
@@ -85,3 +90,74 @@ def test_dispatch_unknown_connection_fails_as_environment():
     res = _dispatch_step({}, {"type": "agent", "connection": "does-not-exist", "prompt": "x"}, lambda *_: None)
     assert res["ok"] is False and "unbekannt" in res["summary"]
     assert res["failure_kind"] == FailureKind.ENVIRONMENT.value
+
+
+def test_dispatch_legacy_claude_connection_without_auth_mode_fails_as_environment(caplog):
+    """An existing claude_code connection with a secret but empty auth_mode fails before dispatch,
+    naming the connection and setting, and never exposing the secret."""
+    from fabrikant import connections
+    from fabrikant.connections import AuthMode, Connection, ConnectionKind
+    from fabrikant.engine import _dispatch_step
+    from fabrikant.failures import FailureKind
+
+    secret = "sk-ant-oat01-legacy-secret"
+    connections.save_connection(
+        Connection(
+            "legacy-claude",
+            ConnectionKind.AGENT,
+            "claude_code",
+            model="sonnet",
+            secret=secret,
+            auth_mode=AuthMode.SUBSCRIPTION,
+        )
+    )
+    with connections._store().write_tx() as db:
+        db.execute(
+            connections.update(connections.connections_table)
+            .where(connections.connections_table.c.name == "legacy-claude")
+            .values(auth_mode="")
+        )
+    connections._invalidate()
+    calls = []
+    with caplog.at_level(logging.INFO):
+        res = _dispatch_step(
+            {}, {"type": "agent", "connection": "legacy-claude", "prompt": "x"}, lambda *_: calls.append(1)
+        )
+    assert calls == []
+    assert res["ok"] is False and res["failure_kind"] == FailureKind.ENVIRONMENT.value
+    text = json.dumps(res)
+    assert "legacy-claude" in text and "auth_mode" in text and secret not in text
+    assert secret not in caplog.text
+
+
+def test_run_start_defaults_and_hides_lease_token_from_repr():
+    """RunStart holds the run-start values with run_loop's defaults; the lease token stays out of its repr."""
+    import dataclasses
+
+    import pytest
+
+    from fabrikant.engine import RunStart
+
+    start = RunStart("project", "loop")
+    assert (start.trigger, start.note, start.resume_id, start.initial_vars, start.run_id) == (
+        "manual",
+        "",
+        None,
+        None,
+        None,
+    )
+    assert (start.held_scope, start.actor, start.attempt, start.retry_of, start.chain_key, start.replay_of) == (
+        None,
+        None,
+        0,
+        "",
+        "",
+        "",
+    )
+    assert (start.lease_token, start.record_claimed, start.claim_held, start.nested_under) == ("", False, False, "")
+
+    with_token = RunStart("project", "loop", lease_token="secret-token")
+    assert "secret-token" not in repr(with_token)
+    assert "lease_token" not in repr(with_token)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        start.trigger = "cron"  # type: ignore[misc]

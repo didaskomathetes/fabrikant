@@ -32,6 +32,8 @@ vars:
   # Merge gate pinned instead of the active chat provider; llama-cpp (Qwen) = not the builder model.
   gate_provider: llama-cpp
   fast_poll: 60
+  # PR label of develop and item_label of escalation-develop (shared so the coupling stays explicit).
+  develop_pr_label: fabrikant-develop
   # Phase labels from docs/roadmap.md as priority (ADR 0021):
   # p0 before p1 … before unlabeled issues, oldest first within a level.
   priority_labels: [p0, p1, p2, p3]
@@ -366,6 +368,8 @@ loops:
       builder_model: "{builder_model}"
       builder_variant: "{builder_variant}"
       reviewer_model: "{reviewer_model}"
+      pr_label: "{develop_pr_label}"
+      escalate_on_fix_failure: true  # escalation-develop waits for pr_label above
       lint_cmd: "{lint_cmd}"
       # coverage.xml for the quality report in the review step (sonar-scan.sh --pr reuses it)
       test_cmd: uv run pytest -m "not browser and not perf" -n 4 --dist worksteal --cov=src --cov-report=xml:coverage.xml
@@ -644,6 +648,13 @@ loops:
   escalation:
     use: escalation
     with:
+      poll: "{fast_poll}"
+
+  # Same for develop PRs, which carry their own label: a failed fix round of the review step escalates.
+  escalation-develop:
+    use: escalation
+    with:
+      item_label: "{develop_pr_label}"  # shared with develop's pr_label
       poll: "{fast_poll}"
 
   # ── 8. Approval (ADR 0011): ADR PR 'needs approval' → pause → human approves (UI/CLI) → merge ADR PR ──

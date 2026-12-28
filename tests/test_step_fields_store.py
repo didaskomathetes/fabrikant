@@ -16,7 +16,7 @@ import pytest
 
 from fabrikant import engine, llm, runmigrate, runs
 from fabrikant.billing import Billing
-from fabrikant.runstore import STORE
+from fabrikant.runstore import sql_store
 from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.steps import agent as agent_step
 from fabrikant.steps import human_gate as human_gate_step
@@ -33,9 +33,7 @@ VERDICT = {"verdict": "approved", "findings": FINDINGS, "summary": "ok", "accept
 
 @pytest.fixture
 def sql(monkeypatch, runs_dir) -> SqlRunStore:
-    store = STORE.backend()
-    assert isinstance(store, SqlRunStore)
-    return store
+    return sql_store()
 
 
 class _Provider:

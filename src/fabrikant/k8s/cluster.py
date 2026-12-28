@@ -674,21 +674,28 @@ class Cluster:
         finally:
             resp.close()
 
-    def _exec_diagnostics(self, name: str, container: str, command: list[str]) -> ExecStream:
-        """Open a bounded diagnostics exec on a private ApiClient, never the shared cached one.
+    def _exec_private(
+        self, name: str, container: str, command: list[str], *, timeout: float, stdin: bool = False
+    ) -> ExecStream:
+        """Open an exec on a private ApiClient, never the shared cached one, with a connect timeout.
 
         ``kubernetes.stream.stream()`` temporarily replaces ``ApiClient.call_api`` on the client it
         is given: sharing the cached Cluster's client could hijack concurrent API calls during the
         handshake and leave the client patched if the handshake hangs. The websocket connect also
-        gets a timeout so a peer that accepts the connection but never finishes the handshake does
+        gets ``timeout`` so a peer that accepts the connection but never finishes the handshake does
         not pin the worker thread and its socket."""
         _install_timed_websocket()
-        _EXEC_CONNECT_TIMEOUT_S.seconds = DIAGNOSTICS_TIMEOUT_S
+        previous = getattr(_EXEC_CONNECT_TIMEOUT_S, "seconds", None)
+        _EXEC_CONNECT_TIMEOUT_S.seconds = timeout
         try:
             api = client.CoreV1Api(client.ApiClient(self._api.api_client.configuration))
-            return Cluster(api, self.namespace)._exec(name, container, command, stdin=False)
+            return Cluster(api, self.namespace)._exec(name, container, command, stdin=stdin)
         finally:
-            _EXEC_CONNECT_TIMEOUT_S.seconds = None
+            _EXEC_CONNECT_TIMEOUT_S.seconds = previous
+
+    def _exec_diagnostics(self, name: str, container: str, command: list[str]) -> ExecStream:
+        """Open a bounded diagnostics exec on a private ApiClient, never the shared cached one."""
+        return self._exec_private(name, container, command, timeout=DIAGNOSTICS_TIMEOUT_S)
 
     def _read(self, name: str, timeout: float = API_TIMEOUT_S) -> Any:
         with self._mapped("read pod"):
@@ -813,14 +820,17 @@ class Pod:
         os.replace(part, dest)
         return True
 
-    def run(self, command: list[str], sinks: dict[int, IO[bytes]], limit: int) -> int:
+    def run(self, command: list[str], sinks: dict[int, IO[bytes]], limit: int, *, timeout: float | None = None) -> int:
         """Run ``command`` in the container and forward stdout and stderr to ``sinks`` *as they arrive*.
 
         Every frame is written and flushed before the next one is read; the output bound is checked per
         frame. Returns the command's exit code. What was forwarded stays forwarded, also when the stream breaks.
+        With ``timeout`` the exec opens on a private ApiClient with a websocket connect timeout and the
+        pump stops at a deadline ``timeout`` seconds from now.
 
         Raises:
-            ClusterError: more than ``limit`` bytes of output (stdout and stderr together), or no exit status."""
+            ClusterError: more than ``limit`` bytes of output (stdout and stderr together), the timeout
+                passed, or no exit status."""
         total = 0
 
         def forward(channel: int, data: bytes) -> None:
@@ -834,9 +844,16 @@ class Pod:
             sink.write(data)
             sink.flush()
 
-        resp = self._exec(command, stdin=False)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        resp = (
+            self._exec(command, stdin=False)
+            if timeout is None
+            else self.cluster._exec_private(  # noqa: SLF001 - its own port
+                self.name, self.container, command, timeout=timeout, stdin=False
+            )
+        )
         try:
-            _pump(resp, forward, deadline=None)
+            _pump(resp, forward, deadline)
             return resp.exit_code()
         finally:
             resp.close()

@@ -158,6 +158,15 @@ def test_agent_without_identity_overrides_inherited_global_tokens(files, monkeyp
     assert be.extra_env["GITHUB_REVIEWER_TOKEN"] == ""
 
 
+def test_token_overrides_only_touches_github_tokens(files, monkeypatch):
+    _, proj = files
+    monkeypatch.setenv("FABRIKANT_GITLAB_TOKEN", "general-gitlab-token-1234")
+    with gitops.project_github({gitops.SPEC_ENV_FILE_KEY: str(proj)}):
+        overrides = gitops.token_overrides()
+    assert set(overrides) == {"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN"}
+    assert "FABRIKANT_GITLAB_TOKEN" not in overrides
+
+
 def test_token_overrides_empty_without_project_file(files):
     assert gitops.token_overrides() == {}
 
@@ -216,7 +225,14 @@ def test_sandboxed_agent_without_identity_gets_no_token(files, monkeypatch):
     be.extra_env = {}
     with gitops.project_github({gitops.SPEC_ENV_FILE_KEY: str(proj)}):
         assert _apply_github_identity(be, {}) is None
-    assert be.extra_env == {"GH_TOKEN": "", "GITHUB_TOKEN": "", "GITHUB_REVIEWER_TOKEN": ""}
+    assert be.extra_env == {
+        "GH_TOKEN": "",
+        "GITHUB_TOKEN": "",
+        "GITHUB_REVIEWER_TOKEN": "",
+        "FABRIKANT_GITLAB_TOKEN": "",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "",
+    }
     with gitops.project_github({gitops.SPEC_ENV_FILE_KEY: str(proj)}):
         assert _apply_github_identity(be, {"github_identity": "dev"}) is None
     assert be.extra_env["GITHUB_TOKEN"] == "proj-dev"  # explicit identity stays

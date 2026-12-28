@@ -73,7 +73,8 @@ To run the suite on PostgreSQL, point `FABRIKANT_TEST_DB_URL` at a throwaway dat
 not dropped afterwards):
 
 ```bash
-docker run --rm -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres:17
+# pytest -n parallel queries need more PostgreSQL shared memory than Docker's 64 MB default.
+docker run --rm -d --shm-size 1g -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres:17
 TEST_DB_URL="postgresql+psycopg://postgres@127.0.0.1:5432/postgres"
 FABRIKANT_TEST_DB_URL="$TEST_DB_URL" uv run pytest -n auto \
   -m "not browser and not perf"

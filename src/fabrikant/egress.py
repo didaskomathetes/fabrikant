@@ -49,6 +49,7 @@ SANDBOX_SUBNET = "172.28.0.0/16"  # NOSONAR # documented private sandbox default
 # Tinyproxy configuration (paths in the proxy container; linuxserver image convention /log).
 CONF_PATH = "/etc/tinyproxy/tinyproxy.conf"
 FILTER_PATH = "/etc/tinyproxy/filter.txt"
+FILTER_NAME = "filter.txt"
 LOG_PATH = "/log/tinyproxy.log"
 LOG_NAME = "tinyproxy.log"
 
@@ -560,7 +561,7 @@ def write_proxy_config(cfg: EgressConfig) -> tuple[Path, Path, Path]:
     conf = cfg.conf_dir / "tinyproxy.conf"
     conf.write_text(render_proxy_config(cfg))
     conf.chmod(0o600)
-    flt = cfg.conf_dir / "filter.txt"
+    flt = cfg.conf_dir / FILTER_NAME
     flt.write_text(render_filter_file(cfg))
     flt.chmod(0o600)
     log_dir = cfg.conf_dir / "log"
@@ -734,19 +735,71 @@ def is_running(profile: ProxyProfile = AGENT_PROFILE) -> bool:
     return r.returncode == 0 and r.stdout.strip() == "true"
 
 
+def _filter_patterns(text: str) -> set[str]:
+    return {line.strip() for line in text.splitlines() if line.strip()}
+
+
+def _running_filter_path(cfg: EgressConfig) -> Path | None:
+    """Host path of the filter file mounted into the running proxy container (Docker's own mount record),
+    or ``None`` if the container has no such mount / cannot be inspected."""
+    r = _docker(
+        "inspect",
+        "-f",
+        f'{{{{range .Mounts}}}}{{{{if eq .Destination "{FILTER_PATH}"}}}}{{{{.Source}}}}{{{{end}}}}{{{{end}}}}',
+        cfg.profile.container,
+    )
+    src = r.stdout.strip()
+    return Path(src) if r.returncode == 0 and src else None
+
+
+def _read_filter(path: Path) -> set[str] | None:
+    try:
+        return _filter_patterns(path.read_text())
+    except OSError:
+        return None
+
+
+def running_filter(cfg: EgressConfig) -> set[str] | None:
+    """Filter patterns the running proxy was started with (its mounted filter file), or ``None`` if unreadable."""
+    path = _running_filter_path(cfg)
+    return None if path is None else _read_filter(path)
+
+
 def status(profile: ProxyProfile = AGENT_PROFILE) -> str:
-    """Human-readable status (CLI `fabrikant egress status`)."""
-    if is_running(profile):
-        cfg = EgressConfig.from_env(profile=profile)
+    """Human-readable status (CLI `fabrikant egress status`).
+
+    Reports the filter the running proxy actually reads (its mounted filter file), not the current
+    configuration, and calls out when the two differ."""
+    if not is_running(profile):
+        return t("egress.is_not_running_fabrikant_egress", v1=profile.container)
+    cfg = EgressConfig.from_env(profile=profile)
+    path = _running_filter_path(cfg)
+    running = None if path is None else _read_filter(path)
+    if running is None:
         return t(
-            "egress.running_on_127_0_0",
+            "egress.running_filter_unreadable",
             v1=profile.container,
             v2=cfg.port,
             v3=profile.egress_net,
             v4=profile.sandbox_net,
-            v5=len(cfg.allowlist),
+            v5=path if path is not None else FILTER_PATH,
+            v6=len(cfg.allowlist),
         )
-    return t("egress.is_not_running_fabrikant_egress", v1=profile.container)
+    text = t(
+        "egress.running_on_127_0_0",
+        v1=profile.container,
+        v2=cfg.port,
+        v3=profile.egress_net,
+        v4=profile.sandbox_net,
+        v5=len(running),
+    )
+    if running != _filter_patterns(render_filter_file(cfg)):
+        text += "\n" + t(
+            "egress.running_filter_differs",
+            v1=len(cfg.allowlist),
+            v2=len(running),
+        )
+    return text
 
 
 def chat_proxy_wanted(env: Mapping[str, str] | None = None) -> bool:

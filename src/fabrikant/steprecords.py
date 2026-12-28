@@ -12,16 +12,75 @@ surface the same way.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from .failures import from_result
-from .runmodel import FAILED_STEP_STATUSES, StepStatus
+from .runmodel import FAILED_STEP_STATUSES, Step, StepStatus
 
 EXTRA_RECORDS_KEY = "extra_records"  # step record key: list of extra record dicts (store: table step_records)
+
+
+class RecordKind(StrEnum):
+    """Stable machine-readable kind of an extra step record."""
+
+    FIX = "fix"  # gate-fix or pr_review fix session
+    RETRY = "retry"  # gate re-run
+    REVIEW_ROUND = "review_round"  # later pr_review review round
+    CHECK = "check"  # pr_review fix check
+
+
+def parse_record_kind(value: object) -> RecordKind | None:
+    """The record kind of a stored value; missing or unknown values are ignored (None, not counted)."""
+    if not value:
+        return None
+    try:
+        return RecordKind(str(value))
+    except ValueError:
+        return None
+
+
+# Fixed English visible names of extra records (never localized; stored names stay stable across languages).
+FIX_RECORD_NAME = "{name} · fix {n}"
+RETRY_RECORD_NAME = "{name} · retry {n}"
+REVIEW_ROUND_RECORD_NAME = "{name} · round {n}"
+CHECK_RECORD_NAME = "{name} · check {n}"
+_RECORD_NAME_TEMPLATES: Mapping[RecordKind, str] = {
+    RecordKind.FIX: FIX_RECORD_NAME,
+    RecordKind.RETRY: RETRY_RECORD_NAME,
+    RecordKind.REVIEW_ROUND: REVIEW_ROUND_RECORD_NAME,
+    RecordKind.CHECK: CHECK_RECORD_NAME,
+}
 RUNNING_STEP_CTX = "_running_step"  # engine-internal ctx: the :class:`RunningStep` of the current handler call
 _FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
+
+
+def extra_record_name(name: str, kind: RecordKind, n: int) -> str:
+    """Fixed English visible name of an extra record of ``kind`` for ``name`` and round/check ``n``."""
+    return _RECORD_NAME_TEMPLATES[kind].format(name=name, n=n)
+
+
+def fix_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a fix-session record."""
+    return extra_record_name(name, RecordKind.FIX, n)
+
+
+def retry_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a gate re-run record."""
+    return extra_record_name(name, RecordKind.RETRY, n)
+
+
+def review_round_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a later review-round record."""
+    return extra_record_name(name, RecordKind.REVIEW_ROUND, n)
+
+
+def check_record_name(name: str, n: int) -> str:
+    """Fixed English visible name of a fix-check record."""
+    return extra_record_name(name, RecordKind.CHECK, n)
 
 
 @dataclass(frozen=True)
@@ -36,13 +95,16 @@ class ExtraRecord:
     output: str = ""
     failure_kind: str | None = None
     usage: dict | None = None
+    kind: RecordKind | None = None  # stable machine-readable kind; None on legacy/unknown records
 
     @classmethod
-    def from_result(cls, name: str, step_type: str, res: dict, duration_s: float) -> ExtraRecord:
+    def from_result(
+        cls, name: str, step_type: str, res: dict, duration_s: float, *, kind: RecordKind | None = None
+    ) -> ExtraRecord:
         """Record of a step-handler result (``ok``/``summary``/``output``/``usage``; failures classified).
 
         A failed result may name its terminal status (``fail``/``timeout``/``error``); otherwise it is
-        recorded as ``fail``."""
+        recorded as ``fail``. ``kind`` is the stable machine-readable record kind."""
         ok = bool(res.get("ok", True))
         if ok:
             status = StepStatus.PASS.value
@@ -60,6 +122,24 @@ class ExtraRecord:
             output=str(res.get("output") or ""),
             failure_kind=None if ok else from_result(res).kind.value,
             usage=usage if isinstance(usage, dict) and usage else None,
+            kind=kind,
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExtraRecord:
+        """The record from its stored dict shape (inverse of :meth:`to_dict`, tolerant of legacy data)."""
+        duration = data.get("duration_s")
+        usage = data.get("usage")
+        return cls(
+            name=str(data.get("name") or ""),
+            type=str(data.get("type") or ""),
+            status=str(data.get("status") or "pass"),
+            duration_s=round(float(duration), 2) if isinstance(duration, (int, float)) else 0.0,
+            summary=str(data.get("summary") or ""),
+            output=str(data.get("output") or ""),
+            failure_kind=data.get("failure_kind"),
+            usage=usage if isinstance(usage, dict) and usage else None,
+            kind=parse_record_kind(data.get("kind")),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -76,6 +156,8 @@ class ExtraRecord:
             out["failure_kind"] = self.failure_kind
         if self.usage is not None:
             out["usage"] = self.usage
+        if self.kind is not None:
+            out["kind"] = self.kind.value
         return out
 
 
@@ -140,3 +222,28 @@ def effective_summary(step_record: Mapping[str, Any]) -> str:
     """Summary of the deciding attempt (the extra re-run when there is one, else the step's own)."""
     extra = _deciding_extra(step_record)
     return str(extra.get("summary") or "") if extra is not None else str(step_record.get("summary") or "")
+
+
+def is_fix_round(record: Step) -> bool:
+    """True if ``record`` is an ``agent`` extra record carrying :attr:`RecordKind.FIX`.
+
+    Counting depends only on the stored kind: legacy records without a known kind (including ones stored
+    earlier under German names) are not counted."""
+    return record.type == "agent" and record.kind == RecordKind.FIX
+
+
+def step_rounds(step: Step) -> tuple[int, list[float]]:
+    """Fix rounds of a stored step and the round durations its fix-session records carry.
+
+    Counts one round per fix session (a gate fix round also has a gate re-run record, not counted
+    again); review iterations and retries are never rounds. Missing, non-finite or negative
+    durations are omitted from the duration list."""
+    count = 0
+    durations: list[float] = []
+    for record in step.extra_records:
+        if not is_fix_round(record):
+            continue
+        count += 1
+        if record.duration_s is not None and math.isfinite(record.duration_s) and record.duration_s >= 0:
+            durations.append(record.duration_s)
+    return count, durations

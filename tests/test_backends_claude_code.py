@@ -37,6 +37,7 @@ class FakePopen:
     def __init__(self, args, cwd=None, **kw):
         self.args = args
         self.cwd = cwd
+        self.kw = kw  # env etc., as passed to Popen
         self.stdin = _FakeStdin()
         self.stdin_buf = self.stdin  # stable access, even after send_prompt (stdin→None)
         self._rc: int | None = None
@@ -525,6 +526,177 @@ def test_parse_partial_exposes_tools_and_text_while_running():
     assert done["text"] == "pong" and done["tokens"]["output"] == 4 and done["cost"] == 0.13
 
 
+# ---------------------------------------------------------------- connection secret (own Claude auth)
+_API_KEY = "sk-ant-api03-connection-key-0123456789"
+_OAUTH_TOKEN = "sk-ant-oat01-connection-token-0123456789"
+
+
+@pytest.fixture
+def bedrock_server_env(monkeypatch):
+    """A deployment whose default claude_code route is Amazon Bedrock plus a server-wide Claude login."""
+    monkeypatch.setenv(
+        "FABRIKANT_AGENT_ENV_EXTRA",
+        "CLAUDE_CODE_USE_BEDROCK,CLAUDE_CODE_USE_VERTEX,AWS_BEARER_TOKEN_BEDROCK,AWS_REGION,"
+        "ANTHROPIC_BASE_URL,ANTHROPIC_DEFAULT_SONNET_MODEL,CLAUDE_CODE_OAUTH_TOKEN",
+    )
+    monkeypatch.setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+    monkeypatch.setenv("CLAUDE_CODE_USE_VERTEX", "1")
+    monkeypatch.setenv("AWS_BEARER_TOKEN_BEDROCK", "bedrock-key")
+    monkeypatch.setenv("AWS_REGION", "eu-central-1")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gateway.invalid")
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_SONNET_MODEL", "eu.anthropic.claude-sonnet")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "server-api-key")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "server-oauth-token")
+
+
+def _spawned_env(monkeypatch, be) -> dict:
+    sid = be.create_task("/tmp/wd", "t")
+    return _spawn(monkeypatch, be, sid)["proc"].kw["env"]
+
+
+@pytest.mark.parametrize(
+    ("secret", "mode", "var", "other"),
+    [
+        (_API_KEY, "api_key", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"),
+        (_OAUTH_TOKEN, "subscription", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"),
+    ],
+)
+def test_connection_secret_authenticates_and_drops_server_routing(
+    monkeypatch, bedrock_server_env, secret, mode, var, other
+):
+    be = ClaudeCodeBackend.create({"password": secret, "auth_mode": mode}, "", "sonnet", 900)
+    env = _spawned_env(monkeypatch, be)
+    assert env[var] == secret
+    assert other not in env
+    for name in (
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    ):
+        assert name not in env, name
+    assert env["AWS_REGION"] == "eu-central-1"  # unrelated extras stay
+    assert all(secret not in arg for arg in be._build_cmd())  # never in the argv (visible in ps / pod specs)
+
+
+def test_without_connection_secret_the_server_route_is_unchanged(monkeypatch, bedrock_server_env):
+    be = ClaudeCodeBackend.create({}, "", "sonnet", 900)
+    env = _spawned_env(monkeypatch, be)
+    assert env["CLAUDE_CODE_USE_BEDROCK"] == "1"
+    assert env["AWS_BEARER_TOKEN_BEDROCK"] == "bedrock-key"
+    assert env["ANTHROPIC_BASE_URL"] == "https://gateway.invalid"
+    assert env["ANTHROPIC_API_KEY"] == "server-api-key"
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "server-oauth-token"
+
+
+def test_step_extra_env_still_overlays_a_secret_step(monkeypatch, bedrock_server_env):
+    """`drop` only filters the server-wide part: the step's own additions (gh identity) stay."""
+    be = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "subscription"}, "", "sonnet", 900)
+    be.extra_env = {"GH_TOKEN": "step-identity"}
+    assert _spawned_env(monkeypatch, be)["GH_TOKEN"] == "step-identity"
+
+
+@pytest.mark.parametrize("blank", ["", "   ", None])
+def test_blank_secret_means_server_auth(monkeypatch, bedrock_server_env, blank):
+    be = ClaudeCodeBackend.create({"password": blank}, "", "sonnet", 900)
+    assert be._env_drop() is None
+    assert be._env() == {"ANTHROPIC_API_KEY": "server-api-key", "CLAUDE_CODE_OAUTH_TOKEN": "server-oauth-token"}
+
+
+@pytest.mark.parametrize(
+    ("secret", "mode", "expected"),
+    [(_API_KEY, "api_key", "api"), (_OAUTH_TOKEN, "subscription", "subscription")],
+)
+def test_billing_follows_the_connection_mode(bedrock_server_env, secret, mode, expected):
+    """The server's API key would make every step `api`; the connection's explicit mode decides."""
+    assert (
+        ClaudeCodeBackend.create({"password": secret, "auth_mode": mode}, "", "sonnet", 900).billing().value == expected
+    )
+
+
+def test_connection_secret_without_mode_is_refused_before_starting(bedrock_server_env):
+    """A claude_code secret without an explicit auth_mode never falls back to the server-wide login."""
+    from fabrikant.connections import InvalidConnection
+
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create({"password": _OAUTH_TOKEN}, "", "sonnet", 900)
+    assert "auth_mode" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "api_key"}, "", "sonnet", 900)
+    assert "sk-ant-api" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
+
+
+@pytest.mark.parametrize(
+    ("mode", "secret"),
+    [("api_key", _OAUTH_TOKEN), ("subscription", _API_KEY)],
+)
+def test_step_password_prefix_error_without_a_connection_names_the_step(mode, secret, bedrock_server_env):
+    from fabrikant.connections import InvalidConnection
+
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create({"name": "build", "password": secret, "auth_mode": mode}, "", "sonnet", 900)
+    message = str(err.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'build'" not in message and "Verbindung 'build'" not in message
+    assert secret not in message
+
+
+def test_step_password_invalid_auth_mode_without_a_connection_names_the_step(bedrock_server_env):
+    from fabrikant.connections import InvalidConnection
+
+    wrong_mode = "sk-ant-api03-pasted-into-auth_mode"
+    with pytest.raises(InvalidConnection) as err:
+        ClaudeCodeBackend.create(
+            {"name": "build", "password": _OAUTH_TOKEN, "auth_mode": wrong_mode}, "", "sonnet", 900
+        )
+    message = str(err.value)
+    assert "Step 'build'" in message and "auth_mode" in message
+    assert "Connection 'build'" not in message and "Verbindung 'build'" not in message
+    assert wrong_mode not in message and _OAUTH_TOKEN not in message
+
+
+def test_env_rejects_a_secret_without_auth_mode_instead_of_asserting(bedrock_server_env):
+    from fabrikant.connections import InvalidConnection
+
+    be = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "subscription"}, "", "sonnet", 900)
+    be._auth_mode = None
+    with pytest.raises(InvalidConnection) as err:
+        be._env()
+    assert "auth_mode" in str(err.value) and _OAUTH_TOKEN not in str(err.value)
+
+
+def test_stored_claude_code_connection_reaches_the_cli_but_not_the_intent(monkeypatch, bedrock_server_env):
+    """End to end over the store: `connection: <name>` → step `password` → CLI auth; the display
+    resolution (step intent) carries no secret, and the secret is registered for log masking."""
+    from fabrikant import connections, secrets
+    from fabrikant.connections import AuthMode, Connection, ConnectionKind
+
+    monkeypatch.delenv("FABRIKANT_AGENT_BACKEND", raising=False)
+    connections.save_connection(
+        Connection(
+            name="claude-sub",
+            kind=ConnectionKind.AGENT,
+            driver="claude_code",
+            model="sonnet",
+            secret=_OAUTH_TOKEN,
+            auth_mode=AuthMode.SUBSCRIPTION,
+        )
+    )
+    step = {"type": "agent", "connection": "claude-sub", "prompt": "p"}
+    display = connections.apply_to_step(step, with_secret=False)
+    assert "password" not in display and _OAUTH_TOKEN not in repr(display)
+    assert display.get("auth_mode") == "subscription"  # the mode is not a secret
+    resolved = connections.apply_to_step(step)
+    assert resolved["backend"] == "claude_code" and resolved["auth_mode"] == "subscription"
+    be = ClaudeCodeBackend.create(resolved, "", resolved["model"], 900)
+    env = _spawned_env(monkeypatch, be)
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == _OAUTH_TOKEN
+    assert "CLAUDE_CODE_USE_BEDROCK" not in env and "ANTHROPIC_API_KEY" not in env
+    assert be.billing().value == "subscription"
+    assert secrets._redact(f"token={_OAUTH_TOKEN}") == "token=[REDACTED]"  # log masking knows it
+
+
 def test_parse_expired_oauth_token_is_actionable_auth_failure():
     """Issue #543: expired subscription token → `auth` class + actionable credential hint."""
     result = {
@@ -541,6 +713,24 @@ def test_parse_expired_oauth_token_is_actionable_auth_failure():
     assert "OAuth token revoked" in r["text"]
     r2 = _backend()._parse(_stream(result), "", 1)
     assert r2["failure_kind"] == "auth" and "CLAUDE_CODE_OAUTH_TOKEN" in r2["text"]
+
+
+def test_parse_401_with_connection_secret_points_to_the_connection(monkeypatch):
+    """Rejected connection secret: point to the connection's secret, not unused server auth variables."""
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    result = {
+        **SUCCESS_JSON,
+        "subtype": "error_during_execution",
+        "is_error": True,
+        "api_error_status": 401,
+        "result": "Failed to authenticate: invalid token",
+    }
+    r = ClaudeCodeBackend.create({"password": _OAUTH_TOKEN, "auth_mode": "subscription"}, "", "sonnet", 900)._parse(
+        _stream(result), "", 0
+    )
+    assert r["status"] == "failed" and r["failure_kind"] == "auth" and r["connection_auth"] is True
+    assert "connection's secret" in r["text"] and "invalid token" in r["text"]
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in r["text"] and "ANTHROPIC_API_KEY" not in r["text"]
 
 
 def test_parse_401_with_terse_or_empty_result_is_auth_and_keeps_usage():

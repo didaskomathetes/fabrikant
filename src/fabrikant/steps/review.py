@@ -138,6 +138,15 @@ def _resolve_backend(step: dict) -> str:
     return (step.get("backend") or os.environ.get("FABRIKANT_AGENT_BACKEND") or DEFAULT_REVIEW_BACKEND).strip()
 
 
+def _same_model(model: str, builder_model: str) -> bool:
+    """Whether the reviewer model equals the builder model (ADR 0003, the cold-critic comparison).
+
+    Both models must be known (non-empty); unknown models are never "equal"."""
+    reviewer = (model or "").strip()
+    builder = (builder_model or "").strip()
+    return bool(reviewer) and reviewer == builder
+
+
 def _check_cold_critic(model: str, ctx: dict, label: str) -> dict | None:
     """Checks the reviewer model (ADR 0003): required and ≠ builder model.
 
@@ -145,8 +154,7 @@ def _check_cold_critic(model: str, ctx: dict, label: str) -> dict | None:
     Returns a ``failed`` result or None if the model fits."""
     if not model:
         return failed(_t("steps.review.model_missing_required", label=label), FailureKind.ENVIRONMENT)
-    builder_model = (ctx.get("last_agent_model") or "").strip()
-    if builder_model and builder_model == model:
+    if _same_model(model, ctx.get("last_agent_model") or ""):
         return failed(
             _t("steps.review.model_must_be_builder_model", label=label, model=model),
             FailureKind.ENVIRONMENT,

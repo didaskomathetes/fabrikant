@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, replace
 from .. import cancellation, pushpolicy
 from ..context import _substitute, missing_vars
 from ..failures import ConfigError, FailureKind, failed
-from ..gitauth import project_remote
+from ..gitops.auth import project_remote
 from ..hosting import (
     CiConclusion,
     CiRun,

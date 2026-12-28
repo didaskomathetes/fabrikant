@@ -122,3 +122,110 @@ def test_both_catalogs_name_the_remedies():
     key = "specs.github_identity_requires_opt_in"
     assert "allow_agent_token" in en.MESSAGES[key]
     assert "allow_agent_token" in de.MESSAGES[key]
+
+
+# ── GitLab identity warnings (ADR 0062 amendment 2026-12-24) ──
+
+BUILDER_VAR = "FABRIKANT_GITLAB_BUILDER_TOKEN"
+REVIEWER_VAR = "FABRIKANT_GITLAB_REVIEWER_TOKEN"
+GENERAL_VAR = "FABRIKANT_GITLAB_TOKEN"
+BUILDER_SECRET = "glpat-builder-secret-never-print"
+REVIEWER_SECRET = "glpat-reviewer-secret-never-print"
+GENERAL_SECRET = "glpat-general-secret-never-print"
+
+
+def _clear_gitlab_tokens(monkeypatch):
+    for key in (BUILDER_VAR, REVIEWER_VAR, GENERAL_VAR):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _gitlab_spec(root, *steps):
+    spec = _spec(root, *steps)
+    spec["hosting"] = "gitlab"
+    return spec
+
+
+@pytest.mark.parametrize(
+    ("present_var", "present_secret", "missing_var", "missing_role"),
+    [
+        (BUILDER_VAR, BUILDER_SECRET, REVIEWER_VAR, "reviewer"),
+        (REVIEWER_VAR, REVIEWER_SECRET, BUILDER_VAR, "dev"),
+    ],
+)
+def test_gitlab_one_role_token_warns_about_the_missing_role(
+    tmp_path, monkeypatch, present_var, present_secret, missing_var, missing_role
+):
+    _clear_gitlab_tokens(monkeypatch)
+    monkeypatch.setenv(present_var, present_secret)
+    spec = _gitlab_spec(tmp_path)
+    warnings = specs.identity_warnings(spec)
+    expected = t("specs.gitlab_role_token_fallback_warning", role=missing_role, missing=missing_var)
+    assert warnings == [expected]
+    assert missing_var in warnings[0]
+    assert present_secret not in warnings[0]
+
+
+def test_gitlab_no_role_token_warns_nothing(tmp_path, monkeypatch):
+    _clear_gitlab_tokens(monkeypatch)
+    assert specs.identity_warnings(_gitlab_spec(tmp_path)) == []
+
+
+def test_gitlab_both_role_tokens_warn_nothing(tmp_path, monkeypatch):
+    _clear_gitlab_tokens(monkeypatch)
+    monkeypatch.setenv(BUILDER_VAR, BUILDER_SECRET)
+    monkeypatch.setenv(REVIEWER_VAR, REVIEWER_SECRET)
+    assert specs.identity_warnings(_gitlab_spec(tmp_path)) == []
+
+
+def test_gitlab_sandboxed_identity_opt_in_warns_once_per_step(tmp_path, monkeypatch):
+    _clear_gitlab_tokens(monkeypatch)
+    non_sandboxed_optin = {
+        "type": "shell",
+        "cmd": "true",
+        "sandboxed": False,
+        "github_identity": "dev",
+        "allow_agent_token": True,
+    }
+    verify = {"type": "verify", "checks": [AGENT_OPTIN]}
+    spec = _gitlab_spec(
+        tmp_path,
+        AGENT_OPTIN,
+        SANDBOXED_OPTIN,
+        *QUIET,
+        non_sandboxed_optin,
+        verify,
+    )
+    warnings = specs.identity_warnings(spec)
+    assert warnings == [
+        t("specs.gitlab_sandbox_static_token_warning", where="loop l step 0"),
+        t("specs.gitlab_sandbox_static_token_warning", where="loop l step 1"),
+        t("specs.gitlab_sandbox_static_token_warning", where="loop l step 7: verify-Check 0"),
+    ]
+
+
+def test_github_project_gets_no_gitlab_identity_warnings(tmp_path, monkeypatch):
+    _clear_gitlab_tokens(monkeypatch)
+    monkeypatch.setenv(BUILDER_VAR, BUILDER_SECRET)
+    spec = _spec(tmp_path, AGENT_OPTIN, SANDBOXED_OPTIN)
+    warnings = specs.identity_warnings(spec)
+    assert all("GitLab" not in w and "GITLAB" not in w for w in warnings)
+
+
+def test_validate_gitlab_warnings_never_print_token_values(tmp_path, monkeypatch, capsys):
+    _clear_gitlab_tokens(monkeypatch)
+    monkeypatch.setenv(BUILDER_VAR, BUILDER_SECRET)
+    monkeypatch.setenv(GENERAL_VAR, GENERAL_SECRET)
+    spec = _gitlab_spec(tmp_path, SANDBOXED_OPTIN)
+    path = tmp_path / "p.fabrikant.yaml"
+    path.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    args = type("A", (), {"specs": [str(path)], "offline": True})()
+    with pytest.raises(SystemExit) as exit_info:
+        cli.cmd_validate(args)
+    assert exit_info.value.code == 0
+    out = capsys.readouterr().out
+    assert REVIEWER_VAR in out  # names the missing role token
+    assert t("specs.gitlab_sandbox_static_token_warning", where="loop l step 0") in out
+    assert BUILDER_SECRET not in out
+    assert GENERAL_SECRET not in out
+    assert "GITHUB_REVIEWER_TOKEN" not in out
+    assert "GITHUB_TOKEN" not in out

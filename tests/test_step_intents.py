@@ -37,8 +37,11 @@ def test_intent_catalog_keys_exist_in_both_languages_with_same_placeholders():
     def fields(text):
         return {f for _, f, _, _ in string.Formatter().parse(text) if f}
 
-    en = {k: v for k, v in i18n._CATALOGS["en"].items() if k.startswith("intent.")}
-    de = {k: v for k, v in i18n._CATALOGS["de"].items() if k.startswith("intent.")}
+    from fabrikant.messages import de as de_messages
+    from fabrikant.messages import en as en_messages
+
+    en = {k: v for k, v in en_messages.MESSAGES.items() if k.startswith("intent.")}
+    de = {k: v for k, v in de_messages.MESSAGES.items() if k.startswith("intent.")}
     assert en and set(en) == set(de)
     for key, text in en.items():
         assert fields(text) == fields(de[key]), key

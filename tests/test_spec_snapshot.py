@@ -59,6 +59,18 @@ def test_build_is_deterministic_stores_only_named_files_and_restores(tmp_path):
     assert not (dest / "scripts" / ".env").exists() and not (dest / "scripts" / "id_rsa").exists()
 
 
+def test_snapshot_stores_retry_defaults_and_drops_other_internal_keys(tmp_path):
+    spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "true"})
+    spec["_other"] = "drop me"
+    defaults = {"s": {"max": 1, "backoff": ["5m"]}}
+    spec[config.TEMPLATE_RETRY_DEFAULTS_KEY] = defaults
+    snapshot = spec_snapshot.build_snapshot(spec)
+    assert snapshot["spec"][config.TEMPLATE_RETRY_DEFAULTS_KEY] == defaults
+    assert "_other" not in snapshot["spec"] and "_path" not in snapshot["spec"]
+    restored = spec_snapshot.restore_snapshot(snapshot, tmp_path / "out")
+    assert restored[config.TEMPLATE_RETRY_DEFAULTS_KEY] == defaults
+
+
 def test_scripts_dir_is_not_walked_secrets_and_unnamed_scripts_stay_out(tmp_path):
     spec = _spec(tmp_path, {"type": "shell", "name": "x", "cmd": "bash scripts/main.sh"})
     scripts = tmp_path / "specs" / "scripts"

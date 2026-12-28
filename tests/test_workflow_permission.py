@@ -406,3 +406,19 @@ def test_agent_early_check_skips_other_hosts_and_non_git_dirs(tmp_path, monkeypa
     monkeypatch.setattr(pushpolicy.subprocess, "run", timeout)
     assert pushpolicy.worktree_head(root) is None
     assert pushpolicy.changed_paths(root, "HEAD") == ()
+
+
+@pytest.mark.parametrize(
+    ("origin", "github"),
+    [
+        ("ssh://git@ssh.github.com:443/o/r.git", True),
+        ("https://gitlab.example.org/g/p.git", False),
+        ("codecommit::us-east-1://repo", False),
+    ],
+)
+def test_unwritable_change_follows_the_host_of_origin(monkeypatch, tmp_path, origin, github):
+    monkeypatch.setattr(pushpolicy, "changed_paths", lambda root, base: (WORKFLOW,))
+    monkeypatch.setattr(pushpolicy, "_git_output", lambda root, *args: origin)
+    monkeypatch.setattr(pushpolicy.PushPolicy, "unwritable_workflow_paths", lambda self, paths: tuple(paths))
+    expected = ((WORKFLOW,), pushpolicy.WORKFLOWS_PERMISSION) if github else None
+    assert pushpolicy.unwritable_change(tmp_path, None) == expected

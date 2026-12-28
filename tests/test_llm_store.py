@@ -108,7 +108,9 @@ def test_store_failure_falls_back_to_default(providers, monkeypatch):
     def boom():
         raise RunStoreError("db down")
 
-    monkeypatch.setattr(llm.STORE.backend(), "active_llm", boom)
+    from fabrikant.runstore import sql_store
+
+    monkeypatch.setattr(sql_store(llm.STORE), "active_llm", boom)
     assert llm.active_name() == "a" and llm.active_model() == ""
 
 

@@ -352,7 +352,9 @@ def build_snapshot(spec: dict, *, loop_name: str | None = None) -> dict:
         errors = [msg for scope, msg, is_limit in collector.scoped_errors if scope == loop_name or is_limit]
     if errors:
         raise ValueError("\n  ".join(errors))
-    stored_spec = _jsonable({k: v for k, v in spec.items() if not str(k).startswith("_")})
+    stored_spec = _jsonable(
+        {k: v for k, v in spec.items() if not str(k).startswith("_") or k == config.TEMPLATE_RETRY_DEFAULTS_KEY}
+    )
     if rewrites:
         stored_spec = _rewrite_prompt_files(stored_spec, rewrites)
     files = []

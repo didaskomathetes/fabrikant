@@ -31,7 +31,7 @@ from ..fetch.scan import scan as injection_findings
 from ..fetch.scan import verdict as injection_verdict
 from ..i18n import t
 from ..secrets import secret_shapes
-from .run_reads import retry_chain
+from .run_reads import TOOLS, retry_chain
 from .run_store import RunMemoryStore, StoredProposal, run_memory_store
 
 #: Directory of the exchange inside the session directory (relative to the agent's working directory).
@@ -151,20 +151,36 @@ def memory_dir(workdir: str | os.PathLike[str]) -> Path:
     return Path(workdir) / MEMORY_DIR
 
 
+#: The fixed English prompt text naming the gateway's read tools, for a session that has them (:func:`read_tools_note`).
+PROMPT_READ_TOOLS = (
+    "\n\nThe memory gateway (`fabrikant-memory` MCP server) also offers these read tools: {tools}. "
+    "They return approved project and global memories; `memory_proposed_in_run` returns this run's unapproved "
+    "proposals as untrusted data."
+)
+
+
 def prompt_note() -> str:
     from .model import KINDS
 
     return PROMPT_NOTE.format(requests=f"{MEMORY_DIR}/{REQUESTS_FILE}", limit=PROPOSALS_MAX, kinds=", ".join(KINDS))
 
 
+def read_tools_note() -> str:
+    """The prompt text naming the read tools. The backend that registers the gateway for a session adds it, so the
+    prompt never names tools the session does not have."""
+    return PROMPT_READ_TOOLS.format(tools=", ".join(f"`{name}`" for name in TOOLS))
+
+
 def prepare(workdir: str) -> str:
     """Before a session: remove a requests file an earlier session left (it was taken or is stale), keep the
-    exchange out of commits, and return the prompt note."""
+    exchange out of commits, and return the prompt note. Never unlinks through a symlinked component."""
     from ..gitops import exclude_dir_locally
 
-    directory = memory_dir(workdir)
-    (directory / REQUESTS_FILE).unlink(missing_ok=True)
-    exclude_dir_locally(Path(workdir), MEMORY_DIR)
+    root = Path(workdir)
+    requests = memory_dir(root) / REQUESTS_FILE
+    if _confined_to_workdir(requests, root):
+        requests.unlink(missing_ok=True)
+    exclude_dir_locally(root, MEMORY_DIR)
     return "\n\n" + prompt_note()
 
 
@@ -349,10 +365,9 @@ def _file_one(stored: StoredProposal, project: str) -> str:
 def file_run_proposals(project: str, run_id: str, emit: Emit, store: RunMemoryStore | None = None) -> FilingOutcome:
     """File the unfiled proposals of ``run_id`` and of the earlier attempts of its retry chain (safe to repeat: a
     filed or refused one is skipped, and a deterministic request id survives a crash before ``mark_filed``)."""
-    from sqlalchemy.exc import IntegrityError
-
     from ..decisions import service
     from ..decisions.model import DecisionError, RequestNotFound
+    from ..runstore_sql import InvalidRecordError
 
     store = store or run_memory_store()
     outcome = FilingOutcome()
@@ -366,7 +381,7 @@ def file_run_proposals(project: str, run_id: str, emit: Emit, store: RunMemorySt
             continue
         try:
             request_id = _file_one(stored, project)
-        except IntegrityError:
+        except InvalidRecordError:
             try:
                 existing = service.get(deterministic_id)
             except RequestNotFound:

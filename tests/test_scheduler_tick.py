@@ -13,7 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from fabrikant import config, gitops, retry_chains, runs, scheduler
 from fabrikant.hosting.github import _issue_from
 from fabrikant.i18n import t
-from fabrikant.runstore import STORE
+from fabrikant.runstore import STORE, sql_store
 from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.scheduler import Scheduler
 from fabrikant.steps.notify import ChannelResult, alert_summary
@@ -857,7 +857,7 @@ def test_stale_runs_marks_old_running(runs_dir, projects_dir, tmp_path, monkeypa
 
 def _run_start_event(run_id: str, seq: int, ts: str) -> None:
     """Seed a ``run_start`` session-log event for a stored run (as a start/resume does)."""
-    STORE.backend().session_log.event(run_id, seq, ts, "run_start", "", "", "", '{"loop": "l", "trigger": "approve"}')
+    sql_store().session_log.event(run_id, seq, ts, "run_start", "", "", "", '{"loop": "l", "trigger": "approve"}')
 
 
 def test_stale_runs_leaves_resumed_run_alone_when_resumed_execution_is_young(runs_dir):

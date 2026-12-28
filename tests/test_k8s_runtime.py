@@ -19,6 +19,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any, cast
@@ -346,8 +347,10 @@ def test_diagnose_lists_pods_in_the_namespace(monkeypatch):
     assert "403" in (runtime.KubernetesRuntime(SETTINGS).diagnose() or "")
 
 
-def test_diagnose_logs_the_endpoint_first_and_fails_on_timeout(monkeypatch, logs):
+@pytest.mark.parametrize("required", [False, True])
+def test_unreachable_api_at_start_fails_only_when_required(monkeypatch, logs, required):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
+    deleted: list[str] = []
 
     class _Unreachable:
         endpoint = "https://10.96.0.1:443"
@@ -355,14 +358,33 @@ def test_diagnose_logs_the_endpoint_first_and_fails_on_timeout(monkeypatch, logs
         def can_list_pods(self):
             raise MaxRetryError(None, "/api", ConnectTimeoutError(None, "timed out"))  # type: ignore[arg-type]
 
+        def delete_pods(self, selector):
+            deleted.append(selector)
+            return 1
+
     monkeypatch.setattr(runtime, "runtime_api", lambda s: _Unreachable())
-    with pytest.raises(sandbox.SandboxError) as exc:
-        runtime.KubernetesRuntime(SETTINGS).diagnose()
-    text = str(exc.value)
+    rt = runtime.KubernetesRuntime(replace(SETTINGS, api_required=required))
+    if required:
+        with pytest.raises(sandbox.SandboxError) as exc:
+            rt.diagnose()
+        text = str(exc.value)
+    else:
+        text = rt.diagnose() or ""
+        assert rt.sweep() == 0 and deleted == []  # does not wait for the unreachable API a second time
     assert "https://10.96.0.1:443" in text and "ns" in text
     assert "NetworkPolicy" in text and "service account token" in text and "RBAC" in text
     out = logs()
     assert "https://10.96.0.1:443" in out and "ns" in out
+
+
+@pytest.mark.parametrize(("value", "expected"), [("", True), ("true", True), ("False", False)])
+def test_api_required_setting(value, expected):
+    assert K8sSettings.from_env({**_BASE_ENV, "FABRIKANT_K8S_API_REQUIRED": value}).api_required is expected
+
+
+def test_api_required_rejects_other_values():
+    with pytest.raises(SettingsError, match="FABRIKANT_K8S_API_REQUIRED"):
+        K8sSettings.from_env({**_BASE_ENV, "FABRIKANT_K8S_API_REQUIRED": "maybe"})
 
 
 def test_is_unreachable_inspects_the_whole_error_chain():
@@ -987,6 +1009,39 @@ def test_pod_termination_names_eviction_reason_and_kubelet_message():
     assert cluster.parse_pod_status(_pod("Failed")).termination() == "phase=Failed"
 
 
+def test_pod_termination_keeps_waiting_after_a_failed_status_read(monkeypatch):
+    """#1098: one failed status read at the moment the connection breaks does not hide a later reason."""
+    pod = _pod("Failed", reason="Evicted")
+    view = cluster.parse_pod_status(pod)
+    calls: list[str] = []
+
+    class _Kube:
+        def pod_status(self, name, **kw):
+            calls.append(name)
+            if len(calls) == 1:
+                raise cluster.ClusterError("connection reset")
+            return view
+
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.001)
+    cause = client._pod_termination(cast(Any, _Kube()), "p", wait_s=0.1)
+    assert cause is not None and "reason=Evicted" in cause
+    assert len(calls) == 2
+
+
+def test_pod_termination_failed_reads_stop_at_the_deadline(monkeypatch):
+    """#1098: repeated status read failures end as unknown reason when the wait limit is reached."""
+    calls: list[str] = []
+
+    class _Kube:
+        def pod_status(self, name, **kw):
+            calls.append(name)
+            raise cluster.ClusterError("connection reset")
+
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.001)
+    assert client._pod_termination(cast(Any, _Kube()), "p", wait_s=0.01) is None
+    assert len(calls) >= 1
+
+
 def test_pod_diagnostics_is_best_effort():
     """A refused pod read degrades to an unavailable line, never raises."""
 
@@ -1401,7 +1456,7 @@ class _FakeCluster(cluster.Cluster):
         self.uploads.append(data)
         self.calls.append(("upload", then))
 
-    def run(self, command, sinks, limit):
+    def run(self, command, sinks, limit, *, timeout=None):
         self.calls.append(("run", command[-1]))
         for ch, data in self.output:
             sinks[ch].write(data)
@@ -1484,6 +1539,123 @@ def test_execute_emits_pod_diagnostics_when_the_run_raises(tmp_path, monkeypatch
     with pytest.raises(cluster.ClusterError, match="stream lost"):
         client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
     assert "OOMKilled" in err.getvalue().decode() and fake.calls[-1][0] == "delete"
+
+
+def test_execute_waits_briefly_for_eviction_status_after_a_lost_exec_session(tmp_path, monkeypatch):
+    """A lost exec session polls the still-Running pod until the kubelet reports Evicted, so the
+    termination reason and EmptyDir message reach both the error and execution_diagnostics."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _LateEvicted(_FakeCluster):
+        def __init__(self):
+            super().__init__(None)
+            self.reads = 0
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            self.reads += 1
+            self.calls.append(("read-pod", name))
+            if self.reads < 3:
+                return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+            pod = _pod("Failed", reason="Evicted")
+            pod.status.message = 'Usage of EmptyDir volume "tmp" exceeds the limit "4Gi"'
+            return pod
+
+    fake = _LateEvicted()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 1.0)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def broken(*args):
+        raise cluster.ClusterExecLost("failed to create exec: ttrpc: closed")
+
+    monkeypatch.setattr(fake, "run", broken)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost) as exc:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
+    assert "Evicted" in str(exc.value) and "EmptyDir" in str(exc.value)
+    text = err.getvalue().decode()
+    assert "fabrikant pod diagnostics:" in text and "reason=Evicted" in text and "EmptyDir" in text
+    assert fake.reads >= 3 and fake.calls[-1][0] == "delete"
+
+
+def test_execute_reports_a_lost_exec_session_with_unknown_reason_when_pod_stays_running(tmp_path, monkeypatch):
+    """The status wait is bounded: a stale Running pod is not polled forever and stays a lost session."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 0.02)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def still_running(name, namespace, **kw):
+        fake.calls.append(("read-pod", name))
+        return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+
+    def broken(*args):
+        raise cluster.ClusterExecLost("failed to create exec: ttrpc: closed")
+
+    monkeypatch.setattr(fake, "read_namespaced_pod", still_running)
+    monkeypatch.setattr(fake, "run", broken)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost, match="ttrpc: closed"):
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
+    assert sum(1 for kind, _ in fake.calls if kind == "read-pod") >= 2
+    assert "phase=Running" in err.getvalue().decode() and "Evicted" not in err.getvalue().decode()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError("connection reset by peer"),
+        websocket.WebSocketTimeoutException("timed out"),
+        MaxRetryError(None, "/api", "Connection refused"),  # type: ignore[arg-type]
+        cluster.ClusterUnavailable("API server unavailable"),
+    ],
+)
+def test_execute_treats_a_connection_loss_after_start_as_a_lost_exec_session(tmp_path, monkeypatch, error):
+    """#1098: a raw connection error after pod.run started is a lost sandbox; the bounded wait
+    for the pod's terminal status still names its reason (e.g. Evicted)."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _LateEvicted(_FakeCluster):
+        def __init__(self):
+            super().__init__(None)
+            self.reads = 0
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            self.reads += 1
+            self.calls.append(("read-pod", name))
+            if self.reads < 2:
+                return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+            pod = _pod("Failed", reason="Evicted")
+            pod.status.message = 'Usage of EmptyDir volume "tmp" exceeds the limit "4Gi"'
+            return pod
+
+    fake = _LateEvicted()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 1.0)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def broken(*args):
+        raise error
+
+    monkeypatch.setattr(fake, "run", broken)
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost) as exc:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert "Evicted" in str(exc.value) and "EmptyDir" in str(exc.value)
+    assert exc.value.command_started is True  # type: ignore[attr-defined]
+    assert fake.reads >= 2 and fake.calls[-1][0] == "delete"
 
 
 def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatch, capsys):
@@ -1781,6 +1953,32 @@ def test_main_does_not_mark_a_failure_after_pod_run_as_not_started(tmp_path, mon
     assert any(c[0] == "run" for c in fake.calls)
 
 
+def test_main_reports_a_connection_reset_after_pod_run_as_a_lost_sandbox(tmp_path, monkeypatch, capsys):
+    """#1098: a raw ConnectionResetError from pod.run reaches main as a lost exec session (exit 75)
+    with the marker that marks `sandbox_lost` for the backend, not as a plain unavailable error."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def run_lost(command, sinks, limit):
+        fake.calls.append(("run", command[-1]))
+        raise ConnectionResetError("connection reset by peer")
+
+    monkeypatch.setattr(fake, "run", run_lost)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ClusterExecLost" in err and "ConnectionResetError" in err
+    assert "OOMKilled" in err and fake.calls[-1][0] == "delete"
+    assert not (out_dir.parent / NOT_STARTED_FILE).exists()
+
+
 # ── #573: a fresh GitHub token for `github_identity` runs > 1h (two-phase, simulated rotation) ──
 KEY = gitops.GH_TOKEN_ENV["dev"]
 
@@ -1791,7 +1989,8 @@ class _FakePod:
     def __init__(self, fail: int = 0) -> None:
         self.uploads: list[tuple[str, bytes]] = []
         self.fail = fail
-        self.uploaded = threading.Event()
+        self._lock = threading.Lock()
+        self._token_uploads: dict[bytes, threading.Event] = {}
 
     def upload(self, source, size, then):
         if self.fail:
@@ -1799,11 +1998,24 @@ class _FakePod:
             raise cluster.ClusterError("exec failed")
         data = source.read()
         assert len(data) == size
-        self.uploads.append((then, data))
-        self.uploaded.set()
+        with self._lock:
+            self.uploads.append((then, data))
+            if self._is_token(then):
+                self._token_uploads.setdefault(data, threading.Event()).set()
+
+    @staticmethod
+    def _is_token(then: str) -> bool:
+        return manifests.GH_TOKEN_FILE in then and "bin" not in then
 
     def tokens(self) -> list[bytes]:
-        return [data for then, data in self.uploads if manifests.GH_TOKEN_FILE in then and "bin" not in then]
+        with self._lock:
+            return [data for then, data in self.uploads if self._is_token(then)]
+
+    def wait_for_token(self, token: bytes, timeout: float = 5.0) -> bool:
+        """Wait until ``token`` was uploaded, or ``timeout`` seconds passed."""
+        with self._lock:
+            event = self._token_uploads.setdefault(token, threading.Event())
+        return event.wait(timeout)
 
 
 def _token_file(tmp_path: Path, token: str) -> Path:
@@ -1842,10 +2054,9 @@ def test_the_thread_picks_up_a_rotation_and_survives_failed_refreshes(tmp_path, 
             client._STORE_WRAPPER,
             token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR).encode(),
         )
-        pod.uploaded.clear()
         pod.fail = 1
         path.write_text(f"{KEY}=tok-2\n")
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-2")
     finally:
         ref.stop()
     ref.stop()  # idempotent
@@ -1991,13 +2202,62 @@ def test_k8s_runtime_without_identity_ignores_step_env_override(tmp_path, monkey
     assert not {gitops.GH_IDENTITY_VAR, gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(req.env_keys)
 
 
+@pytest.mark.parametrize("host", ["github", "gitlab"])
+def test_k8s_identity_delivery_matches_host(tmp_path, monkeypatch, host):
+    """A GitLab project's pod request has no GitHub token source and uploads no wrapper/token."""
+    from fabrikant.hosting import spec_context
+    from fabrikant.steps import shell as shell_step
+
+    tokens = {
+        "GH_TOKEN": "ambient-gh-token-1234",
+        "GITHUB_TOKEN": "ambient-github-dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "ambient-github-reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "ambient-gitlab-general-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "ambient-gitlab-builder-token-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "ambient-gitlab-reviewer-token-1234",
+    }
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(gitops.ENV_FILE_VAR, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setattr(gitops, "_gh_wrapper_dir", lambda role, path: None)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    source = tmp_path / "fabrikant.env"
+    source.write_text(
+        "GITHUB_TOKEN=project-github-dev-token-1234\nGITHUB_REVIEWER_TOKEN=project-github-review-token-1234\n"
+    )
+    spec = {"hosting": host, "github_env_file": str(source)}
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="refs/r", session_id="s")
+    ex.tmpdir.mkdir()
+    ex.in_bundle.write_bytes(b"B")
+    ex.out_dir.mkdir()
+    with spec_context(spec), gitops.project_github(spec):
+        env = shell_step.container_env(gitops.identity_env("dev"), {})
+        argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+        req = PodRequest.from_json(argv[-1])
+        if host == "gitlab":
+            assert (req.gh_token_file, req.gh_token_key) == ("", "")
+        else:
+            assert (req.gh_token_file, req.gh_token_key) == (str(source), KEY)
+        fake = _FakeCluster(b"R")
+        fake.install(monkeypatch)
+        assert client.execute(req, SETTINGS, b"", {}, {1: io.BytesIO()}) == 0
+    uploads = [then for kind, then in fake.calls if kind == "upload"]
+    if host == "gitlab":
+        assert all(manifests.GH_TOKEN_FILE not in then and client._STORE_WRAPPER not in then for then in uploads)
+    else:
+        assert client._STORE_WRAPPER in uploads
+        assert client._STORE_TOKEN in uploads
+
+
 def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, capsys):
     path = _token_file(tmp_path, "tok-1")
     pod = _FakePod(fail=1)
     ref = _refresher(pod, path, interval=0.01)
     ref.start()
     try:
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-1")
     finally:
         ref.stop()
     assert pod.uploads[0] == (
@@ -2023,9 +2283,85 @@ def test_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, ca
             )
         ]
         assert "UnicodeDecodeError" in capsys.readouterr().err
-        pod.uploaded.clear()
         path.write_text(f"{KEY}=tok-2\n")
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-2")
     finally:
         ref.stop()
     assert pod.tokens() == [b"tok-2"]
+
+
+def test_fake_pod_waits_for_its_token_and_ignores_the_wrapper_upload():
+    pod = _FakePod()
+    pod.upload(io.BytesIO(b"wrapper"), len(b"wrapper"), client._STORE_WRAPPER)
+    assert not pod.wait_for_token(b"tok-1", timeout=0.05)
+    assert pod.tokens() == []
+
+    def upload_later() -> None:
+        time.sleep(0.05)
+        pod.upload(io.BytesIO(b"tok-1"), len(b"tok-1"), client._STORE_TOKEN)
+
+    uploader = threading.Thread(target=upload_later)
+    uploader.start()
+    try:
+        assert pod.wait_for_token(b"tok-1")
+    finally:
+        uploader.join()
+    assert pod.tokens() == [b"tok-1"]
+
+
+def test_stop_agent_signals_the_entrypoint_in_the_pod(monkeypatch):
+    from fabrikant import sandbox as sb
+
+    runs: list[tuple[list[str], int, float | None]] = []
+
+    class _Pod:
+        def run(self, cmd, sinks, limit, *, timeout=None):
+            runs.append((cmd, limit, timeout))
+            return 0
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(pod=lambda name, container: _Pod()))
+    runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)
+    assert runs == [(["sh", "-c", sb.STOP_AGENT_SCRIPT], 4096, 5.0)]
+
+
+def test_stop_agent_uses_private_client_and_passes_the_timeout(monkeypatch):
+    """The stop exec never touches the shared cached client and bounds connect and pump by timeout."""
+    shared = k8s_client.ApiClient(k8s_client.Configuration(host="https://fake"))
+    shared.call_api = object()  # type: ignore[method-assign]
+    seen: dict[str, Any] = {}
+    pump_deadlines: list[float | None] = []
+
+    def fake_stream(api_method, name, namespace, **kwargs):
+        seen["client"] = api_method.__self__.api_client
+        seen["connect_timeout"] = getattr(cluster._EXEC_CONNECT_TIMEOUT_S, "seconds", None)
+        return _FakeExec(b"")
+
+    original_pump = cluster._pump
+
+    def fake_pump(resp, handle, deadline=None, wait=cluster.READ_TIMEOUT_S):
+        pump_deadlines.append(deadline)
+        return original_pump(resp, handle, deadline, wait)
+
+    monkeypatch.setattr(cluster, "ExecStream", lambda resp: resp)
+    monkeypatch.setattr(cluster, "stream", fake_stream)
+    monkeypatch.setattr(cluster, "_pump", fake_pump)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(NS(api_client=shared), s.namespace))
+
+    before = time.monotonic()
+    runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 1.5)
+    after = time.monotonic()
+    assert seen["client"] is not shared
+    assert seen["connect_timeout"] == 1.5
+    assert getattr(cluster._EXEC_CONNECT_TIMEOUT_S, "seconds", None) is None
+    assert pump_deadlines and pump_deadlines[0] is not None
+    assert before + 1.5 <= pump_deadlines[0] <= after + 1.5
+
+
+def test_stop_agent_failure_raises_sandbox_error(monkeypatch):
+    monkeypatch.setattr(
+        runtime,
+        "runtime_api",
+        lambda s: NS(pod=lambda name, container: NS(run=lambda cmd, sinks, limit, *, timeout=None: 1)),
+    )
+    with pytest.raises(sandbox.SandboxError):
+        runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)

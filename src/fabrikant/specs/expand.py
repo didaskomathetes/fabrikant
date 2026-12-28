@@ -50,6 +50,7 @@ RESERVED_VARS = frozenset(
         "pr_approved_head_sha",  # steps.pr_merge.APPROVED_HEAD_CTX
         "pr_approved_head_number",  # steps.pr_merge.APPROVED_HEAD_NUMBER_CTX
         "pr_update_branch_edges",  # steps.pr_merge.UPDATE_BRANCH_EDGES_CTX
+        "last_agent_connection",  # connections.BUILDER_CONNECTION_VAR
         "pr_breaking_mismatch_checked",  # steps.pr_merge.BREAKING_MISMATCH_CHECKED_CTX
         "pr_review_pending_fix",  # steps.pr_review.PENDING_FIX_CTX
         "pr_updated_at",
@@ -138,7 +139,7 @@ def find_template(name: str, spec_path: Path | None) -> Path | None:
     return None
 
 
-def _load_template(name: str, spec_path: Path | None) -> dict:
+def _load_template_with_path(name: str, spec_path: Path | None) -> tuple[dict, Path]:
     f = find_template(name, spec_path)
     if f is None:
         raise ValueError(t("spec_expand.template_not_found_name_letters", name=name))
@@ -147,7 +148,11 @@ def _load_template(name: str, spec_path: Path | None) -> dict:
         raise ValueError(t("spec_expand.template_mapping_with_loop_expected", name=name, f=f))
     if not isinstance(data.get("params") or {}, dict):
         raise ValueError(t("spec_expand.template_params_must_be_a", name=name, f=f))
-    return data
+    return data, f
+
+
+def _load_template(name: str, spec_path: Path | None) -> dict:
+    return _load_template_with_path(name, spec_path)[0]
 
 
 def is_valid_name(name: object) -> bool:
@@ -180,10 +185,10 @@ def _insert_steps(steps: list, insert, where: str) -> list:
     return steps
 
 
-def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None) -> dict:
-    """A `use:` loop → concrete loop (template defaults < vars < with; loop keys override)."""
+def _expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None) -> tuple[dict, object | None]:
+    """A `use:` loop → concrete loop and its bundled-template default retry block, if any."""
     where = f"loop {lname}"
-    tpl = _load_template(ldef["use"], spec_path)
+    tpl, tpl_file = _load_template_with_path(ldef["use"], spec_path)
     params = tpl.get("params") or {}
     given = ldef.get("with") or {}
     if not isinstance(given, dict):
@@ -207,7 +212,36 @@ def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None)
     if "insert" in ldef:
         loop["steps"] = _insert_steps(loop.get("steps") or [], substitute(ldef["insert"], mapping), where)
     loop.update({k: v for k, v in ldef.items() if k not in _USE_KEYS})
-    return loop
+    default = None
+    if (
+        tpl_file.parent.resolve() == Path(config.TEMPLATES_DIR).resolve()
+        and "insert" not in ldef
+        and "steps" not in ldef
+    ):
+        default = tpl.get(config.TEMPLATE_RETRY_DEFAULT_KEY)
+        if default is not None:
+            default = substitute(default, mapping)
+    return loop, copy.deepcopy(default)
+
+
+def expand_loop(lname: str, ldef: dict, spec_vars: dict, spec_path: Path | None) -> dict:
+    """A `use:` loop → concrete loop (template defaults < vars < with; loop keys override)."""
+    return _expand_loop(lname, ldef, spec_vars, spec_path)[0]
+
+
+def _expand_loops(loops: dict, spec_vars: dict, spec_path: Path | None) -> tuple[dict, dict[str, object]]:
+    """Expand all `use:` loops and collect their bundled-template retry defaults."""
+    expanded: dict = {}
+    defaults: dict[str, object] = {}
+    for lname, ldef in loops.items():
+        if isinstance(ldef, dict) and "use" in ldef:
+            loop, default = _expand_loop(lname, ldef, spec_vars, spec_path)
+            expanded[lname] = loop
+            if default is not None:
+                defaults[lname] = default
+        else:
+            expanded[lname] = ldef
+    return expanded, defaults
 
 
 def expand_spec(data: dict, spec_path: Path | None = None) -> dict:
@@ -216,13 +250,14 @@ def expand_spec(data: dict, spec_path: Path | None = None) -> dict:
     if errs:
         raise ValueError(t("spec_expand.spec_invalid") + "\n  ".join(errs))
     spec_vars = resolve_vars(data.get("vars") or {})
-    loops = data.get("loops")
     out = dict(data)
+    out.pop(config.TEMPLATE_RETRY_DEFAULTS_KEY, None)
+    loops = data.get("loops")
     if isinstance(loops, dict):
-        out["loops"] = {
-            ln: expand_loop(ln, ld, spec_vars, spec_path) if isinstance(ld, dict) and "use" in ld else ld
-            for ln, ld in loops.items()
-        }
+        expanded, defaults = _expand_loops(loops, spec_vars, spec_path)
+        out["loops"] = expanded
+        if defaults:
+            out[config.TEMPLATE_RETRY_DEFAULTS_KEY] = defaults
     if spec_vars:
         out = {k: (v if k == "vars" else substitute(v, spec_vars)) for k, v in out.items()}
     return out

@@ -17,14 +17,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
-import tempfile
 from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
 from .. import config
+from ..atomicfile import write_atomic
 from ..decisions import service as decisions
 from ..decisions import store as decision_store
 from ..decisions.model import Actor, DecisionError
@@ -109,11 +108,7 @@ def _pending() -> list[tuple[Path, SpecProposal]]:
 def _archive(path: Path, proposal: SpecProposal) -> None:
     """Move the decided record to ``decided/`` (atomic write first, then the pending file goes)."""
     target = proposals_dir() / DECIDED_SUBDIR / f"{proposal.id}{PROPOSAL_SUFFIX}"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=target.parent, suffix=".tmp", delete=False, encoding="utf-8") as fd:
-        json.dump(asdict(proposal), fd, indent=2)
-        tmp = Path(fd.name)
-    os.replace(tmp, target)
+    write_atomic(target, json.dumps(asdict(proposal), indent=2), mode=0o600)
     path.unlink(missing_ok=True)
 
 

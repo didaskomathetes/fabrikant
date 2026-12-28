@@ -19,7 +19,7 @@ Step def:
     update_branch_checks_timeout: 1800  # s to wait for the required checks of the head being merged (0 = don't wait)
     queue: auto | always | never        # merge queues (issue #399; default auto)
     delete_branch: false   # false keeps the work branch after the merge (default true; issue #558)
-    breaking_mismatch: ask | pr | commits | fail  # breaking-change mismatch mode (default ask)
+    breaking_mismatch: host | ask | pr | commits | fail  # breaking-change mismatch mode (default host)
 
 See the module docstrings for the update-branch/approved-head, merge-queue and
 direct-merge/cleanup behavior (including conflicts, cancellation and branch deletion).
@@ -46,6 +46,7 @@ from .pr_merge_direct import (
     BREAKING_MISMATCH_COMMITS,
     BREAKING_MISMATCH_DEFAULT,
     BREAKING_MISMATCH_FAIL,
+    BREAKING_MISMATCH_HOST,
     BREAKING_MISMATCH_KEY,
     BREAKING_MISMATCH_PR,
     DELETE_BRANCH_KEY,
@@ -61,6 +62,7 @@ from .pr_merge_direct import (
     _merge_directly,
     _merge_pr_once,
     _merge_refusal,
+    _mismatch_mode,
     _mismatch_signature,
     _never_delete_branches,
     _supports_commit_message,
@@ -161,6 +163,7 @@ __all__ = [
     "BREAKING_MISMATCH_COMMITS",
     "BREAKING_MISMATCH_DEFAULT",
     "BREAKING_MISMATCH_FAIL",
+    "BREAKING_MISMATCH_HOST",
     "BREAKING_MISMATCH_KEY",
     "BREAKING_MISMATCH_PR",
     "DELETE_BRANCH_KEY",
@@ -233,6 +236,7 @@ __all__ = [
     "_merge",
     "_merge_directly",
     "_merge_pr_once",
+    "_mismatch_mode",
     "_merge_refusal",
     "_mismatch_signature",
     "_never_delete_branches",

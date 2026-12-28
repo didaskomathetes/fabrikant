@@ -16,7 +16,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from ..steprecords import ExtraRecord
+from .. import connections
+from ..context import TRUNCATED_MARKER
+from ..steprecords import ExtraRecord, RecordKind, extra_record_name, parse_record_kind
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -37,6 +39,8 @@ _FIX_TEMPLATE = (
     "Findings:\n{findings}\n\n"
     "PR diff (context):\n---\n{diff}\n---\n"
 )
+# Fixed English fallback inside the fix prompt (model prompts never depend on FABRIKANT_LANG).
+NO_FINDINGS_FOR_PROMPT = "- (no findings)"
 PENDING_FIX_CTX = "pr_review_pending_fix"
 DEFAULT_FIX_TIMEOUT_S = 1800  # Agent session of a fix round (instead of agent default; local models are slow)
 DEFAULT_FIX_CHECK_TIMEOUT_S = 900  # per fix_checks command (lint/test)
@@ -54,21 +58,15 @@ def _extras(ctx: dict) -> list[ExtraRecord]:
     return ctx.setdefault(_EXTRAS_CTX, [])
 
 
-def _next_extra_name(ctx: dict, step_name: str, kind: str) -> str:
-    """Next numbered record name for ``kind`` (continues stored records after a resume)."""
+def _next_extra_name(ctx: dict, step_name: str, kind: RecordKind) -> str:
+    """Next numbered English record name for ``kind`` (counts stored and current records of that kind)."""
     existing = ctx.get("_step_existing_extras") or []
-    names = [str(e.get("name") or "") if isinstance(e, dict) else str(getattr(e, "name", "")) for e in existing]
-    names += [str(e.name) for e in _extras(ctx)]
-
-    def record_name(n: int) -> str:
-        if kind == "fix":
-            return _pr().t("steps.pr_review.fix_record_name", step_name=step_name, n=n)
-        return _pr().t("steps.pr_review.check_record_name", step_name=step_name, n=n)
-
-    n = 1
-    while record_name(n) in names:
-        n += 1
-    return record_name(n)
+    stored_kinds = [
+        parse_record_kind(e.get("kind")) if isinstance(e, dict) else getattr(e, "kind", None) for e in existing
+    ]
+    kinds = stored_kinds + [e.kind for e in _extras(ctx)]
+    n = 1 + sum(record_kind == kind for record_kind in kinds)
+    return extra_record_name(step_name, kind, n)
 
 
 def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
@@ -122,29 +120,51 @@ def _fix_record_output(output: str, changed: list[str], outcome: str) -> str:
 def _record_fix(extras: list[ExtraRecord], idx: int, res: dict, duration: float, output: str, summary: str) -> None:
     """Replace a fix-session record once its commit/push outcome is known."""
     extras[idx] = ExtraRecord.from_result(
-        extras[idx].name, extras[idx].type, {**res, "output": output, "summary": summary}, duration
+        extras[idx].name,
+        extras[idx].type,
+        {**res, "output": output, "summary": summary},
+        duration,
+        kind=extras[idx].kind,
     )
 
 
 def _fix_step(ctx: dict, step: dict) -> dict:
-    """Step def of the fix round: builder backend/model instead of reviewer (ADR 0010)."""
-    backend = (
-        step.get("fix_backend")
-        or ctx.get("last_agent_backend")
-        or os.environ.get("FABRIKANT_AGENT_BACKEND")
-        or step.get("backend")
-        or _pr().DEFAULT_REVIEW_BACKEND
-    )
-    # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL.
-    model = step.get("fix_model") or ctx.get("last_agent_model") or ""
-    variant = step.get("fix_variant") or ctx.get("last_agent_variant") or ""
-    return {
+    """Step def of the fix round: builder backend/model/connection instead of reviewer (ADR 0010).
+
+    ``step`` is the resolved reviewer step. Its connection fields stay only if the fix round runs on the reviewer's
+    backend and they are not another account's: a secret never reaches a backend it was not resolved for.
+    On another backend than the builder's (without one: the reviewer's), the builder's model and variant do not
+    apply: ``fix_model``/``fix_variant`` win, otherwise the backend's default connection supplies the model."""
+    builder_backend = str(ctx.get("last_agent_backend") or "").strip()
+    builder_connection = str(ctx.get(connections.BUILDER_CONNECTION_VAR) or "").strip()
+    reviewer_backend = str(step.get("backend") or _pr().DEFAULT_REVIEW_BACKEND).strip()
+    backend = str(
+        step.get("fix_backend") or builder_backend or os.environ.get("FABRIKANT_AGENT_BACKEND") or reviewer_backend
+    ).strip()
+    another_backend = backend != (builder_backend or reviewer_backend or backend)
+    if another_backend:
+        model = step.get("fix_model") or ""
+        variant = step.get("fix_variant") or ""
+    else:
+        # Empty model → _step_agent_backend falls back to FABRIKANT_AGENT_MODEL.
+        model = step.get("fix_model") or ctx.get("last_agent_model") or ""
+        variant = step.get("fix_variant") or ctx.get("last_agent_variant") or ""
+    out = {
         **step,
-        "backend": str(backend).strip(),
+        "backend": backend,
         "model": str(model).strip(),
         "variant": str(variant).strip(),
         "timeout": int(step.get("fix_timeout") or _pr().DEFAULT_FIX_TIMEOUT_S),
     }
+    if another_backend:
+        # Another backend than the builder's (without one: the reviewer's): that backend's default connection.
+        return connections.apply_to_step(connections.without_connection(out))
+    if builder_connection:
+        return connections.apply_to_step({**connections.without_connection(out), "connection": builder_connection})
+    if builder_backend and (step.get("connection") or reviewer_backend != backend):
+        # The builder ran without a connection; the reviewer's belongs to another account or backend.
+        return connections.without_connection(out)
+    return out
 
 
 def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
@@ -174,10 +194,11 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
             )
         _extras(ctx).append(
             ExtraRecord.from_result(
-                _next_extra_name(ctx, step_name, "check"),
+                _next_extra_name(ctx, step_name, RecordKind.CHECK),
                 "shell",
                 {**res, "summary": check_summary},
                 dur,
+                kind=RecordKind.CHECK,
             )
         )
         if not ok:
@@ -278,7 +299,7 @@ def _fix_round_no_changes(
     findings_line = _pr()._cap(_pr()._summarize_findings(findings), 800)
     what = _pr()._cap(
         _pr().t("steps.pr_review.pr_review_fix_round_human_what", findings=findings_line),
-        step_run.TEXT_MAX_CHARS - len(_pr().t("context.truncated")),
+        step_run.TEXT_MAX_CHARS - len(TRUNCATED_MARKER),
     )
     return {
         "ok": True,
@@ -347,14 +368,17 @@ def _fix_round(
     pushed without an extra engine commit, while uncommitted changes are committed by the engine.
     When ``extra_name`` is given, the session is recorded as a visible extra record (agent output,
     changed files captured before and after the session, usage, duration and commit/push outcome)."""
-    flist = _pr()._format_findings(findings) or _pr().t("steps.pr_review.no_findings")
+    flist = _pr()._format_findings(findings) or NO_FINDINGS_FOR_PROMPT
     prompt = (
         _pr()._FIX_TEMPLATE.replace("{findings}", flist).replace("{diff}", _pr()._cap(diff))
         + _pr()._requirements(ctx)
         + _pr().render_extra_context(ctx, step, emit)
     )
     prompt = _pr().with_human_decision(prompt, ctx)
-    fix_step = _pr()._fix_step(ctx, step)
+    try:
+        fix_step = _pr()._fix_step(ctx, step)
+    except connections.InvalidConnection as e:
+        return _pr().failed(str(e), _pr().FailureKind.ENVIRONMENT)
     base = ctx["workdir"]
     before = _snapshot_files(ctx, base)
     head_before = _pr()._git(ctx, base, "rev-parse", "HEAD")
@@ -374,6 +398,7 @@ def _fix_round(
                 "summary": str(res.get("summary") or ""),
             },
             agent_duration,
+            kind=RecordKind.FIX,
         )
         extras.append(record)
         idx = len(extras) - 1
@@ -519,7 +544,7 @@ def _resume_pending_fix(
         ctx,
         step,
         emit,
-        extra_name=_pr()._next_extra_name(ctx, step_name, "fix"),
+        extra_name=_pr()._next_extra_name(ctx, step_name, RecordKind.FIX),
         provider=dev_provider,
         repo=repo,
         pr_number=pr_number,

@@ -1,11 +1,14 @@
 """Git worktrees, lease files, GitHub identity/API helpers and generic HTTP POST.
 
-Public facade split into focused sibling modules: git worktree/branch lifecycle and remote
-sync in :mod:`fabrikant.gitops_worktree`, lease files/heartbeat leases/orphan cleanup in
-:mod:`fabrikant.gitops_lease`, GitHub identity/token/environment resolution and the ``gh``
-wrapper in :mod:`fabrikant.gitops_github`, and GitHub REST/diff plus generic HTTP helpers
-in :mod:`fabrikant.gitops_http`. Every moved name is re-exported here as the identical
-object; patchable collaborators are resolved through this facade at call time.
+Public facade split into focused sibling modules in this package: git worktree/branch
+lifecycle and remote sync in :mod:`fabrikant.gitops.worktree`, lease files/heartbeat
+leases/orphan cleanup in :mod:`fabrikant.gitops.lease`, GitHub identity/token/environment
+resolution and the ``gh`` wrapper in :mod:`fabrikant.gitops.github`, GitHub REST/diff plus
+generic HTTP helpers in :mod:`fabrikant.gitops.http`, git network authentication in
+:mod:`fabrikant.gitops.auth`, hardened git environments in :mod:`fabrikant.gitops.env` and
+whole-worktree staging in :mod:`fabrikant.gitops.stage`. Every moved name is re-exported
+here as the identical object; patchable collaborators are resolved through this facade at
+call time. The former top-level module paths are thin compatibility aliases.
 """
 
 from __future__ import annotations
@@ -33,11 +36,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TypeGuard, cast
 
-from . import config, httpsafe, netretry
-from .failures import GitError, GitPermissionRefused, SetupError, git_permission_refusal
-from .filelock import locked
-from .gitenv import hardened_git_env
-from .gitops_github import (
+from .. import config, httpsafe, netretry
+from ..failures import GitError, GitPermissionRefused, SetupError, git_permission_refusal
+from ..filelock import locked
+from ..i18n import t
+from ..safepath import path_below
+from ..secrets import _redact
+from .env import hardened_git_env
+from .github import (
     _GH_WRAPPER_TEMPLATE,
     _INSTALLATION_TOKEN_LIFETIME_S,
     COMMIT_VIA_API,
@@ -51,6 +57,7 @@ from .gitops_github import (
     GH_TOKEN_ENV,
     GH_WRAPPER_DIR,
     GITHUB_API,
+    GITHUB_TOKEN_VARS,
     IDENTITY_ENV_VARS,
     PROJECT_ENV_FILE_VAR,
     SPEC_COMMIT_VIA_KEY,
@@ -68,6 +75,7 @@ from .gitops_github import (
     cleared_tokens,
     commit_via,
     github_env,
+    identity_env,
     parse_token_expiry,
     process_env,
     project_github,
@@ -80,7 +88,7 @@ from .gitops_github import (
     token_overrides,
     token_source,
 )
-from .gitops_http import (
+from .http import (
     GH_DEPENDENCIES_PER_PAGE,
     GH_DEPENDENCY_KINDS,
     _gh_api,
@@ -89,7 +97,7 @@ from .gitops_http import (
     _gh_request,
     _http_post,
 )
-from .gitops_lease import (
+from .lease import (
     HeartbeatLease,
     LeaseHeldError,
     LeaseInfo,
@@ -124,7 +132,7 @@ from .gitops_lease import (
 
 # Extracted slices (see the module docstrings there); re-exported so every existing
 # `fabrikant.gitops` import site and tests' monkeypatch targets keep resolving unchanged.
-from .gitops_worktree import (
+from .worktree import (
     DETACHED_HEAD,
     GIT_NET_TIMEOUT_S,
     HARNESS_EXCLUDES,
@@ -158,9 +166,6 @@ from .gitops_worktree import (
     worktree_branch,
     worktree_roots,
 )
-from .i18n import t
-from .safepath import path_below
-from .secrets import _redact
 
 __all__ = [
     "COMMIT_VIA_API",
@@ -178,6 +183,7 @@ __all__ = [
     "GH_TOKEN_ENV",
     "GH_WRAPPER_DIR",
     "GITHUB_API",
+    "GITHUB_TOKEN_VARS",
     "IDENTITY_ENV_VARS",
     "GIT_NET_TIMEOUT_S",
     "GitError",
@@ -261,6 +267,7 @@ __all__ = [
     "exclude_harness_dirs_locally",
     "git_permission_refusal",
     "github_env",
+    "identity_env",
     "hardened_git_env",
     "httpsafe",
     "json",

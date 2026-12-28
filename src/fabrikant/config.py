@@ -9,6 +9,7 @@ via `monkeypatch.setattr(fabrikant.config, "RUNS_DIR", …)`.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -22,8 +23,12 @@ from pathlib import Path
 
 from .i18n import t
 
+_logger = logging.getLogger(__name__)
+
 # The canonical GitHub host (provider selection, git authentication).
 GITHUB_HOST = "github.com"
+# GitHub's address for SSH through the HTTPS port.
+GITHUB_SSH_HOST = "ssh.github.com"
 
 # Read-only assets (web UI, loop templates, relay prompts, example specs) ship inside the package (ADR 0069).
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -211,6 +216,10 @@ SPEC_GLOBS = ("*.fabrikant.yaml", "*.fabrikant.json")
 TARGET_SPEC_RELPATHS = (TARGET_SPEC_RELPATH,)
 REGISTRY_FILE = DATA_DIR / "state" / "registered-projects.json"
 TEMPLATE_SUFFIX = ".loop.yaml"
+#: Optional bundled-template field carrying its default retry policy (ADR 0036 amendment 2026-12-24).
+TEMPLATE_RETRY_DEFAULT_KEY = "default_retry"
+#: Internal expanded-spec map `loop name -> default policy`; survives expansion, not a user field.
+TEMPLATE_RETRY_DEFAULTS_KEY = "_retry_defaults"
 # Worktree lease (ADR 0028): a live lease must never expire while its run is running.
 # Invariant: WORKTREE_LEASE_TIMEOUT_S > heartbeat interval + buffer.
 # The cleanup holds the project-wide lock (`<project>.lock`) only for the short
@@ -261,6 +270,8 @@ HARNESS_DIR = ".fabrikant-session"
 HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"  # NOSONAR # loopback bind default
+#: The release that changes the defaults fabrikant announces with a warning today.
+NEXT_DEFAULTS_RELEASE = "0.6.0"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
 # Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).
@@ -297,6 +308,29 @@ LOG_LEVEL_ENV = "FABRIKANT_LOG_LEVEL"
 LOG_FORMAT_ENV = "FABRIKANT_LOG_FORMAT"
 # Orchestrator kill-switch (fabrikant.observability_live, ADR 0091 decision 5): `off`, `pause` or `stop`.
 KILL_SWITCH_ENV = "FABRIKANT_KILL_SWITCH"
+# Shell-step progress sampling (fabrikant.step_progress, #673): seconds between samples; 0 = disabled (default).
+STEP_PROGRESS_INTERVAL_ENV = "FABRIKANT_STEP_PROGRESS_INTERVAL"
+DEFAULT_STEP_PROGRESS_INTERVAL_S = 0.0
+
+
+def configured_step_progress_interval(environ: Mapping[str, str] | None = None) -> float:
+    """Sampling interval in seconds of shell-step progress (``FABRIKANT_STEP_PROGRESS_INTERVAL``).
+
+    Unset/empty or ``0`` disables sampling (the default, unchanged behaviour). An invalid value logs a
+    warning naming the setting and keeps sampling off instead of failing a run."""
+    raw = (os.environ if environ is None else environ).get(STEP_PROGRESS_INTERVAL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_STEP_PROGRESS_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _logger.warning("%s", t("config.step_progress_interval_invalid", env=STEP_PROGRESS_INTERVAL_ENV, value=raw))
+        return DEFAULT_STEP_PROGRESS_INTERVAL_S
+    return value
+
+
 STEP_TYPES = (
     "shell",
     "git",
@@ -603,7 +637,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_WORKTREES", _G, "Root of the run worktrees", "`$XDG_STATE_HOME/fabrikant/worktrees/<installation>`"
     ),
-    EnvVar("FABRIKANT_LANG", _G, "Language of CLI and server messages: `en` or `de`", "`en`"),
+    EnvVar(
+        "FABRIKANT_LANG",
+        _G,
+        "Language of user-facing CLI and server messages: `en` or `de` "
+        "(model prompts, system prompts and MCP instructions stay English)",
+        "`en`",
+    ),
     EnvVar("FABRIKANT_PROFILE", _G, "Deployment profile: `homelab` or `cloud` (`--profile` wins)", "`homelab`"),
     EnvVar(
         "FABRIKANT_LOG_LEVEL", _G, "Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`)", "`INFO`"
@@ -620,6 +660,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back "
         "until it re-arms) or `stop` (held back until restart)",
         "`off`",
+    ),
+    EnvVar(
+        "FABRIKANT_STEP_PROGRESS_INTERVAL",
+        _G,
+        "Seconds between shell-step progress samples (output activity bytes/age and CPU rate, issue #673); "
+        "`0` disables sampling",
+        "`0`",
     ),
     EnvVar(
         "FABRIKANT_TRIGGERS",
@@ -652,6 +699,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
     EnvVar("FABRIKANT_SESSION_TTL", _S, "Lifetime of a login session in seconds (at least 60)", "`28800`"),
+    EnvVar(
+        "FABRIKANT_COOKIE_NAME",
+        _S,
+        "Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`); "
+        "with secure cookies the default becomes `__Host-fabrikant_session` in 0.6.0",
+        "`fabrikant_session`",
+    ),
     EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),
     EnvVar("FABRIKANT_OIDC_ISSUER", _S, "OIDC issuer URL (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_ID", _S, "OIDC client ID (required for `oidc`)"),
@@ -846,7 +900,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_MEMORY_GATEWAY_URL",
         _L,
         "Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token "
-        "(#632)",
+        "(#632) and registering it as the opencode session's remote MCP server (`<url>/mcp`, #670); the sandbox uses "
+        "the same URL, so it must be reachable from there too",
     ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
@@ -913,6 +968,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
+    EnvVar(
+        "FABRIKANT_K8S_API_REQUIRED",
+        _X,
+        "Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, "
+        "`false` = it logs a warning and starts",
+        "`true`",
+    ),
     EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
     EnvVar("FABRIKANT_K8S_RUN_JOB_IMAGE", _X, "Kubernetes run job: image of the orchestrator container"),
     EnvVar(
@@ -978,6 +1040,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_RUN_REQUEST",
         _X,
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_SANDBOX_AGENT_ID",
+        _X,
+        "Marker of one sandbox run on the agent's processes, used to stop all of them",
         internal=True,
     ),
     EnvVar("FABRIKANT_SANDBOX_IMAGE", _X, "Image of the agent containers", "`fabrikant/agent-sandbox:latest`"),
@@ -1068,8 +1136,25 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _H,
         "Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do",
     ),
-    EnvVar("FABRIKANT_GITLAB_HOST", _H, "GitLab host (the spec's `gitlab_host` wins)", "`gitlab.com`"),
-    EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token", secret=True),
+    EnvVar(
+        "FABRIKANT_GITLAB_HOST",
+        _H,
+        "GitLab host fallback (order: URL in the step's `repo`, `gitlab_host`, URL in `github`, this variable, `gitlab.com`)",
+        "`gitlab.com`",
+    ),
+    EnvVar("FABRIKANT_GITLAB_TOKEN", _H, "GitLab token (fallback for every role)", secret=True),
+    EnvVar(
+        "FABRIKANT_GITLAB_BUILDER_TOKEN",
+        _H,
+        "GitLab project access token for the builder (`dev`) role",
+        secret=True,
+    ),
+    EnvVar(
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN",
+        _H,
+        "GitLab project access token for the reviewer (`reviewer`) role",
+        secret=True,
+    ),
     EnvVar("FABRIKANT_GITLAB_TOKEN_FILE", _H, "File holding the GitLab token", "`~/.config/gitlab/token`"),
     EnvVar(
         "FABRIKANT_HOSTING",

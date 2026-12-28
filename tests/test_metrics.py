@@ -20,11 +20,14 @@ def clean_registry():
     """Isolates the global counter registry (snapshot + restore)."""
     saved = list(metrics._counters)
     saved_h = list(metrics._histograms)
+    saved_g = list(metrics._gauges)
     metrics._counters.clear()
     metrics._histograms.clear()
+    metrics._gauges.clear()
     yield metrics
     metrics._counters[:] = saved
     metrics._histograms[:] = saved_h
+    metrics._gauges[:] = saved_g
 
 
 def test_escape_label_value_backslash_quote_newline():

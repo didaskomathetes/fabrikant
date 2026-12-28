@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -468,6 +470,243 @@ def test_grafted_exchange_keeps_only_the_history_above_the_merge_base(tmp_path):
         )
     finally:
         sandbox.discard_exchange(ex, str(repo))
+
+
+def _raw_commit(repo: Path, tree: str, parent: str | tuple[str, ...], headers: bytes, message: bytes = b"raw\n") -> str:
+    """Write a commit object with arbitrary headers (even ones Git would refuse to create itself)."""
+    parents = (parent,) if isinstance(parent, str) else parent
+    body = f"tree {tree}\n".encode() + b"".join(f"parent {p}\n".encode() for p in parents) + headers + b"\n" + message
+    p = subprocess.run(
+        ["git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally"],
+        cwd=repo,
+        input=body,
+        capture_output=True,
+        check=True,
+    )
+    return p.stdout.decode().strip()
+
+
+def test_rebuilt_commits_keep_author_committer_and_dates(tmp_path):
+    """Short exchange with extra refs: rebuilt commits keep the author, committer and both dates."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    base = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    tree = _sh(wt, "git", "rev-parse", f"{base}^{{tree}}").strip()
+    extra = _raw_commit(
+        wt,
+        tree,
+        base,
+        b"author Extra Author <extra@example.com> 1700000200 +0300\n"
+        b"committer Extra Committer <extra-c@example.com> 1700000201 -0400\n",
+        b"extra\n",
+    )
+    state = _raw_commit(
+        wt,
+        tree,
+        base,
+        b"author State Author <state@example.com> 1700000000 +0200\n"
+        b"committer State Committer <state-c@example.com> 1700000100 -0500\n",
+        b"state\n",
+    )
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", extra)
+    _sh(wt, "git", "update-ref", "refs/heads/main", state)
+    _sh(wt, "git", "reset", "-q", "--hard", state)
+    ex = sandbox.prepare_exchange("rebuilt-identities", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/origin/main:refs/remotes/origin/main",
+        )
+        fmt = "--format=%an|%ae|%ad|%cn|%ce|%cd"
+        for original, rebuilt in ((state, "refs/heads/base"), (extra, "refs/remotes/origin/main")):
+            want = _sh(wt, "git", "show", "-s", fmt, "--date=raw", original).strip()
+            got = _sh(clone, "git", "show", "-s", fmt, "--date=raw", rebuilt).strip()
+            assert got == want
+        assert _sh(clone, "git", "show", "-s", "--format=%an|%cn", "refs/heads/base^").strip() == (
+            "fabrikant-sandbox|fabrikant-sandbox"
+        )  # the boundary keeps the sandbox identity
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
+
+
+def test_rebuilt_commits_fall_back_on_bad_identities_and_keep_non_utf8_names(tmp_path):
+    """Unreadable or refused identities fall back to the sandbox part by part; non-UTF-8 names stay."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    base = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    tree = _sh(wt, "git", "rev-parse", f"{base}^{{tree}}").strip()
+    commits = [
+        _raw_commit(
+            wt,
+            tree,
+            base,
+            b"author Bad\xff Name <bad@example.com> 1700000001 +0200\ncommitter C1 <c1@example.com> 1700000002 -0300\n",
+        ),
+    ]
+    for headers in (
+        b"author  <still@example.com> 1700000003 +0200\ncommitter C2 <c2@example.com> 1700000004 +0100\n",
+        b"author Only Name <> bad +0200\ncommitter C3 <c3@example.com> 1700000006 +0000\n",
+        b"author Broken\ncommitter C4 <c4@example.com> 1700000008 +0000\n",
+        b"author Name 1700000010 +0000\ncommitter C5 <c5@example.com> 1700000012 +0000\n",
+        b"author A <x@y> <x@y> 1700000000 +0000\ncommitter C6 <c6@example.com> 1700000014 +0000\n",
+        b"author Zero <z@example.com> 01700000000 +0000\ncommitter C7 <c7@example.com> 1700000016 +0000\n",
+        b"author Negative <neg@example.com> -1 +0000\ncommitter C8 <c8@example.com> 1700000018 +0000\n",
+        b"author Overflow <over@example.com> 99999999999999999999 +0000\n"
+        b"committer C9 <c9@example.com> 1700000020 +0000\n",
+    ):
+        commits.append(_raw_commit(wt, tree, commits[-1], headers))
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", base)
+    _sh(wt, "git", "update-ref", "refs/heads/main", commits[-1])
+    _sh(wt, "git", "reset", "-q", "--hard", commits[-1])
+    ex = sandbox.prepare_exchange("bad-identities", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
+        shas = _sh(clone, "git", "log", "--reverse", "--format=%H", "refs/heads/base").split()
+        assert len(shas) == len(commits) + 1
+        rebuilt = [
+            subprocess.run(
+                ["git", "show", "-s", "--format=%an|%ae|%ad|%cn|%ce|%cd", "--date=raw", sha],
+                cwd=clone,
+                capture_output=True,
+                check=True,
+            ).stdout.strip()
+            for sha in shas
+        ]
+        sandbox_ident = b"fabrikant-sandbox|sandbox@fabrikant.invalid"
+        assert rebuilt[0] == sandbox_ident + b"|" + rebuilt[0].split(b"|", 2)[2]  # boundary: sandbox name/email
+        assert rebuilt[1] == b"Bad\xff Name|bad@example.com|1700000001 +0200|C1|c1@example.com|1700000002 -0300"
+        assert rebuilt[2] == (
+            b"fabrikant-sandbox|still@example.com|1700000003 +0200|C2|c2@example.com|1700000004 +0100"
+        )
+        assert rebuilt[3].split(b"|")[:2] == [b"Only Name", b"sandbox@fabrikant.invalid"]
+        assert re.fullmatch(rb"-?\d+ [+-]\d{4}", rebuilt[3].split(b"|")[2])
+        assert rebuilt[3].split(b"|")[3:] == [b"C3", b"c3@example.com", b"1700000006 +0000"]
+        assert rebuilt[4] == sandbox_ident + b"|" + rebuilt[4].split(b"|", 2)[2]
+        assert rebuilt[4].split(b"|")[3:] == [b"C4", b"c4@example.com", b"1700000008 +0000"]
+        assert rebuilt[5] == sandbox_ident + b"|" + rebuilt[5].split(b"|", 2)[2]
+        assert rebuilt[5].split(b"|")[3:] == [b"C5", b"c5@example.com", b"1700000012 +0000"]
+        assert rebuilt[6] == b"A x@y|x@y|1700000000 +0000|C6|c6@example.com|1700000014 +0000"
+        valid_date = rb"(?:0|[1-9][0-9]{0,17}) [+-][0-9]{4}"
+        for index, original_date in ((7, b"01700000000 +0000"), (8, b"-1 +0000"), (9, b"99999999999999999999 +0000")):
+            parts = rebuilt[index].split(b"|")
+            assert parts[1] != original_date
+            assert re.fullmatch(valid_date, parts[2])
+            assert parts[3:] == [
+                f"C{index}".encode(),
+                f"c{index}@example.com".encode(),
+                f"{1700000016 + 2 * (index - 7)} +0000".encode(),
+            ]
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
+
+
+def test_rebuilt_commit_keeps_encoding_header(tmp_path):
+    """A legacy-encoded commit keeps its encoding header, so `%an` and the message render the same."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    base = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    tree = _sh(wt, "git", "rev-parse", f"{base}^{{tree}}").strip()
+    encoded = _raw_commit(
+        wt,
+        tree,
+        base,
+        b"author J\xf6rg <jorg@example.com> 1700000000 +0000\n"
+        b"committer C <c@example.com> 1700000001 +0000\n"
+        b"encoding ISO-8859-1\n",
+        b"caf\xe9\n",
+    )
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", base)
+    _sh(wt, "git", "update-ref", "refs/heads/main", encoded)
+    _sh(wt, "git", "reset", "-q", "--hard", encoded)
+    ex = sandbox.prepare_exchange("encoding", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(clone, "git", "fetch", "-q", str(ex.in_bundle), f"+{ex.ref}:refs/heads/base")
+        fmt = "--format=%an|%ae|%ad|%cn|%ce|%cd|%B"
+        want = _sh(wt, "git", "show", "-s", fmt, "--date=raw", encoded)
+        got = _sh(clone, "git", "show", "-s", fmt, "--date=raw", "refs/heads/base")
+        assert got == want
+        raw = subprocess.run(
+            ["git", "cat-file", "commit", "refs/heads/base"], cwd=clone, capture_output=True, check=True
+        ).stdout
+        assert b"encoding ISO-8859-1\n" in raw
+        assert b"author J\xf6rg <jorg@example.com>" in raw
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
+
+
+def test_rebuilt_merge_with_both_parents_at_boundary_has_one_parent(tmp_path):
+    """A `--no-ff` merge whose parents both map to the boundary keeps one parent, tree and message."""
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    _sh(wt, "git", "init", "-q", "-b", "main")
+    _sh(wt, "git", "config", "user.name", "t")
+    _sh(wt, "git", "config", "user.email", "t@t")
+    (wt / "a.txt").write_text("a\n")
+    _sh(wt, "git", "add", "-A")
+    _sh(wt, "git", "commit", "-q", "-m", "base")
+    _sh(wt, "git", "checkout", "-q", "-b", "feature")
+    (wt / "a.txt").write_text("feature\n")
+    _sh(wt, "git", "commit", "-q", "-am", "feature")
+    feature = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    _sh(wt, "git", "checkout", "-q", "main")
+    _sh(wt, "git", "merge", "-q", "--no-ff", "-m", "merge feature", "feature")
+    merge = _sh(wt, "git", "rev-parse", "HEAD").strip()
+    merge_tree = _sh(wt, "git", "rev-parse", f"{merge}^{{tree}}").strip()
+    merge_message = _sh(wt, "git", "show", "-s", "--format=%B", merge)
+    _sh(wt, "git", "update-ref", "refs/remotes/origin/main", merge)
+    _sh(wt, "git", "reset", "-q", "--hard", feature)
+    ex = sandbox.prepare_exchange("merge-parents", str(wt), ("refs/remotes/origin/main",))
+    try:
+        clone = tmp_path / "clone"
+        clone.mkdir()
+        _sh(clone, "git", "init", "-q")
+        _sh(
+            clone,
+            "git",
+            "fetch",
+            "-q",
+            str(ex.in_bundle),
+            f"+{ex.ref}:refs/heads/base",
+            "+refs/remotes/origin/main:refs/remotes/origin/main",
+        )
+        fields = _sh(clone, "git", "rev-list", "--parents", "-n", "1", "refs/remotes/origin/main").split()
+        assert fields[1:] == [_sh(clone, "git", "rev-parse", "refs/heads/base").strip()]
+        assert _sh(clone, "git", "rev-parse", "refs/remotes/origin/main^{tree}").strip() == merge_tree
+        assert _sh(clone, "git", "show", "-s", "--format=%B", "refs/remotes/origin/main") == merge_message
+    finally:
+        sandbox.discard_exchange(ex, str(wt))
 
 
 def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
@@ -1153,6 +1392,44 @@ def test_finish_exchange_reports_oserror_instead_of_raising(repo, monkeypatch):
     assert not ex.tmpdir.exists()
 
 
+def test_stop_exchange_without_session_and_stop_errors(repo, tmp_path):
+    no_session = sandbox.Exchange(tmpdir=tmp_path / "no-session", base="", ref="refs/x")
+    assert sandbox.stop_exchange(no_session) is None
+    ex = sandbox.Exchange(tmpdir=tmp_path / "stop-err", base="", ref="refs/y", session_id="sid")
+    error = sandbox.stop_exchange(ex, lambda sid: (_ for _ in ()).throw(OSError("down")))
+    assert isinstance(error, sandbox.SandboxError) and "down" in str(error)
+    rejected = sandbox.stop_exchange(ex, lambda sid: (_ for _ in ()).throw(sandbox.SandboxError("refused")))
+    assert isinstance(rejected, sandbox.SandboxError) and "refused" in str(rejected)
+
+
+def test_finish_exchange_unexpected_stop_error_still_discards(repo):
+    ex = sandbox.prepare_exchange("sid-stop-boom", str(repo))
+    with pytest.raises(RuntimeError, match="boom"):
+        sandbox.finish_exchange(ex, str(repo), stop=lambda sid: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert not ex.tmpdir.exists()
+
+
+def test_apply_result_apply_failure_leaves_worktree_and_merge_state_unchanged(repo, tmp_path):
+    """A host apply that fails (conflict with a local change) rolls back the pending merge state and
+    leaves the worktree exactly as before the takeover; the exchange is dropped by finish_host."""
+    ex = sandbox.prepare_exchange("sid-apply-fail", str(repo))
+    clone = _container_clone(ex, repo, tmp_path)
+    (clone / "a.txt").write_text("agent\n")
+    _bundle_container_result(ex, clone)
+    for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"):
+        (repo / ".git" / name).write_text("stale\n", encoding="ascii")
+    (repo / "a.txt").write_text("local\n")  # conflicts with the result patch (base: one)
+    before = _sh(repo, "git", "status", "--porcelain")
+    error = sandbox.finish_host(ex, str(repo))
+    assert isinstance(error, sandbox.SandboxError)
+    assert (repo / "a.txt").read_text() == "local\n"
+    assert _sh(repo, "git", "status", "--porcelain") == before
+    for name in ("MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"):
+        assert (repo / ".git" / name).read_text(encoding="ascii") == "stale\n"
+    assert not ex.tmpdir.exists()
+    assert _sh(repo, "git", "for-each-ref", "refs/fabrikant") == ""
+
+
 def test_result_with_symlink_is_rejected(repo):
     ex = sandbox.prepare_exchange("sid-link", str(repo))
     _forge_result_head(ex, repo, f"120000 blob {_blob(repo, '/root/.config/fabrikant/fabrikant.env')}\tlink\n", ex.base)
@@ -1201,6 +1478,56 @@ def _local_container(monkeypatch, tmp_path: Path) -> None:
 
     monkeypatch.setattr(sandbox, "render_docker_cmd", render)
     monkeypatch.setattr(sandbox, "docker_cli_env", lambda env: {**os.environ, **env, "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+def test_entrypoint_restores_sigint_and_sigquit_for_the_agent(repo, tmp_path):
+    """A background command in a non-interactive shell inherits SIG_IGN for INT/QUIT; the agent must
+    see the default handlers instead so Ctrl+C-style signals and `kill -INT` work inside the sandbox."""
+    ex = sandbox.prepare_exchange("sid-signals", str(repo))
+    agent = (
+        "python3 -c 'import signal; "
+        "print(signal.getsignal(signal.SIGINT) is signal.default_int_handler, "
+        "signal.getsignal(signal.SIGQUIT) is signal.SIG_DFL)'"
+    )
+    try:
+        p = _run_container(ex, tmp_path, agent)
+        assert p.returncode == 0, p.stderr
+        assert p.stdout.strip() == b"True True"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
+
+
+def test_entrypoint_starts_agent_without_default_signal_when_env_lacks_it(repo, tmp_path):
+    """Images with an older env (no --default-signal) still run the command and keep its exit code."""
+    real_env = shutil.which("env")
+    assert real_env is not None
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_env = bin_dir / "env"
+    fake_env.write_text(
+        f'#!/bin/sh\ncase "$1" in --default-signal=*) exit 125 ;; esac\nexec {shlex.quote(real_env)} "$@"\n'
+    )
+    fake_env.chmod(0o755)
+    ex = sandbox.prepare_exchange("sid-old-env", str(repo))
+    script = sandbox.entrypoint_script(
+        work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    try:
+        p = subprocess.run(
+            ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", "printf 'ran'; exit 7"],
+            env=env,
+            capture_output=True,
+        )
+        assert p.returncode == 7, p.stderr
+        assert p.stdout == b"ran"
+    finally:
+        sandbox.discard_exchange(ex, str(repo))
 
 
 def test_entrypoint_ref_writing_commands_carry_an_identity():
@@ -1536,6 +1863,58 @@ def test_docker_runtime_without_identity_gets_no_token_from_step_env(tmp_path, m
     assert gitops.token_source(env) == ("", "")
 
 
+@pytest.mark.parametrize("host", ["github", "gitlab"])
+def test_docker_identity_delivery_matches_host(tmp_path, monkeypatch, host):
+    """A GitLab project mounts no GitHub token dir into Docker; GitHub keeps the token refresher."""
+    from fabrikant import gitops
+    from fabrikant.execution import docker
+    from fabrikant.hosting import spec_context
+    from fabrikant.steps import shell as shell_step
+
+    tokens = {
+        "GH_TOKEN": "ambient-gh-token-1234",
+        "GITHUB_TOKEN": "ambient-github-dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "ambient-github-reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "ambient-gitlab-general-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "ambient-gitlab-builder-token-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "ambient-gitlab-reviewer-token-1234",
+    }
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(gitops.ENV_FILE_VAR, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setattr(gitops, "_gh_wrapper_dir", lambda role, path: None)
+    project_dev = "project-github-dev-token-1234"
+    source = tmp_path / "fabrikant.env"
+    source.write_text(f"GITHUB_TOKEN={project_dev}\nGITHUB_REVIEWER_TOKEN=project-github-reviewer-token-1234\n")
+    spec = {"hosting": host, "github_env_file": str(source)}
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="r", session_id="sid")
+    ex.tmpdir.mkdir()
+    runtime = docker.DockerRuntime(refresh_interval=60.0)
+    with spec_context(spec), gitops.project_github(spec):
+        env = shell_step.container_env(gitops.identity_env("dev"), {})
+        token_file, token_key = gitops.token_source(env)
+        try:
+            argv = runtime.command(_cfg(proxy_url=""), "sid", ["true"], ex, env)
+            gh_dir = ex.tmpdir / sandbox.DOCKER_GH_DIR_NAME
+            mount = f"{gh_dir}:{sandbox.DOCKER_GH_DIR}:ro"
+            if host == "gitlab":
+                assert (token_file, token_key) == ("", "")
+                assert mount not in argv
+                assert not gh_dir.exists()
+            else:
+                assert (token_file, token_key) == (str(source), gitops.GH_TOKEN_ENV["dev"])
+                assert mount in argv
+                wrapped = (gh_dir / "bin" / "gh").read_text() == token_refresh.gh_wrapper_script(
+                    sandbox.DOCKER_GH_TOKEN_FILE, sandbox.DOCKER_GH_BIN_DIR
+                )
+                assert wrapped is True
+                token_matches_project = (gh_dir / "token").read_text() == project_dev
+                assert token_matches_project is True
+        finally:
+            runtime.stop("sid")
+
+
 def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, caplog):
     """A non-UTF-8 token file must neither abort start() nor kill the refresh thread."""
     from fabrikant import gitops
@@ -1558,3 +1937,186 @@ def test_docker_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_p
             assert (gh_dir / "token").read_text() == "tok-1"
         finally:
             ref.stop()
+
+
+# --- agent timeout: stop only the agent, keep its work (issue #1077) -------------------------------
+
+
+def _start_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> tuple[subprocess.Popen[bytes], Path]:
+    script = sandbox.entrypoint_script(
+        work_dir=str(tmp_path / "container-work"), in_bundle=str(ex.in_bundle), out_dir=str(ex.out_dir)
+    )
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    p = subprocess.Popen(
+        ["sh", "-c", script, "fabrikant-sandbox", ex.ref, "sh", "-c", agent],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    pidfile = ex.out_dir / sandbox.ENTRYPOINT_PID_NAME
+    deadline = time.monotonic() + 10
+    while not pidfile.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert pidfile.exists()
+    return p, pidfile
+
+
+def test_timeout_stop_keeps_commits_and_uncommitted_changes_and_kills_children(repo, tmp_path):
+    """A timeout signals only the agent: its process tree stops, the entrypoint still exports the
+    result bundle (own commits + uncommitted changes) and the host applies it."""
+    ex = sandbox.prepare_exchange("sid-stop", str(repo))
+    child = tmp_path / "after-stop"
+    agent = (
+        "echo committed > committed.txt && git add committed.txt && "
+        "git -c user.name=a -c user.email=a@a commit -q -m agent; "
+        f"(sleep 0.4; echo late > {child}) & "
+        "printf '\\nuncommitted\\n' >> a.txt; echo ready; sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not (tmp_path / "container-work" / "repo" / "committed.txt").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        deadline = time.monotonic() + 10
+        while (
+            "uncommitted" not in (tmp_path / "container-work" / "repo" / "a.txt").read_text()
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        time.sleep(0.6)
+        assert not child.exists(), "a child of the agent wrote after the stop"
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (repo / "committed.txt").read_text() == "committed\n"
+        assert "uncommitted" in (repo / "a.txt").read_text()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_result_falls_back_to_latest_commit_when_uncommitted_cannot_be_committed(repo, tmp_path):
+    """A leftover git lock makes the result commit fail on a normal end: the bundle still carries the
+    agent's commits, but the failed export is an exchange failure (EX_EXCHANGE)."""
+    ex = sandbox.prepare_exchange("sid-lock", str(repo))
+    agent = (
+        "echo committed > committed.txt && git add committed.txt && "
+        "git -c user.name=a -c user.email=a@a commit -q -m agent && "
+        ": > .git/index.lock && echo uncommitted > b.txt"
+    )
+    p = _run_container(ex, tmp_path, agent)
+    assert p.returncode == sandbox.EX_EXCHANGE, p.stderr
+    assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+    assert sandbox.finish_exchange(ex, str(repo)) is None
+    assert (repo / "committed.txt").read_text() == "committed\n"
+    assert not (repo / "b.txt").exists()
+
+
+def test_timeout_stop_result_falls_back_to_latest_commit_when_uncommitted_cannot_be_committed(repo, tmp_path):
+    """For a stopped agent a failed result commit is not an exchange error: the bundle still carries
+    its commits and the host applies them."""
+    ex = sandbox.prepare_exchange("sid-lock-stop", str(repo))
+    started = tmp_path / "lock-started"
+    agent = (
+        "echo committed > committed.txt && git add committed.txt && "
+        "git -c user.name=a -c user.email=a@a commit -q -m agent && "
+        f": > .git/index.lock && echo uncommitted > b.txt && : > {started} && sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert started.exists()
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+        assert sandbox.finish_exchange(ex, str(repo)) is None
+        assert (repo / "committed.txt").read_text() == "committed\n"
+        assert not (repo / "b.txt").exists()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_timeout_stop_kills_the_agent_pid_when_no_process_carries_the_marker(repo, tmp_path):
+    """Between fork and exec the agent has no marker yet: the running agent pid itself still stops."""
+    ex = sandbox.prepare_exchange("sid-no-marker", str(repo))
+    started = tmp_path / "no-marker-started"
+    agent_pidfile = tmp_path / "no-marker.pid"
+    agent = (
+        f"exec env -u {sandbox.AGENT_MARKER_VAR} sh -c "
+        f"'echo $$ > {shlex.quote(str(agent_pidfile))}; : > {shlex.quote(str(started))}; exec sleep 30'"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while not (started.exists() and agent_pidfile.exists()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert started.exists() and agent_pidfile.exists()
+        agent_pid = int(agent_pidfile.read_text())
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            try:
+                os.kill(agent_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.02)
+        else:
+            pytest.fail(f"agent process {agent_pid} is still alive after the stop")
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_timeout_stop_kills_reparented_and_term_ignoring_processes(repo, tmp_path):
+    """The stop finds agent processes by their inherited run marker, including processes whose parent
+    already exited, and escalates to KILL for a process that ignores TERM."""
+    ex = sandbox.prepare_exchange("sid-orphan", str(repo))
+    started = tmp_path / "stop-started"
+    orphan_pidfile = tmp_path / "orphan.pid"
+    stubborn_pidfile = tmp_path / "stubborn.pid"
+    agent = (
+        f"( sh -c 'echo $$ > {orphan_pidfile}; sleep 30' & )\n"
+        f"( sh -c 'echo $$ > {stubborn_pidfile}; trap \"\" TERM; sleep 30' & )\n"
+        f": > {started}\n"
+        "sleep 30"
+    )
+    p, pidfile = _start_container(ex, tmp_path, agent)
+    try:
+        deadline = time.monotonic() + 10
+        while (
+            not (started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists())
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        assert started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists()
+        os.kill(int(pidfile.read_text()), signal.SIGTERM)
+        p.communicate(timeout=10)
+        assert p.returncode != 0
+        for pidfile in (orphan_pidfile, stubborn_pidfile):
+            pid = int(pidfile.read_text())
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail(f"agent process {pid} is still alive after the stop")
+        assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()

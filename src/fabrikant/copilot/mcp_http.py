@@ -27,6 +27,7 @@ from .. import auth, egress, sandbox
 from ..execution import registry as execution_registry
 from ..i18n import t
 from ..mcp_asgi import (
+    BODY_TOO_LARGE,
     BUDGET,
     FORBIDDEN,
     INVALID_REQUEST,
@@ -47,6 +48,10 @@ from . import tools
 PATH = "/api/chat/mcp"
 #: ``WWW-Authenticate`` realm of a refused request.
 REALM = "fabrikant-chat"
+
+# Fixed English MCP endpoint errors (model inputs never depend on FABRIKANT_LANG).
+_UNAUTHORIZED = "unauthorized: this endpoint takes only the token of a running chat request"
+_BUDGET = "tool-call budget of this chat request used up ({limit} calls)"
 
 log = logging.getLogger("fabrikant.copilot")
 
@@ -69,16 +74,20 @@ def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
     token = bearer_token(headers)
     scope = _scope.resolve(token)
     if scope is None:
-        return _error(401, UNAUTHORIZED, t("copilot.mcp_unauthorized"), auth=True)
+        return _error(401, UNAUTHORIZED, _UNAUTHORIZED, auth=True)
     if len(body) > MAX_BODY_BYTES:
-        return _error(413, INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES))
+        return _error(413, INVALID_REQUEST, BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES))
     called = tool_calls(body)
     if refused := [name for name in called if not tools.permitted(scope, name)]:
         allowed = ", ".join(sorted(scope.tools & tools.tools_for(scope.role)))
-        return _error(403, FORBIDDEN, t("copilot.tool_not_allowed", tool=", ".join(refused), allowed=allowed))
+        return _error(
+            403,
+            FORBIDDEN,
+            tools.TOOL_NOT_ALLOWED.format(tool=", ".join(refused), allowed=allowed),
+        )
     for _ in called:
         if not _scope.charge(token):
-            return _error(429, BUDGET, t("copilot.mcp_budget", limit=scope.max_calls))
+            return _error(429, BUDGET, _BUDGET.format(limit=scope.max_calls))
     resp = _bridge.get().request(lambda: _scope.acting(scope), headers, body)
     # ``tools/list`` names only what the scope's role may call (the calls themselves are refused above).
     return only_tools(resp, lambda name: tools.permitted(scope, name))
@@ -150,7 +159,7 @@ class _ListenerHandler(BaseHTTPRequestHandler):
             self.wfile.write(resp.body)
 
     def _not_found(self) -> None:
-        self._send(_error(404, INVALID_REQUEST, t("api.unknown_route")))
+        self._send(_error(404, INVALID_REQUEST, "unknown route"))
 
     def do_POST(self) -> None:  # noqa: N802 — http.server's name
         # A proxy may forward the absolute form (`POST http://host:port/api/chat/mcp`): compare the path only.
@@ -162,7 +171,7 @@ class _ListenerHandler(BaseHTTPRequestHandler):
         except ValueError:
             length = -1
         if length < 0 or length > MAX_BODY_BYTES:
-            self._send(_error(413, INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES)))
+            self._send(_error(413, INVALID_REQUEST, BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES)))
             return
         self._send(handle(dict(self.headers.items()), self.rfile.read(length) if length else b""))
 

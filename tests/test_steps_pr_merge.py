@@ -1031,10 +1031,9 @@ def test_update_branch_pending_checks_at_deadline_fail_transient(monkeypatch):
     assert "test" in res["summary"] and host.merge_calls == 0
 
 
-def test_update_branch_host_error_without_deadline_raises_runtime_error():
-    update = pr_merge._BranchUpdate(_ChecksHost(), "o/r", 7, 0)  # type: ignore[reportArgumentType]
+def test_wait_host_error_without_deadline_raises_runtime_error():
     with pytest.raises(RuntimeError, match="without a deadline"):
-        update._host_error(RuntimeError("host down"), pr_merge._HostErrorBackoff())
+        pr_merge._wait_host_error(RuntimeError("host down"), 7, 0, None, pr_merge._HostErrorBackoff(), None)
 
 
 def test_wait_before_merge_check_error_at_deadline_is_transient(monkeypatch):
@@ -1060,9 +1059,11 @@ def test_wait_before_merge_check_error_at_deadline_is_transient(monkeypatch):
 def test_update_branch_wait_check_error_at_deadline_is_transient():
     """The post-update wait shares the same check-read host-error timeout classification."""
 
+    error = http_error(503, "u", "Service Unavailable", body=b"{}")
+
     class _FlakyChecks(_ChecksHost):
         def required_checks(self, repo, number):
-            raise http_error(503, "u", "Service Unavailable", body=b"{}")
+            raise error
 
     host = _FlakyChecks()
     update = pr_merge._BranchUpdate(host, "o/r", 7, 1, deadline=time.monotonic() - 1)  # type: ignore[reportArgumentType]
@@ -1071,6 +1072,38 @@ def test_update_branch_wait_check_error_at_deadline_is_transient():
         update._wait_for_checks(host.pr)
     assert exc.value.failure["failure_kind"] == "transient"
     assert "HTTP 503" in exc.value.failure["summary"]
+    assert exc.value.__cause__ is error
+
+
+def test_update_branch_checks_wait_cancel_raises(monkeypatch):
+    """A cancel request during the post-update checks wait ends it at once as canceled."""
+    host = _ChecksHost(
+        pr=PullRequest(
+            7,
+            "t",
+            "",
+            "open",
+            [],
+            "https://host/p/7",
+            "f",
+            NEW,
+            "main",
+            mergeable=True,
+            raw={"mergeable_state": "blocked"},
+        ),
+        checks=[RequiredChecks(head_sha=NEW, pending=("test",))],
+    )
+    update = pr_merge._BranchUpdate(
+        host,  # type: ignore[reportArgumentType]
+        "o/r",
+        7,
+        3600,
+        ctx={"project": "p", "run_id": "r1"},
+    )
+    update.head = NEW
+    monkeypatch.setattr(cancellation, "requested", lambda project, run_id: True)
+    with pytest.raises(cancellation.RunCanceled):
+        update._wait_for_checks(host.pr)
 
 
 def test_update_branch_behind_at_deadline_fails_transient(monkeypatch):

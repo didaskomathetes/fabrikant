@@ -55,6 +55,134 @@ def test_resume_seed_preserves_local_state_and_original_snapshot(tmp_path):
     assert _read(shared / "reviewed-prs.json") == {"1": "local", "2": "other"}
 
 
+def _snapshot(wd):
+    return _read(wd / "state" / agent_state._SNAPSHOT_FILE)
+
+
+def test_pause_merge_makes_local_the_snapshot_so_newer_shared_value_survives(tmp_path):
+    """After a successful merge at a pause, the local version is the snapshot (ADR 0028, issue #50)."""
+    shared = agent_state.shared_dir("p") / "reviewed-prs.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(json.dumps({"1": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "reviewed-prs.json", {"1": "local"})
+
+    agent_state.merge_back("p", wd, snap)  # pause
+    assert _snapshot(wd)["reviewed-prs.json"] == {"1": "local"}
+    assert _read(shared) == {"1": "local"}
+
+    shared.write_text(json.dumps({"1": "newer"}))  # another run writes while paused
+    resumed = agent_state.seed("p", wd)
+    assert resumed["reviewed-prs.json"] == {"1": "local"}
+    agent_state.merge_back("p", wd, resumed)  # resume ends without further local changes
+    assert _read(shared) == {"1": "newer"}
+
+
+def test_change_after_pause_wins_over_newer_shared_value(tmp_path):
+    shared = agent_state.shared_dir("p") / "reviewed-prs.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(json.dumps({"1": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "reviewed-prs.json", {"1": "before"})
+    agent_state.merge_back("p", wd, snap)  # pause
+
+    shared.write_text(json.dumps({"1": "newer"}))
+    _write(wd, "reviewed-prs.json", {"1": "after"})
+    resumed = agent_state.seed("p", wd)
+    agent_state.merge_back("p", wd, resumed)  # resume ends
+    assert _read(shared) == {"1": "after"}
+
+
+def test_failed_pause_merge_keeps_snapshot_per_file(tmp_path):
+    """A file whose merge fails keeps its old snapshot; a file merged before it gets the local snapshot."""
+    shared = agent_state.shared_dir("p")
+    shared.mkdir(parents=True)
+    (shared / "replied-comments.json").write_text(json.dumps({"r": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "replied-comments.json", {"r": "local"})
+    _write(wd, "reviewed-prs.json", {"v": "local"})
+    (shared / "reviewed-prs.json").write_text("{corrupt")
+
+    with pytest.raises(agent_state.AgentStateError):
+        agent_state.merge_back("p", wd, snap)
+    stored = _snapshot(wd)
+    assert stored["replied-comments.json"] == {"r": "local"}
+    assert stored["reviewed-prs.json"] == {}
+    assert _read(shared / "replied-comments.json") == {"r": "local"}
+
+    # The failed file's change is not lost: once the shared file is readable, a resume merges it.
+    (shared / "reviewed-prs.json").write_text(json.dumps({"v": "old"}))
+    resumed = agent_state.seed("p", wd)
+    agent_state.merge_back("p", wd, resumed)
+    assert _read(shared / "reviewed-prs.json") == {"v": "local"}
+
+
+def test_failed_pause_merge_of_first_file_still_merges_the_second(tmp_path):
+    """A corrupt first file does not stop the second from merging and getting its new snapshot (ADR 0028)."""
+    shared = agent_state.shared_dir("p")
+    shared.mkdir(parents=True)
+    (shared / "replied-comments.json").write_text(json.dumps({"r": "old"}))
+    (shared / "reviewed-prs.json").write_text(json.dumps({"v": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "replied-comments.json", {"r": "local"})
+    _write(wd, "reviewed-prs.json", {"v": "local"})
+    (shared / "replied-comments.json").write_text("{corrupt")
+
+    with pytest.raises(agent_state.AgentStateError):
+        agent_state.merge_back("p", wd, snap)
+    stored = _snapshot(wd)
+    assert stored["replied-comments.json"] == {"r": "old"}
+    assert stored["reviewed-prs.json"] == {"v": "local"}
+    assert _read(shared / "reviewed-prs.json") == {"v": "local"}
+    assert (shared / "replied-comments.json").read_text() == "{corrupt"
+
+    # The failed file's change is not lost: once the shared file is readable, a resume merges it.
+    (shared / "replied-comments.json").write_text(json.dumps({"r": "other"}))
+    resumed = agent_state.seed("p", wd)
+    agent_state.merge_back("p", wd, resumed)
+    assert _read(shared / "replied-comments.json") == {"r": "local"}
+
+
+def test_merge_back_empty_snapshot_falls_back_to_persisted_marker(tmp_path):
+    """A resume failing before seed passes an empty snapshot; the persisted pause snapshot still wins (issue #50)."""
+    shared = agent_state.shared_dir("p") / "reviewed-prs.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(json.dumps({"1": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "reviewed-prs.json", {"1": "local"})
+    agent_state.merge_back("p", wd, snap)  # pause: local becomes the snapshot
+    shared.write_text(json.dumps({"1": "newer"}))  # another run writes while paused
+
+    agent_state.merge_back("p", wd, {})  # failed resume before seed
+    assert _read(shared) == {"1": "newer"}
+    assert _snapshot(wd)["reviewed-prs.json"] == {"1": "local"}
+
+
+def test_two_pauses_in_a_row_advance_the_snapshot(tmp_path):
+    shared = agent_state.shared_dir("p") / "reviewed-prs.json"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(json.dumps({"1": "old"}))
+    wd = tmp_path / "wd"
+    snap = agent_state.seed("p", wd)
+    _write(wd, "reviewed-prs.json", {"1": "first"})
+    agent_state.merge_back("p", wd, snap)  # pause 1
+    _write(wd, "reviewed-prs.json", {"1": "second"})
+    snap = agent_state.seed("p", wd)
+    agent_state.merge_back("p", wd, snap)  # pause 2
+    assert _read(shared) == {"1": "second"}
+    assert _snapshot(wd)["reviewed-prs.json"] == {"1": "second"}
+
+    shared.write_text(json.dumps({"1": "other"}))
+    resumed = agent_state.seed("p", wd)
+    agent_state.merge_back("p", wd, resumed)
+    assert _read(shared) == {"1": "other"}
+
+
 def test_parallel_runs_lose_no_updates(tmp_path):
     """Two runs seed the same state, change different keys → both are preserved."""
     wd1, wd2 = tmp_path / "wd1", tmp_path / "wd2"

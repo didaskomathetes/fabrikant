@@ -62,10 +62,10 @@ from .core import (
     _checked_push_identities as _checked_push_identities,
 )
 from .core import (
-    _fix_escalation_warnings as _fix_escalation_warnings,
+    _fix_round_int as _fix_round_int,
 )
 from .core import (
-    _fix_round_int as _fix_round_int,
+    _gitlab_identity_warnings as _gitlab_identity_warnings,
 )
 from .core import (
     _host_image_warnings as _host_image_warnings,
@@ -96,6 +96,9 @@ from .core import (
 )
 from .core import (
     _logged_retry_warnings as _logged_retry_warnings,
+)
+from .core import (
+    _review_model_warnings as _review_model_warnings,
 )
 from .core import (
     _unconfigured_sandbox_images as _unconfigured_sandbox_images,
@@ -165,6 +168,9 @@ from .core import (
 )
 from .core import (
     _validate_push_policy as _validate_push_policy,
+)
+from .core import (
+    _validate_report_log as _validate_report_log,
 )
 from .core import (
     _validate_retry_block as _validate_retry_block,
@@ -267,6 +273,9 @@ from .core import (
 )
 from .core import (
     _walk_spec_steps as _walk_spec_steps,
+)
+from .core import (
+    _walk_step as _walk_step,
 )
 from .core import (
     _walk_steps as _walk_steps,

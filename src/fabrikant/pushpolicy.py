@@ -54,8 +54,8 @@ from pathlib import Path
 
 from . import branchprotection, gitops
 from .failures import GitError
-from .gitauth import origin_url
-from .gitenv import hardened_git_env
+from .gitops.auth import origin_url
+from .gitops.env import hardened_git_env
 from .i18n import t
 from .pathglob import can_match, covered
 from .secrets import _redact, redact_text, secret_shapes
@@ -609,14 +609,17 @@ def unwritable_change(root: Path, base: str | None) -> tuple[tuple[str, ...], st
     paths = changed_paths(root, base)
     if not paths:
         return None
-    from .hosting import GITHUB_HOST, current_spec, repo_host
+    from .hosting import HostingConfigError, current_spec, is_github_host, repo_host
     from .hosting.select import HOSTING_KEY
 
     spec = current_spec()
     hosting = str(spec.get(HOSTING_KEY) or "").strip().lower()
     if not hosting:
-        host = repo_host(_git_output(root, "remote", "get-url", gitops.ORIGIN) or "")
-        hosting = "github" if host in (None, GITHUB_HOST) else host
+        try:
+            host = repo_host(_git_output(root, "remote", "get-url", gitops.ORIGIN) or "")
+        except HostingConfigError:  # a remote helper's URL, for example: not GitHub
+            return None
+        hosting = "github" if host is None or is_github_host(host) else host
     if hosting != "github":
         return None
     missing = PushPolicy.from_spec(spec).unwritable_workflow_paths(paths)

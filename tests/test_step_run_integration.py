@@ -458,7 +458,9 @@ def test_f_a_run_paused_on_an_old_approval_is_migrated_once_and_woken_by_the_dec
 
 def test_f_an_old_run_whose_approval_was_already_given_is_not_migrated(project, monkeypatch):
     old = _paused_before_stage_2(monkeypatch)
-    STORE.approve(PROJECT, old["id"], get_run(old["id"], PROJECT), "ann")  # its resume is pending
+    record = get_run(old["id"], PROJECT)
+    assert record is not None
+    STORE.approve(PROJECT, old["id"], record, "ann")  # its resume is pending
     assert step_run.migrate_waiting_runs() == []
     assert store.decision_store().list(store.Query(kind="step_run")).items == []
 

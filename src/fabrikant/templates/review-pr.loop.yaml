@@ -53,9 +53,11 @@ loop:
       extra_context: "{review_context}"
       timeout: "{timeout}"
       max_rounds: 0  # review-only (ADR 0071 s.2): the engine posts, the agent holds no token
-    # Deterministic on the host (ADR 0059 §4): stall → label + escalation comment.
+    # Deterministic on the host (ADR 0059 §4): stall → label + escalation comment. Runs as the
+    # reviewer identity (GitLab: the reviewer token), the account that posted the review.
     - name: escalation-check
       type: shell
+      github_identity: reviewer
       cmd: >-
         python3 "{fabrikant_scripts}/pr-status.py" escalation-check {pr_number} --repo {repo}
         --stall-rounds {stall_rounds} --human-label "{human_label}" --escalate

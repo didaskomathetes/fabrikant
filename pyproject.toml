@@ -159,7 +159,7 @@ fail_under = 90
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["runs", "state", "__pycache__"]
+extend-exclude = ["/runs", "/state", "__pycache__"]
 
 [tool.ruff.lint]
 select = [

@@ -74,7 +74,7 @@ def test_direct_merge_passes_the_approved_head_to_the_merge_api(monkeypatch):
     res = _run()
     assert res["ok"] is True
     merge = [c for c in calls if c[1].endswith("/merge")]
-    assert len(merge) == 1 and merge[0][2] == {"merge_method": "squash", "sha": A, "commit_title": "t"}
+    assert len(merge) == 1 and merge[0][2] == {"merge_method": "squash", "sha": A}
 
 
 def test_approved_head_bound_to_another_pr_is_ignored(monkeypatch):
@@ -82,7 +82,7 @@ def test_approved_head_bound_to_another_pr_is_ignored(monkeypatch):
     res = _run(ctx={"pr_approved_head_number": "8"}, step={"pr": "7"})
     assert res["ok"] is True
     merge = [c for c in calls if c[1].endswith("/merge")]
-    assert merge[0][2] == {"merge_method": "squash", "commit_title": "t"}
+    assert merge[0][2] == {"merge_method": "squash"}
 
 
 def test_the_bound_pr_is_explicit_not_inferred_from_the_pr_number_variable():
@@ -96,7 +96,7 @@ def test_a_changed_pr_number_variable_does_not_move_the_binding(monkeypatch):
     res = _run(ctx={"pr_number": "8"}, step={"pr": "7"})
     assert res["ok"] is True
     merge = [c for c in calls if c[1].endswith("/merge")]
-    assert merge[0][2] == {"merge_method": "squash", "sha": A, "commit_title": "t"}
+    assert merge[0][2] == {"merge_method": "squash", "sha": A}
 
 
 def test_a_moved_head_before_the_merge_is_approval_stale(monkeypatch):
@@ -115,7 +115,7 @@ def test_update_branch_is_bound_to_the_approved_head_and_merges_its_commit(monke
     update = [c for c in calls if c[1].endswith("/update-branch")]
     assert update[0][2] == {"expected_head_sha": A}
     merge = [c for c in calls if c[1].endswith("/merge")]
-    assert merge[0][2] == {"merge_method": "squash", "sha": C, "commit_title": "t"}
+    assert merge[0][2] == {"merge_method": "squash", "sha": C}
 
 
 def test_update_branch_rejects_a_moved_head_as_approval_stale(monkeypatch):
@@ -280,7 +280,7 @@ def test_a_head_reached_through_the_runs_update_branch_edges_keeps_the_approval(
     res = _run(ctx={"pr_update_branch_edges": f"{A}>{B},{B}>{C}"})
     assert res["ok"] is True
     merge = [c for c in calls if c[1].endswith("/merge")]
-    assert len(merge) == 1 and merge[0][2] == {"merge_method": "squash", "sha": C, "commit_title": "t"}
+    assert len(merge) == 1 and merge[0][2] == {"merge_method": "squash", "sha": C}
 
 
 def test_a_foreign_head_after_an_update_branch_edge_is_approval_stale(monkeypatch):

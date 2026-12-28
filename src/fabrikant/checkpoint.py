@@ -46,8 +46,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from . import gitops, gitstage, run_lease
+from . import gitops, run_lease
 from .failures import GitError
+from .gitops import stage as gitstage
 from .i18n import t
 from .pushpolicy import DETERMINISTIC_IDENTITY, DIFF_OPTS, LOCAL_IDENTITY, PolicyAction, PushPolicy, git
 from .runartifacts import (

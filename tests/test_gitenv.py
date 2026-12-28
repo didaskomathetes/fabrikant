@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from fabrikant import config, gitenv, gitops, sandbox
+from fabrikant import config, gitops, sandbox
+from fabrikant.gitops import env as gitenv
 from fabrikant.relay.workspace import Workspace
 
 # Hooks the tests below would trigger if hooks ran.
