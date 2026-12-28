@@ -1258,14 +1258,12 @@ class _SalvageExecution:
         finish_result: bool = True,
         finish_error: Exception | None = None,
         sandbox_error: Exception | None = None,
-        sandbox_delay: float = 0.0,
     ):
         self.calls: list[str] = []
         self._stop = stop
         self._finish_result = finish_result
         self._finish_error = finish_error
         self._sandbox_error = sandbox_error
-        self._sandbox_delay = sandbox_delay
         self._diagnostics = ""
 
     def stop_agent(self, timeout: float) -> None:
@@ -1275,8 +1273,6 @@ class _SalvageExecution:
 
     def finish_sandbox(self) -> bool:
         self.calls.append("finish_sandbox")
-        if self._sandbox_delay:
-            time.sleep(self._sandbox_delay)
         if self._sandbox_error:
             raise self._sandbox_error
         return self._finish_result
