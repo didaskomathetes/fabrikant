@@ -1320,9 +1320,10 @@ class _JumpClock:
         self._reads = 0
 
     def monotonic(self) -> float:
+        now = time.monotonic() + self._offset
         if threading.current_thread() is self._waiting_thread:
             self._reads += 1
-        return time.monotonic() + self._offset
+        return now
 
     def expire(self, seconds: float) -> None:
         """Jump ahead, called by the hanging call: only once the test thread polls the deadline of its wait.

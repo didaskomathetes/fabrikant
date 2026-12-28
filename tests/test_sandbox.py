@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -1981,7 +1982,8 @@ def _kill_leftovers(*pidfiles: Path) -> None:
     """Kill the agent processes that a broken stop left running."""
     for pidfile in pidfiles:
         if pidfile.exists() and _process_runs(pid := int(pidfile.read_text())):
-            os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
 
 def test_timeout_stop_keeps_commits_and_uncommitted_changes_and_kills_children(repo, tmp_path):
