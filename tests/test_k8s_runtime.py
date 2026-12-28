@@ -221,6 +221,17 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
     assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)
 
 
+def test_execution_pod_requests_default_and_from_spec():
+    """Requests default to the manifest constant; a spec's cpu_request/memory_request wins."""
+    default = manifests.execution_pod(SETTINGS, _req())["spec"]["containers"][0]["resources"]
+    assert default["requests"] == {"cpu": "100m", "memory": "128Mi"}
+    custom = manifests.execution_pod(SETTINGS, _req(cpu_request="2", memory_request="2Gi"))["spec"]["containers"][0][
+        "resources"
+    ]
+    assert custom["requests"] == {"cpu": "2", "memory": "2Gi"}
+    assert custom["limits"] == {"memory": "4Gi", "cpu": "2"}  # limits untouched
+
+
 def test_execution_pod_labels_the_run_when_known():
     req = _req(run_id="r-run-label")
     pod = manifests.execution_pod(SETTINGS, req)

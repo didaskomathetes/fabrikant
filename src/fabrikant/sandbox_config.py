@@ -365,6 +365,9 @@ class SandboxConfig:
     image: str = DEFAULT_IMAGE
     memory: str = DEFAULT_MEMORY
     cpus: str = DEFAULT_CPUS
+    # Kubernetes requests (spec `sandbox.cpu_request`/`memory_request`); empty: the manifest default.
+    cpu_request: str = ""
+    memory_request: str = ""
     user: str = ""  # empty → host uid:gid; as root: UNPRIVILEGED_USER (see `effective_user`)
     pids_limit: int = DEFAULT_PIDS_LIMIT
     network: str = DEFAULT_NETWORK
@@ -501,6 +504,8 @@ class SandboxOverrides:
     image: str = ""
     memory: str = ""
     cpus: str = ""
+    cpu_request: str = ""
+    memory_request: str = ""
 
     @classmethod
     def from_spec(cls, spec: Mapping[str, object] | None) -> SandboxOverrides:
@@ -512,6 +517,8 @@ class SandboxOverrides:
             image=str(raw.get("image") or "").strip(),
             memory=str(raw.get("memory") or "").strip(),
             cpus=str(raw.get("cpus") or "").strip(),
+            cpu_request=str(raw.get("cpu_request") or "").strip(),
+            memory_request=str(raw.get("memory_request") or "").strip(),
         )
 
     def apply(self, cfg: SandboxConfig, env: Mapping[str, str] | None = None) -> SandboxConfig:
@@ -533,6 +540,8 @@ class SandboxOverrides:
             image=image or cfg.image,
             memory=self.memory or cfg.memory,
             cpus=self.cpus or cfg.cpus,
+            cpu_request=self.cpu_request or cfg.cpu_request,
+            memory_request=self.memory_request or cfg.memory_request,
         )
 
 

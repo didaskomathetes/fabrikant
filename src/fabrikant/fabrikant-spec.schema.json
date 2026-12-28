@@ -270,6 +270,14 @@
         "cpus": {
           "type": "string",
           "description": "CPU limit for this project's executions (e.g. \"4\")."
+        },
+        "cpu_request": {
+          "type": "string",
+          "description": "Kubernetes CPU request for this project's executions (e.g. \"2\"). Scheduling only; empty falls back to the default request."
+        },
+        "memory_request": {
+          "type": "string",
+          "description": "Kubernetes memory request for this project's executions (e.g. \"2Gi\"). Scheduling only; empty falls back to the default request."
         }
       }
     },

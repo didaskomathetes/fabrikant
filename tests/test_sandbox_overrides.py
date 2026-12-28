@@ -27,12 +27,25 @@ def test_overrides_from_spec_missing_or_invalid_yields_defaults():
 def test_overrides_from_spec_reads_only_known_fields():
     ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"image": "godot", "extra": "ignored"}})
     assert (ov.image, ov.memory, ov.cpus) == ("godot", "", "")
+    assert (ov.cpu_request, ov.memory_request) == ("", "")
+
+
+def test_overrides_from_spec_reads_requests():
+    ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"cpu_request": "2", "memory_request": "2Gi"}})
+    assert (ov.cpu_request, ov.memory_request) == ("2", "2Gi")
 
 
 def test_overrides_apply_keeps_unset_fields():
     base = sandbox.SandboxConfig(image="base", memory="4g", cpus="2")
     out = sandbox.SandboxOverrides(image="", memory="", cpus="4").apply(base)
     assert (out.image, out.memory, out.cpus) == ("base", "4g", "4")
+
+
+def test_overrides_apply_requests():
+    base = sandbox.SandboxConfig(image="base", memory="4g", cpus="2")
+    out = sandbox.SandboxOverrides(cpu_request="2", memory_request="2Gi").apply(base)
+    assert (out.cpu_request, out.memory_request) == ("2", "2Gi")
+    assert (out.memory, out.cpus) == ("4g", "2")
 
 
 def test_apply_resolves_the_image_name_against_the_deployment_config():
@@ -73,7 +86,7 @@ def test_schema_exposes_the_sandbox_block():
     assert _SCHEMA["properties"]["sandbox"] == {"$ref": "#/$defs/sandbox"}
     block = _SCHEMA["$defs"]["sandbox"]
     assert block["additionalProperties"] is False
-    assert set(block["properties"]) == {"image", "memory", "cpus"}
+    assert set(block["properties"]) == {"image", "memory", "cpus", "cpu_request", "memory_request"}
     assert all(value["type"] == "string" for value in block["properties"].values())
 
 

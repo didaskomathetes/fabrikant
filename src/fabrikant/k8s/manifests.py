@@ -435,6 +435,10 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         **helpers,
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
+    requests = {
+        "cpu": req.cpu_request or RESOURCE_REQUESTS["cpu"],
+        "memory": quantity(req.memory_request or RESOURCE_REQUESTS["memory"]),
+    }
     container: dict[str, Any] = {
         "name": CONTAINER,
         "image": req.image,
@@ -442,7 +446,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "command": ["sh", "-c", HOLD_SCRIPT],
         "workingDir": sandbox.WORK_DIR,
         "env": [{"name": k, "value": v} for k, v in container_env(settings, req.profile).items()],
-        "resources": {"requests": RESOURCE_REQUESTS, "limits": limits},
+        "resources": {"requests": requests, "limits": limits},
         "securityContext": CONTAINER_SECURITY,
         "volumeMounts": [{"name": vol, "mountPath": path} for vol, path in mounts.items()],
     }
