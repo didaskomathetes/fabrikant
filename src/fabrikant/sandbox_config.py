@@ -70,6 +70,9 @@ NO_PROXY_HOSTS = "localhost,127.0.0.1,::1"
 DEFAULT_IMAGE = "fabrikant/agent-sandbox:latest"
 DEFAULT_MEMORY = "4g"
 DEFAULT_CPUS = "2"
+#: Resource requests a Kubernetes execution pod falls back to when the spec sets none
+#: (kept in core so spec validation can refuse a limit below them without importing k8s).
+RESOURCE_REQUESTS = {"cpu": "100m", "memory": "128Mi"}
 DEFAULT_PIDS_LIMIT = 512
 DEFAULT_NETWORK = "fabrikant-sandbox"  # ADR 0051: internal, no direct egress
 # tmpfs for the working clone — counts against --memory (cgroup), hence < DEFAULT_MEMORY.

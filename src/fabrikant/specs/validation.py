@@ -958,8 +958,6 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
     On Kubernetes an omitted request still gets the manifest default, so a limit lowered below that
     default is refused too. Values in a format the parsers do not know are left to the schema
     (requests) and the runtime (limits)."""
-    from ..k8s.manifests import RESOURCE_REQUESTS  # local: k8s imports sandbox, not specs
-
     overrides = sandbox.SandboxOverrides.from_spec(spec)
     memory, cpus = overrides.memory, overrides.cpus
     on_kubernetes = sandbox.sandbox_enabled() and configured_runtime() == KUBERNETES_RUNTIME
@@ -971,7 +969,7 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
         ("cpu_request", overrides.cpu_request, "cpus", cpus, _cpu_cores),
         ("memory_request", overrides.memory_request, "memory", memory, _memory_bytes),
     ):
-        effective = request or (RESOURCE_REQUESTS[key.split("_")[0]] if on_kubernetes else "")
+        effective = request or (sandbox.RESOURCE_REQUESTS[key.split("_")[0]] if on_kubernetes else "")
         wanted, allowed = parse(effective), parse(limit)
         if wanted is not None and allowed is not None and wanted > allowed:
             errs.append(

@@ -97,7 +97,7 @@ RUN_JOB_POD_SECURITY = {
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
 SECRETS_VOLUME_BYTES = 1024 * 1024  # memory-backed: the environment of one execution
-RESOURCE_REQUESTS = {"cpu": "100m", "memory": "128Mi"}
+RESOURCE_REQUESTS = sandbox.RESOURCE_REQUESTS
 CONTAINER_SECURITY = {
     "allowPrivilegeEscalation": False,
     "readOnlyRootFilesystem": True,
