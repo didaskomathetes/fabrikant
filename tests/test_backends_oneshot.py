@@ -1727,16 +1727,30 @@ def test_salvage_timeout_cancel_during_host_apply_does_not_abandon_it(tmp_path):
 
 
 def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, monkeypatch):
+    # Deterministic clock instead of real delays: finish_sandbox burns
+    # far past the salvage deadline, and finish_host (which takes no
+    # timeout) must still run. The previous version used a 0.05 s real
+    # budget, so thread-start jitter under pytest -n 4 on a 2-vCPU node
+    # flaked the sandbox phase before finish_host was ever reached.
+    from types import SimpleNamespace
+
     from fabrikant.backends import _oneshot
 
-    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 0.05)
-    execution = _SalvageExecution(host_delay=0.2)
+    clock = [1000.0]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep, time=time.time)
+    monkeypatch.setattr(_oneshot, "time", fake_time)
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 60.0)
+
+    class _PastDeadlineExecution(_SalvageExecution):
+        def finish_sandbox(self):
+            clock[0] += 120.0  # deadline long past before finish_host runs
+            return super().finish_sandbox()
+
+    execution = _PastDeadlineExecution()
     be, sid, proc = _salvage_session(tmp_path, execution)
     execution._stop = proc.kill
     try:
-        started = time.monotonic()
         assert be.salvage_timeout(sid, str(tmp_path)) is None
-        assert time.monotonic() - started >= 0.2
         assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
     finally:
         if proc.poll() is None:
