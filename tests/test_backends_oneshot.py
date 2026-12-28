@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from helpers import wait_until
 from kubernetes.stream.ws_client import STDERR_CHANNEL
 
 from fabrikant import egress, sandbox
@@ -1304,6 +1305,81 @@ def _short_salvage_settle(monkeypatch):
     monkeypatch.setattr(_oneshot, "_SALVAGE_STOP_SETTLE_S", 0.2)
 
 
+class _JumpClock:
+    """Stand-in for the ``time`` module of ``_oneshot``: real time plus jumps.
+
+    A fake sandbox call that hangs jumps past the limit under test, so the limits keep their production
+    values and a slow thread start on a loaded machine cannot use them up."""
+
+    # Reads of the waiting thread after which its deadline is set: starting the wait takes at most three.
+    _READS_UNTIL_POLLING = 4
+
+    def __init__(self) -> None:
+        self._offset = 0.0
+        self._waiting_thread = threading.current_thread()
+        self._reads = 0
+
+    def monotonic(self) -> float:
+        if threading.current_thread() is self._waiting_thread:
+            self._reads += 1
+        return time.monotonic() + self._offset
+
+    def expire(self, seconds: float) -> None:
+        """Jump ahead, called by the hanging call: only once the test thread polls the deadline of its wait.
+
+        An earlier jump could come before that deadline is computed and would then move it along."""
+        polling = self._reads + self._READS_UNTIL_POLLING
+        assert wait_until(lambda: self._reads >= polling, timeout=30)
+        self._offset += seconds
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
+@pytest.fixture
+def salvage_clock(monkeypatch) -> _JumpClock:
+    from fabrikant.backends import _oneshot
+
+    clock = _JumpClock()
+    monkeypatch.setattr(_oneshot, "time", clock)
+    return clock
+
+
+class _HangingCall:
+    """A sandbox call that hangs until :meth:`finish`; ``on_start`` runs in its thread first."""
+
+    def __init__(self, on_start=lambda: None):
+        self.started = threading.Event()
+        self._on_start = on_start
+        self._release = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __call__(self) -> bool:
+        self._thread = threading.current_thread()
+        self.started.set()
+        self._on_start()
+        self._release.wait(30)
+        return True
+
+    @property
+    def hangs(self) -> bool:
+        return self.started.is_set() and not self._release.is_set()
+
+    def finish(self) -> None:
+        """Let the abandoned call return and wait for the end of its thread."""
+        self._release.set()
+        if self._thread is not None:
+            self._thread.join(30)
+            assert not self._thread.is_alive()
+
+
+def _cancel_checks_only_between_waits(monkeypatch) -> None:
+    """The takeover waits never read the cancel request, so only the check before the host apply does."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "_WAIT_POLL_S", 3600.0)
+
+
 def _salvage_session(tmp_path, execution, *, stop=None):
     from fabrikant import procs
     from fabrikant.backends._oneshot import _PipeDrain
@@ -1417,13 +1493,14 @@ def test_salvage_timeout_waits_for_client_that_delivers_after_a_failed_stop(tmp_
         proc.wait()
 
 
-def test_salvage_timeout_exception_after_removal_discards_and_reraises(tmp_path):
+def test_salvage_timeout_exception_after_removal_discards_and_reraises(tmp_path, monkeypatch):
     def cancel_requested():
         raise OSError("cancel store down")
 
+    _cancel_checks_only_between_waits(monkeypatch)
     execution = _SalvageExecution()
     be, sid, proc = _salvage_session(tmp_path, execution)
-    execution._stop = proc.kill
+    execution._stop = lambda: (proc.kill(), proc.wait())
     try:
         with pytest.raises(OSError, match="cancel store down"):
             be.salvage_timeout(sid, str(tmp_path), cancel_requested=cancel_requested)
@@ -1432,7 +1509,7 @@ def test_salvage_timeout_exception_after_removal_discards_and_reraises(tmp_path)
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait()
+        proc.wait()
 
 
 def test_salvage_timeout_failed_stop_with_running_client_discards(tmp_path):
@@ -1511,19 +1588,21 @@ def test_salvage_timeout_stop_error_at_its_time_limit_counts_as_timeout(tmp_path
         proc.wait()
 
 
-def test_salvage_timeout_stop_agent_taking_too_long_falls_back(tmp_path, monkeypatch):
+def test_salvage_timeout_stop_agent_taking_too_long_falls_back(tmp_path, salvage_clock):
     from fabrikant.backends import _oneshot
 
-    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 0.05)
-    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 0.2)
-    execution = _SalvageExecution(stop=lambda: time.sleep(0.5))
+    # The hanging stop uses up its own limit and the whole takeover limit.
+    stop = _HangingCall(lambda: salvage_clock.expire(_oneshot.SALVAGE_TIMEOUT_S))
+    execution = _SalvageExecution(stop=stop)
     be, sid, proc = _salvage_session(tmp_path, execution)
     try:
         warning = be.salvage_timeout(sid, str(tmp_path))
+        assert stop.hangs, "the takeover must not wait for the stop call"
         assert warning == _t("backends._oneshot.sandbox_stop_agent_timeout")
         assert execution.calls == ["stop_agent", "discard"]
         assert proc.poll() is not None
     finally:
+        stop.finish()
         if proc.poll() is None:
             proc.kill()
         proc.wait()
@@ -1546,29 +1625,38 @@ def test_salvage_timeout_result_taking_too_long_falls_back(tmp_path, monkeypatch
         proc.wait()
 
 
-def test_salvage_timeout_sandbox_finish_taking_too_long_falls_back_without_host_apply(tmp_path, monkeypatch):
+def test_salvage_timeout_sandbox_finish_taking_too_long_falls_back_without_host_apply(tmp_path, salvage_clock):
     from fabrikant.backends import _oneshot
 
-    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 0.05)
-    execution = _SalvageExecution(sandbox_delay=0.3)
+    finish = _HangingCall(lambda: salvage_clock.expire(_oneshot.SALVAGE_TIMEOUT_S))
+
+    class _HangingFinish(_SalvageExecution):
+        def finish_sandbox(self) -> bool:
+            self.calls.append("finish_sandbox")
+            return finish()
+
+    execution = _HangingFinish()
     be, sid, proc = _salvage_session(tmp_path, execution)
     execution._stop = proc.kill
     try:
         warning = be.salvage_timeout(sid, str(tmp_path))
+        assert finish.hangs, "the takeover must not wait for the sandbox finish"
         assert warning == _t("backends._oneshot.sandbox_result_timeout")
         assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
-        time.sleep(0.4)  # the abandoned sandbox-finish thread finishes after the fallback
+        finish.finish()  # the abandoned sandbox-finish thread finishes after the fallback
         assert "finish_host" not in execution.calls
     finally:
+        finish.finish()
         if proc.poll() is None:
             proc.kill()
         proc.wait()
 
 
-def test_salvage_timeout_cancel_before_host_apply_discards(tmp_path):
+def test_salvage_timeout_cancel_before_host_apply_discards(tmp_path, monkeypatch):
+    _cancel_checks_only_between_waits(monkeypatch)
     execution = _SalvageExecution()
     be, sid, proc = _salvage_session(tmp_path, execution)
-    execution._stop = proc.kill
+    execution._stop = lambda: (proc.kill(), proc.wait())
     try:
         assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: True) is None
         assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
@@ -1659,27 +1747,25 @@ def test_salvage_timeout_cancel_during_result_wait_discards_immediately(tmp_path
 
     monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 10.0)
     monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.05)
-    started = time.monotonic()
+    finish = _HangingCall()
 
-    class _SlowFinish(_SalvageExecution):
+    class _HangingFinish(_SalvageExecution):
         def finish_sandbox(self) -> bool:
             self.calls.append("finish_sandbox")
-            time.sleep(0.5)
-            return True
+            return finish()
 
-    execution = _SlowFinish()
+    execution = _HangingFinish()
     be, sid, proc = _salvage_session(tmp_path, execution)
     execution._stop = proc.kill
     try:
-        assert (
-            be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: time.monotonic() - started >= 0.1) is None
-        )
-        assert time.monotonic() - started < 1.0
+        # Canceled once the finish runs; without the cancel the wait would end with a timeout warning.
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=finish.started.is_set) is None
+        assert finish.hangs, "the cancel must not wait for the sandbox finish"
         assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
-        assert "finish_host" not in execution.calls
-        time.sleep(0.5)  # the abandoned finish thread finishes after the fallback
+        finish.finish()  # the abandoned finish thread finishes after the fallback
         assert "finish_host" not in execution.calls
     finally:
+        finish.finish()
         if proc.poll() is None:
             proc.kill()
         proc.wait()
@@ -1792,26 +1878,27 @@ def test_salvage_timeout_execution_with_only_stop_agent_is_canceled_without_wait
         proc.wait()
 
 
-def test_salvage_timeout_discard_taking_too_long_is_bounded(tmp_path, monkeypatch, caplog):
+def test_salvage_timeout_discard_taking_too_long_is_bounded(tmp_path, salvage_clock, caplog):
     from fabrikant.backends import _oneshot
 
-    class _SlowDiscard(_SalvageExecution):
+    discard = _HangingCall(lambda: salvage_clock.expire(_oneshot.STOP_AGENT_TIMEOUT_S))
+
+    class _HangingDiscard(_SalvageExecution):
         def discard(self) -> None:
             self.calls.append("discard")
-            time.sleep(0.5)
+            discard()
 
-    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 0.05)
-    execution = _SlowDiscard(stop=lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")))
+    execution = _HangingDiscard(stop=lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")))
     be, sid, proc = _salvage_session(tmp_path, execution)
     try:
-        started = time.monotonic()
         with caplog.at_level(logging.WARNING):
             warning = be.salvage_timeout(sid, str(tmp_path))
+        assert discard.hangs, "the takeover must not wait for the discard"
         assert warning is not None and "exec failed" in warning
-        assert time.monotonic() - started < 0.4
         assert execution.calls == ["stop_agent", "discard"]
         assert _t("backends._oneshot.sandbox_discard_timeout") in caplog.text
     finally:
+        discard.finish()
         if proc.poll() is None:
             proc.kill()
         proc.wait()
