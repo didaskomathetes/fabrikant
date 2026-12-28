@@ -74,9 +74,7 @@ create databases (each test gets a copy of one migrated template database, dropp
 
 ```bash
 # pytest -n parallel queries need more PostgreSQL shared memory than Docker's 64 MB default.
-# The data stays in memory: every test copies a database, which a slow disk would dominate.
-docker run --rm -d --shm-size 1g --tmpfs /var/lib/postgresql/data:size=4g -e POSTGRES_HOST_AUTH_METHOD=trust \
-  -p 127.0.0.1:5432:5432 postgres:17
+docker run --rm -d --shm-size 1g -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:5432:5432 postgres:17
 TEST_DB_URL="postgresql+psycopg://postgres@127.0.0.1:5432/postgres"
 FABRIKANT_TEST_DB_URL="$TEST_DB_URL" uv run pytest -n auto \
   -m "not browser and not perf"
