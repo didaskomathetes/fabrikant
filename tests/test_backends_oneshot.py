@@ -1258,7 +1258,6 @@ class _SalvageExecution:
         finish_error: Exception | None = None,
         sandbox_error: Exception | None = None,
         sandbox_delay: float = 0.0,
-        host_delay: float = 0.0,
     ):
         self.calls: list[str] = []
         self._stop = stop
@@ -1266,7 +1265,6 @@ class _SalvageExecution:
         self._finish_error = finish_error
         self._sandbox_error = sandbox_error
         self._sandbox_delay = sandbox_delay
-        self._host_delay = host_delay
         self._diagnostics = ""
 
     def stop_agent(self, timeout: float) -> None:
@@ -1284,8 +1282,6 @@ class _SalvageExecution:
 
     def finish_host(self) -> None:
         self.calls.append("finish_host")
-        if self._host_delay:
-            time.sleep(self._host_delay)
         if self._finish_error:
             raise self._finish_error
 
@@ -1727,17 +1723,43 @@ def test_salvage_timeout_cancel_during_host_apply_does_not_abandon_it(tmp_path):
 
 
 def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, monkeypatch):
+    # Deterministic clock instead of real delays: the host apply burns
+    # far past the salvage deadline and must still run to completion
+    # (it takes no timeout and runs in the calling thread). The
+    # previous version used a 0.05 s real budget, so thread-start
+    # jitter under pytest -n 4 on a 2-vCPU node flaked the sandbox
+    # phase before finish_host was ever reached. The clock must not be
+    # advanced inside finish_sandbox: it runs in the bounded worker
+    # thread, and _wait_until polls monotonic() against the deadline,
+    # so a jump there would race the worker's exit.
+    from types import SimpleNamespace
+
     from fabrikant.backends import _oneshot
 
-    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 0.05)
-    execution = _SalvageExecution(host_delay=0.2)
+    clock = [1000.0]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep, time=time.time)
+    monkeypatch.setattr(_oneshot, "time", fake_time)
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 60.0)
+
+    class _PastDeadlineExecution(_SalvageExecution):
+        host_thread = None
+
+        def finish_host(self):
+            # The host apply itself runs far past the salvage deadline:
+            # it takes no timeout, so nothing may cut it short. It must
+            # also run in the calling thread — a bounded call would run
+            # in a worker thread and could be abandoned halfway.
+            clock[0] += 120.0
+            self.host_thread = threading.current_thread()
+            return super().finish_host()
+
+    execution = _PastDeadlineExecution()
     be, sid, proc = _salvage_session(tmp_path, execution)
     execution._stop = proc.kill
     try:
-        started = time.monotonic()
         assert be.salvage_timeout(sid, str(tmp_path)) is None
-        assert time.monotonic() - started >= 0.2
         assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+        assert execution.host_thread is threading.current_thread()
     finally:
         if proc.poll() is None:
             proc.kill()
