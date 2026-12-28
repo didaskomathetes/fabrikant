@@ -1258,7 +1258,6 @@ class _SalvageExecution:
         finish_error: Exception | None = None,
         sandbox_error: Exception | None = None,
         sandbox_delay: float = 0.0,
-        host_delay: float = 0.0,
     ):
         self.calls: list[str] = []
         self._stop = stop
@@ -1266,7 +1265,6 @@ class _SalvageExecution:
         self._finish_error = finish_error
         self._sandbox_error = sandbox_error
         self._sandbox_delay = sandbox_delay
-        self._host_delay = host_delay
         self._diagnostics = ""
 
     def stop_agent(self, timeout: float) -> None:
@@ -1284,8 +1282,6 @@ class _SalvageExecution:
 
     def finish_host(self) -> None:
         self.calls.append("finish_host")
-        if self._host_delay:
-            time.sleep(self._host_delay)
         if self._finish_error:
             raise self._finish_error
 
@@ -1727,11 +1723,15 @@ def test_salvage_timeout_cancel_during_host_apply_does_not_abandon_it(tmp_path):
 
 
 def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, monkeypatch):
-    # Deterministic clock instead of real delays: finish_sandbox burns
-    # far past the salvage deadline, and finish_host (which takes no
-    # timeout) must still run. The previous version used a 0.05 s real
-    # budget, so thread-start jitter under pytest -n 4 on a 2-vCPU node
-    # flaked the sandbox phase before finish_host was ever reached.
+    # Deterministic clock instead of real delays: the host apply burns
+    # far past the salvage deadline and must still run to completion
+    # (it takes no timeout and runs in the calling thread). The
+    # previous version used a 0.05 s real budget, so thread-start
+    # jitter under pytest -n 4 on a 2-vCPU node flaked the sandbox
+    # phase before finish_host was ever reached. The clock must not be
+    # advanced inside finish_sandbox: it runs in the bounded worker
+    # thread, and _wait_until polls monotonic() against the deadline,
+    # so a jump there would race the worker's exit.
     from types import SimpleNamespace
 
     from fabrikant.backends import _oneshot
@@ -1744,14 +1744,12 @@ def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, 
     class _PastDeadlineExecution(_SalvageExecution):
         host_thread = None
 
-        def finish_sandbox(self):
-            clock[0] += 120.0  # deadline long past before finish_host runs
-            return super().finish_sandbox()
-
         def finish_host(self):
-            # A bounded call (like finish_sandbox) would run in a worker
-            # thread and could be abandoned; the host apply must run in
-            # the calling thread so a started apply is never cut short.
+            # The host apply itself runs far past the salvage deadline:
+            # it takes no timeout, so nothing may cut it short. It must
+            # also run in the calling thread — a bounded call would run
+            # in a worker thread and could be abandoned halfway.
+            clock[0] += 120.0
             self.host_thread = threading.current_thread()
             return super().finish_host()
 
