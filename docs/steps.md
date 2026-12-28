@@ -143,6 +143,19 @@ agent's CLI; credentials never live in an image (they reach the step through the
 The image only applies where the step runs isolated: a shell step needs `sandboxed: true`, an agent step a
 backend (a legacy `cmd` runs on the host).
 
+## Sandbox resources (`sandbox:`)
+
+A spec's `sandbox:` block sets the resources of all its isolated steps:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `memory`, `cpus` | `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS` | limits |
+| `memory_request`, `cpu_request` | `128Mi`, `100m` | Kubernetes requests: what the scheduler reserves on a node (the Docker runtime ignores them) |
+
+With the small default requests, a node that already runs several agents still looks almost empty to the scheduler.
+Requests close to the real use make it count them. A request must not exceed its limit; validation rejects that. A
+pod whose request fits on no node stays pending and fails after `FABRIKANT_K8S_STARTUP_TIMEOUT`.
+
 ## Agent results: base commit and `result_branches`
 
 A sandboxed `agent` step's result is accepted only when its commits descend from the base commit (the

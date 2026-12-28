@@ -40,6 +40,7 @@ from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE, NOT_STARTED_FILE  # noqa: E402
+from fabrikant.hosting import spec_context  # noqa: E402
 from fabrikant.i18n import t  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
 from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
@@ -230,6 +231,29 @@ def test_execution_pod_requests_default_and_from_spec():
     ]
     assert custom["requests"] == {"cpu": "2", "memory": "2Gi"}
     assert custom["limits"] == {"memory": "4Gi", "cpu": "2"}  # limits untouched
+
+
+def test_spec_requests_reach_the_pod_through_the_client_request(monkeypatch, tmp_path):
+    """The whole path: bound run spec, sandbox config, client argv, pod manifest."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=tmp_path, base="b", ref="refs/x", session_id="s")
+
+    def resources(block: dict) -> dict:
+        with spec_context({"sandbox": block}):
+            cfg = sandbox.SandboxConfig.for_run()
+        argv = runtime.KubernetesRuntime().command(cfg, "s", ["agent"], ex, {})
+        pod = manifests.execution_pod(SETTINGS, PodRequest.from_json(argv[-1]))
+        return pod["spec"]["containers"][0]["resources"]
+
+    assert resources({}) == {
+        "requests": {"cpu": "100m", "memory": "128Mi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
+    assert resources({"cpu_request": "1500m", "memory_request": "3g"}) == {
+        "requests": {"cpu": "1500m", "memory": "3Gi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
 
 
 def test_execution_pod_labels_the_run_when_known():
@@ -2216,7 +2240,6 @@ def test_k8s_runtime_without_identity_ignores_step_env_override(tmp_path, monkey
 @pytest.mark.parametrize("host", ["github", "gitlab"])
 def test_k8s_identity_delivery_matches_host(tmp_path, monkeypatch, host):
     """A GitLab project's pod request has no GitHub token source and uploads no wrapper/token."""
-    from fabrikant.hosting import spec_context
     from fabrikant.steps import shell as shell_step
 
     tokens = {
