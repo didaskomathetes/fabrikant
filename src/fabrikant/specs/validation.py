@@ -923,14 +923,26 @@ def _validate_spec_hosting(spec: dict) -> list[str]:
     return []
 
 
-_MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])[ib]?)?", re.IGNORECASE)
+_MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])([ib])?)?", re.IGNORECASE)
 _CPU_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(m?)")
 
 
 def _memory_bytes(size: str) -> Decimal | None:
-    """A Docker size or Kubernetes binary quantity (``4g``, ``4Gi``) in bytes; None: another format."""
+    """A memory quantity in bytes; None: another format.
+
+    Binary forms are 1024-based: ``*i`` suffixes (``4Gi``) and Docker-style lowercase bare suffixes
+    (``4g``, what :func:`fabrikant.k8s.manifests.quantity` rewrites to ``4Gi``). A bare uppercase
+    suffix (``500M``, ``2G``) is Kubernetes decimal SI, 1000-based — the two must not be conflated,
+    or a decimal request would be compared as if it were larger than it is."""
     m = _MEMORY_RE.fullmatch(size)
-    return Decimal(m[1]) * 1024 ** (" kmgt".index((m[2] or " ").lower())) if m else None
+    if not m:
+        return None
+    value, suffix, marker = Decimal(m[1]), m[2], m[3]
+    if suffix is None:
+        return value
+    power = " kmgt".index(suffix.lower())
+    base = 1000 if marker is None and suffix.isupper() else 1024
+    return value * base**power
 
 
 def _cpu_cores(cpus: str) -> Decimal | None:
@@ -942,11 +954,16 @@ def _cpu_cores(cpus: str) -> Decimal | None:
 def _validate_sandbox_requests(spec: dict) -> list[str]:
     """A Kubernetes request above its limit: the API server refuses such a pod.
 
-    The limit is the spec's own, else the deployment's when this process runs its steps on Kubernetes. Values in a
-    format the parsers do not know are left to the schema (requests) and the runtime (limits)."""
+    The limit is the spec's own, else the deployment's when this process runs its steps on Kubernetes.
+    On Kubernetes an omitted request still gets the manifest default, so a limit lowered below that
+    default is refused too. Values in a format the parsers do not know are left to the schema
+    (requests) and the runtime (limits)."""
+    from ..k8s.manifests import RESOURCE_REQUESTS  # local: k8s imports sandbox, not specs
+
     overrides = sandbox.SandboxOverrides.from_spec(spec)
     memory, cpus = overrides.memory, overrides.cpus
-    if sandbox.sandbox_enabled() and configured_runtime() == KUBERNETES_RUNTIME:
+    on_kubernetes = sandbox.sandbox_enabled() and configured_runtime() == KUBERNETES_RUNTIME
+    if on_kubernetes:
         deployment = sandbox.SandboxConfig.from_env()
         memory, cpus = memory or deployment.memory, cpus or deployment.cpus
     errs = []
@@ -954,10 +971,17 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
         ("cpu_request", overrides.cpu_request, "cpus", cpus, _cpu_cores),
         ("memory_request", overrides.memory_request, "memory", memory, _memory_bytes),
     ):
-        wanted, allowed = parse(request), parse(limit)
+        effective = request or (RESOURCE_REQUESTS[key.split("_")[0]] if on_kubernetes else "")
+        wanted, allowed = parse(effective), parse(limit)
         if wanted is not None and allowed is not None and wanted > allowed:
             errs.append(
-                _t("specs.sandbox_request_over_limit", key=key, request=request, limit_key=limit_key, limit=limit)
+                _t(
+                    "specs.sandbox_request_over_limit",
+                    key=key,
+                    request=effective,
+                    limit_key=limit_key,
+                    limit=limit,
+                )
             )
     return errs
 

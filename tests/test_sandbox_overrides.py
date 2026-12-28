@@ -197,6 +197,45 @@ def test_validate_refuses_a_request_above_the_specs_own_limit(tmp_path, block, r
     _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
 
 
+@pytest.mark.parametrize(
+    ("block", "refused"),
+    [
+        # Decimal SI (uppercase bare suffix, 1000-based) vs binary limit: 500M = 500,000,000 B
+        # fits a 477Mi limit (500,170,752 B) and exceeds a 400Mi limit.
+        ({"memory_request": "500M", "memory": "477Mi"}, set()),
+        ({"memory_request": "500M", "memory": "400Mi"}, {"memory_request"}),
+        # Docker-style lowercase bare suffix stays binary: 2g == 2Gi.
+        ({"memory_request": "2g", "memory": "2Gi"}, set()),
+        ({"memory_request": "2g", "memory": "1Gi"}, {"memory_request"}),
+    ],
+)
+def test_validate_memory_request_parses_decimal_si_separately(tmp_path, block, refused):
+    _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
+
+
+@pytest.mark.parametrize(
+    ("block", "refused"),
+    [
+        # On Kubernetes an omitted request falls back to the manifest default (100m/128Mi),
+        # so a limit lowered below it is refused even with no request set.
+        ({"cpus": "50m"}, {"cpu_request"}),
+        ({"memory": "64Mi"}, {"memory_request"}),
+        ({"cpus": "100m"}, set()),
+        ({"memory": "128Mi"}, set()),
+    ],
+)
+def test_validate_refuses_a_limit_below_the_default_request_on_kubernetes(monkeypatch, tmp_path, block, refused):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
+
+
+def test_validate_ignores_the_default_request_off_kubernetes(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    _assert_refused(_spec_with_sandbox({"cpus": "50m", "memory": "64Mi"}, tmp_path), set())
+
+
 @pytest.mark.parametrize(("runtime", "refused"), [("kubernetes", _REQUEST_KEYS), ("docker", set())])
 def test_validate_compares_requests_with_the_deployment_limit_on_kubernetes_only(
     monkeypatch, tmp_path, runtime, refused
