@@ -174,7 +174,9 @@ def test_request_round_trips_and_names_are_dns_safe():
 
 
 def test_quantity_and_ids():
-    assert [manifests.quantity(v) for v in ("4g", "512m", "2048k", "4Gi", "100", "500M", "2G")] == [
+    assert [
+        manifests.quantity(v) for v in ("4g", "512m", "2048k", "4Gi", "100", "500M", "2G", "2GB", "500MB", "4KB")
+    ] == [
         "4Gi",
         "512Mi",
         "2048Ki",
@@ -182,6 +184,9 @@ def test_quantity_and_ids():
         "100",
         "500M",  # decimal SI passes through unchanged
         "2G",
+        "2Gi",  # byte-suffixed forms are binary, whatever the case
+        "500Mi",
+        "4Ki",
     ]
     assert manifests._ids("") == (10001, 10001)
     assert manifests._ids("1000:2000") == (1000, 2000)

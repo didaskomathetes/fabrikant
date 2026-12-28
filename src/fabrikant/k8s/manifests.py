@@ -128,16 +128,19 @@ code=$?
 {KILL_LEFTOVERS}
 exit $code
 """
-_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kmgt])b?$")
+_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kmgt])([bB])?$")
 
 
 def quantity(docker_size: str) -> str:
     """Docker size (``4g``, ``512m``) as a Kubernetes quantity (``4Gi``); other values unchanged.
 
-    Only the lowercase Docker forms are rewritten: an uppercase bare suffix (``500M``, ``2G``) is
+    Only Docker forms are rewritten: lowercase bare suffixes (``4g``) and any form with a byte
+    suffix (``2GB``, ``500MB``) are binary. An uppercase bare suffix (``500M``, ``2G``) is
     Kubernetes decimal SI and passes through, matching ``_memory_bytes``' decimal parsing."""
     m = _DOCKER_SIZE_RE.match(docker_size.strip())
-    return f"{m.group(1)}{m.group(2).upper()}i" if m else docker_size.strip()
+    if m and (m[3] or m[2].islower()):
+        return f"{m[1]}{m[2].upper()}i"
+    return docker_size.strip()
 
 
 def component(profile: str) -> str:
