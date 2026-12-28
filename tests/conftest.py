@@ -1,6 +1,7 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
 import functools
+import itertools
 import logging
 import os
 import shlex
@@ -16,7 +17,7 @@ import pytest
 # Before the first fabrikant import: the developer's fabrikant.env must not leak into tests (CI has none).
 os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 
-from pg_support import TEST_DB_URL, SchemaPerTest
+from pg_support import TEST_DB_URL, DatabasePerTest, template_database
 from sqlite_support import SqliteFromTemplate, build_template
 
 from fabrikant import agentenv, auth, config, connections, engine, procs, runs, sandbox, schedule
@@ -85,8 +86,17 @@ def agent_cli_guard_failure(marker: Path) -> str | None:
     )
 
 
+@pytest.fixture(scope="session")
+def _agent_cli_guard_dirs(tmp_path_factory):
+    """New directories for the guard of each test, below one directory per pytest process.
+
+    ``mktemp`` per test would list the whole base directory each time, which grows with every test."""
+    root = tmp_path_factory.mktemp("agent-cli-guard")
+    return (root / str(n) / "_agent-cli-guard" for n in itertools.count())
+
+
 @pytest.fixture(autouse=True)
-def _guard_real_agent_clis(tmp_path_factory, monkeypatch):
+def _guard_real_agent_clis(_agent_cli_guard_dirs, monkeypatch):
     """Refuse to start real agent CLIs by default (#88).
 
     The guard directory comes first on PATH, so a test that forgets to mock a backend fails with the program
@@ -94,7 +104,7 @@ def _guard_real_agent_clis(tmp_path_factory, monkeypatch):
     ``STUB_DIR`` still win because they are put in front of it. Docker/Kubernetes runtimes drop the guard
     directory together with the host CLIs via ``path_without(STUB_CLIS)``."""
     # Keep the guard out of the test's own tmp_path: tests assert on its exact contents.
-    guard_dir = tmp_path_factory.mktemp("agent-cli-guard") / "_agent-cli-guard"
+    guard_dir = next(_agent_cli_guard_dirs)
     marker = install_agent_cli_guard(guard_dir)
     monkeypatch.setenv("PATH", f"{guard_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     yield
@@ -186,18 +196,24 @@ def use_kubernetes_runtime(monkeypatch) -> None:
 
 
 @pytest.fixture(scope="session")
-def _sqlite_template(tmp_path_factory):
-    return build_template(tmp_path_factory.mktemp("sqlite") / "template.db")
+def _default_db_factory(tmp_path_factory):
+    """Makes the default database of a test: a copy of one migrated template per pytest process, on PostgreSQL if
+    requested (see pg_support), else a SQLite file (sqlite_support)."""
+    if TEST_DB_URL:
+        with template_database(TEST_DB_URL) as template:
+            yield functools.partial(DatabasePerTest, TEST_DB_URL, template)
+    else:
+        yield functools.partial(SqliteFromTemplate, build_template(tmp_path_factory.mktemp("sqlite") / "template.db"))
 
 
 @pytest.fixture(autouse=True)
-def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
+def _isolate_fabrikant_home(tmp_path, monkeypatch, _default_db_factory):
     """Redirect all writing FABRIKANT_HOME paths (runs/, state/)
     for every test into a tmp directory. Without this, engine tests that
     only isolate PROJECTS_DIR would write run records into the real fabrikant/runs/ (visible
     in `fabrikant runs` / UI). Tests that need their own paths override them
     afterwards per monkeypatch (e.g. fixture `runs_dir`). The default database is per test as well
-    (a PostgreSQL schema or a SQLite copy) and is dropped again after the test."""
+    (a copy of a PostgreSQL or SQLite template) and is dropped again after the test."""
     home = tmp_path / "_fabrikant_home"
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
     monkeypatch.setattr(config, "STATE_DIR", home / "state")
@@ -220,8 +236,7 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     # The test runner may itself sit in a Kubernetes pod: the run-log/checkpoint defaults must stay the
     # host ones unless a test opts in (ADR 0082/0083 select ``database`` on Kubernetes).
     monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
-    # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
-    default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
+    default_db = _default_db_factory()
     monkeypatch.setattr(config, "db_url", default_db)
     connections._invalidate()  # secret cache belongs to the previous test's DB
     yield
