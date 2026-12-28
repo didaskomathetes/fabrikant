@@ -18,6 +18,8 @@ Amendment 2026-12-09: per-project `sandbox:` overrides — the image is chosen b
 resource caps per project within deployment bounds.
 Addition 2026-12-11 to that amendment: a per-step `image:` on shell and agent steps (agent images are
 backend-specific); precedence step `image:` > `sandbox.image` > `FABRIKANT_SANDBOX_IMAGE`.
+Addition 2026-12-28 to the same amendment: `sandbox.cpu_request` and `sandbox.memory_request` set the Kubernetes requests
+of the project's sandbox pods; the limits are unchanged.
 Amendment 2026-12-16: the result check accepts descent from caller-named anchors as well as from the base commit (#581); see the amendment below.
 Amendment 2026-12-20: merges in the result are preserved as `MERGE_HEAD` for the next host commit (#832); see the amendment below.
 Clarified 2026-12-24: after an agent timeout the sandbox still hands over its result, and the container is stopped before
@@ -299,6 +301,23 @@ operator-configured names (`FABRIKANT_SANDBOX_IMAGE_<NAME>`) as `sandbox.image`.
   (its legacy `cmd` runs on the host). With the sandbox on, an unconfigured name or `image:` on a shell
   step that runs on the host is a validation error; with the sandbox off, or for an agent step that may
   run its legacy `cmd`, it is a warning (the run log notes an ignored image).
+
+### Addition 2026-12-28: Kubernetes requests (`cpu_request`, `memory_request`)
+
+**Decision:** the `sandbox:` block of a project spec may also set the Kubernetes requests of its sandbox pods:
+`cpu_request` and `memory_request`. Without them the pods keep the previous requests (`100m`, `128Mi`).
+
+- **Why:** the scheduler places pods by their requests, not by their limits or real use. With the small fixed
+  requests, a node that already runs several agents still looks almost empty, so more pods land on it than it has
+  computing power for, and all of them slow down. How much a step needs depends on the project, so the project sets it.
+- **Trust:** as with `memory` and `cpus`, these are amounts, not code selection. A request must not exceed its limit;
+  validation rejects a request above the spec's own limit or, where the Kubernetes sandbox is enabled, above the
+  deployment's.
+- **Docker:** the runtime has no requests and ignores both values.
+
+**Consequences:** a request reserves node capacity even while the step does not use it. A pod whose request fits on no
+node stays pending until the startup timeout. There is no deployment-set ceiling for requests yet, as for the limits
+(#414).
 
 ## Amendment 2026-12-16: anchors for the result check (#581)
 
