@@ -273,11 +273,13 @@
         },
         "cpu_request": {
           "type": "string",
-          "description": "Kubernetes CPU request for this project's executions (e.g. \"2\"). Scheduling only; empty falls back to the default request."
+          "pattern": "^$|^([0-9]+([.][0-9]{1,3})?|[0-9]+m)$",
+          "description": "Kubernetes CPU request for this project's executions (e.g. \"2\" or \"500m\"), at most the CPU limit; empty falls back to the default request (100m). The Docker runtime ignores it."
         },
         "memory_request": {
           "type": "string",
-          "description": "Kubernetes memory request for this project's executions (e.g. \"2Gi\"). Scheduling only; empty falls back to the default request."
+          "pattern": "^$|^[0-9]+([kmgtKMGT][bB]?|[KMGT]i)?$",
+          "description": "Kubernetes memory request for this project's executions (e.g. \"2g\" or \"2Gi\"), at most the memory limit; empty falls back to the default request (128Mi). The Docker runtime ignores it."
         }
       }
     },
