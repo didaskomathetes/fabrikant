@@ -1742,9 +1742,18 @@ def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, 
     monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 60.0)
 
     class _PastDeadlineExecution(_SalvageExecution):
+        host_thread = None
+
         def finish_sandbox(self):
             clock[0] += 120.0  # deadline long past before finish_host runs
             return super().finish_sandbox()
+
+        def finish_host(self):
+            # A bounded call (like finish_sandbox) would run in a worker
+            # thread and could be abandoned; the host apply must run in
+            # the calling thread so a started apply is never cut short.
+            self.host_thread = threading.current_thread()
+            return super().finish_host()
 
     execution = _PastDeadlineExecution()
     be, sid, proc = _salvage_session(tmp_path, execution)
@@ -1752,6 +1761,7 @@ def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, 
     try:
         assert be.salvage_timeout(sid, str(tmp_path)) is None
         assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+        assert execution.host_thread is threading.current_thread()
     finally:
         if proc.poll() is None:
             proc.kill()
