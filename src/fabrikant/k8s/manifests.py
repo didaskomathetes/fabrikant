@@ -351,7 +351,9 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
     ``FABRIKANT_AGENT_ENV_EXTRA`` when :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_secret_name`
     names the Secret that carries them; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_ca`
     mounts the database CA certificate read-only, and :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_volume`
-    mounts the shared data PersistentVolumeClaim.
+    mounts the shared data PersistentVolumeClaim; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_extra_volumes`
+    and :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_extra_volume_mounts` add the chart's extra volumes
+    and mounts (e.g. a GitHub App private key or env file).
 
     Raises:
         SettingsError: ``settings.run_job_image`` is empty."""
@@ -406,6 +408,10 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
                 },
             }
         )
+    if settings.run_job_extra_volumes:
+        volumes.extend(dict(volume) for volume in settings.run_job_extra_volumes)
+    if settings.run_job_extra_volume_mounts:
+        volume_mounts.extend(dict(mount) for mount in settings.run_job_extra_volume_mounts)
     if volume_mounts:
         container["volumeMounts"] = volume_mounts
         pod_spec["volumes"] = volumes

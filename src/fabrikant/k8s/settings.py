@@ -10,6 +10,7 @@ import re
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
@@ -73,6 +74,12 @@ RUN_JOB_CA_VAR = "FABRIKANT_K8S_RUN_JOB_CA"
 RUN_JOB_VOLUME_VAR = "FABRIKANT_K8S_RUN_JOB_VOLUME"
 #: JSON label map of the server pod the run Job pod must share a node with; empty: no affinity.
 RUN_JOB_AFFINITY_VAR = "FABRIKANT_K8S_RUN_JOB_AFFINITY"
+#: JSON list of Kubernetes volume specs mounted into the run Job pod (references only, never secret values).
+RUN_JOB_EXTRA_VOLUMES_VAR = "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES"
+#: JSON list of Kubernetes volumeMount specs of the run Job container (names must match `extraVolumes`).
+RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR = "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS"
+#: Volume names the chart already sets for the run Job pod (an extra volume must not shadow them).
+RESERVED_RUN_JOB_VOLUMES = ("data", "db-ca")
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -200,6 +207,10 @@ class K8sSettings:
     run_job_volume: RunJobVolume | None = None
     #: Labels of the server pod the run Job pod must share a node with; empty: no pod affinity.
     run_job_affinity: tuple[tuple[str, str], ...] = ()
+    #: Extra Kubernetes volumes of the run Job pod (from the chart's ``extraVolumes``; references only).
+    run_job_extra_volumes: tuple[dict[str, Any], ...] = ()
+    #: Extra volumeMounts of the run Job container (from the chart's ``extraVolumeMounts``).
+    run_job_extra_volume_mounts: tuple[dict[str, Any], ...] = ()
 
     @property
     def isolated(self) -> bool:
@@ -258,6 +269,8 @@ class K8sSettings:
         run_job_ca = _ca_cert_ref(env.get(RUN_JOB_CA_VAR, "").strip())
         run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
         run_job_affinity = _run_job_affinity(env.get(RUN_JOB_AFFINITY_VAR, "").strip())
+        run_job_extra_volumes = _extra_volumes(env.get(RUN_JOB_EXTRA_VOLUMES_VAR, "").strip())
+        run_job_extra_volume_mounts = _extra_volume_mounts(env.get(RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR, "").strip())
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
@@ -277,6 +290,8 @@ class K8sSettings:
             run_job_ca=run_job_ca,
             run_job_volume=run_job_volume,
             run_job_affinity=run_job_affinity,
+            run_job_extra_volumes=run_job_extra_volumes,
+            run_job_extra_volume_mounts=run_job_extra_volume_mounts,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             api_required=API_REQUIRED_VALUES[api_required],
@@ -533,6 +548,64 @@ def _run_job_affinity(raw: str) -> tuple[tuple[str, str], ...]:
             raise invalid
         labels.append((key, value))
     return tuple(labels)
+
+
+def _json_list(raw: str, var: str) -> list[Any]:
+    """Parse a JSON list for an extra-volume setting; raises :class:`SettingsError` otherwise."""
+    invalid = SettingsError(_invalid_value(var, raw))
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        raise invalid from None
+    if not isinstance(data, list):
+        raise invalid
+    return data
+
+
+def _volume_spec(item: object, invalid: SettingsError) -> dict[str, Any]:
+    """Validate one Kubernetes volume or volumeMount object and return it as a typed dict."""
+    if not isinstance(item, dict):
+        raise invalid
+    name = item.get("name")
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise invalid
+    return cast("dict[str, Any]", item)
+
+
+def _extra_volumes(raw: str) -> tuple[dict[str, Any], ...]:
+    """Parse ``RUN_JOB_EXTRA_VOLUMES_VAR``: JSON list of Kubernetes volume specs; empty: ``()``."""
+    if not raw:
+        return ()
+    invalid = SettingsError(_invalid_value(RUN_JOB_EXTRA_VOLUMES_VAR, raw))
+    volumes: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in _json_list(raw, RUN_JOB_EXTRA_VOLUMES_VAR):
+        volume = _volume_spec(item, invalid)
+        name = volume["name"]
+        if name in seen or name in RESERVED_RUN_JOB_VOLUMES:
+            raise invalid
+        seen.add(name)
+        volumes.append(volume)
+    return tuple(volumes)
+
+
+def _extra_volume_mounts(raw: str) -> tuple[dict[str, Any], ...]:
+    """Parse ``RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR``: JSON list of volumeMount specs; empty: ``()``."""
+    if not raw:
+        return ()
+    invalid = SettingsError(_invalid_value(RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR, raw))
+    mounts: list[dict[str, Any]] = []
+    for item in _json_list(raw, RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR):
+        mount = _volume_spec(item, invalid)
+        mount_path = mount.get("mountPath")
+        if not isinstance(mount_path, str) or not mount_path.startswith("/") or mount_path == "/":
+            raise invalid
+        if ".." in mount_path.split("/"):
+            raise invalid
+        if "readOnly" in mount and not isinstance(mount["readOnly"], bool):
+            raise invalid
+        mounts.append(mount)
+    return tuple(mounts)
 
 
 def client_env(host: Mapping[str, str] | None = None) -> dict[str, str]:

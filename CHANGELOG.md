@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The `fabrikant` Helm chart mounts extra key and env files into the server and dispatcher pods (and passes
+  them to the run Job pods) with `extraVolumes` and `extraVolumeMounts` (#358); both default to empty, so the
+  rendered manifests are unchanged, and the chart README documents mounting a GitHub App private key and a
+  project `github_env_file`.
 - `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
 - The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
   `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).

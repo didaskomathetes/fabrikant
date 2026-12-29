@@ -14,6 +14,8 @@ from fabrikant.k8s.settings import (
     RUN_JOB_AFFINITY_VAR,
     RUN_JOB_CA_VAR,
     RUN_JOB_ENV_VAR,
+    RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR,
+    RUN_JOB_EXTRA_VOLUMES_VAR,
     RUN_JOB_NAMESPACE_VAR,
     RUN_JOB_SECRET_ENV_VAR,
     RUN_JOB_SECRET_NAME_VAR,
@@ -431,6 +433,93 @@ def test_invalid_run_job_volume_is_refused(raw):
                 "FABRIKANT_K8S_INSTALLATION": "inst",
                 "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
                 RUN_JOB_VOLUME_VAR: raw,
+            }
+        )
+
+
+def test_extra_volume_and_mount_settings_render_into_the_run_job_manifest():
+    volumes = [{"name": "github-app-key", "secret": {"secretName": "github-app-key"}}]
+    mounts = [{"name": "github-app-key", "mountPath": "/etc/fabrikant/github-app", "readOnly": True}]
+    settings = K8sSettings.from_env(
+        {
+            "FABRIKANT_K8S_NAMESPACE": "ns",
+            "FABRIKANT_K8S_INSTALLATION": "inst",
+            "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+            "FABRIKANT_K8S_RUN_JOB_IMAGE": "img@sha256:1",
+            RUN_JOB_EXTRA_VOLUMES_VAR: json.dumps(volumes),
+            RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR: json.dumps(mounts),
+        }
+    )
+    assert settings.run_job_extra_volumes == tuple(volumes)
+    assert settings.run_job_extra_volume_mounts == tuple(mounts)
+    manifest = manifests.run_job(settings, _request(run_id="r"), host={})
+    pod = manifest["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert pod["volumes"] == volumes
+    assert container["volumeMounts"] == mounts
+    # Empty settings add nothing to the manifest.
+    plain = K8sSettings.from_env(
+        {
+            "FABRIKANT_K8S_NAMESPACE": "ns",
+            "FABRIKANT_K8S_INSTALLATION": "inst",
+            "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+            "FABRIKANT_K8S_RUN_JOB_IMAGE": "img@sha256:1",
+        }
+    )
+    assert plain.run_job_extra_volumes == () and plain.run_job_extra_volume_mounts == ()
+    plain_manifest = manifests.run_job(plain, _request(run_id="r"), host={})
+    assert "volumes" not in plain_manifest["spec"]["template"]["spec"]
+    assert "volumeMounts" not in plain_manifest["spec"]["template"]["spec"]["containers"][0]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "{}",
+        "[1]",
+        '[{"secret": {"secretName": "s"}}]',
+        '[{"name": ""}]',
+        '[{"name": " padded "}]',
+        '[{"name": "data"}]',
+        '[{"name": "db-ca"}]',
+        '[{"name": "a"}, {"name": "a"}]',
+    ],
+)
+def test_invalid_extra_volumes_are_refused(raw):
+    with pytest.raises(SettingsError, match=RUN_JOB_EXTRA_VOLUMES_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_EXTRA_VOLUMES_VAR: raw,
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "not json",
+        "{}",
+        "[1]",
+        '[{"mountPath": "/etc/key"}]',
+        '[{"name": "key"}]',
+        '[{"name": "key", "mountPath": "etc/key"}]',
+        '[{"name": "key", "mountPath": "/"}]',
+        '[{"name": "key", "mountPath": "/etc/../key"}]',
+        '[{"name": "key", "mountPath": "/etc/key", "readOnly": "yes"}]',
+    ],
+)
+def test_invalid_extra_volume_mounts_are_refused(raw):
+    with pytest.raises(SettingsError, match=RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR):
+        K8sSettings.from_env(
+            {
+                "FABRIKANT_K8S_NAMESPACE": "ns",
+                "FABRIKANT_K8S_INSTALLATION": "inst",
+                "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR: raw,
             }
         )
 

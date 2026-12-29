@@ -1164,3 +1164,62 @@ def test_memory_gateway_admits_only_the_gateway_in_the_server_network_policy(nee
     }
     assert ingress[1] == {"from": [gateway], "ports": [{"protocol": "TCP", "port": 8321}]}
     assert {"to": [gateway], "ports": [{"protocol": "TCP", "port": 8767}]} in spec["egress"]
+
+
+def test_extra_volumes_and_mounts_are_empty_by_default(needs_helm):
+    """The default render adds no extra volumes, mounts or run Job settings."""
+    objects = _render_all()
+    server = _of_kind(objects, "Deployment")["fabrikant"]
+    pod, container, env = _server({"Deployment": server})
+    assert {v["name"] for v in pod["volumes"]} == {"data", "tmp"}
+    assert {m["name"] for m in container["volumeMounts"]} == {"data", "tmp"}
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    dispatcher = _dispatcher(objects)["spec"]["template"]["spec"]
+    [dispatcher_container] = dispatcher["containers"]
+    assert {v["name"] for v in dispatcher["volumes"]} == {"data", "tmp"}
+    assert {m["name"] for m in dispatcher_container["volumeMounts"]} == {"data", "tmp"}
+    assert "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES" not in _env_of(dispatcher_container)
+    assert "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS" not in _env_of(dispatcher_container)
+
+
+def test_extra_volumes_and_mounts_render_into_server_dispatcher_and_run_job_env(needs_helm, tmp_path):
+    """#358: extraVolumes/extraVolumeMounts mount key and env files into the server and dispatcher pods, and
+    the dispatcher forwards them to the run Job pods. Nothing is rendered as a secret value."""
+    values = tmp_path / "values.yaml"
+    values.write_text(
+        "extraVolumes:\n"
+        "  - name: github-app-key\n"
+        "    secret:\n"
+        "      secretName: github-app-key\n"
+        "      items:\n"
+        "        - {key: app.pem, path: app.pem}\n"
+        "extraVolumeMounts:\n"
+        "  - name: github-app-key\n"
+        "    mountPath: /etc/fabrikant/github-app\n"
+        "    readOnly: true\n"
+    )
+    objects = _render_all("-f", str(values), "--set", "dispatcher.enabled=true")
+    server = _of_kind(objects, "Deployment")["fabrikant"]
+    pod, container, _ = _server({"Deployment": server})
+    assert {
+        "name": "github-app-key",
+        "secret": {"secretName": "github-app-key", "items": [{"key": "app.pem", "path": "app.pem"}]},
+    } in pod["volumes"]
+    assert {"name": "github-app-key", "mountPath": "/etc/fabrikant/github-app", "readOnly": True} in container[
+        "volumeMounts"
+    ]
+    dispatcher = _dispatcher(objects)["spec"]["template"]["spec"]
+    [dispatcher_container] = dispatcher["containers"]
+    assert {"name": "github-app-key", "mountPath": "/etc/fabrikant/github-app", "readOnly": True} in (
+        dispatcher_container["volumeMounts"]
+    )
+    env = _env_of(dispatcher_container)
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES"]) == [
+        {
+            "name": "github-app-key",
+            "secret": {"secretName": "github-app-key", "items": [{"key": "app.pem", "path": "app.pem"}]},
+        }
+    ]
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS"]) == [
+        {"name": "github-app-key", "mountPath": "/etc/fabrikant/github-app", "readOnly": True}
+    ]

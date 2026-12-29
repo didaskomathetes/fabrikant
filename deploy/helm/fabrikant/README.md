@@ -95,6 +95,41 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set e
 
 After changing the Secret, restart the pod: `kubectl -n fabrikant rollout restart deploy/fabrikant`.
 
+### GitHub App keys and token files
+
+GitHub Apps (ADR 0010) read `<NAME>_APP_ID`, `<NAME>_APP_KEY_FILE` (path to the PEM private key) and
+`<NAME>_INSTALLATION_ID` from the server environment; a project's `github_env_file` is the path to a mounted
+`KEY=VALUE` token file. Put the non-secret values in `existingSecret` and mount the files with `extraVolumes` and
+`extraVolumeMounts`:
+
+```bash
+kubectl -n fabrikant create secret generic fabrikant-github-app \
+  --from-file=app.pem=my-app.private-key.pem
+```
+
+```yaml
+# values.yaml: BUILDER_APP_ID, BUILDER_INSTALLATION_ID and
+# BUILDER_APP_KEY_FILE=/etc/fabrikant/github-app/app.pem come from `existingSecret`.
+existingSecret: fabrikant-env
+extraVolumes:
+  - name: github-app
+    secret:
+      secretName: fabrikant-github-app
+      items:
+        - {key: app.pem, path: app.pem}
+extraVolumeMounts:
+  - name: github-app
+    mountPath: /etc/fabrikant/github-app
+    readOnly: true
+```
+
+The same `extraVolumes` and `extraVolumeMounts` are mounted into the dispatcher pod and passed to the run Job
+pods (`FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES` / `FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS`), so host steps in a
+dispatcher deployment can mint tokens with the same key files. Mount a project's `github_env_file` from a Secret
+the same way and point the spec at the mounted path. The pod runs as uid 10001: make sure the mounted files are
+readable by that user (a Secret defaults to mode `0444`). Do not put a Helm 4 post-renderer in front of the
+Deployment for this: `helm upgrade` without it would silently drop the mount.
+
 ## Upgrading from 0.3.x (0.4.0)
 
 0.4.0 adds the top-level `dispatcher` values section (off by default). Helm's

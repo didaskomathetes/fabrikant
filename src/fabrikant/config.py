@@ -1120,6 +1120,17 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "(required pod affinity; empty: no affinity)",
     ),
     EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES",
+        _X,
+        "Kubernetes run job: JSON list of extra Kubernetes volume specs of the orchestrator pod "
+        "(references only, e.g. a Secret with a GitHub App key)",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS",
+        _X,
+        "Kubernetes run job: JSON list of extra volumeMount specs of the orchestrator container",
+    ),
+    EnvVar(
         "FABRIKANT_RUN_REQUEST",
         _X,
         "Serialized run request read by `fabrikant run-job` in the orchestrator container",
