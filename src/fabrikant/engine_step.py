@@ -11,7 +11,7 @@ from __future__ import annotations
 import subprocess
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +25,7 @@ from .runmodel import StepStatus
 from .runstore import RunStoreError
 from .secrets import _redact
 from .step_progress import CURRENT_STEP_CTX
-from .step_resources import StepResources, peek_resources, take_resources
+from .step_resources import StepResources, StepUsage, collect_usage, current_usage
 from .steprecords import (
     EXTRA_RECORDS_KEY,
     RUNNING_STEP_CTX,
@@ -362,6 +362,8 @@ def _maybe_wait_for_approval(
         eng._apply_base_record(step_record, res, stored_base=stored_base)
         eng._log_extra_records(rn, extra_records)
         step_record.update(status="waiting")
+        if (usage := current_usage()) is not None:  # the pause stores the record before the step ends
+            _store_step_usage(step_record, usage)
         eng._pause_for_approval(rn, sname, approval, eng._approve_hint(rn, sname), step_index=i)
         return "waiting", res, extra_records, dur
     return None, res, extra_records, dur
@@ -461,51 +463,38 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
     rn.emit(f"▶ {sname} [{step['type']}]")
     rn.log.event("step_start", step_name=sname, step_type=step["type"])
     step_record, stored_base = _prepare_step_record(rn, step, i, sname)
-    t0 = time.time()
-    eff = step
-    try:
-        eff = eng.with_default_repo(rn.spec, step)
-        eff = eng.effective_step(rn.spec, eff)
-        res, extra_records = _dispatch_and_collect(rn, eff, step_record)
-        dur = round(time.time() - t0, 2)
-        if res.get("needs_approval"):  # a pause stores the record before the `finally` below
-            _attach_step_resources(rn, sname, step_record, peek_resources)
-        waiting, res, extra_records, dur = _maybe_wait_for_approval(
-            rn, eff, step, step_record, sname, res, extra_records, i, stored_base, t0, dur
-        )
-        if waiting is not None:
-            return waiting
-        if (fixed := eng._gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
-            eng._log_extra_records(rn, extra_records)
-            return fixed
-        return _finish_step_outcome(rn, step, step_record, i, res, extra_records, stored_base, dur)
-    except cancellation.RunCanceled as exc:
-        return eng._step_canceled(rn, sname, step["type"], step_record, exc, t0)
-    except subprocess.TimeoutExpired as exc:
-        # A timed-out step keeps its declared failure_kind (ADR 0101, proposed); status stays `timeout`.
-        return _handle_step_timeout(rn, step, eff, step_record, sname, exc, t0)
-    except Exception as e:
-        return _handle_step_error(rn, step, step_record, sname, e, t0)
-    finally:
-        _attach_step_resources(rn, sname, step_record)
+    with collect_usage(sname, StepResources.from_dict(step_record.get("resources"))) as usage:
+        t0 = time.time()
+        eff = step
+        try:
+            eff = eng.with_default_repo(rn.spec, step)
+            eff = eng.effective_step(rn.spec, eff)
+            res, extra_records = _dispatch_and_collect(rn, eff, step_record)
+            dur = round(time.time() - t0, 2)
+            waiting, res, extra_records, dur = _maybe_wait_for_approval(
+                rn, eff, step, step_record, sname, res, extra_records, i, stored_base, t0, dur
+            )
+            if waiting is not None:
+                return waiting
+            if (fixed := eng._gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
+                eng._log_extra_records(rn, extra_records)
+                return fixed
+            return _finish_step_outcome(rn, step, step_record, i, res, extra_records, stored_base, dur)
+        except cancellation.RunCanceled as exc:
+            return eng._step_canceled(rn, sname, step["type"], step_record, exc, t0)
+        except subprocess.TimeoutExpired as exc:
+            # A timed-out step keeps its declared failure_kind (ADR 0101, proposed); status stays `timeout`.
+            return _handle_step_timeout(rn, step, eff, step_record, sname, exc, t0)
+        except Exception as e:
+            return _handle_step_error(rn, step, step_record, sname, e, t0)
+        finally:
+            _store_step_usage(step_record, usage)
 
 
-def _attach_step_resources(
-    rn: Any, sname: str, step_record: dict, read: Callable[[str, str], StepResources | None] = take_resources
-) -> None:
-    """Store sampled CPU/memory usage of the step's sandbox sessions (unknown stays omitted)."""
-    resources = read(str(getattr(rn, "run_id", "") or ""), sname)
-    if resources is None:
-        return
-    values = {
-        "cpu_seconds": resources.cpu_seconds,
-        "cpu_peak_cores": resources.cpu_peak_cores,
-        "memory_avg_bytes": resources.memory_avg_bytes,
-        "memory_peak_bytes": resources.memory_peak_bytes,
-    }
-    present = {k: v for k, v in values.items() if v is not None}
-    if present:
-        step_record["resources"] = present
+def _store_step_usage(step_record: dict, usage: StepUsage) -> None:
+    """Store the CPU/memory usage of the step's sandbox sessions (unknown stays omitted)."""
+    if values := usage.total().to_dict():
+        step_record["resources"] = values
 
 
 def _skip_remaining(rn: Any, loop: dict, done_i: int) -> None:

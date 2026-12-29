@@ -12,7 +12,7 @@ All notable changes to fabrikant are documented here. The format follows
   adds a Role/RoleBinding (`get`/`list` on `pods.metrics.k8s.io`), `FABRIKANT_K8S_POD_METRICS=true` turns the sampling
   on; both are off by default. Peak and average values are stored next to `step_usage` (a missing sample stays unknown,
   never zero) and exported as `fabrikant_step_cpu_seconds` and `fabrikant_step_memory_peak_bytes`. Step pods now also
-  carry the step name as label, and steps see it as `FABRIKANT_STEP_NAME`.
+  carry the step name as label.
 - Memory gateway preview on Kubernetes (#671): the `fabrikant-steps` chart can deploy the optional gateway
   (`memoryGateway.enabled`, default off) with the fabrikant image, its Service, and NetworkPolicies that admit only
   sandbox pods and the engine to the gateway port and only the gateway to the server port. Both charts reference

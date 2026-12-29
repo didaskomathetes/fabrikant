@@ -284,23 +284,6 @@ def _total_usage(base: Usage | None, extras: Sequence[Step]) -> Usage | None:
     )
 
 
-def _parse_resources(d: Any) -> StepResources | None:
-    if not isinstance(d, dict):
-        return None
-    peak_memory = d.get("memory_peak_bytes")
-    values = {
-        "cpu_seconds": _num(d.get("cpu_seconds")),
-        "cpu_peak_cores": _num(d.get("cpu_peak_cores")),
-        "memory_avg_bytes": _num(d.get("memory_avg_bytes")),
-        "memory_peak_bytes": int(peak_memory)
-        if isinstance(peak_memory, (int, float)) and not isinstance(peak_memory, bool)
-        else None,
-    }
-    if all(v is None for v in values.values()):
-        return None
-    return StepResources(**values)
-
-
 def _parse_step(d: Mapping[str, Any], index: int) -> Step:
     base_status = _enum(StepStatus, d.get("status"), f"Step {index}")
     extras = tuple(_parse_step(x, index) for x in _dicts(d.get(EXTRA_RECORDS_KEY)))
@@ -318,7 +301,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         summary=effective_summary(d),
         output=_text(d.get("output")),
         usage=_total_usage(_parse_usage(d.get("usage")), extras),
-        resources=_parse_resources(d.get("resources")),
+        resources=StepResources.from_dict(d.get("resources")),
         review=_parse_review(d.get("review")),
         verify=tuple(
             VerifyCheck(_text(c.get("name")), bool(c.get("ok")), _text(c.get("output")))

@@ -37,12 +37,13 @@ from ..i18n import t
 from .manifests import CONTAINER
 from .settings import K8sSettings
 
+log = logging.getLogger(__name__)
+
 UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 keeps base64 chunks joinable
 _STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the status summary
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
-log = logging.getLogger(__name__)
-
+METRICS_TIMEOUT_S = 5  # one usage sample; a hanging metrics API must not pile up
 API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
 DIAGNOSE_CONNECT_TIMEOUT_S = 5.0  # server start: fail before the startup probe gives up
 DIAGNOSE_READ_TIMEOUT_S = 5.0
@@ -530,7 +531,7 @@ class Cluster:
                 self.namespace,
                 "pods",
                 name,
-                _request_timeout=API_TIMEOUT_S,
+                _request_timeout=METRICS_TIMEOUT_S,
             )
         except ApiException as e:
             if e.status == 403 and not self._metrics_denied:

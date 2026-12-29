@@ -236,6 +236,7 @@ _RESOURCE_COLUMNS = (
     Column("cpu_peak_cores", Float),
     Column("memory_avg_bytes", Float),
     Column("memory_peak_bytes", BigInteger),
+    Column("memory_samples", Integer),
 )
 
 

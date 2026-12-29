@@ -22,6 +22,7 @@ _COLUMNS: tuple[tuple[str, sa.types.TypeEngine], ...] = (
     ("cpu_peak_cores", sa.Float()),
     ("memory_avg_bytes", sa.Float()),
     ("memory_peak_bytes", sa.BigInteger()),
+    ("memory_samples", sa.Integer()),
 )
 
 

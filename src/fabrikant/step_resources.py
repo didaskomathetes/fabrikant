@@ -1,9 +1,8 @@
-"""CPU/memory usage samples of sandbox sessions (issue #681, preview for 0.4.0).
+"""CPU and memory usage of the sandbox sessions of a step (issue #681).
 
-A :class:`MetricsSource` yields the current CPU (cores) and memory (bytes) of a step pod from the
-Kubernetes ``pods.metrics.k8s.io`` API (or a fake in tests). :class:`ResourceSampler` polls it in the
-background while the pod runs and keeps the peak and average usage. A missing or invalid sample is
-unknown (``None``), never zero.
+The engine opens a :class:`StepUsage` around a step (:func:`collect_usage`); a runtime that can measure its sessions
+runs a :class:`ResourceSampler` per session and adds the result there. A missing or invalid sample is unknown
+(``None``), never zero.
 """
 
 from __future__ import annotations
@@ -13,14 +12,17 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
+from typing import Any, Protocol
 
 _logger = logging.getLogger(__name__)
 
 #: Default sampling interval of a running sandbox session in seconds.
 DEFAULT_SAMPLE_INTERVAL_S = 15.0
-#: One sample stands for at most this many seconds: pod startup or a metrics outage is not counted as CPU time.
+#: A sample after a gap (metrics outage) stands for at most this many seconds of CPU time.
 MAX_SAMPLE_GAP_S = 60.0
 #: How long the end of a session waits for a sample that is still being read.
 STOP_JOIN_S = 1.0
@@ -34,34 +36,120 @@ class ResourceSample:
     memory_bytes: int | None = None
 
 
+def _measure(value: object) -> float | None:
+    """A finite number >= 0, else ``None`` (unknown)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) and value >= 0 else None
+
+
+def _known(*values: float | None) -> list[float]:
+    return [v for v in values if v is not None]
+
+
 @dataclass(frozen=True, slots=True)
 class StepResources:
-    """CPU/memory usage kept for one sandbox session; ``None`` means unknown, never zero."""
+    """CPU/memory usage of one or more sandbox sessions; ``None`` means unknown, never zero."""
 
-    cpu_seconds: float | None = None  # estimated CPU time over the session (samples x time)
+    cpu_seconds: float | None = None  # estimated CPU time (samples x time)
     cpu_peak_cores: float | None = None  # highest sampled CPU usage in cores
     memory_avg_bytes: float | None = None  # average memory in bytes
     memory_peak_bytes: int | None = None  # peak memory in bytes
+    memory_samples: int | None = None  # number of samples behind the average: its weight in a merge
+
+    @classmethod
+    def from_dict(cls, data: object) -> StepResources | None:
+        """The stored form; invalid values are unknown, ``None`` when nothing is known."""
+        if not isinstance(data, Mapping):
+            return None
+        peak, samples = _measure(data.get("memory_peak_bytes")), _measure(data.get("memory_samples"))
+        out = cls(
+            cpu_seconds=_measure(data.get("cpu_seconds")),
+            cpu_peak_cores=_measure(data.get("cpu_peak_cores")),
+            memory_avg_bytes=_measure(data.get("memory_avg_bytes")),
+            memory_peak_bytes=None if peak is None else int(peak),
+            memory_samples=None if samples is None else int(samples),
+        )
+        return out if out.to_dict() else None
+
+    def to_dict(self) -> dict[str, float | int]:
+        """The known values only."""
+        return {k: v for k, v in asdict(self).items() if v is not None}
+
+    def merge(self, other: StepResources) -> StepResources:
+        """Usage of both: CPU time adds up, peaks keep the maximum, the average is weighted by samples."""
+        cpu = _known(self.cpu_seconds, other.cpu_seconds)
+        cores = _known(self.cpu_peak_cores, other.cpu_peak_cores)
+        peaks = [v for v in (self.memory_peak_bytes, other.memory_peak_bytes) if v is not None]
+        averages = [
+            (r.memory_avg_bytes, r.memory_samples or 1) for r in (self, other) if r.memory_avg_bytes is not None
+        ]
+        weight = sum(n for _, n in averages)
+        return StepResources(
+            cpu_seconds=sum(cpu) if cpu else None,
+            cpu_peak_cores=max(cores) if cores else None,
+            memory_avg_bytes=sum(v * n for v, n in averages) / weight if weight else None,
+            memory_peak_bytes=max(peaks) if peaks else None,
+            memory_samples=weight or None,
+        )
 
 
-class MetricsSource:
+class StepUsage:
+    """Collects the usage of all sessions of one step (first run, fix rounds, after a pause)."""
+
+    def __init__(self, step_name: str, earlier: StepResources | None = None) -> None:
+        self.step_name = step_name
+        self._total = earlier or StepResources()
+        self._lock = threading.Lock()
+
+    def add(self, resources: StepResources) -> None:
+        """Add the usage of one finished session."""
+        with self._lock:
+            self._total = self._total.merge(resources)
+
+    def total(self) -> StepResources:
+        """The usage so far."""
+        with self._lock:
+            return self._total
+
+
+_current: ContextVar[StepUsage | None] = ContextVar("fabrikant_step_usage", default=None)
+
+
+@contextmanager
+def collect_usage(step_name: str, earlier: StepResources | None = None) -> Iterator[StepUsage]:
+    """Collect the usage of the sessions started inside the block; ``earlier``: values from before a pause."""
+    usage = StepUsage(step_name, earlier)
+    token = _current.set(usage)
+    try:
+        yield usage
+    finally:
+        _current.reset(token)
+
+
+def current_usage() -> StepUsage | None:
+    """The collector of the running step; ``None`` outside a step."""
+    return _current.get()
+
+
+class MetricsSource(Protocol):
     """Source of pod usage samples (``pods.metrics.k8s.io``, or a fake)."""
 
     def sample(self, pod_name: str) -> ResourceSample | None:
         """One sample of ``pod_name``; ``None`` when unavailable."""
-        raise NotImplementedError
+        ...
 
 
 class ResourceSampler:
     """Polls a :class:`MetricsSource` while a sandbox session runs and aggregates its samples.
 
-    ``clock`` and ``source`` are injectable for deterministic tests. Taking a sample never raises:
-    unavailable metrics degrade to unknown values so the step itself is unaffected.
+    Taking a sample never raises: unavailable metrics degrade to unknown values so the step itself is unaffected.
+    ``clock`` is injectable for deterministic tests.
     """
 
     def __init__(
         self,
-        source: MetricsSource | Callable[[str], ResourceSample | None] | None,
+        source: MetricsSource,
         pod_name: str,
         *,
         interval: float = DEFAULT_SAMPLE_INTERVAL_S,
@@ -74,75 +162,45 @@ class ResourceSampler:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
-        self._started_at: float | None = None
         self._last_at: float | None = None
-        self._cpu_seconds = 0.0
-        self._cpu_peak: float | None = None
-        self._memory_values: list[float] = []
-        self._memory_peak: int | None = None
-        self._cpu_known = False
-
-    def _read(self) -> ResourceSample | None:
-        source = self._source
-        if source is None:
-            return None
-        try:
-            value = source(self._pod_name) if callable(source) else source.sample(self._pod_name)
-        except Exception:  # noqa: BLE001 - usage sampling is best effort
-            _logger.debug("pod metrics sample failed", exc_info=True)
-            return None
-        return value if isinstance(value, ResourceSample) else None
+        self._total = StepResources()
 
     def sample(self) -> ResourceSample | None:
         """Take one sample, fold it into the aggregates, and return it."""
         now = self._clock()
-        value = self._read()
+        try:
+            value = self._source.sample(self._pod_name)
+        except Exception:  # noqa: BLE001 - usage sampling is best effort
+            _logger.debug("pod metrics sample failed", exc_info=True)
+            return None
         if value is None:
             return None
+        cores, memory = _measure(value.cpu_cores), _measure(value.memory_bytes)
         with self._lock:
-            if self._started_at is None:
-                self._started_at = now
-            previous = self._last_at if self._last_at is not None else self._started_at
-            dt = min(max(0.0, now - previous), MAX_SAMPLE_GAP_S)
+            # The first sample stands for one interval at most: when the pod really started is not known here.
+            gap = self._interval if self._last_at is None else min(max(0.0, now - self._last_at), MAX_SAMPLE_GAP_S)
             self._last_at = now
-            cpu = value.cpu_cores
-            if cpu is not None and math.isfinite(cpu) and cpu >= 0:
-                self._cpu_known = True
-                self._cpu_seconds += cpu * dt
-                self._cpu_peak = cpu if self._cpu_peak is None else max(self._cpu_peak, cpu)
-            mem = value.memory_bytes
-            if mem is not None and mem >= 0:
-                self._memory_values.append(float(mem))
-                self._memory_peak = mem if self._memory_peak is None else max(self._memory_peak, mem)
+            self._total = self._total.merge(
+                StepResources(
+                    cpu_seconds=None if cores is None else cores * gap,
+                    cpu_peak_cores=cores,
+                    memory_avg_bytes=memory,
+                    memory_peak_bytes=None if memory is None else int(memory),
+                    memory_samples=None if memory is None else 1,
+                )
+            )
         return value
-
-    @property
-    def memory_samples(self) -> int:
-        """Number of memory samples behind the average (its weight when sessions are merged)."""
-        with self._lock:
-            return len(self._memory_values)
 
     def result(self) -> StepResources:
         """Aggregated usage of the session so far (unknown fields stay ``None``)."""
         with self._lock:
-            cpu_seconds = self._cpu_seconds if self._cpu_known else None
-            memory_avg = sum(self._memory_values) / len(self._memory_values) if self._memory_values else None
-            return StepResources(
-                cpu_seconds=cpu_seconds,
-                cpu_peak_cores=self._cpu_peak,
-                memory_avg_bytes=memory_avg,
-                memory_peak_bytes=self._memory_peak,
-            )
+            return self._total
 
     def start(self) -> None:
-        """Start background sampling."""
-        if self._source is None or (self._thread is not None and self._thread.is_alive()):
-            return
-        now = self._clock()
-        with self._lock:
-            self._started_at = now
-            self._last_at = now
-        self._stop.clear()
+        """Start background sampling.
+
+        Raises:
+            RuntimeError: no thread can be started."""
         self._thread = threading.Thread(target=self._run, name="step-resources", daemon=True)
         self._thread.start()
 
@@ -150,13 +208,15 @@ class ResourceSampler:
         while not self._stop.wait(self._interval):
             self.sample()
 
+    def signal_stop(self) -> None:
+        """Take no further samples; does not wait."""
+        self._stop.set()
+
     def stop(self) -> StepResources:
         """Stop sampling and return the aggregated resources."""
-        self._stop.set()
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=STOP_JOIN_S)
-        self._thread = None
+        self.signal_stop()
+        if self._thread is not None:
+            self._thread.join(timeout=STOP_JOIN_S)
         return self.result()
 
 
@@ -195,83 +255,26 @@ def parse_memory_bytes(value: object) -> int | None:
     return int(float(m[1]) * _MEMORY_UNITS[m[2]])
 
 
-class KubernetesPodMetricsSource(MetricsSource):
-    """Reads one pod's usage from ``pods.metrics.k8s.io`` via the cluster port (fails open to unknown)."""
+class PodMetricsReader(Protocol):
+    """What :class:`KubernetesPodMetricsSource` needs of the cluster port."""
 
-    def __init__(self, cluster_: object) -> None:
-        self._cluster = cluster_
+    def pod_metrics(self, name: str) -> dict[str, Any] | None:
+        """The ``PodMetrics`` object of pod ``name``; ``None`` when unavailable."""
+        ...
+
+
+class KubernetesPodMetricsSource:
+    """Usage of the container ``container`` of a pod from ``pods.metrics.k8s.io``."""
+
+    def __init__(self, reader: PodMetricsReader, container: str) -> None:
+        self._reader = reader
+        self._container = container
 
     def sample(self, pod_name: str) -> ResourceSample | None:
-        read = getattr(self._cluster, "pod_metrics", None)
-        if not callable(read):
-            return None
-        try:
-            data = read(pod_name)
-        except Exception:  # noqa: BLE001 - missing grant or API outage = unknown
-            return None
-        if not isinstance(data, dict):
-            return None
-        containers = data.get("containers") or []
-        if not isinstance(containers, list) or not containers:
-            return None
-        usage = containers[0].get("usage") if isinstance(containers[0], dict) else None
-        if not isinstance(usage, dict):
-            return None
-        return ResourceSample(parse_cpu_cores(usage.get("cpu")), parse_memory_bytes(usage.get("memory")))
-
-
-_PENDING_LOCK = threading.Lock()
-_PENDING: dict[tuple[str, str], tuple[StepResources, int]] = {}
-
-
-def _merge_resources(left: StepResources, left_n: int, right: StepResources, right_n: int) -> StepResources:
-    """Usage of two sessions of one step: CPU time adds up, peaks keep the maximum, the average is weighted."""
-
-    def known(a: float | None, b: float | None) -> list[float]:
-        return [v for v in (a, b) if v is not None]
-
-    cpu = known(left.cpu_seconds, right.cpu_seconds)
-    peak_cpu = known(left.cpu_peak_cores, right.cpu_peak_cores)
-    peaks = [v for v in (left.memory_peak_bytes, right.memory_peak_bytes) if v is not None]
-    averages = [
-        (v, n) for v, n in ((left.memory_avg_bytes, left_n), (right.memory_avg_bytes, right_n)) if v is not None
-    ]
-    weight = sum(n for _, n in averages)
-    return StepResources(
-        cpu_seconds=sum(cpu) if cpu else None,
-        cpu_peak_cores=max(peak_cpu) if peak_cpu else None,
-        memory_avg_bytes=sum(v * n for v, n in averages) / weight if weight else None,
-        memory_peak_bytes=max(peaks) if peaks else None,
-    )
-
-
-def record_resources(run_id: str, step_name: str, resources: StepResources, memory_samples: int = 1) -> None:
-    """Remember a finished session's usage for the step record that collects it."""
-    if not run_id or not step_name:
-        return
-    key = (run_id, step_name)
-    with _PENDING_LOCK:
-        if (earlier := _PENDING.get(key)) is not None:
-            resources = _merge_resources(*earlier, resources, memory_samples)
-            memory_samples += earlier[1]
-        _PENDING[key] = (resources, memory_samples)
-
-
-def peek_resources(run_id: str, step_name: str) -> StepResources | None:
-    """The pending usage of one step without clearing it."""
-    with _PENDING_LOCK:
-        entry = _PENDING.get((run_id, step_name))
-        return entry[0] if entry else None
-
-
-def take_resources(run_id: str, step_name: str) -> StepResources | None:
-    """Take and clear the pending usage of one step (``None`` when nothing was sampled)."""
-    with _PENDING_LOCK:
-        entry = _PENDING.pop((run_id, step_name), None)
-        return entry[0] if entry else None
-
-
-def reset_pending_resources() -> None:
-    """Clear pending samples (tests)."""
-    with _PENDING_LOCK:
-        _PENDING.clear()
+        """One sample; ``None`` when the API has none for this pod and container."""
+        data = self._reader.pod_metrics(pod_name) or {}
+        for container in data.get("containers") or []:
+            if container.get("name") == self._container:
+                usage = container.get("usage") or {}
+                return ResourceSample(parse_cpu_cores(usage.get("cpu")), parse_memory_bytes(usage.get("memory")))
+        return None

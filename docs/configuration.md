@@ -195,7 +195,6 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | Variable | Meaning |
 |---|---|
 | `FABRIKANT_RUN_ID` | Id of the current run, set by fabrikant in every shell step's env and every one-shot CLI agent step's env on the host and in the sandbox/step pod (a step's own `env:` wins; the shared `opencode serve` backend gets it in the prompt instead); `pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608, #623) |
-| `FABRIKANT_STEP_NAME` | Name of the current step, set by fabrikant in every shell step's env and every execution pod (a step's own `env:` wins; used for step-pod resource metrics, #681) |
 | `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
 | `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
 | `FABRIKANT_NETCHECK_HTTPS_ONLY` | Isolation gate check pod: `1` also proves the proxy refuses CONNECT on port 80, set in its pod spec |

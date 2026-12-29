@@ -12,15 +12,16 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .. import config, egress
-from ..envvars import RUN_ID_ENV, STEP_NAME_ENV
+from ..envvars import RUN_ID_ENV
 from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
 from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, STOP_AGENT_SCRIPT, SandboxError
-from ..step_resources import KubernetesPodMetricsSource, ResourceSampler, record_resources
+from ..step_resources import KubernetesPodMetricsSource, MetricsSource, ResourceSampler, StepUsage, current_usage
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
@@ -63,52 +64,61 @@ def runtime_api(settings: K8sSettings) -> cluster.Cluster:
         return _API_CACHE[settings]
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionSampler:
+    """A running sampler and the step its session belongs to."""
+
+    sampler: ResourceSampler
+    usage: StepUsage
+
+
 class KubernetesRuntime:
     """Executions as pods in ``FABRIKANT_K8S_NAMESPACE``."""
 
     name = "kubernetes"
     isolated = True
 
-    def __init__(self, settings: K8sSettings | None = None, metrics_source: Any = None) -> None:
+    def __init__(self, settings: K8sSettings | None = None, metrics_source: MetricsSource | None = None) -> None:
         try:
             self.settings = settings or K8sSettings.from_env()
         except SettingsError as e:
             raise SandboxError(str(e)) from e
         self._unreachable_at_start = False
         self._metrics_source = metrics_source
-        self._samplers: dict[str, tuple[ResourceSampler, str, str]] = {}
+        self._samplers: dict[str, _SessionSampler] = {}
         self._samplers_lock = threading.Lock()
 
-    def _resource_source(self) -> Any:
+    def _resource_source(self) -> MetricsSource | None:
         if self._metrics_source is not None:
             return self._metrics_source
         if self.settings.pod_metrics:
-            try:
-                return KubernetesPodMetricsSource(runtime_api(self.settings))
-            except Exception as e:  # noqa: BLE001 - usage samples never fail an execution
-                log.warning(t("k8s.runtime.pod_metrics_unavailable", error=e))
+            return KubernetesPodMetricsSource(runtime_api(self.settings), manifests.CONTAINER)
         return None
 
-    def _start_sampler(self, session_id: str, env: Mapping[str, str]) -> None:
-        source = self._resource_source()
-        if source is None:
+    def _start_sampler(self, session_id: str) -> None:
+        """Measure the session for the running step, when sampling is on; never fails the execution."""
+        usage = current_usage()
+        if usage is None:
             return
-        run_id = str(env.get(RUN_ID_ENV) or "")
-        step_name = str(env.get(STEP_NAME_ENV) or "")
-        if not run_id or not step_name:
+        try:
+            source = self._resource_source()
+            if source is None:
+                return
+            sampler = ResourceSampler(source, pod_name(session_id))
+            sampler.start()
+        except Exception as e:  # noqa: BLE001 - kubeconfig, API client or no thread left
+            log.warning(t("k8s.runtime.pod_metrics_unavailable", error=e))
             return
-        sampler = ResourceSampler(source, pod_name(session_id))
         with self._samplers_lock:
-            self._samplers[session_id] = (sampler, run_id, step_name)
-        sampler.start()
+            self._samplers[session_id] = _SessionSampler(sampler, usage)
 
-    def _stop_sampler(self, session_id: str) -> None:
+    def _take_sampler(self, session_id: str) -> _SessionSampler | None:
+        """The session's sampler, told to stop; its usage is collected once the pod is gone."""
         with self._samplers_lock:
-            entry = self._samplers.pop(session_id, None)
-        if entry is None:
-            return
-        sampler, run_id, step_name = entry
-        record_resources(run_id, step_name, sampler.stop(), sampler.memory_samples)
+            session = self._samplers.pop(session_id, None)
+        if session is not None:
+            session.sampler.signal_stop()
+        return session
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
         if request.egress not in ("", EGRESS_AGENT, EGRESS_CHAT):
@@ -116,7 +126,9 @@ class KubernetesRuntime:
         if request.egress == EGRESS_CHAT and self.settings.isolated and not self.settings.chat_proxy_url:
             # Chat pods have a NetworkPolicy and proxy of their own (ADR 0078 "Chat copilot"); never the steps' one.
             raise SandboxError(t("k8s.runtime.no_chat_proxy", var=CHAT_PROXY_URL_VAR))
-        return exchange.start(self, request)
+        execution = exchange.start(self, request)
+        self._start_sampler(request.session_id)
+        return execution
 
     def command(
         self,
@@ -139,7 +151,7 @@ class KubernetesRuntime:
             in_bundle=str(exchange.in_bundle),
             out_dir=str(exchange.out_dir),
             run_id=str(env.get(RUN_ID_ENV) or ""),
-            step_name=str(env.get(STEP_NAME_ENV) or ""),
+            step_name=usage.step_name if (usage := current_usage()) else "",
             helper_paths=tuple(dict.fromkeys(str(h) for h in helpers)),
             memory=cfg.memory,
             cpus=cfg.cpus,
@@ -153,7 +165,6 @@ class KubernetesRuntime:
             gh_token_file=gh_token_file,
             gh_token_key=gh_token_key,
         )
-        self._start_sampler(session_id, env)
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]
 
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
@@ -211,13 +222,15 @@ class KubernetesRuntime:
         return kube.pod_diagnostics(pod_name(session_id))
 
     def stop(self, session_id: str) -> None:
-        self._stop_sampler(session_id)
+        session = self._take_sampler(session_id)
         selector = manifests.selector(self.settings, session_id)
         self._delete(selector)
         if STOP_RETRY_S:
             retry = threading.Timer(STOP_RETRY_S, self._delete, (selector,))
             retry.daemon = True
             retry.start()
+        if session is not None:
+            session.usage.add(session.sampler.stop())
 
     def sweep(self) -> int:
         """Remove orphaned pods; skipped when :meth:`diagnose` found the API unreachable (it would only wait for the

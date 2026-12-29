@@ -120,6 +120,10 @@ def check_profile(profile: str) -> str:
     return profile
 
 
+def _invalid_value(var: str, value: object) -> str:
+    return t("k8s.settings.invalid_value", var=var, value=value)
+
+
 @dataclass(frozen=True, slots=True)
 class SecretEnvRef:
     """Reference to one Secret key, mounted as environment variable ``name`` (never a value)."""
@@ -218,19 +222,19 @@ class K8sSettings:
             # No default: two servers sharing a namespace under one name would remove each other's pods.
             raise SettingsError(t("k8s.settings.installation_missing", var=INSTALLATION_VAR))
         if not _LABEL_VALUE_RE.match(installation):
-            raise SettingsError(t("k8s.settings.invalid_value", var=INSTALLATION_VAR, value=installation))
+            raise SettingsError(_invalid_value(INSTALLATION_VAR, installation))
         pull_policy = env.get(PULL_POLICY_VAR, "").strip() or DEFAULT_PULL_POLICY
         if pull_policy not in PULL_POLICIES:
-            raise SettingsError(t("k8s.settings.invalid_value", var=PULL_POLICY_VAR, value=pull_policy))
+            raise SettingsError(_invalid_value(PULL_POLICY_VAR, pull_policy))
         isolation = env.get(ISOLATION_VAR, "").strip().lower() or ISOLATION_REQUIRED
         if isolation not in ISOLATION_MODES:
-            raise SettingsError(t("k8s.settings.invalid_value", var=ISOLATION_VAR, value=isolation))
+            raise SettingsError(_invalid_value(ISOLATION_VAR, isolation))
         api_required = env.get(API_REQUIRED_VAR, "").strip().lower()
         if api_required not in API_REQUIRED_VALUES:
-            raise SettingsError(t("k8s.settings.invalid_value", var=API_REQUIRED_VAR, value=api_required))
+            raise SettingsError(_invalid_value(API_REQUIRED_VAR, api_required))
         pod_metrics = env.get(POD_METRICS_VAR, "").strip().lower()
         if pod_metrics and pod_metrics not in POD_METRICS_VALUES:
-            raise SettingsError(t("k8s.settings.invalid_value", var=POD_METRICS_VAR, value=pod_metrics))
+            raise SettingsError(_invalid_value(POD_METRICS_VAR, pod_metrics))
         proxy_url, gate_image = env.get(PROXY_URL_VAR, "").strip(), env.get(GATE_IMAGE_VAR, "").strip()
         if isolation == ISOLATION_REQUIRED:
             for var, value in ((PROXY_URL_VAR, proxy_url), (GATE_IMAGE_VAR, gate_image)):
@@ -249,7 +253,7 @@ class K8sSettings:
         secret_env = _secret_env_refs(env.get(RUN_JOB_SECRET_ENV_VAR, "").strip())
         run_job_namespace = env.get(RUN_JOB_NAMESPACE_VAR, "").strip()
         if run_job_namespace and not _NAMESPACE_RE.match(run_job_namespace):
-            raise SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_NAMESPACE_VAR, value=run_job_namespace))
+            raise SettingsError(_invalid_value(RUN_JOB_NAMESPACE_VAR, run_job_namespace))
         run_job_env = _plain_env(env.get(RUN_JOB_ENV_VAR, "").strip())
         run_job_ca = _ca_cert_ref(env.get(RUN_JOB_CA_VAR, "").strip())
         run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
@@ -413,9 +417,9 @@ def _int_setting(env: Mapping[str, str], var: str, default: int, *, minimum: int
     try:
         value = int(raw)
     except ValueError:
-        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw)) from None
+        raise SettingsError(_invalid_value(var, raw)) from None
     if value < minimum:
-        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw))
+        raise SettingsError(_invalid_value(var, raw))
     return value
 
 
@@ -423,7 +427,7 @@ def _secret_env_refs(raw: str) -> tuple[SecretEnvRef, ...]:
     """Parse ``RUN_JOB_SECRET_ENV_VAR``: JSON list of ``{name, secret, key}`` references."""
     if not raw:
         return ()
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_SECRET_ENV_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_SECRET_ENV_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -450,7 +454,7 @@ def _plain_env(raw: str) -> tuple[PlainEnv, ...]:
     """Parse ``RUN_JOB_ENV_VAR``: JSON list of ``{name, value}`` plain environment variables."""
     if not raw:
         return ()
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_ENV_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_ENV_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -476,7 +480,7 @@ def _ca_cert_ref(raw: str) -> CaCertRef | None:
     """Parse ``RUN_JOB_CA_VAR``: JSON ``{secret, key}`` of the CA certificate Secret; empty: ``None``."""
     if not raw:
         return None
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_CA_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_CA_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -492,7 +496,7 @@ def _run_job_volume(raw: str) -> RunJobVolume | None:
     """Parse ``RUN_JOB_VOLUME_VAR``: JSON ``{claim, mountPath}`` of the mounted data PVC; empty: ``None``."""
     if not raw:
         return None
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_VOLUME_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_VOLUME_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -516,7 +520,7 @@ def _run_job_affinity(raw: str) -> tuple[tuple[str, str], ...]:
     """Parse ``RUN_JOB_AFFINITY_VAR``: JSON label map of the server pod; empty: no affinity."""
     if not raw:
         return ()
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_AFFINITY_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_AFFINITY_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:

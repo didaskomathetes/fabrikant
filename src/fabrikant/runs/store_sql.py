@@ -225,6 +225,7 @@ _RESOURCE_FIELDS: Mapping[str, str] = {
     "cpu_peak_cores": _NUM,
     "memory_avg_bytes": _NUM,
     "memory_peak_bytes": _INT,
+    "memory_samples": _INT,
 }
 _REVIEW_FIELDS: Mapping[str, str] = {"verdict": _TEXT, "model": _TEXT, "summary": _TEXT, "round": _INT}
 _FINDING_FIELDS = ("severity", "text", "suggestion")  # model fields of a finding (rest: foreign LLM fields)
@@ -558,10 +559,12 @@ class _Children:
         if row.get("progress"):
             out["progress"] = json.loads(row["progress"])
         if (usage := self.usage.get(key)) is not None:
-            if present := _present(usage, tuple(_USAGE_FIELDS)):
-                out["usage"] = present
-            if resources := _present(usage, tuple(_RESOURCE_FIELDS)):
+            resources = _present(usage, tuple(_RESOURCE_FIELDS))
+            if resources:
                 out["resources"] = resources
+            present = _present(usage, tuple(_USAGE_FIELDS))
+            if present or not resources:  # an empty usage of its own stays one (a session without numbers)
+                out["usage"] = present
         if (review := self.reviews.get(key)) is not None:
             out["review"] = _present(review, (*_REVIEW_FIELDS, "pr")) | {
                 "findings": [_present(f, _FINDING_FIELDS) for f in self.findings.get(key, [])]

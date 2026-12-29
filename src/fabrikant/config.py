@@ -853,13 +853,6 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar(
-        "FABRIKANT_STEP_NAME",
-        _R,
-        "Name of the current step, set by fabrikant in every shell step's env and every execution pod "
-        "(a step's own `env:` wins; used for step-pod resource metrics, #681)",
-        internal=True,
-    ),
-    EnvVar(
         "FABRIKANT_MCP_READONLY",
         _R,
         "Truthy: the MCP server offers no writing tools (the hosted endpoint: to no caller, whatever their role)",

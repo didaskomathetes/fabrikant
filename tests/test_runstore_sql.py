@@ -762,6 +762,27 @@ def test_usage_cache_tokens_round_trip_and_migration_keeps_usage_rows(sql, tmp_p
     engine.dispose()
 
 
+def test_migration_0032_to_0033_keeps_usage_rows_and_downgrades(tmp_path):
+    """0033 adds the resource columns (#681): old rows stay with NULL (= unknown); the downgrade drops only them."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'res.db'}")
+    migrate(engine, "0032")
+    with engine.begin() as conn:
+        _seed_step(conn)
+        conn.execute(text("INSERT INTO step_usage (run_id, step_idx, prompt_tokens) VALUES ('r1', 0, 7)"))
+    migrate(engine)
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql("SELECT prompt_tokens, cpu_seconds, memory_peak_bytes FROM step_usage").one()
+        assert tuple(row) == (7, None, None)
+    cfg = alembic_config()
+    with engine.connect() as conn, conn.begin():
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0032")
+    with engine.connect() as conn:
+        assert "cpu_seconds" not in {c["name"] for c in inspect(conn).get_columns("step_usage")}
+        assert conn.exec_driver_sql("SELECT prompt_tokens FROM step_usage").scalar() == 7
+    engine.dispose()
+
+
 def test_golden_mark_round_trips_and_migration_0006_to_0007_keeps_rows(sql, tmp_path):
     """ADR 0068: golden mark in the SQL store; 0006 → 0007 keeps rows (golden NULL) and downgrades."""
     from fabrikant import golden
