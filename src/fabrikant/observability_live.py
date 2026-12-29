@@ -18,9 +18,10 @@ their own. :func:`live_sinks` returns the process-wide instances to register on 
 Kill-switch samples travel on a shared, dedicated pipeline (:data:`KILL_SWITCH_PIPELINE`) separate
 from the alert/metrics stream: :class:`OrchestratorKillSwitch` and other trusted signal sources emit
 ``killswitch.sample`` events through :func:`emit_kill_switch_sample`, and every consuming switch is a
-sink of that pipeline. Keeping sample traffic off the run/process stream prevents the sample events
-from feeding the alert tail and error counter that the switch samples (a producer/consumer feedback
-loop).
+sink of that pipeline. :data:`KILL_SWITCH_TRUSTED_SOURCES` holds the default trusted set and
+:func:`register_kill_switch_source` adds another trusted source process-wide. Keeping sample traffic
+off the run/process stream prevents the sample events from feeding the alert tail and error counter
+that the switch samples (a producer/consumer feedback loop).
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import math
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
@@ -70,6 +71,15 @@ KILL_SWITCH_REARM_TICKS = 30
 KILL_SWITCH_OFF = "off"
 #: Bound of the kill-switch audit trail (decisions kept, oldest dropped first).
 KILL_SWITCH_AUDIT_SIZE = 200
+#: Default trusted sources of the shared kill-switch sample pipeline. Other components trust themselves
+#: with :func:`register_kill_switch_source`.
+KILL_SWITCH_TRUSTED_SOURCES: frozenset[str] = frozenset({SCHEDULER_SOURCE})
+_registered_kill_switch_sources: set[str] = set()
+
+
+def kill_switch_trusted_sources() -> frozenset[str]:
+    """All sources currently trusted by the shared kill-switch sample pipeline."""
+    return frozenset(KILL_SWITCH_TRUSTED_SOURCES | _registered_kill_switch_sources)
 
 
 class MetricsSink:
@@ -205,8 +215,8 @@ class KillSwitchDecision:
 @dataclass(frozen=True)
 class KillSwitchPolicy:
     """Kill-switch configuration: ``trusted_sources`` is the allow-list of signal sources; the switch
-    trips after ``trip_after`` consecutive breaches (unhealthy or missing samples) and re-arms after
-    ``reset_after`` consecutive healthy samples."""
+    trips after ``trip_after`` consecutive breaches (unhealthy or missing intervals) and re-arms after
+    ``reset_after`` consecutive healthy intervals."""
 
     trusted_sources: frozenset[str]
     trip_after: int = KILL_SWITCH_TRIP_TICKS
@@ -221,9 +231,11 @@ class KillSwitchPolicy:
 class KillSwitch:
     """Orchestrator kill-switch consuming ``killswitch.sample`` events (ADR 0091 decision 5).
 
-    Only samples from a trusted source count (others are audited as ignored). :meth:`tick` closes one
-    sampling interval: an interval without a trusted sample counts as a breach, so a silent signal
-    cannot keep the switch armed. ``on_trip`` receives the consequence when the switch trips.
+    Only samples from a trusted source count (others are audited as ignored). Samples are aggregated
+    per sampling interval: :meth:`tick` closes the interval with one observation, healthy only when every
+    trusted source sampled and all its samples were healthy. A missing sample from any trusted source
+    counts as a breach, so neither a silent signal nor a working producer can hide a failing one.
+    ``on_trip`` receives the consequence when the switch trips.
     """
 
     def __init__(
@@ -240,34 +252,52 @@ class KillSwitch:
         )
         self._breaches = 0
         self._healthy = 0
-        self._sampled = False
+        self._interval: dict[tuple[str, str], bool] = {}
         self._lock = threading.Lock()
 
+    def trust_source(self, source: str) -> None:
+        """Add ``source`` to the policy's trusted sources (used by process-wide source registration)."""
+        with self._lock:
+            if source not in self.policy.trusted_sources:
+                self.policy = replace(self.policy, trusted_sources=self.policy.trusted_sources | {source})
+
     def handle(self, event: Event) -> None:
-        """Consume one sample event; other kinds are ignored."""
+        """Record one sample event for the current interval; other kinds are ignored."""
         if event.kind != KILL_SWITCH_SAMPLE_KIND:
             return
         signal = str(event.attributes.get("signal", ""))
         source = str(event.attributes.get("source", ""))
         decision: KillSwitchDecision | None = None
-        consequence: Consequence | None = None
         with self._lock:
             if source not in self.policy.trusted_sources:
                 decision = self._record("ignored", "untrusted source", signal, source)
             else:
-                self._sampled = True
-                decision, consequence = self._observe(event.attributes.get("healthy") is True, signal, source)
-        self._after(decision, consequence)
+                self._interval[(source, signal)] = event.attributes.get("healthy") is True
+        self._after(decision, None)
 
     def tick(self) -> None:
-        """Close a sampling interval: no trusted sample since the last tick is a breach."""
+        """Close a sampling interval: aggregate its samples and check every trusted source sampled."""
         decision: KillSwitchDecision | None = None
         consequence: Consequence | None = None
         with self._lock:
-            if not self._sampled:
-                decision, consequence = self._observe(False, "", "", reason="missing sample")
-            self._sampled = False
+            interval, self._interval = self._interval, {}
+            decision, consequence = self._close_interval(interval)
         self._after(decision, consequence)
+
+    def _close_interval(
+        self, interval: dict[tuple[str, str], bool]
+    ) -> tuple[KillSwitchDecision | None, Consequence | None]:
+        missing = sorted(self.policy.trusted_sources - {source for source, _ in interval})
+        if missing:
+            return self._observe(False, "", missing[0], reason="missing sample")
+        if not interval:
+            return self._observe(False, "", "", reason="missing sample")
+        unhealthy = sorted(key for key, healthy in interval.items() if not healthy)
+        if unhealthy:
+            source, signal = unhealthy[0]
+            return self._observe(False, signal, source, reason="unhealthy sample")
+        source, signal = sorted(interval)[0]
+        return self._observe(True, signal, source)
 
     def _observe(
         self, healthy: bool, signal: str, source: str, reason: str = "unhealthy sample"
@@ -297,7 +327,11 @@ class KillSwitch:
     def _after(self, decision: KillSwitchDecision | None, consequence: Consequence | None) -> None:
         """Log the decision and run the trip callback outside the lock (callbacks may call back in)."""
         if decision is not None:
-            _logger.warning(
+            # Ignored untrusted samples stay out of the alert tail: the process-log bridge forwards
+            # warning/error records, so log them below WARNING.
+            level = logging.DEBUG if decision.action == "ignored" else logging.WARNING
+            _logger.log(
+                level,
                 "kill-switch %s: %s (signal=%s, source=%s)",
                 decision.action,
                 decision.reason,
@@ -333,7 +367,7 @@ STEP_PROGRESS_SERIES = StepProgressSink()
 PROCESS_PIPELINE = EventPipeline([METRICS_SINK, ALERT_TAIL], redact=redact_cached)
 #: Shared kill-switch sample pipeline: trusted sources emit ``killswitch.sample`` events here and
 #: consuming :class:`KillSwitch` instances are its sinks. Deliberately separate from the run/process
-#: stream so sample traffic never reaches the alert tail or error counter (ADR 0091 decision 5).
+#: stream so sample events never reach the alert tail or error counter (ADR 0091 decision 5).
 KILL_SWITCH_PIPELINE = EventPipeline(redact=redact_cached)
 
 
@@ -361,9 +395,10 @@ class OrchestratorKillSwitch:
     """The scheduler's kill-switch: producer, tick driver and consequence around a :class:`KillSwitch`.
 
     :meth:`tick` (once per scheduler tick) samples the error events the alert tail saw since the
-    previous tick as the trusted ``scheduler`` source and closes the interval; a failing producer
-    leaves the interval without a sample, which counts as a breach. :attr:`blocked` is the
-    consequence: while true the scheduler starts no new runs — ``pause`` lifts once the switch
+    previous tick as the trusted ``scheduler`` source and closes the interval. Other trusted sources
+    emit through :func:`emit_kill_switch_sample`; every trusted source must sample in each interval.
+    A failing producer leaves the interval without a sample, which counts as a breach. :attr:`blocked`
+    is the consequence: while true the scheduler starts no new runs — ``pause`` lifts once the switch
     re-arms, ``stop`` holds until the process restarts. Every decision is in :meth:`decisions`.
     """
 
@@ -374,10 +409,15 @@ class OrchestratorKillSwitch:
         max_errors: int = KILL_SWITCH_MAX_ERRORS,
         *,
         pipeline: EventPipeline | None = None,
-        trusted_sources: Iterable[str] = (SCHEDULER_SOURCE,),
+        trusted_sources: Iterable[str] | None = None,
     ):
+        sources = (
+            kill_switch_trusted_sources()
+            if trusted_sources is None
+            else frozenset({SCHEDULER_SOURCE, *trusted_sources})
+        )
         policy = KillSwitchPolicy(
-            trusted_sources=frozenset({SCHEDULER_SOURCE, *trusted_sources}),
+            trusted_sources=sources | {SCHEDULER_SOURCE},
             trip_after=KILL_SWITCH_TRIP_TICKS,
             reset_after=KILL_SWITCH_REARM_TICKS,
             consequence=consequence,
@@ -390,6 +430,10 @@ class OrchestratorKillSwitch:
         self._max_errors = max_errors
         self._last_errors = tail.errors_seen
         self.stopped = False
+
+    def close(self) -> None:
+        """Detach this switch from its sample pipeline (idempotent)."""
+        self._pipeline.remove_sink(self.switch)
 
     def _on_trip(self, consequence: Consequence) -> None:
         if consequence is Consequence.STOP:
@@ -453,10 +497,30 @@ def live_sinks(extra: Iterable[EventSink] = ()) -> list[EventSink]:
 _kill_switch: OrchestratorKillSwitch | None = None
 
 
+def register_kill_switch_source(source: str) -> None:
+    """Trust ``source`` to emit ``killswitch.sample`` events on the shared pipeline.
+
+    The source is added to the process-wide trusted set for switches created afterwards and to the
+    currently configured process kill-switch (if any). Every trusted source is expected to sample in
+    each interval, so a registered source that goes silent counts as a breach.
+    """
+    source = source.strip()
+    if not source:
+        raise ValueError("kill-switch source must not be empty")
+    _registered_kill_switch_sources.add(source)
+    if _kill_switch is not None:
+        _kill_switch.switch.trust_source(source)
+
+
 def configure_kill_switch(env: Mapping[str, str]) -> OrchestratorKillSwitch | None:
-    """Configure this process's orchestrator kill-switch from ``env`` (see :func:`kill_switch_from_env`)."""
+    """Configure this process's orchestrator kill-switch from ``env`` (see :func:`kill_switch_from_env`).
+
+    A previously configured switch is detached from the shared sample pipeline.
+    """
     global _kill_switch
-    _kill_switch = kill_switch_from_env(env)
+    previous, _kill_switch = _kill_switch, kill_switch_from_env(env)
+    if previous is not None:
+        previous.close()
     return _kill_switch
 
 

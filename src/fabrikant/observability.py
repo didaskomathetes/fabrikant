@@ -253,6 +253,10 @@ class EventPipeline:
         """Register another sink; it sees every event emitted from now on."""
         self._sinks.append(sink)
 
+    def remove_sink(self, sink: EventSink) -> None:
+        """Unregister a sink added with :meth:`add_sink`; no-op when it is not registered."""
+        self._sinks = [registered for registered in self._sinks if registered is not sink]
+
     def emit(self, event: Event) -> Event:
         """Redact ``event`` once and deliver it to every sink; returns the redacted event."""
         redacted = redact_event(event, self._redact)

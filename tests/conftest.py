@@ -212,6 +212,22 @@ def _default_db_factory(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_kill_switch_pipeline(monkeypatch):
+    """Each test gets its own kill-switch sample pipeline, source registry and configured switch, so a
+    switch created in one test never consumes another test's samples on the process-wide pipeline."""
+    from fabrikant import observability_live as live
+    from fabrikant.observability import EventPipeline
+    from fabrikant.secrets import redact_cached
+
+    monkeypatch.setattr(live, "KILL_SWITCH_PIPELINE", EventPipeline(redact=redact_cached))
+    monkeypatch.setattr(live, "_registered_kill_switch_sources", set())
+    monkeypatch.setattr(live, "_kill_switch", None)
+    yield
+    if live._kill_switch is not None:
+        live._kill_switch.close()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_fabrikant_home(tmp_path, monkeypatch, _default_db_factory):
     """Redirect all writing FABRIKANT_HOME paths (runs/, state/)
     for every test into a tmp directory. Without this, engine tests that
