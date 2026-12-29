@@ -1720,4 +1720,13 @@ MESSAGES: dict[str, str] = {
     "replay.sandbox_mismatch": "environment mismatch: original run {run_id!r} ran with sandbox {baseline}, this process has sandbox {current}",
     "replay.sandbox_unknown": "⚠ replay {run_id!r}: original run's sandbox configuration is unknown — environment match not checked (--allow-unknown-environment)",
     "replay.sandbox_unknown_refused": "original run {run_id!r}: baseline sandbox configuration is unknown — replay a run that recorded its sandbox configuration, or pass --allow-unknown-environment to run anyway",
+    "self_improve.runs_limit_positive": "the number of runs to export must be at least 1",
+    "self_improve.memories_unavailable": "active memories could not be read: {error}",
+    "self_improve.export_unreadable": "self-improve export {path} is unreadable: {error}",
+    "self_improve.invalid_run_id": "invalid run id: {run_id}",
+    "self_improve.suggestions_unreadable": "suggestions file {path} is unreadable: {error}",
+    "self_improve.suggestions_not_object": "the suggestions file must contain a JSON object",
+    "self_improve.published": "self-improve: kept {kept}/{total} suggestion(s) ({dropped} dropped), {followups} follow-up verdict(s); wrote {path}",
+    "self_improve.error": "self-improve error: {error}",
+    "self_improve.exported": "self-improve export: {files} file(s), {runs} run(s), {running} running",
 }

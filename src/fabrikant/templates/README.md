@@ -49,6 +49,7 @@ early as `outcome` (before lint/test); a push refused by the host for the missin
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | `repo`, `test_pathspec`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | **no** (no merge step; the engineer approves test, root cause and push) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
+| `self-improve` | read-only run/metric/memory analysis → falsifiable suggestions (preview, #684) | `model` | n/a (no code-host writes; manual trigger by default, cron example commented) |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
 `{fabrikant_scripts}/pr-status.py` as the reviewer identity (`github_identity: reviewer`). On GitHub that needs the

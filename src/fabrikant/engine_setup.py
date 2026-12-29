@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -409,6 +410,9 @@ def _base_ctx(rn: _Run, loop_name: str, note: str, base: Path) -> dict:
         # Helper scripts shipped with this version (e.g. pr-status.py, lint.sh): specs and prompts of
         # other projects call them from their own worktree, in a checkout as well as with an installed wheel.
         "fabrikant_scripts": str(config.shipped_scripts_dir()),
+        # Interpreter of this server process: packaged Python helpers import `fabrikant`, which `python3`
+        # on PATH often cannot (uv tool install, systemd `.venv/bin/fabrikant serve`).
+        "fabrikant_python": sys.executable,
         "log": rn.log,
     }
 
