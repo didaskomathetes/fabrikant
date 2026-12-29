@@ -130,6 +130,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Alert deduplication and `issue` step `create_from_file` now share one issue lookup that pages through the
+  hosting provider, skips pull requests and can be limited to issues by a given author; behaviour and page limits
+  are unchanged (#1165).
 - `pr_review` with a GitHub App reviewer now recognises its own pull requests and the reviews it already posted:
   an App reviewing its own PR posts a `COMMENT` review instead of `APPROVE`/`REQUEST_CHANGES`, and a repeated
   review for the same run and head SHA is skipped (previously `GET /user` failed for installation tokens and both

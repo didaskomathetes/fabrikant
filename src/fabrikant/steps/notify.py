@@ -18,6 +18,7 @@ from ..hosting import HostingError, Provider, get_provider
 from ..i18n import t as _t
 from ..runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind
 from ..secrets import redact_alert_text
+from .issue_lookup import IssueLookup
 
 log = logging.getLogger("fabrikant.notify")
 
@@ -237,24 +238,24 @@ def _find_open_alert(provider: Provider, gh: str, labels: list[str], marker: str
     broken elements are skipped, ADR 0062).
     """
     per_page = min(config.ALERT_OPEN_ISSUES_PAGE, config.GH_MAX_PER_PAGE)
-    page = 1
-    while True:
-        issues = provider.list_issues(gh, state="open", labels=labels, page=page, per_page=per_page)
-        for it in issues:
-            if it.is_pr:  # GitHub list also contains PRs → exclude
-                continue
-            if marker in it.body:
-                return it.number
-        if len(issues) < per_page:  # last page → no match
-            return None
-        if page >= config.ALERT_LOOKUP_MAX_PAGES:  # rate-limit protection: abort the lookup
-            log.warning(
-                _t("steps.notify.alert_lookup_d_pages_d"),
-                page,
-                page * per_page,
-            )
-            return None
-        page += 1
+    candidates = IssueLookup(
+        provider,
+        gh,
+        state="open",
+        labels=labels,
+        per_page=per_page,
+        max_pages=config.ALERT_LOOKUP_MAX_PAGES,
+    )
+    for issue in candidates:
+        if marker in issue.body:
+            return issue.number
+    if candidates.truncated:  # rate-limit protection: abort the lookup
+        log.warning(
+            _t("steps.notify.alert_lookup_d_pages_d"),
+            config.ALERT_LOOKUP_MAX_PAGES,
+            config.ALERT_LOOKUP_MAX_PAGES * per_page,
+        )
+    return None
 
 
 def _sanitize_title(text: str, cap: int = 80) -> str:
