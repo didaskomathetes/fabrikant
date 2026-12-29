@@ -169,6 +169,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
+  `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
+  `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably
+  with `FABRIKANT_AUTH=none`) and no chat network of your own is set (`FABRIKANT_CHAT_SANDBOX_NETWORK`), instead of
+  failing in the sandbox with `network not found` (#440).
 - `fabrikant egress start` now explains how to use an existing egress or sandbox network whose subnet differs: the error names the network's subnet, the expected subnet and the profile's `FABRIKANT_*_SUBNET` variable with the value to set, while still offering `docker network rm` as the alternative (and warning that another instance may be using the network); a wrong `internal` flag or a network without a subnet never suggests the variable.
 - Resuming a paused run whose record predates spec snapshots matches the paused step by name in the current spec instead of skipping by index: removing an earlier step no longer skips the paused step and later steps, and an unnamed paused step in a changed spec, or a removed or duplicated paused step, fails with a conflict message naming the step and loop (#67).
 - `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
