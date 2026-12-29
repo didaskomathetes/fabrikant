@@ -968,10 +968,14 @@ def test_cli_project_remove_rejects_paused(tmp_path, capsys):
     _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
     spec_sources.register_target(repo)
     before = config.REGISTRY_FILE.read_text()
-    with pytest.raises(SystemExit):
-        cli.main(["project", "remove", str(repo), "--paused"])
-    assert config.REGISTRY_FILE.read_text() == before
-    assert pause.effective_state("svc", "l1") == "active"
+    for argv in (
+        ["project", "remove", str(repo), "--paused"],
+        ["project", "--paused", "remove", str(repo)],
+    ):
+        with pytest.raises(SystemExit):
+            cli.main(argv)
+        assert config.REGISTRY_FILE.read_text() == before
+        assert pause.effective_state("svc", "l1") == "active"
 
 
 def test_cli_project_remove_survives_deleted_repo_and_readd_keeps_pause(tmp_path, capsys):
@@ -991,3 +995,64 @@ def test_cli_project_remove_survives_deleted_repo_and_readd_keeps_pause(tmp_path
     cli.main(["project", "add", str(repo)])
     assert spec_sources.registered_targets() == [repo.resolve()]
     assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_cli_project_remove_help_describes_deregistration(capsys):
+    from fabrikant.i18n import t
+
+    with pytest.raises(SystemExit) as e:
+        cli.main(["project", "remove", "--help"])
+    assert e.value.code == 0
+    assert t("cli.help.project_remove") in capsys.readouterr().out
+
+
+def test_cli_project_remove_preserves_spec_exclude_and_run_history(tmp_path, capsys):
+    from helpers import put_run
+
+    from fabrikant import pause, runs
+
+    repo = tmp_path / "svc"
+    spec = _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.name", "t")
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    exclude.write_text("# keep me\n", encoding="utf-8")
+    _git(repo, "add", ".fabrikant/fabrikant.yaml")
+    _git(repo, "commit", "-q", "-m", "spec")
+    put_run("svc", {"id": "r1", "project": "svc", "loop": "l1", "status": "pass", "started": "2024-01-01T00:00:00Z"})
+    cli.main(["project", "add", str(repo), "--paused"])
+    capsys.readouterr()
+    spec_before, exclude_before = spec.read_bytes(), exclude.read_bytes()
+    cli.main(["project", "remove", str(repo)])
+    assert spec.read_bytes() == spec_before
+    assert exclude.read_bytes() == exclude_before
+    assert [r["id"] for r in runs.list_runs("svc")] == ["r1"]
+    # Re-adding restores discovery once with the stored run and pause state intact.
+    cli.main(["project", "add", str(repo)])
+    assert spec_sources.registered_targets() == [repo.resolve()]
+    assert list(specs.load_projects()) == ["svc"]
+    assert [r["id"] for r in runs.list_runs("svc")] == ["r1"]
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_cli_project_add_keeps_legacy_paused_placement(tmp_path, capsys):
+    from fabrikant import pause
+
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    cli.main(["project", "--paused", "add", str(repo)])
+    assert spec_sources.registered_targets() == [repo.resolve()]
+    assert pause.effective_state("svc", "l1") == "paused"
+
+
+def test_unregister_target_matches_symlink_left_at_moved_path(tmp_path):
+    repo = tmp_path / "svc"
+    _write(repo / ".fabrikant" / "fabrikant.yaml", LOOP)
+    spec_sources.register_target(repo)
+    moved = tmp_path / "moved"
+    repo.rename(moved)
+    repo.symlink_to(moved, target_is_directory=True)
+    spec_sources.unregister_target(repo)
+    assert spec_sources.registered_targets() == []

@@ -87,6 +87,7 @@ MESSAGES: dict[str, str] = {
     "cli.unknown_spec_key": "  ⚠ {name}: unknown spec key {key} (ignored)",
     "cli.registered": "✔ registered: {spec}",
     "cli.project_paused": "✔ paused: {project}",
+    "cli.project_paused_only_add": "--paused is only valid for 'project add'",
     "cli.unregistered": "✔ unregistered: {path}",
     "cli.var_format": "Error: --var expects K=V, got '{kv}'",
     "cli.eval_baseline_unreadable": "⚠ eval: baseline run not readable, claiming without its issue/PR (no dedup/exclusive_group for it)",

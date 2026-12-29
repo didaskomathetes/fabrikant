@@ -170,6 +170,9 @@ def _warn_connection_refs(name: str, spec: dict) -> None:
 def cmd_project(args):
     """project add|remove <repo-path> — register or deregister a target repo (ADR 0047)."""
     if args.action == "remove":
+        if args.paused:
+            print(t(MSG_CLI_ERROR, error=t("cli.project_paused_only_add")))
+            sys.exit(1)
         try:
             root = spec_sources.unregister_target(args.path)
         except (ValueError, OSError) as e:
