@@ -284,11 +284,14 @@ def _total_usage(base: Usage | None, extras: Sequence[Step]) -> Usage | None:
 
 
 def _parse_step(d: Mapping[str, Any], index: int) -> Step:
-    _enum(StepStatus, d.get("status"), f"Step {index}")
+    base_status = _enum(StepStatus, d.get("status"), f"Step {index}")
     extras = tuple(_parse_step(x, index) for x in _dicts(d.get(EXTRA_RECORDS_KEY)))
     # Read model reflects the final outcome of a gate retried after a fix round (ADR 0097): a passing
     # retry makes the step `pass` although the stored base record keeps its original failure.
     status = _enum(StepStatus, effective_status(d), f"Step {index}")
+    own_timeout_reason = _timeout_reason(d)
+    if own_timeout_reason is None and base_status is StepStatus.TIMEOUT:
+        own_timeout_reason = TimeoutReason.DEADLINE  # records before #675 carry no reason
     return Step(
         name=_text(d.get("name")),
         type=_text(d.get("type")),
@@ -304,6 +307,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         ),
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
         timeout_reason=_timeout_reason_value(effective_timeout_reason(d)),
+        own_timeout_reason=own_timeout_reason,
         progress=dict(d["progress"]) if isinstance(d.get("progress"), dict) else {},
         retry_after=_text(d.get("retry_after")),
         retry_blocked=d.get("retry_blocked") is True,

@@ -273,7 +273,8 @@ class Step:
     review: ReviewResult | None = None
     verify: tuple[VerifyCheck, ...] = ()
     failure_kind: FailureKind | None = None  # set only on fail/timeout/error
-    timeout_reason: TimeoutReason | None = None  # only on timeout (#675)
+    timeout_reason: TimeoutReason | None = None  # effective timeout reason: own or deciding retry (#675)
+    own_timeout_reason: TimeoutReason | None = None  # base record's own timeout reason before retry inheritance
     progress: dict[str, Any] = field(default_factory=dict)  # last progress sample of an idle timeout (#675)
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
     retry_blocked: bool = False  # known class but automatic retries are explicitly blocked

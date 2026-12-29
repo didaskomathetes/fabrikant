@@ -428,12 +428,14 @@ class CpuSource(Protocol):
 
 
 class ProcessTreeCpuSource:
-    """CPU seconds of a host process group, summed from ``/proc/<pid>/stat`` (all group members).
+    """CPU seconds of a host process session, summed from ``/proc/<pid>/stat`` (all session members).
 
     Includes the reaped-children fields ``cutime``/``cstime`` so short-lived compiler or test workers
-    do not disappear from the total once they exit. The group id is the pid of the session leader
-    started by :func:`fabrikant.procs.run_group`. A missing/unreadable ``/proc`` entry means the
-    source cannot tell and returns ``None``.
+    do not disappear from the total once they exit. The session id is the pid of the session leader
+    started by :func:`fabrikant.procs.run_group`; matching the session (not just the process group)
+    also counts children that move to their own process group, such as GNU ``timeout`` or shells with
+    job control. Note that ``killpg`` only reaches the leader's process group, not such a child.
+    A missing/unreadable ``/proc`` entry means the source cannot tell and returns ``None``.
     """
 
     def __init__(self, pid: int | None = None, *, proc_root: str = "/proc", ticks: int = _PROC_TICKS):
@@ -442,11 +444,11 @@ class ProcessTreeCpuSource:
         self._ticks = ticks
 
     def set_pid(self, pid: int) -> None:
-        """Bind the process group once the client process has started."""
+        """Bind the session once the client process has started."""
         self.pid = pid
 
     def cpu_seconds(self) -> float | None:
-        """Summed user+system CPU seconds of the process group, or ``None`` when unavailable."""
+        """Summed user+system CPU seconds of the process session, or ``None`` when unavailable."""
         if not self.pid:
             return None
         total = 0
@@ -466,8 +468,8 @@ class ProcessTreeCpuSource:
         except OSError:
             return []
 
-    def _entry_group_ticks(self, entry: str, pgid: int) -> int | None:
-        """CPU ticks of ``/proc/<entry>/stat`` when it belongs to ``pgid``; ``None`` otherwise."""
+    def _entry_group_ticks(self, entry: str, session_id: int) -> int | None:
+        """CPU ticks of ``/proc/<entry>/stat`` when it belongs to ``session_id``; ``None`` otherwise."""
         if not entry.isdigit():
             return None
         try:
@@ -475,7 +477,7 @@ class ProcessTreeCpuSource:
                 raw = f.read()
         except OSError:
             return None
-        # /proc/<pid>/stat: pid (comm) state ppid pgrp ... utime stime cutime cstime ...
+        # /proc/<pid>/stat: pid (comm) state ppid pgrp session ... utime stime cutime cstime ...
         # comm may contain spaces/parentheses, so split after the last ')'.
         _, sep, rest = raw.rpartition(")")
         if not sep:
@@ -484,7 +486,7 @@ class ProcessTreeCpuSource:
         if len(fields) < 15:
             return None
         try:
-            if int(fields[2]) != pgid:
+            if int(fields[3]) != session_id:
                 return None
             return sum(int(value) for value in fields[11:15])
         except ValueError:

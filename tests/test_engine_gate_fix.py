@@ -449,3 +449,92 @@ def test_timeout_metric_keeps_a_timed_out_gate_after_a_fix_round_passes(runs_dir
         'fabrikant_shell_step_timeouts_total{project="gf_timeout_metric",loop="s",step="test",reason="deadline"} 1'
         in text
     )
+
+
+_BUSY_THEN_SILENT_GATE = """\
+- name: changes
+  type: agent
+  backend: opencode
+  model: m
+  prompt: build it
+- name: test
+  type: shell
+  cmd: 'if [ -f silent ]; then sleep 30; else while :; do :; done; fi'
+  timeout: 1
+  stale_after: 0.3
+  failure_kind: outcome
+  fix_round: {max: 1, agent: changes}
+- name: ship
+  type: shell
+  cmd: echo shipped
+"""
+
+_STAGED_RETRY_GATE = """\
+- name: changes
+  type: agent
+  backend: opencode
+  model: m
+  prompt: build it
+- name: test
+  type: shell
+  cmd: 'if [ ! -f stage1 ]; then exit 1; elif [ ! -f stage2 ]; then sleep 30; elif [ -f stage3 ]; then exit 0; else exit 1; fi'
+  timeout: 10
+  stale_after: 0.3
+  failure_kind: outcome
+  fix_round: {max: 2, agent: changes}
+- name: ship
+  type: shell
+  cmd: echo shipped
+"""
+
+
+def _mark_fix(*names):
+    def fix(ctx):
+        for name in names:
+            (Path(ctx["workdir"]) / name).write_text("x")
+        return {"ok": True, "summary": "marked " + ", ".join(names)}
+
+    return fix
+
+
+def test_timeout_metric_counts_own_deadline_and_retry_idle(runs_dir, projects_dir, tmp_path, fake_agent):
+    """A gate that hits its deadline and a re-run that ends idle each count once (#675)."""
+    _spec(projects_dir, tmp_path, "gf_deadline_idle", _BUSY_THEN_SILENT_GATE)
+    fake_agent["fixes"] = [_mark_fix("silent")]
+    rec = run_loop("gf_deadline_idle", "s")
+    assert rec["status"] == "fail"
+    test = next(s for s in rec["steps"] if s["name"] == "test")
+    assert test["status"] == "timeout" and test["timeout_reason"] == "deadline"
+    retry = next(e for e in test[EXTRA_RECORDS_KEY] if e["type"] == "shell")
+    assert retry["status"] == "timeout" and retry["timeout_reason"] == "idle"
+    typed = parse_run(stored_run(rec["id"], "gf_deadline_idle"))
+    text = kpis.render_prometheus([typed])
+    assert (
+        'fabrikant_shell_step_timeouts_total{project="gf_deadline_idle",loop="s",step="test",reason="deadline"} 1'
+        in text
+    )
+    assert (
+        'fabrikant_shell_step_timeouts_total{project="gf_deadline_idle",loop="s",step="test",reason="idle"} 1' in text
+    )
+
+
+@pytest.mark.parametrize("final_ok", [False, True])
+def test_timeout_metric_counts_an_idle_timeout_of_an_earlier_retry(
+    runs_dir, projects_dir, tmp_path, fake_agent, final_ok
+):
+    """A retry that ends idle is counted even when a later retry fails or passes normally (#675)."""
+    name = f"gf_retry_idle_{int(final_ok)}"
+    _spec(projects_dir, tmp_path, name, _STAGED_RETRY_GATE)
+    fix2 = _mark_fix("stage2", *(["stage3"] if final_ok else []))
+    fake_agent["fixes"] = [_mark_fix("stage1"), fix2]
+    rec = run_loop(name, "s")
+    assert rec["status"] == ("pass" if final_ok else "fail")
+    test = next(s for s in rec["steps"] if s["name"] == "test")
+    retries = [e for e in test[EXTRA_RECORDS_KEY] if e["type"] == "shell"]
+    assert [e["status"] for e in retries] == ["timeout", "pass" if final_ok else "fail"]
+    assert retries[0]["timeout_reason"] == "idle"
+    assert "timeout_reason" not in retries[1]
+    typed = parse_run(stored_run(rec["id"], name))
+    text = kpis.render_prometheus([typed])
+    assert f'fabrikant_shell_step_timeouts_total{{project="{name}",loop="s",step="test",reason="idle"}} 1' in text
+    assert 'reason="deadline"' not in text

@@ -239,9 +239,23 @@ def test_idle_timeout_note_invalid_reason_and_progress_fallbacks():
 def test_silent_but_busy_step_is_not_ended_by_idle_rule(runs_dir, projects_dir):
     step = (
         "      - type: shell\n        name: busy\n        cmd: 'while :; do :; done'\n"
-        "        timeout: 0.6\n"
-        "        stale_after: 0.2\n"
+        "        timeout: 2\n"
+        "        stale_after: 0.4\n"
     )
     rec = fabrikant.run_loop(_spec(projects_dir, "stale_busy", step), "t")
     s = rec["steps"][0]
     assert s["status"] == "timeout" and s["timeout_reason"] == "deadline"
+    assert s["duration_s"] > 1.0 > 0.4
+
+
+def test_resumed_output_restarts_the_idle_window(runs_dir, projects_dir):
+    step = (
+        "      - type: shell\n        name: chatty\n"
+        "        cmd: 'i=0; while [ $i -lt 15 ]; do sleep 0.05; echo tick; i=$((i+1)); done'\n"
+        "        timeout: 5\n"
+        "        stale_after: 0.6\n"
+    )
+    rec = fabrikant.run_loop(_spec(projects_dir, "stale_chatty", step), "t")
+    s = rec["steps"][0]
+    assert s["status"] == "pass"
+    assert s["duration_s"] > 0.6
