@@ -218,6 +218,25 @@ def _gate_head_checks(rn: _Run, approval: ApprovalRequest, *, step_index: int | 
         return {"head_sha": head, "unavailable": True}
 
 
+def _gate_merge_fields(rn: _Run, approval: ApprovalRequest, *, step_index: int | None) -> dict[str, Any]:
+    """Subject fields of a gate before ``pr_merge``: marked irreversible and naming the merge action."""
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    merge = gate_checks.merge_step(rn.spec, loop_name, approval.step, step_index)
+    if merge is None:
+        return {}
+    from .steps import registry
+
+    number = _eng()._gate_pr_number(rn.ctx, approval.pr) or registry._resolved_pr_number(dict(merge), rn.ctx)
+    base = registry._resolved_base(dict(merge), rn.ctx)
+    method = str(merge.get("method") or "squash").strip().lower() or "squash"
+    action = (
+        _t("approval.merge_action", number=number, base=base, method=method)
+        if number
+        else _t("approval.merge_action_no_number", base=base, method=method)
+    )
+    return {"irreversible": True, "merge_action": action}
+
+
 def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:
     """Bind a PR gate's head, reading the PR's current head when the run context has none (#620).
 
@@ -318,6 +337,7 @@ def _gate_request(
     if approval.decision_request or approval.reason not in step_run.GATE_REASONS:
         return approval
     subject = _eng()._gate_subject(rn, approval, step_index=step_index, when=when)
+    subject.update(_gate_merge_fields(rn, approval, step_index=step_index))
     if snapshot := _eng()._gate_head_checks(rn, approval, step_index=step_index):
         subject["head_checks"] = snapshot
     req = step_run.create_for_gate(rn.project, subject)

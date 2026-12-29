@@ -8,6 +8,8 @@
   "cli/approve/--project": {"types": ["value"]},
   "cli/approve/--timeout": {"types": ["value"]},
   "cli/approve/--wait": {"types": ["switch"]},
+  "cli/approve/--yes": {"types": ["switch"]},
+  "cli/approve/-y": {"types": ["switch"]},
   "cli/approve/<run_id>": {"required": true},
   "cli/cancel": {},
   "cli/cancel/--note": {"types": ["value"]},

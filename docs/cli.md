@@ -35,7 +35,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `memory-gateway serve` | Start the memory gateway service (configured by environment variables) |
 | `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
 | `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
-| `approve <run_id> [--project <PROJECT>] [--note <NOTE>] [--wait] [--timeout <SECONDS>]` | Approve the gate of a needs_approval run (records the decision; the server resumes it) |
+| `approve <run_id> [--project <PROJECT>] [--note <NOTE>] [--yes] [--wait] [--timeout <SECONDS>]` | Approve the gate of a needs_approval run (records the decision; the server resumes it) |
 | `reject <run_id> [--project <PROJECT>] [--note <NOTE>] [--wait] [--timeout <SECONDS>]` | Reject the gate of a needs_approval run with --note (ends it) |
 | `cancel <run_id> [--project <PROJECT>] [--note <NOTE>]` | Record a cancel request for a run (the running server acts on it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>] [--sessionlog <PATH>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
@@ -92,6 +92,7 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
 | `memory` | `--status <STATUS>` | list: active (default), expired or all |
 | `approve` | `--note <NOTE>` | Optional note to the approval (reaches the resumed run) |
+| `approve` | `--yes` | Skip the confirmation prompt for irreversible approvals |
 | `approve` | `--wait` | Follow the run until it finishes (the server executes it) |
 | `approve` | `--timeout <SECONDS>` | Maximum seconds to wait with --wait (default: no limit) |
 | `reject` | `--note <NOTE>` | Why the run is rejected (required; reaches the next attempt) |

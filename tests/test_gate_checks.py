@@ -132,7 +132,30 @@ def test_a_gate_that_does_not_lead_to_a_merge_has_no_snapshot(project, monkeypat
     host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",))))
     _rec, req = _run("plain", pr_number="7")
     assert "head_checks" not in req.subject
+    assert "irreversible" not in req.subject
     assert host.calls == 0
+
+
+def test_a_merge_gate_marks_irreversible_and_names_the_merge_action(project, monkeypatch):
+    monkeypatch.setattr(engine, "_step_human_gate", _critical)
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",))))
+    _rec, req = _run("critical", pr_number="7")
+    assert req.subject["irreversible"] is True
+    assert req.subject["merge_action"] == "Merge PR #7 into main (squash)"
+    assert req.subject["head_sha"] == HEAD
+
+    _rec2, req2 = _run("merge_self", pr_number="8")
+    assert req2.subject["irreversible"] is True
+    assert req2.subject["merge_action"] == "Merge PR #8 into main (squash)"
+
+
+def test_merge_step_helper_handles_named_steps_and_missing_loops():
+    from fabrikant.decisions import gate_checks
+
+    spec = {"loops": {"merge": {"steps": [{"name": "gate"}, {"name": "m", "type": "pr_merge", "method": "rebase"}]}}}
+    assert gate_checks.merge_step(spec, "merge", "gate", 1) == {"name": "m", "type": "pr_merge", "method": "rebase"}
+    assert gate_checks.merge_step(spec, "missing", "pr_merge", None) == {"name": "pr_merge", "type": "pr_merge"}
+    assert gate_checks.merge_step(spec, "missing", "apply", None) is None
 
 
 @pytest.mark.parametrize(

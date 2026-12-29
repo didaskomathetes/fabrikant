@@ -67,6 +67,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Approving an irreversible merge in the inbox UI or with `fabrikant approve` now asks for explicit confirmation
+  naming the merge action and head commit; the confirmation is skipped by `fabrikant approve --yes` (`-y`) and
+  when stdin is not a terminal, so scripts keep working. In the inbox, reject comes before approve and no longer
+  asks for confirmation, approve and reject are visually distinct, a note that sounds like a rejection warns before
+  approving, and plain Enter in a note field no longer submits (#661).
 - Run logs under the `database` store (`FABRIKANT_RUN_LOG_STORE=database`, the default on Kubernetes) fall back to
   legacy log files at the `file` store location (`FABRIKANT_RUN_LOG_DIR`, or the runs directory by default) while
   no database log exists, so pre-upgrade logs stay readable from the API, UI and live stream. The first append

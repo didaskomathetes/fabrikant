@@ -109,7 +109,7 @@ def test_reject_needs_a_note_and_ends_the_run(page, fabrikant_url, gated):
     page.wait_for_selector("#inbox .drdecision .drnote")
 
     req = service.get(request_id)
-    assert req.status is S.REJECTED and req.note == "keep the job timeout at 60 min" and len(dialogs) == 1
+    assert req.status is S.REJECTED and req.note == "keep the job timeout at 60 min" and dialogs == []
     final = _wait_for_run(rec["id"], "rejected")
     assert final["vars"]["decision_note"] == "keep the job timeout at 60 min"
 

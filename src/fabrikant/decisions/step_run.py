@@ -82,8 +82,11 @@ _TEXT_FIELDS = {
     "pr": URL_MAX_CHARS,
     "pr_title": SHORT_MAX_CHARS,
     "head_sha": SHORT_MAX_CHARS,
+    "merge_action": TEXT_MAX_CHARS,
 }
-FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier", "head_checks"})
+FIELDS = frozenset(
+    {*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier", "head_checks", "irreversible"}
+)
 REQUIRED = ("run_id", "loop", "step")
 
 
@@ -307,6 +310,11 @@ class StepRun(Kind):
                 stored[key] = mapping
         if snapshot := _head_checks(subject.get("head_checks")):
             stored["head_checks"] = snapshot
+        if (irreversible := subject.get("irreversible")) is not None:
+            if not isinstance(irreversible, bool):
+                raise _invalid("irreversible")
+            if irreversible:
+                stored["irreversible"] = True
         # Decision 3: a secret-shaped value is refused, not masked (masking would hide part of what is approved).
         text = "\n".join(str(v) for k, v in stored.items() if k in _TEXT_FIELDS) + "\n" + "\n".join(permissions)
         text += "\n" + "\n".join(c["name"] for c in (stored.get("head_checks") or {}).get("checks") or [])

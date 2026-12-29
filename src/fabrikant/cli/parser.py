@@ -183,6 +183,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("run_id")
     p.add_argument("--project", default=None)
     p.add_argument("--note", default=None, help=t("cli.help.approve_note"))
+    p.add_argument("--yes", "-y", action="store_true", help=t("cli.help.approve_yes"))
     p.add_argument("--wait", action="store_true", help=t("cli.help.wait"))
     p.add_argument("--timeout", type=float, default=None, metavar="SECONDS", help=t("cli.help.timeout"))
     p.set_defaults(func=cmd_approve)

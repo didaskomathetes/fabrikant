@@ -6,7 +6,7 @@ import contextlib
 import sys
 import time
 
-from .. import auth, cancellation
+from .. import approval_guard, auth, cancellation
 from ..chat import _append_run_log, _approval_detail, decide_run_gate, pending_request
 from ..decisions import human_input, step_run
 from ..decisions import service as decision_service
@@ -228,11 +228,47 @@ def _decide_pending_request_gate(run: dict, approve: bool, note: str) -> bool:
     return resumed if approve else True
 
 
+def _irreversible_context(run: dict, pending: DecisionRequest | None) -> dict:
+    """The approval context used for the irreversible-approval confirmation."""
+    if pending is not None:
+        return dict(pending.subject) if pending.kind == step_run.KIND else {}
+    approval = run.get("approval")
+    data = dict(approval) if isinstance(approval, dict) else {}
+    if not data.get("step") and run.get("waiting_step"):
+        data["step"] = run["waiting_step"]
+    return data
+
+
+def _confirm_approve(args, data: dict) -> bool:
+    """Confirm an irreversible approval on a terminal; non-interactive callers and ``--yes`` keep going."""
+    if not approval_guard.is_irreversible(data):
+        return True
+    if getattr(args, "yes", False) or not sys.stdin.isatty():
+        return True
+    if approval_guard.sounds_like_rejection(getattr(args, "note", None)):
+        print(t("cli.approve.note_sounds_rejection"))
+    action = approval_guard.action_text(data) or str(data.get("step") or "")
+    head = approval_guard.head_sha(data)
+    if head:
+        print(t("cli.approve.irreversible", action=action, head=head))
+    else:
+        print(t("cli.approve.irreversible_no_head", action=action))
+    try:
+        answer = input(t("cli.approve.confirm"))
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes", "j", "ja"):
+        print(t("cli.approve.aborted"))
+        return False
+    return True
+
+
 def _decide_gate(args, approve: bool) -> None:
     """``fabrikant approve|reject <run>`` (ADR 0078, "Stage 2: ``step_run``", 7; ADR 0099): record the decision
     as the local operator and return — the run is resumed by the server's worker, never executed in this
     process; a rejected ``step_run`` gate ends the run here (bookkeeping only, no step runs). ``reject`` needs
-    ``--note``. ``--wait`` only follows the run until it finishes (and is skipped when nothing was recorded)."""
+    ``--note``. ``--wait`` only follows the run until it finishes (and is skipped when nothing was recorded).
+    Approving an irreversible merge asks for confirmation on a terminal unless ``--yes`` is given."""
     run = get_run(args.run_id, args.project)
     if not run:
         print(t(MSG_RUN_NOT_FOUND_SHORT, run_id=args.run_id))
@@ -241,7 +277,14 @@ def _decide_gate(args, approve: bool) -> None:
     if not approve and not note:
         print(t("cli.reject_note_required"))
         sys.exit(2)
-    if pending_request(run) is None:
+    pending = pending_request(run)
+    if (
+        approve
+        and run.get("status") == "needs_approval"
+        and not _confirm_approve(args, _irreversible_context(run, pending))
+    ):
+        sys.exit(1)
+    if pending is None:
         reply, recorded = _record_decision_result(run["project"], args.run_id, approve, note)
         print(reply)
     else:

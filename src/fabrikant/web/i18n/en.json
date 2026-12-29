@@ -487,6 +487,8 @@
   "inbox.branch": "branch",
   "inbox.base": "on",
   "inbox.confirmApprove": "Approve {id}? The patch is pushed as the push identity.",
+  "inbox.confirmIrreversible": "Approve irreversible action?\n{action}\nhead: {head}\nThis cannot be undone. Continue?",
+  "inbox.noteSoundsRejection": "Your note sounds like a rejection. Approve anyway?",
   "inbox.confirmReject": "Reject {id}?",
   "inbox.kind.human_input": "question",
   "inbox.answer": "answer",
