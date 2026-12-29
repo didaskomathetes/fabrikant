@@ -1734,6 +1734,8 @@ MESSAGES: dict[str, str] = {
     "golden.environment_unchecked": "⚠ environment not checked — baseline sandbox configuration is unknown; the comparison is not environment-checked",
     "golden.sandbox_unknown_refused": "golden {name!r}: baseline sandbox configuration is unknown — re-capture the golden from a run that recorded its sandbox configuration, or pass --allow-unknown-environment to run anyway",
     "golden.vacuous_step": "step {index} {name!r} duration: baseline {baseline:.2f}s, eval yields {actual:.2f}s (below {ratio:g} of baseline — vacuous pass)",
+    "golden.timeout_step": "timeout: step {index} {name!r} ended by {reason} timeout",
+    "golden.timeout_running_tests": "still running at timeout: {tests}",
     "replay.sandbox_mismatch": "environment mismatch: original run {run_id!r} ran with sandbox {baseline}, this process has sandbox {current}",
     "replay.sandbox_unknown": "⚠ replay {run_id!r}: original run's sandbox configuration is unknown — environment match not checked (--allow-unknown-environment)",
     "replay.sandbox_unknown_refused": "original run {run_id!r}: baseline sandbox configuration is unknown — replay a run that recorded its sandbox configuration, or pass --allow-unknown-environment to run anyway",

@@ -1734,6 +1734,8 @@ MESSAGES: dict[str, str] = {
     "golden.environment_unchecked": "⚠ Umgebung nicht geprüft — Sandbox-Konfiguration der Baseline ist unbekannt; der Vergleich wird nicht auf Umgebung geprüft",
     "golden.sandbox_unknown_refused": "Golden {name!r}: Sandbox-Konfiguration der Baseline ist unbekannt — Golden aus einem Run neu pinnen, der seine Sandbox-Konfiguration aufgezeichnet hat, oder --allow-unknown-environment übergeben, um es trotzdem auszuführen",
     "golden.vacuous_step": "Step {index} {name!r} Dauer: Baseline {baseline:.2f}s, Eval {actual:.2f}s (unter {ratio:g} der Baseline — leerer Pass)",
+    "golden.timeout_step": "Timeout: Step {index} {name!r} durch {reason}-Timeout beendet",
+    "golden.timeout_running_tests": "bei Timeout noch laufend: {tests}",
     "replay.sandbox_mismatch": "Umgebungs-Mismatch: Original-Run {run_id!r} lief mit Sandbox {baseline}, dieser Prozess hat Sandbox {current}",
     "replay.sandbox_unknown": "⚠ Replay {run_id!r}: Sandbox-Konfiguration des Original-Runs ist unbekannt — Umgebungsgleichheit nicht geprüft (--allow-unknown-environment)",
     "replay.sandbox_unknown_refused": "Original-Run {run_id!r}: Sandbox-Konfiguration der Baseline ist unbekannt — einen Run mit aufgezeichneter Sandbox-Konfiguration replayen oder --allow-unknown-environment übergeben, um es trotzdem auszuführen",
