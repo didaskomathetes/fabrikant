@@ -563,10 +563,12 @@ root); a glob that can never match a repository path fails validation.
   request (a non-blocking request: the run goes on, an approval still pushes); the relay and
   `python -m fabrikant.push` refuse (they cannot make one).
 - **Review:** the request's page shows the patch per file, protected files first, each expandable to the full file
-  (base + patch). A patch that cannot be shown whole and as text is refused: over 200,000 characters, a binary
-  change or one that `.gitattributes` makes non-text, a symlink or submodule change on a protected path, a
-  secret-shaped value in an added line or the commit message (refused, not masked; removing a hardcoded secret is
-  allowed), a rename or copy header (pushes are diffed without renames) or a patch that does not apply on its base.
+  (base + patch). A patch that cannot be shown whole and as text is refused: over `FABRIKANT_GIT_PUSH_MAX_CHARS`
+  characters for patch and message together (default 200,000; a message over 10,000 characters is refused on its
+  own), a binary change or one that `.gitattributes` makes non-text, a symlink or submodule change on a protected
+  path, a secret-shaped value in an added line or the commit message (refused, not masked; removing a hardcoded
+  secret is allowed), a rename or copy header (pushes are diffed without renames) or a patch that does not apply
+  on its base.
   A request must name its run (`run_id`; over the API and MCP too) and push that run's bound branch; it is refused
   like any push for a `block` path or a protected branch, and when its patch touches no `decide` path (the push
   identity is used only where the policy asks for a decision) — at creation and again before the push. Which

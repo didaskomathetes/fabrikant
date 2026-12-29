@@ -318,6 +318,9 @@ STEP_IDLE_CPU_THRESHOLD_ENV = "FABRIKANT_STEP_IDLE_CPU_THRESHOLD"
 DEFAULT_STEP_IDLE_CPU_THRESHOLD = 0.05
 STEP_IDLE_GRACE_ENV = "FABRIKANT_STEP_IDLE_GRACE"
 DEFAULT_STEP_IDLE_GRACE_S = 5.0
+# git_push decision requests (fabrikant.decisions.git_push): cap of patch and message together in characters.
+GIT_PUSH_MAX_CHARS_ENV = "FABRIKANT_GIT_PUSH_MAX_CHARS"
+DEFAULT_GIT_PUSH_MAX_CHARS = 200_000
 
 
 def _configured_nonnegative_float(env: str, default: float, *, environ: Mapping[str, str] | None = None) -> float:
@@ -361,6 +364,28 @@ def configured_step_progress_interval(environ: Mapping[str, str] | None = None) 
         _logger.warning("%s", t("config.step_progress_interval_invalid", env=STEP_PROGRESS_INTERVAL_ENV, value=raw))
         return DEFAULT_STEP_PROGRESS_INTERVAL_S
     return value
+
+
+def configured_git_push_max_chars(environ: Mapping[str, str] | None = None) -> int:
+    """Character cap of a ``git_push`` request's patch and message together (``FABRIKANT_GIT_PUSH_MAX_CHARS``).
+
+    Unset/empty → :data:`DEFAULT_GIT_PUSH_MAX_CHARS`. Anything but a positive whole number logs a warning
+    naming the setting and keeps the default cap instead of lifting or changing it."""
+    raw = (os.environ if environ is None else environ).get(GIT_PUSH_MAX_CHARS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_GIT_PUSH_MAX_CHARS
+    if re.fullmatch(r"[0-9]+", raw) and int(raw) > 0:
+        return int(raw)
+    _logger.warning(
+        "%s",
+        t(
+            "config.git_push_max_chars_invalid",
+            env=GIT_PUSH_MAX_CHARS_ENV,
+            value=raw,
+            default=DEFAULT_GIT_PUSH_MAX_CHARS,
+        ),
+    )
+    return DEFAULT_GIT_PUSH_MAX_CHARS
 
 
 STEP_TYPES = (
@@ -751,6 +776,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`fabrikant_session`",
     ),
     EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),
+    EnvVar(
+        "FABRIKANT_GIT_PUSH_MAX_CHARS",
+        _S,
+        "Character cap of a `git_push` decision request's patch and message together (positive whole number; "
+        "larger values mean larger stored requests and a larger diff to approve)",
+        "`200000`",
+    ),
     EnvVar("FABRIKANT_OIDC_ISSUER", _S, "OIDC issuer URL (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_ID", _S, "OIDC client ID (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_SECRET", _S, "OIDC client secret (required for `oidc`)", secret=True),
