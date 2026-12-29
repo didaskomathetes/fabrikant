@@ -7,7 +7,7 @@ import threading
 import time
 
 import pytest
-from helpers import not_none, put_run
+from helpers import not_none, put_run, wait_until
 
 from fabrikant import chat, engine, runs
 
@@ -32,11 +32,17 @@ def held(runs_dir, monkeypatch):
     claim.release()
 
 
+@pytest.fixture(autouse=True)
+def _no_worker_left():
+    """Wait for the test's priority workers: a late release would free the slot that the next test holds."""
+    yield
+    assert wait_until(lambda: not any(t.name == "fabrikant-priority" for t in threading.enumerate()))
+
+
 def _wait_free(name: str) -> None:
-    """Wait until the worker has released its claim (finally after run_loop)."""
-    deadline = time.monotonic() + 5
-    while (claim := runs.claim_run(name, "probe")) is None and time.monotonic() < deadline:
-        time.sleep(0.01)
+    """Wait until the worker has released its claim (finally after run_loop) and a new run can start."""
+    assert wait_until(lambda: not runs.slot_snapshot()["slots_used"].get(name))
+    claim = runs.claim_run(name, "probe")
     assert claim is not None
     claim.release()
 
