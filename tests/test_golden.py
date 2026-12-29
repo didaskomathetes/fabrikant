@@ -387,19 +387,33 @@ def test_run_eval_uses_eval_trigger_and_compares(projects_dir, runs_dir, monkeyp
     assert baseline["id"] == "orig-1"
 
 
-def test_run_eval_reports_sandbox_image_change_as_environment_signal(projects_dir, runs_dir, monkeypatch, caplog):
-    _write_spec(projects_dir, "p")
-    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS, sandbox_image="node@sha256:old")
-    g = golden.capture_golden("p", "l", "orig-1", record=orig)
-    golden.save_golden("p", "l", g)
-    rec = {**_fake_eval_record(orig), "sandbox_image": "node@sha256:new"}
-    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: rec)
-    with caplog.at_level("WARNING", logger="fabrikant.golden"):
-        golden_, baseline, record, diffs = golden.run_eval("p", "l")
-    assert diffs == []  # an environment change is not an outcome regression
-    assert "node@sha256:old" in caplog.text and "node@sha256:new" in caplog.text
-    report = golden.eval_report(golden_, baseline, record, diffs)
-    assert "ENVIRONMENT CHANGE" in report and "node@sha256:old" in report and "node@sha256:new" in report
+def test_run_eval_refuses_sandbox_image_change_as_environment_mismatch(projects_dir, runs_dir, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:old")
+    _write_spec_with_sandbox(projects_dir)
+    orig = _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        steps=_STEPS[:1],
+        sandbox={
+            "enabled": True,
+            "runtime": "docker",
+            "image": "node@sha256:old",
+            "step_images": ["node@sha256:old"],
+        },
+        sandbox_image="node@sha256:old",
+    )
+    golden.save_golden("p", "l", golden.capture_golden("p", "l", "orig-1", record=orig))
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:new")
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: pytest.fail("must not run on image mismatch"))
+    with pytest.raises(golden.GoldenError) as e:
+        golden.run_eval("p", "l")
+    assert "node@sha256:old" in str(e.value) and "node@sha256:new" in str(e.value)
 
 
 def test_run_eval_detects_regression(projects_dir, runs_dir, monkeypatch):
@@ -440,21 +454,6 @@ def test_eval_report_no_regression():
     assert "no regression" in out
     assert "abc123def456" in out
     assert "newhash9999" in out
-
-
-def test_eval_report_environment_change_is_separate_from_regression():
-    base = {"id": "o", "status": "pass", "sandbox_image": "node@sha256:old"}
-    rec = {"id": "e", "status": "pass", "sandbox_image": "node@sha256:new"}
-    changes = golden.environment_changes(base, rec)
-    assert len(changes) == 1 and "node@sha256:old" in changes[0] and "node@sha256:new" in changes[0]
-    out = golden.eval_report(_golden_with({"status": "pass", "steps": []}), base, rec, [])
-    assert "ENVIRONMENT CHANGE" in out
-    assert "environment change" in out.lower()
-    assert "REGRESSION:" not in out
-    # Missing (legacy / sandbox off) or equal references are not environment changes.
-    assert golden.environment_changes({"sandbox_image": ""}, rec) == []
-    assert golden.environment_changes(base, {"sandbox_image": "node@sha256:old"}) == []
-    assert golden.environment_changes({"sandbox_image": 3}, rec) == []
 
 
 def test_eval_report_regression():

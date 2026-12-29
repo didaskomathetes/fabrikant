@@ -971,6 +971,33 @@ def test_run_actor_parses_channels(page):
     ]
 
 
+def test_run_origin_renders_effective_sandbox_step_images(page):
+    """Run details show the distinct images the loop's steps used, falling back to the base image."""
+    html = page.evaluate(
+        """() => formatRunOrigin({
+            sandbox: {
+                enabled: true,
+                image: "node@sha256:aaa",
+                step_images: ["node@sha256:aaa", "godot@sha256:bbb", "godot@sha256:bbb"],
+            },
+            sandbox_image: "node@sha256:aaa",
+        })"""
+    )
+    assert "node@sha256:aaa" in html and "godot@sha256:bbb" in html
+    assert html.count("godot@sha256:bbb") == 1
+    fallback = page.evaluate(
+        """() => formatRunOrigin({
+            sandbox: {enabled: true, image: "node@sha256:aaa"},
+            sandbox_image: "node@sha256:aaa",
+        })"""
+    )
+    assert "node@sha256:aaa" in fallback
+    assert "node@sha256:aaa" in page.evaluate("""() => formatRunOrigin({sandbox_image: "node@sha256:aaa"})""")
+    assert (
+        page.evaluate("""() => formatRunOrigin({sandbox: {enabled: false, step_images: ["node@sha256:aaa"]}})""") == ""
+    )
+
+
 def test_history_and_trace_label_local_mcp_runs_as_channel(page, fabrikant_home):
     """A run the local MCP profile started stores the bare ``mcp`` (no user): history row and trace say "über MCP",
     not "von mcp"; a hosted MCP run's trace start line names the user and the channel."""

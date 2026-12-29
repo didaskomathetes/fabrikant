@@ -164,7 +164,8 @@ runs = Table(
     Column("golden", Text),
     # Sandbox/runtime configuration the run executed with (JSON text: enabled, runtime, image).
     Column("sandbox", Text),
-    # Resolved sandbox image reference the run executed with (""/NULL: sandbox off or legacy record).
+    # Resolved base sandbox image reference the run executed with (""/NULL: sandbox off or legacy record);
+    # per-step image overrides are in the `sandbox` JSON's `step_images`.
     Column("sandbox_image", Text),
     Column("attempt", Integer),
     Column("trigger_key", Text),

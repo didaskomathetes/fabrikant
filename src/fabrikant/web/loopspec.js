@@ -169,11 +169,21 @@ function fmtRunBy(startedBy) {
   return a.who ? t("run.origin.by", { who: fmtRunActor(startedBy) }) : fmtRunActor(startedBy);
 }
 
+// Effective sandbox images of a run: the distinct per-step images when the sandbox ran, else the base image.
+function fmtSandboxImage(rec) {
+  const env = rec.sandbox;
+  if (env && env.enabled && Array.isArray(env.step_images)) {
+    const images = [...new Set(env.step_images.filter((img) => typeof img === "string" && img))];
+    if (images.length) return images.join(", ");
+  }
+  return rec.sandbox_image;
+}
+
 // Who and what started a run, and who decided it (audit fields of the record): rows only for what is set.
 function formatRunOrigin(rec) {
   const rows = [
     ["startedBy", fmtRunActor(rec.started_by)],
-    ["sandboxImage", rec.sandbox_image],
+    ["sandboxImage", fmtSandboxImage(rec)],
     ["note", rec.note],
     ["retryOf", rec.retry_of],
     ["replayOf", rec.replay_of],

@@ -412,31 +412,12 @@ def _timeout_lines(record: dict) -> list[str]:
     return lines
 
 
-def environment_changes(baseline: dict, record: dict) -> list[str]:
-    """Environment changes between a baseline run and its eval run, separate from outcome regressions (#415).
-
-    Compares the resolved ``sandbox_image`` references recorded on both runs. A missing reference (old
-    record or sandbox off) is unknown and produces no signal; a differing pair is reported as an
-    environment change so a comparison across images is never presented as like-for-like."""
-    base_image = _str_field(baseline.get("sandbox_image"))
-    eval_image = _str_field(record.get("sandbox_image"))
-    if base_image and eval_image and base_image != eval_image:
-        return [t("golden.sandbox_image_changed", baseline=base_image, current=eval_image)]
-    return []
-
-
-def _str_field(value: Any) -> str:
-    """A string record field, otherwise empty (defensive at the record boundary)."""
-    return value.strip() if isinstance(value, str) else ""
-
-
 def eval_report(golden: dict, baseline: dict, record: dict, diffs: list[str]) -> str:
-    """Human-readable eval report: baseline vs. eval spec hash, status, environment changes, diffs.
+    """Human-readable eval report: baseline vs. eval spec hash, status, diffs.
 
     Timed-out eval steps with a recorded ``timeout_reason`` (and, for ``idle``, the still-running
     test nodeids from ``progress``) are listed as information only (#1160); they do not change
-    the comparison or its pass/fail result. A differing recorded sandbox image is listed as a
-    separate ENVIRONMENT CHANGE signal, not mixed into the regression diffs."""
+    the comparison or its pass/fail result."""
     gspec = str(golden.get("spec_hash", ""))[:12]
     espec = str(record.get("spec_hash", ""))[:12]
     lines = [
@@ -450,10 +431,6 @@ def eval_report(golden: dict, baseline: dict, record: dict, diffs: list[str]) ->
         or sandbox.SandboxEnvironment.from_dict(baseline.get("sandbox")) is None
     ):
         lines.append(f"  {t('golden.environment_unchecked')}")
-    changes = environment_changes(baseline, record)
-    if changes:
-        lines.append("  ENVIRONMENT CHANGE:")
-        lines.extend(f"    - {change}" for change in changes)
     if diffs:
         lines.append("  REGRESSION:")
         lines.extend(f"    - {d}" for d in diffs)
@@ -561,6 +538,4 @@ def run_eval(
         allow_unknown_environment=allow_unknown_environment,
     )
     diffs = compare_golden(golden, record, baseline)
-    for change in environment_changes(baseline, record):
-        log.warning("eval %s: %s", record.get("id"), change)
     return golden, baseline, record, diffs

@@ -2,8 +2,9 @@
 
 # Runs
 
-A run is a record in the run store (status, steps, variables, approvals, and the resolved sandbox image
-reference `sandbox_image` when the sandbox ran) plus a human-readable live log
+A run is a record in the run store (status, steps, variables, approvals, and the resolved base sandbox image
+reference `sandbox_image` when the sandbox ran; per-step `image:` overrides are stored in `sandbox.step_images`)
+plus a human-readable live log
 `runs/<project>/<id>.log`. Step output is capped at 200,000 characters. Status: `queued`, `running`, `needs_approval`, `pass`,
 `fail`, `error`, `rejected`, `canceled` (`pass`, `fail`, `error`, `rejected`, `canceled` are terminal). The raw `.log` is served via
 `GET /api/run/<id>/log` and shown on demand in the run panel via the log button (toggle between the formatted

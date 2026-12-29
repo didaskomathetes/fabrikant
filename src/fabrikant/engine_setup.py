@@ -191,8 +191,9 @@ def _new_record(spec: dict, loop: dict, start: RunStart, run_id: str) -> dict:
     }
     if run_sandbox is not None:
         record["sandbox"] = run_sandbox.to_dict()
-    # Provenance of the run's measurements/history/golden baseline: the resolved sandbox image reference as it was
-    # at run start (digest-pinned when the deployment mapping is); "" when the sandbox is off (or unknown).
+    # Provenance of the run's measurements/history/golden baseline: the resolved base sandbox image reference as it
+    # was at run start (digest-pinned when the deployment mapping is); "" when the sandbox is off (or unknown).
+    # Per-step `image:` overrides are recorded in record["sandbox"]["step_images"].
     record["sandbox_image"] = run_sandbox.image if run_sandbox is not None and run_sandbox.enabled else ""
     record.update(_previous_cancel_fields(start.project_name, run_id))
     if start.initial_vars:
