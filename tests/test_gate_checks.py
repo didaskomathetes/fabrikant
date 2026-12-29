@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -195,8 +196,9 @@ def test_a_merge_gate_names_the_pr_the_step_resolves(project, monkeypatch, dep_p
     _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD)))
     ctx = {"pr_number": "7"} | ({} if dep_pr is None else {"dep_pr": dep_pr})
     spec = {"github": "o/r", "loops": {"l": {"steps": [{"name": "m", "type": "pr_merge", "pr": "{dep_pr}"}]}}}
-    rn = SimpleNamespace(ctx=ctx, record={"loop": "l"}, spec=spec, emit=lambda *_a: None)
-    fields = engine_gates._gate_merge_fields(rn, SimpleNamespace(step="m", pr=""), step_index=0)
+    rn: Any = SimpleNamespace(ctx=ctx, record={"loop": "l"}, spec=spec, emit=lambda *_a: None)
+    approval: Any = SimpleNamespace(step="m", pr="")
+    fields = engine_gates._gate_merge_fields(rn, approval, step_index=0)
     assert fields == {"irreversible": True, "merge_action": action}
 
 
