@@ -738,6 +738,8 @@ async function inboxDecide(ok) {
     const question = isIrreversibleDecision(approval)
       ? irreversibleConfirm(approval) : t("history.confirm", { runId: d.id, action: t("history.approve") });
     if (!confirm(question)) return;
+  } else if (!confirm(t("inbox.confirmReject", { id: d.id }))) {
+    return;
   }
   let sent = false;
   await sendDecision(d.id, { act: ok ? "inbox-approve" : "inbox-reject" }, async () => {
