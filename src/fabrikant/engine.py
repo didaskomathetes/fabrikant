@@ -122,11 +122,13 @@ from .engine_setup import (
     _PauseTransitionPending,
     _persist,
     _persist_vars,
+    _resolve_record,
     _resolve_run_spec,
     _resume_point,
     _Run,
     _scope_note,
     _wait_for_pause_transition,
+    _write_initial_record,
 )
 from .engine_step import (
     _ABORT_STATUS,
@@ -1165,8 +1167,8 @@ def _run_loop(
     run_dir = runs_dir_for(project_name)
     if start.run_id and (existing := _existing_run_result(project_name, start.run_id)) is not None:
         return existing
-    record, run_id, start_i = _init_record(
-        spec, loop, start, run_dir, spec_snapshot=snapshot, restored_snapshot=restored_snapshot
+    record, run_id, start_i, expected_status = _resolve_record(
+        spec, loop, start, run_dir, restored_snapshot=restored_snapshot
     )
     if not start.resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
@@ -1188,6 +1190,40 @@ def _run_loop(
         worktree=with_worktree,
         step_offset=recorded_i - start_i if start.resume_id else 0,
     )
+    if start.resume_id and rn.worktree and spec.get("repo"):
+        # Lease the existing worktree before the resume record turns `running`: a starting
+        # server's orphan cleanup must never see it as a crashed run without a lease (issue #52).
+        worktree_path = run_worktree_path(project_name, run_id)
+        try:
+            _wait_for_pause_transition(rn, worktree_path, resume=True)
+            rn.lease = WorktreeLease(worktree_path)
+            rn.lease.start()
+        except _PauseTransitionPending:
+            record["status"] = RunStatus.NEEDS_APPROVAL.value
+            if expected_status is RunStatus.RUNNING:  # dispatcher already claimed the record
+                with contextlib.suppress(PreconditionError):
+                    _persist(project_name, run_id, record)
+            return record
+        except BaseException:
+            if rn.lease is not None:
+                rn.lease.release()
+                rn.lease = None
+            raise
+    try:
+        _write_initial_record(
+            project_name,
+            run_id,
+            record,
+            resume=bool(start.resume_id),
+            expected_status=expected_status,
+            record_claimed=start.record_claimed,
+            spec_snapshot=snapshot,
+        )
+    except BaseException:
+        if rn.lease is not None:
+            rn.lease.release()
+            rn.lease = None
+        raise
     for line in notes:
         emit(line)
     paused = _execute_run(rn, spec, loop, start, start_i, record, log, emit)
