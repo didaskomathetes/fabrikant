@@ -36,8 +36,8 @@ def policy_for(spec: dict, loop_name: str) -> RetryPolicy | None:
     A loop ``retry`` replaces the project block completely (no field merge);
     ``max: 0`` at loop level disables a project policy for the loop. Without
     either block, a bundled template's default applies if the project sets
-    ``template_retry: true`` — unless the loop has a cron trigger. None = no retry. Broken blocks are spec errors (specs.py
-    validates); here parsing is tolerant (None)."""
+    ``template_retry: true`` — unless the loop has a cron trigger. None = no retry.
+    Broken blocks are spec errors (specs.py validates); here parsing is tolerant (None)."""
     loop = (spec.get("loops") or {}).get(loop_name) or {}
     if "retry" in loop:
         raw = loop.get("retry")

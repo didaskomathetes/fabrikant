@@ -344,7 +344,7 @@ MESSAGES: dict[str, str] = {
     "connections.claude_code_subject_step": "Step '{name}'",
     "connections.claude_code_auth_mode_invalid": "{subject}: auth_mode must be 'api_key' or 'subscription'",
     "connections.claude_code_auth_mode_required": "{subject}: a claude_code secret requires an explicit authentication mode — set auth_mode to 'api_key' or 'subscription'",
-    "connections.claude_code_secret_unused": "{subject}: auth_mode is not set, so this claude_code secret is not used. The step runs with its connection's secret if that is another one with an auth_mode, otherwise with the server's Claude login. Set auth_mode to 'api_key' or 'subscription' to use the secret, or remove it. From {release} a secret without auth_mode is an error",
+    "connections.claude_code_secret_unused": "{subject}: auth_mode is not set, so this claude_code secret is not used and the server's Claude login applies (for a step password: its connection's secret first, if that has an auth_mode). Set auth_mode to 'api_key' or 'subscription' to use the secret, or remove it. From {release} a secret without auth_mode is an error",
     "connections.claude_code_api_key_prefix": "{subject}: auth_mode 'api_key' requires a secret with the Anthropic API key prefix '{prefix}'",
     "connections.claude_code_subscription_prefix": "{subject}: auth_mode 'subscription' accepts a subscription token, not a secret with the Anthropic API key prefix '{prefix}'",
     "connections.auth_mode_only_claude_code": "Connection '{name}': auth_mode is only supported for claude_code agent connections",

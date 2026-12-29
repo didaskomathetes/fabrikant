@@ -169,11 +169,11 @@ Claude subscription or an API key for selected loops.
 **Not part of this amendment.** Cloud logins (Bedrock, Vertex) as a connection secret, an authentication mode for other
 backends (#184), short-lived secrets (proposed in #932), a default connection per loop.
 
-**Rollout.** The settings page requires the mode from 0.5.0 on. A secret stored without a mode, earlier or by an API
-client that does not send the field, is not an error yet: its steps run on the server-wide login and a warning names
-the connection. A step's own `password` without a mode stays unused with a warning too: the step
-runs with its connection's secret if that has a mode, otherwise on the server-wide login. In 0.6.0 both become the
-error described above.
+**Rollout (2026-12-26).** The settings page requires the mode from 0.5.0 on. A secret stored without a mode, earlier or
+by an API client that does not send the field, is not an error yet: its steps run on the server-wide login and a
+warning names the connection. A step's own `password` without a mode stays unused with a warning too: the step runs
+with its connection's secret if that has a mode, otherwise on the server-wide login. In 0.6.0 both become the error
+described above.
 
 **Consequences.**
 

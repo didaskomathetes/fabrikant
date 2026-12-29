@@ -91,6 +91,14 @@ def claude_step_subject(name: str) -> str:
     return _t("connections.claude_code_subject_step", name=name)
 
 
+def _stored_auth_mode(value: Any) -> AuthMode | None:
+    """The mode of a stored row; a malformed one counts as unset, so it breaks neither listings nor an update."""
+    try:
+        return parse_auth_mode(value)
+    except InvalidConnection:
+        return None
+
+
 def validate_claude_auth(secret: str, auth_mode: Any, *, subject: str, required: bool = True) -> AuthMode | None:
     """Check a claude_code secret against its explicit authentication mode.
 
@@ -469,10 +477,6 @@ def _from_row(row: RowMapping, *, with_secret: bool = True) -> Connection:
     except UndecryptableSecret:
         unreadable = True
         log.warning(_t("connections.connection_s_secret_cannot_be"), row["name"], KEY_ENV, SECRET_KEY_FILE)
-    try:
-        auth_mode = parse_auth_mode(row.get("auth_mode", ""))
-    except InvalidConnection:
-        auth_mode = None  # a malformed stored row must not break listings; it counts as unset
     return Connection(
         name=row["name"],
         kind=ConnectionKind(row["kind"]),
@@ -482,7 +486,7 @@ def _from_row(row: RowMapping, *, with_secret: bool = True) -> Connection:
         models=_load_models(row["models"]),
         username=row["username"],
         secret=secret,
-        auth_mode=auth_mode,
+        auth_mode=_stored_auth_mode(row.get("auth_mode", "")),
         is_default=bool(row["is_default"]),
         secret_unreadable=unreadable,
     )
@@ -602,7 +606,7 @@ def save_connection(
             .first()
         )
         if keep_auth_mode and existing and existing["driver"] == conn.driver:
-            conn = replace(conn, auth_mode=parse_auth_mode(existing["auth_mode"]))
+            conn = replace(conn, auth_mode=_stored_auth_mode(existing["auth_mode"]))
         _write_connection(db, conn, existing, keep_secret, keep_models, require_auth_mode=not keep_auth_mode)
     _invalidate()
     secrets.refresh_source_snapshot()  # process logs mask the new/rotated secret immediately
@@ -740,7 +744,7 @@ def unused_claude_secrets(spec: Mapping[str, Any]) -> list[str]:
     if not steps:
         return []
     known = {c.name: c for c in list_connections(ConnectionKind.AGENT)}
-    default = default_connection(ConnectionKind.AGENT)
+    default = resolve_connection(None, ConnectionKind.AGENT)  # as a run does, incl. the env connection
     subjects: dict[str, None] = {}  # ordered, each connection once
     for step in steps:
         conn = known.get(str(step["connection"]).strip()) if step.get("connection") else default

@@ -155,9 +155,10 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
     `sk-ant-api`; `subscription` sends it as `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` OAuth token)
     and refuses a secret with that API key prefix. Without an `auth_mode` the secret is **not
     used**: the step runs on the server's Claude auth and a warning names the connection or step. From 0.6.0 this
-    is an error (`environment`). The settings page already asks for the mode when a secret is saved. A step's own `auth_mode` applies only to a `password` set on the step itself
-    (without it the password is not used either; a blank password counts as unset); when the secret comes from the connection, the connection's
-    `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
+    is an error (`environment`). The settings page already asks for the mode when a secret is saved. A step's own
+    `auth_mode` applies only to a `password` set on the step itself (without it the password is not used either and
+    the connection's secret applies, if that has a mode; a blank password counts as unset); when the secret comes
+    from the connection, the connection's `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
     refused — enter a new secret or clear the old one;
   - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
     lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),

@@ -114,8 +114,9 @@ whole, and a present block counts even with `max: 0`. A loop with any cron trigg
 (neither do its issue/PR triggers); set `retry:` on the loop to retry it. Loops copied from a template, user
 templates shadowing a bundled name, and loops with `insert:` or `steps:` get no default either.
 
-To switch it off for the project, set `template_retry: false`; for one loop, set `retry: {max: 0}` on it. Before every attempt the trigger is checked again: changed label conditions dismiss the
-chain, and an issue with unresolved blockers waits (under `skip_blocked: true`) without consuming budget.
+To switch it off for the project, set `template_retry: false`; for one loop, set `retry: {max: 0}` on it.
+Before every attempt the trigger is checked again: changed label conditions dismiss the chain, and an issue with
+unresolved blockers waits (under `skip_blocked: true`) without consuming budget.
 
 ## Parameters
 

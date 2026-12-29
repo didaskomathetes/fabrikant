@@ -847,6 +847,25 @@ def test_unused_claude_secrets_matches_the_run(step, named):
     assert len(found) == len(named) and all(name in text for name, text in zip(named, found, strict=True))
 
 
+def test_unused_claude_secrets_sees_the_backend_from_the_environment(monkeypatch, caplog):
+    monkeypatch.setenv("FABRIKANT_AGENT_BACKEND", "claude_code")
+    step = {"type": "agent", "name": "s", "password": "sk-ant-oat01-own"}
+    connections.resolve_step(step)
+    found = connections.unused_claude_secrets({"loops": {"l": {"steps": [step]}}})
+    assert len(found) == 1 and "'s'" in found[0] and found[0] in caplog.text
+
+
+def test_update_without_auth_mode_treats_a_malformed_stored_mode_as_unset():
+    connections.save_connection(_claude(name="cc", secret="sk-ant-api03-conn", auth_mode="api_key"))
+    t = connections.connections_table
+    with connections._store().write_tx() as db:
+        db.execute(t.update().where(t.c.name == "cc").values(auth_mode="broken"))
+    saved = connections.save_connection(
+        _claude(name="cc", secret="", auth_mode=None), keep_secret=True, keep_auth_mode=True
+    )
+    assert saved.auth_mode is None
+
+
 def test_saving_a_secret_without_mode_warns_without_the_secret(caplog):
     connections.save_connection(_claude(name="cc", secret="sk-ant-oat01-new", auth_mode=None), keep_auth_mode=True)
     assert "auth_mode" in caplog.text and "'cc'" in caplog.text and "sk-ant" not in caplog.text

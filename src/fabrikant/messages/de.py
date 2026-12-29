@@ -344,7 +344,7 @@ MESSAGES: dict[str, str] = {
     "connections.claude_code_subject_step": "Step '{name}'",
     "connections.claude_code_auth_mode_invalid": "{subject}: auth_mode muss 'api_key' oder 'subscription' sein",
     "connections.claude_code_auth_mode_required": "{subject}: ein claude_code-Secret braucht einen expliziten Authentifizierungsmodus — auth_mode auf 'api_key' oder 'subscription' setzen",
-    "connections.claude_code_secret_unused": "{subject}: auth_mode ist nicht gesetzt, deshalb wird dieses claude_code-Secret nicht benutzt. Der Step läuft mit dem Secret seiner Connection, falls das ein anderes mit auth_mode ist, sonst mit dem Claude-Login des Servers. auth_mode auf 'api_key' oder 'subscription' setzen, um das Secret zu benutzen, oder das Secret entfernen. Ab {release} ist ein Secret ohne auth_mode ein Fehler",
+    "connections.claude_code_secret_unused": "{subject}: auth_mode ist nicht gesetzt, deshalb wird dieses claude_code-Secret nicht benutzt und es gilt der Claude-Login des Servers (bei einem Step-Passwort zuerst das Secret seiner Connection, falls dieses einen auth_mode hat). auth_mode auf 'api_key' oder 'subscription' setzen, um das Secret zu benutzen, oder das Secret entfernen. Ab {release} ist ein Secret ohne auth_mode ein Fehler",
     "connections.claude_code_api_key_prefix": "{subject}: auth_mode 'api_key' verlangt ein Secret mit dem Anthropic-API-Key-Präfix '{prefix}'",
     "connections.claude_code_subscription_prefix": "{subject}: auth_mode 'subscription' akzeptiert ein Abo-Token, kein Secret mit dem Anthropic-API-Key-Präfix '{prefix}'",
     "connections.auth_mode_only_claude_code": "Verbindung '{name}': auth_mode wird nur für claude_code-Agent-Verbindungen unterstützt",
