@@ -88,7 +88,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0033"
+    assert version == "0034"
 
 
 @sqlite_only
@@ -780,6 +780,26 @@ def test_migration_0032_to_0033_keeps_usage_rows_and_downgrades(tmp_path):
     with engine.connect() as conn:
         assert "cpu_seconds" not in {c["name"] for c in inspect(conn).get_columns("step_usage")}
         assert conn.exec_driver_sql("SELECT prompt_tokens FROM step_usage").scalar() == 7
+    engine.dispose()
+
+
+def test_migration_0033_to_0034_adds_sandbox_image_and_downgrades(tmp_path):
+    """0034 adds the resolved sandbox image reference (#415): old rows keep NULL; downgrade drops only it."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'img.db'}")
+    migrate(engine, "0033")
+    with engine.begin() as conn:
+        _seed_run(conn)
+    migrate(engine)
+    with engine.begin() as conn:
+        assert conn.exec_driver_sql("SELECT sandbox_image FROM runs WHERE id = 'r1'").scalar() is None
+        conn.execute(text("UPDATE runs SET sandbox_image = 'node@sha256:aaa' WHERE id = 'r1'"))
+    cfg = alembic_config()
+    with engine.connect() as conn, conn.begin():
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0033")
+    with engine.connect() as conn:
+        assert "sandbox_image" not in {c["name"] for c in inspect(conn).get_columns("runs")}
+        assert conn.exec_driver_sql("SELECT count(*) FROM runs").scalar() == 1
     engine.dispose()
 
 

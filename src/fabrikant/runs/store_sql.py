@@ -152,6 +152,7 @@ _RUN_FIELDS: Mapping[str, str] = {
     "trigger": _TEXT,
     "note": _TEXT,
     "spec_hash": _TEXT,
+    "sandbox_image": _TEXT,
     "waiting_step": _TEXT,
     "resumed": _BOOL,
     "approval_queued": _TEXT,

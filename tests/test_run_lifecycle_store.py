@@ -94,6 +94,37 @@ def test_run_record_stores_effective_sandbox_images(projects_dir, tmp_path, monk
     assert record["sandbox"]["step_images"] == ["node@sha256:aaa", "godot@sha256:bbb"]
     stored = stored_run(record["id"], PROJECT)
     assert stored["sandbox"] == record["sandbox"]
+    # The sandbox is off here: the dedicated image provenance field stays empty (#415).
+    assert record["sandbox_image"] == ""
+    assert stored["sandbox_image"] == ""
+    assert runs.find_run(record["id"], PROJECT).sandbox_image == ""
+
+
+def test_run_record_records_resolved_sandbox_image_when_enabled(projects_dir, tmp_path, monkeypatch):
+    """#415: an enabled run stores the resolved (digest-pinned) image reference on its record."""
+    from fabrikant import engine_setup
+
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:aaa")
+    spec = {
+        "name": PROJECT,
+        "root": str(tmp_path),
+        "sandbox": {"image": "node"},
+        "loops": {
+            "t": {"worktree": False, "steps": [{"type": "shell", "name": "build", "cmd": "true", "image": "godot"}]}
+        },
+    }
+    spec_file = projects_dir / f"{PROJECT}.fabrikant.yaml"
+    spec_file.write_text(json.dumps(spec))
+    spec["_path"] = str(spec_file)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "godot@sha256:bbb")
+    from fabrikant.hosting import spec_context
+
+    start = engine_setup.RunStart(project_name=PROJECT, loop_name="t")
+    with spec_context(spec):
+        record = engine_setup._new_record(spec, spec["loops"]["t"], start, "r-sandbox-image")
+    assert record["sandbox_image"] == "node@sha256:aaa"
+    assert record["spec_hash"]
 
 
 def test_successful_run_golden_eval_and_replay(projects_dir, tmp_path, capsys, monkeypatch):

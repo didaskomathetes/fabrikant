@@ -471,6 +471,9 @@ class Run:
     cancel_requested_at: str = ""
     cancel_requested_by: str | None = None
     cancel_requested_note: str | None = None
+    # Resolved base sandbox image reference of the run (#415); "" when sandbox off or unrecorded (legacy).
+    # Per-step `image:` overrides are recorded in the run's ``sandbox.step_images``, not here.
+    sandbox_image: str = ""
     # Read-only (MappingProxyType): the run is frozen, ``vars`` too —
     # ``run.vars["x"] = 1`` raises TypeError. :func:`fabrikant.runs.store.parse_run` wraps
     # the parsed values; the default is an empty, read-only mapping.
