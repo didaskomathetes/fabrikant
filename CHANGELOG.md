@@ -10,10 +10,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Memory gateway preview on Kubernetes (#671): the `fabrikant-steps` chart can deploy the optional gateway
   (`memoryGateway.enabled`, default off) with the fabrikant image, its Service, and NetworkPolicies that admit only
-  sandbox pods to the gateway port and only the gateway to the server port. Both charts reference
+  sandbox pods and the engine to the gateway port and only the gateway to the server port. Both charts reference
   `FABRIKANT_MEMORY_GATEWAY_TOKEN` through a `secretKeyRef` (never a rendered value); the server chart adds
   `FABRIKANT_MEMORY_GATEWAY_URL`. The credential is excluded from agent processes, sandbox environments and session
   files. The manual cluster check is documented in `docs/memory.md`.
+- Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
 
 ### Breaking changes
 

@@ -179,13 +179,23 @@ def test_command_cgroup_cpu_source():
     assert missing.cpu_seconds() is None
 
 
-def _stat_line(pid: int, comm: str, pgrp: int, utime: int, stime: int, cutime: int = 0, cstime: int = 0) -> str:
+def _stat_line(
+    pid: int,
+    comm: str,
+    pgrp: int,
+    utime: int,
+    stime: int,
+    cutime: int = 0,
+    cstime: int = 0,
+    *,
+    session: int | None = None,
+) -> str:
     # state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime cutime cstime
     fields = [
         "S",
         "1",
         str(pgrp),
-        str(pgrp),
+        str(pgrp if session is None else session),
         "0",
         "0",
         "0",
@@ -222,6 +232,20 @@ def test_process_tree_cpu_source_sums_process_group(tmp_path):
     assert source.cpu_seconds() == pytest.approx((15 + 25) / 10)
     source.set_pid(9999)
     assert source.cpu_seconds() is None
+
+
+def test_process_tree_cpu_source_counts_child_in_own_process_group_of_the_session(tmp_path):
+    proc = tmp_path / "proc"
+    for pid, comm, pgrp, session, u, s in [
+        (100, "sh", 100, 100, 10, 5),
+        (101, "pytest", 101, 100, 20, 5),  # GNU timeout / job control: own pgrp, same session
+        (102, "other", 102, 102, 100, 100),  # different session: not counted
+    ]:
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "stat").write_text(_stat_line(pid, comm, pgrp, u, s, session=session))
+    source = step_progress.ProcessTreeCpuSource(100, proc_root=str(proc), ticks=10)
+    assert source.cpu_seconds() == pytest.approx((15 + 25) / 10)
 
 
 def test_process_tree_cpu_source_keeps_reaped_child_cpu_time(tmp_path):

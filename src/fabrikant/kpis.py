@@ -28,7 +28,16 @@ from typing import TypedDict
 
 from . import metrics
 from .costs import CostSummary, CostTotals, run_cost, runs_in_range
-from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, Step, StepStatus
+from .runmodel import (
+    FAILED_RUN_STATUSES,
+    FAILED_STEP_STATUSES,
+    FailureKind,
+    Run,
+    RunStatus,
+    Step,
+    StepStatus,
+    TimeoutReason,
+)
 from .runquery import to_utc, utc_sort_text
 from .steprecords import step_rounds
 
@@ -327,6 +336,34 @@ def _round_families(loop_totals: dict[tuple[str, str], KpiTotals]) -> list[str]:
     ]
 
 
+def _shell_step_timeout_reasons(step: Step) -> list[str]:
+    """Reasons of all shell executions of a stored step, each counted once (#675).
+
+    The base record's own reason counts separately from the deciding re-run it may be inherited from
+    (ADR 0097), and every shell extra record with its own timeout reason counts too."""
+    reasons: list[str] = []
+    base = step.own_timeout_reason
+    if base is None and step.timeout_reason is not None:
+        inherited = any(
+            extra.type == "shell" and extra.timeout_reason == step.timeout_reason for extra in step.extra_records
+        )
+        if not inherited:
+            base = step.timeout_reason
+    if base is None and step.timeout_reason is None and step.status is StepStatus.TIMEOUT:
+        inherited = any(extra.type == "shell" and extra.timeout_reason is not None for extra in step.extra_records)
+        if not inherited:
+            base = TimeoutReason.DEADLINE
+    if base is not None:
+        reasons.append(base.value)
+    for extra in step.extra_records:
+        if extra.type != "shell":
+            continue
+        reason = extra.own_timeout_reason or extra.timeout_reason
+        if reason is not None:
+            reasons.append(reason.value)
+    return reasons
+
+
 def _profiling_families(runs: Iterable[Run]) -> list[str]:
     """Per-step duration histogram + agent-backend gauges, derived from the stored runs.
 
@@ -368,8 +405,23 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
             attempts[akey] = attempts.get(akey, 0) + 1
             tokens[(*akey, "in")] = tokens.get((*akey, "in"), 0) + step.usage.prompt_tokens
             tokens[(*akey, "out")] = tokens.get((*akey, "out"), 0) + step.usage.completion_tokens
+    timeouts: dict[tuple[str, str, str, str], int] = {}
+    for run in runs:
+        for step in run.steps:
+            if step.type != "shell":
+                continue
+            for reason in _shell_step_timeout_reasons(step):
+                tkey = (run.project, run.loop, step.name, reason)
+                timeouts[tkey] = timeouts.get(tkey, 0) + 1
     return [
         hist.render(),
+        metrics.render_samples(
+            "fabrikant_shell_step_timeouts_total",
+            "Shell-step timeouts by reason (deadline or idle)",
+            "counter",
+            ["project", "loop", "step", "reason"],
+            sorted(timeouts.items()),
+        ),
         metrics.render_samples(
             "fabrikant_agent_sessions_total",
             "Stored agent steps (sessions) by result",

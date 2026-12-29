@@ -198,6 +198,8 @@ steps = Table(
     Column("summary", Text),
     Column("output", Text),
     Column("failure_kind", Text),
+    Column("timeout_reason", Text),  # deadline | idle on timeout (#675)
+    Column("progress", Text),  # last progress sample of an idle timeout, JSON (#675)
     Column("retry_after", Text),
     Column("retry_blocked", Boolean),
     Column("verdict", Text),  # business outcome (migration 0003)
@@ -205,6 +207,7 @@ steps = Table(
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
     CheckConstraint(f"failure_kind IS NULL OR {_FAILED_STEP}", name="failure_kind_only_failed"),
+    CheckConstraint("timeout_reason IS NULL OR timeout_reason IN ('deadline', 'idle')", name="timeout_reason"),
 )
 
 
@@ -251,6 +254,8 @@ step_records = Table(
     Column("summary", Text),
     Column("output", Text),
     Column("failure_kind", Text),
+    Column("timeout_reason", Text),  # deadline | idle on timeout (#675)
+    Column("progress", Text),  # last progress sample of an idle timeout, JSON (#675)
     Column("kind", Text),  # stable extra-record kind (migration 0028)
     *_usage_columns(),
     CheckConstraint(in_enum("status", StepStatus), name="status"),
