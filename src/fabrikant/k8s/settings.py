@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
-from ..config import STEP_PROGRESS_INTERVAL_ENV
+from ..config import GIT_PUSH_MAX_CHARS_ENV, STEP_PROGRESS_INTERVAL_ENV
 from ..decisions.runlink import PUBLIC_URL_ENV
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
@@ -545,9 +545,10 @@ RUN_JOB_SANDBOX_VARS = (
     TMP_SIZE_VAR,
 )
 #: Host settings the run Job pod takes over for non-sandbox step behaviour: the public web UI URL for the
-#: notification links an escalation step posts (ADR 0078 decision 5), and the shell-step progress sampling
-#: interval so a run Job samples like the server does (#673).
-RUN_JOB_SERVER_VARS = (PUBLIC_URL_ENV, STEP_PROGRESS_INTERVAL_ENV)
+#: notification links an escalation step posts (ADR 0078 decision 5), the shell-step progress sampling
+#: interval so a run Job samples like the server does (#673), and the git_push request size cap so the git
+#: step and the pr_review fixer validate against the server's setting (#345).
+RUN_JOB_SERVER_VARS = (PUBLIC_URL_ENV, STEP_PROGRESS_INTERVAL_ENV, GIT_PUSH_MAX_CHARS_ENV)
 
 
 def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
