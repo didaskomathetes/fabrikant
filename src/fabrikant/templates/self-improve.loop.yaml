@@ -1,0 +1,47 @@
+# Loop template `self-improve` (#684, preview): read-only analysis of runs, metrics and memories →
+# falsifiable suggestions. Deterministic host export → sandboxed analysis agent with no code-host
+# token → deterministic publish below `<data>/self-improve/`. Nothing is posted to a code host;
+# filing suggestions as decision requests is a later issue (#683).
+# Usage (ADR 0047):  self-improve: {use: self-improve, with: {model: ..., runs: 20}}
+params:
+  model: null  # analysis model (configuration, ADR 0022)
+  backend: claude_code  # agent backend of the analysis
+  runs: 20  # number of last runs to export
+  followups: 3  # number of earlier suggestion files included for follow-up verdicts
+  prompt_file: prompts/self_improve.prompt.md  # bundled prompt (resolved in the package)
+  timeout: 1800  # timeout of the analysis agent session, in seconds
+loop:
+  description: "Self-improve (preview): read-only export → analysis ({model} via {backend}) → validated suggestions (manual trigger)"
+  tier: 2
+  # Manual by default. For a schedule, replace the manual trigger with a cron trigger, e.g.:
+  # triggers:
+  #   - type: cron
+  #     cron: "0 6 * * *"  # hourly: "17 * * * *"
+  triggers:
+    - type: manual
+  steps:
+    - name: export
+      type: shell
+      cmd: >-
+        python3 "{fabrikant_scripts}/self_improve_export.py"
+        --project "{project}" --runs "{runs}" --followups "{followups}"
+        --out .fabrikant-session/self-improve/export
+      timeout: 120
+      failure_kind: outcome
+    - name: analyze
+      type: agent
+      backend: "{backend}"
+      model: "{model}"
+      prompt_file: "{prompt_file}"
+      timeout: "{timeout}"
+      # No github_identity: the agent holds no token. It only writes the suggestions file and the
+      # ADR 0095 memory proposal file, both under .fabrikant-session/ (never pushed).
+    - name: publish
+      type: shell
+      cmd: >-
+        python3 "{fabrikant_scripts}/self_improve_publish.py"
+        --project "{project}" --run-id "{run_id}"
+        --export .fabrikant-session/self-improve/export
+        --suggestions .fabrikant-session/self-improve/suggestions.json
+      timeout: 120
+      failure_kind: outcome

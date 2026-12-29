@@ -8,6 +8,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Bundled `self-improve` loop template preview (#684): deterministic host export of recent runs, running
+  runs, aggregates, KPIs, Prometheus lines, active memories, project metadata and earlier suggestions;
+  a sandboxed analysis agent with no code-host token that writes falsifiable suggestions (and memory
+  proposals only through the ADR 0095 file); and deterministic publish that drops invalid suggestions or
+  unknown run ids, keeps at most three and writes `<data>/self-improve/<run_id>.suggestions.{json,md}`.
+  The packaged helpers are `self_improve_export.py` and `self_improve_publish.py`; the trigger is manual
+  by default (cron example commented) and nothing is posted to a code host.
 - Memory gateway preview on Kubernetes (#671): the `fabrikant-steps` chart can deploy the optional gateway
   (`memoryGateway.enabled`, default off) with the fabrikant image, its Service, and NetworkPolicies that admit only
   sandbox pods and the engine to the gateway port and only the gateway to the server port. Both charts reference

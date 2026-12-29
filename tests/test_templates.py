@@ -65,6 +65,7 @@ SAMPLE_PARAMS = {
         "builder_model": "b",
         "reviewer_model": "r",
     },
+    "self-improve": {"model": "m"},
 }
 
 
@@ -598,6 +599,8 @@ HOST_SHELL_STEPS = {
     ("bugfix-hitm", "pin-intact"),
     ("bugfix-hitm", "clean-notes"),
     ("bugfix-hitm", "drop-pin"),
+    ("self-improve", "export"),
+    ("self-improve", "publish"),
 }
 
 
