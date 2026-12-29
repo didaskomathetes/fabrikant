@@ -16,7 +16,8 @@ restricted run never gets `--allow-all-tools`: approvals are `step.tools`
 or `read` (not the env default), and the built-in MCP servers (e.g. the
 GitHub one) are off. In `-p` mode the CLI loads no repository hooks and no
 workspace MCP servers (`.mcp.json`, `.github/mcp.json`, `.copilot/mcp-config.json`)
-of an untrusted folder; the switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_*`) are not on the agent env allowlist (ADR 0050).
+of an untrusted folder; the switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_*`)
+are not on the agent env allowlist (ADR 0050).
 
 Auth: `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN` (fine-grained
 PAT with "Copilot Requests") — deployment environment, not spec.
