@@ -597,6 +597,11 @@ def _session_failed(
     return failed(summary, failure, usage=usage, **extra)
 
 
+# A retry whose budget is shorter than the staleness window cannot reach the window. It keeps the
+# previous transient class unless it made progress in the last fraction of its budget (still working).
+_RETRY_RECENT_PROGRESS_FRACTION = 0.1
+
+
 class _Progress:
     """Progress of a session (new messages/tools/text) for the timeout class (ADR 0035 no. 2)."""
 
@@ -618,14 +623,26 @@ class _Progress:
             self.last_change = time.time()
             self.seen_any = True
 
-    def timeout_kind(self, now: float, window: float, observable: bool) -> FailureKind:
+    def timeout_kind(
+        self, now: float, window: float, observable: bool, *, prior_transient: bool = False
+    ) -> FailureKind:
         """Timeout without progress in the last `window` (s) or without any progress → transient (hanging
         session); agent was still working → outcome. Without observable progress (one-shot CLI without
         transcript) → unknown. `window` is at most the runtime since start — otherwise a session that
-        never delivered anything would be "still working" at `timeout < window`."""
+        never delivered anything would be "still working" at `timeout < window`.
+
+        A retry after a transient failure whose budget is at most the window cannot reach the
+        window before the deadline; it keeps the transient class unless it showed progress shortly
+        before the deadline (`prior_transient`)."""
         if not self.seen_any:
+            if prior_transient:
+                return FailureKind.TRANSIENT
             return FailureKind.TRANSIENT if observable else FailureKind.UNKNOWN
-        stalled = now - self.last_change >= min(window, now - self.started)
+        elapsed = max(0.0, now - self.started)
+        if prior_transient and elapsed <= window:
+            recent = now - self.last_change < elapsed * _RETRY_RECENT_PROGRESS_FRACTION
+            return FailureKind.OUTCOME if recent else FailureKind.TRANSIENT
+        stalled = now - self.last_change >= min(window, elapsed)
         return FailureKind.TRANSIENT if stalled else FailureKind.OUTCOME
 
 

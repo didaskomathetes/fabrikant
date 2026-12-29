@@ -106,6 +106,68 @@ def test_agent_timeout_keeps_timeout_status_and_retry_policy_retries_it(runs_dir
     assert chain is not None and chain.state is ChainState.PENDING
 
 
+def test_hung_agent_timeout_is_transient_and_retried_by_policy(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """A real agent step that hangs at its timeout ends as transient timeout and `retry.on: [transient]`
+    queues the next attempt with the loop backoff (#384)."""
+    from types import SimpleNamespace
+
+    from fabrikant.retry_chains import ChainState, ChainStore
+    from fabrikant.steps import agent as agent_step
+    from fabrikant.steps import agent_observability, agent_session
+
+    name = "fk_agent_hung_timeout"
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / f"{name}.fabrikant.yaml").write_text(
+        f"name: {name}\nroot: {root}\ngithub: owner/repo\nloops:\n  t:\n"
+        "    triggers:\n      - {type: on_issue}\n"
+        "    retry:\n      max: 1\n      backoff: [5m]\n      on: [transient]\n"
+        "    steps:\n"
+        "      - type: agent\n        name: a\n        backend: opencode\n        model: m\n        prompt: p\n"
+        "        endpoint: http://e\n        timeout: 1\n        memory: false\n"
+    )
+
+    class _HangingBackend:
+        name = "fake"
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def create_task(self, workdir, title, permissions=None):
+            return "ses_hang"
+
+        def send_prompt(self, sid, prompt, workdir):
+            pass
+
+        def poll(self, sid, workdir):
+            return {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+        def transcript(self, sid, workdir):
+            return []
+
+        def cancel(self, sid, workdir):
+            pass
+
+    clock = {"t": 0.0}
+    fake_time = SimpleNamespace(time=lambda: clock["t"], sleep=lambda _s: None)
+    monkeypatch.setattr(agent_session, "time", fake_time)
+    monkeypatch.setattr(agent_observability, "time", fake_time)
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: _HangingBackend())
+    monkeypatch.setattr(agent_step.cancellation, "wait", lambda _delay, **_k: clock.update(t=1.0))
+
+    rec = fabrikant.run_loop(name, "t", trigger="on_issue:#42")
+    assert rec["status"] == "fail"
+    assert rec["steps"][0]["status"] == "timeout"
+    assert rec["steps"][0]["failure_kind"] == "transient"
+    assert rec["failure_kind"] == "transient"
+    chain = ChainStore().get(name, "t", "issue:owner/repo#42")
+    assert chain is not None and chain.state is ChainState.PENDING
+    assert chain.last_run_id == rec["id"] and chain.next_attempt_at
+
+
 def test_new_run_record_carries_trigger_key(runs_dir, projects_dir):
     """ADR 0036: new run records carry the canonical chain key (``trigger_key``)."""
     spec = (

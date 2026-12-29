@@ -26,7 +26,6 @@ from ..connections import InvalidConnection
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..failures import (
     ConfigError,
-    Failure,
     failed,
     is_context_exhausted,
     is_github_auth_failure,
@@ -38,6 +37,7 @@ from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
 from ..validation import validate_branch_name
 from .agent_observability import (
+    _RETRY_RECENT_PROGRESS_FRACTION,
     _agent_usage,
     _done_session_summary,
     _emit_agent_prompt,
@@ -93,12 +93,17 @@ _ERROR_BACKOFF_MAX_S = 30
 _RETRY_BACKOFF_STEP_S = 5
 
 
+# A retry needs at least this much of its own budget left to be useful; otherwise the previous
+# failure ends the step (and a stale session is salvaged instead of being discarded for a tiny retry).
+_MIN_RETRY_BUDGET_S = 60
+
+
 def _retry_backoff_s(attempt: int, max_retries: int, deadline: float) -> int | None:
     """Backoff seconds when another attempt after `attempt` still fits before `deadline`, else None."""
     if attempt >= max_retries:
         return None
     wait_s = _RETRY_BACKOFF_STEP_S * (attempt + 1)
-    return wait_s if time.time() + wait_s < deadline else None
+    return wait_s if time.time() + wait_s + _MIN_RETRY_BUDGET_S <= deadline else None
 
 
 def _emit_agent_retry(
@@ -353,7 +358,6 @@ def _handle_failed_agent_session(
         acts_on_github=acts_on_github,
         restart_on_lost_sandbox=restart_on_lost_sandbox,
     )
-    state.failure = failure
     reason = _restart_reason(last, failure)
     wait_s = _retry_backoff_s(attempt, max_retries, deadline) if reason and not exhausted else None
     if wait_s is not None:
@@ -575,9 +579,18 @@ def _agent_timeout_evidence(be: AgentBackend, sid: str, last: dict, emit) -> tup
 
 
 def _agent_timeout_kind(
-    be: AgentBackend, evidence: dict, progress: _Progress, t0: float, stale_after: int
+    be: AgentBackend,
+    evidence: dict,
+    progress: _Progress,
+    t0: float,
+    stale_after: int,
+    *,
+    prior_transient: bool = False,
 ) -> FailureKind:
-    """Classify a timeout per ADR 0035 decision 2, with byte-level evidence for one-shot backends (ADR 0081)."""
+    """Classify a timeout per ADR 0035 decision 2, with byte-level evidence for one-shot backends (ADR 0081).
+
+    A retry after a transient failure can have at most the staleness window as budget: it keeps the
+    transient class unless it showed progress shortly before the deadline (`prior_transient`)."""
     now = time.time()
     elapsed = max(0.0, now - t0)
     # One window for both classifications: `stale_after: 0` (staleness opt-out)
@@ -585,13 +598,21 @@ def _agent_timeout_kind(
     # `min(0, elapsed) == 0` and classify *every* timeout of an observable
     # backend `transient`, even one that was actively working (ADR 0035 no. 2).
     window = stale_after if stale_after > 0 else elapsed
-    kind = progress.timeout_kind(now, window, observable=not isinstance(be, _oneshot()))
+    kind = progress.timeout_kind(
+        now, window, observable=not isinstance(be, _oneshot()), prior_transient=prior_transient
+    )
     if isinstance(be, _oneshot()) and (live := _liveness(evidence)) is not None:
         idle_s, nbytes = live
         # The window `poll` applies (silent-tool floor included): a session still
         # allowed to be silent there is not a hang here either.
         window = be.stale_window() or elapsed
-        kind = FailureKind.TRANSIENT if nbytes == 0 or idle_s >= min(window, elapsed) else FailureKind.OUTCOME
+        if nbytes == 0:
+            kind = FailureKind.TRANSIENT
+        elif prior_transient and elapsed <= window:
+            recent = idle_s < elapsed * _RETRY_RECENT_PROGRESS_FRACTION
+            kind = FailureKind.OUTCOME if recent else FailureKind.TRANSIENT
+        else:
+            kind = FailureKind.TRANSIENT if idle_s >= min(window, elapsed) else FailureKind.OUTCOME
     return kind
 
 
@@ -606,7 +627,6 @@ class _AgentPollState:
     ttft_recorded: bool = False
     last_err: str = ""
     err_streak: int = 0
-    failure: Failure | None = None  # class of a failed session, computed once in _handle_failed_agent_session
 
 
 def _poll_agent_session(
@@ -667,6 +687,7 @@ def _agent_timeout_result(
     carry: dict,
     billing: Billing,
     cancel_requested: Callable[[], bool] | None = None,
+    prior_transient: bool = False,
 ) -> dict:
     """Result of a session that timed out while polling."""
     # Timeout (while condition false) — no retry: restarting a hanging
@@ -716,12 +737,7 @@ def _agent_timeout_result(
     # nothing within the staleness window hung (`transient`), one still
     # printing at the timeout was working (`outcome`); without evidence the
     # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
-    if state.last.get("status") == "failed":
-        # The deadline ran out before a retry of an already failed session: keep that failure's class
-        # (and retry_after), the timeout only says why no further attempt was started.
-        kind = state.failure.kind if state.failure is not None else _session_failure(state.last).kind
-    else:
-        kind = _agent_timeout_kind(be, evidence, progress, t0, stale_after)
+    kind = _agent_timeout_kind(be, evidence, progress, t0, stale_after, prior_transient=prior_transient)
     result_extra: dict = {"usage": usage}
     # The record carries the triage evidence too (#466): partial tail plus
     # liveness counts and pod diagnostics, not only the run log.
@@ -772,6 +788,8 @@ class _AgentRun:
     sandbox: bool = False  # the session runs in the sandbox (no GitHub credential without an identity)
     # Latest attempt, used to report its own result when the step deadline expired before a retry starts.
     last_attempt: _AgentAttempt | None = None
+    # The pending retry follows a transient failure (not a prose failure); short retry budgets keep its class.
+    prior_transient: bool = False
 
     @property
     def lg(self):
@@ -945,6 +963,7 @@ def _attempt_timeout(run: _AgentRun, attempt: _AgentAttempt) -> dict:
         run.carry,
         run.billing,
         run.cancel_requested_now,
+        prior_transient=run.prior_transient,
     )
 
 
@@ -972,8 +991,12 @@ def _attempt_failed(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         cancel_requested=run.cancel_requested_now,
         deadline=run.deadline,
     )
-    if result is None and not attempt.state.last.get("sandbox_not_started"):
-        run.prior_session_started = True
+    if result is None:
+        if not attempt.state.last.get("sandbox_not_started"):
+            run.prior_session_started = True
+        # A retry is either for a transient error or for a prose failure (`_restart_reason`).
+        last = attempt.state.last
+        run.prior_transient = not (last.get("prose_failure") and not last.get("sandbox_lost"))
     return result
 
 
@@ -1003,6 +1026,7 @@ def _attempt_done(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
     )
     if result is None:
         run.prior_session_started = True
+        run.prior_transient = True  # a blocked GitHub auth failure with an identity is transient
     return result
 
 
@@ -1014,9 +1038,11 @@ def _deadline_expired(run: _AgentRun) -> bool:
 def _previous_attempt_result(run: _AgentRun) -> dict:
     """The previous attempt's own result when the deadline expired before its retry session started."""
     attempt = run.last_attempt
-    assert attempt is not None
+    if attempt is None:
+        raise RuntimeError("no previous agent attempt to report")
     result = _attempt_failed(run, attempt) if attempt.state.last["status"] == "failed" else _attempt_done(run, attempt)
-    assert result is not None
+    if result is None:
+        raise RuntimeError("previous agent attempt did not produce a result")
     return result
 
 
@@ -1069,8 +1095,9 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
       `restart_on_lost_sandbox` (#1016), and the fresh prompt warns that the earlier session
       may already have pushed or replied.
     - **One deadline for the whole step** (`run.deadline`): retries and their backoff share the
-      first attempt's `timeout`; once it is used up no new session starts and the timeout result
-      is returned. After the deadline the backend stops/salvages the timed-out session within its
+      first attempt's `timeout`; once it is used up no new session starts — a session still running
+      ends as `timeout`, an already failed one keeps its own failure result. After the deadline the
+      backend stops/salvages the timed-out session within its
       own bounded cleanup grace (`_oneshot.SALVAGE_TIMEOUT_S` + stop/discard timeout); the host
       result check/apply (`finish_host`) is not time-limited and is the other part that can run
       past `timeout`.
