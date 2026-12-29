@@ -999,7 +999,6 @@ def _run_log(project_name: str, loop_name: str, trigger: str, run_id: str, recor
     events = EventPipeline(live_sinks([RunLogSink(project_name, run_id)]))
     correlation = Correlation(project=project_name, run_id=run_id)
     log = SessionLog(run_id, project_name, loop_name, trigger, record.get("spec_hash", ""), pipeline=events)
-    log.start()  # INSERT OR IGNORE — on resume the session already exists
 
     def emit(msg: str, level: Level = Level.INFO):
         events.emit(log_event(msg, correlation, level))
@@ -1224,6 +1223,7 @@ def _run_loop(
             rn.lease.release()
             rn.lease = None
         raise
+    log.start()  # after the run record exists: run_events.run_id references runs.id
     for line in notes:
         emit(line)
     paused = _execute_run(rn, spec, loop, start, start_i, record, log, emit)
