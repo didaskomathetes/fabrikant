@@ -247,6 +247,17 @@ def test_start_block_reason_rules(monkeypatch):
     assert engine._start_block_reason("p", "l", trigger_origin=False) is None
 
 
+def test_trigger_start_carries_explicit_note_origin(runs_dir, rec_launcher, monkeypatch):
+    calls = []
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: calls.append(k) or {})
+    engine.start_run("p", "l", "cron", run_id="r1", note="MCP NOTE", note_origin="mcp", actor="mcp")
+    rec = _only_record("p")
+    assert rec["note_origin"] == "mcp"
+    assert len(rec_launcher.pool) == 1
+    rec_launcher.pool[0]()
+    assert calls[0]["note_origin"] == "mcp"
+
+
 def test_start_run_priority_generates_run_id(runs_dir, monkeypatch):
     import threading
 

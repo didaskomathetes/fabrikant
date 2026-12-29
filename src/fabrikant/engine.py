@@ -857,6 +857,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     nested_under: str = "",
     claim: bool | None = None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -890,6 +891,8 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     parent run is currently executing in this process (:func:`_is_executing_run`).
     operator_note: prompt/operator note when it differs from the display ``note``
     (e.g. scheduler/relay labels); ``None`` uses ``note``.
+    note_origin: recorded origin of the note (``mcp`` = untrusted); empty derives it
+    from the trigger/actor (resume keeps the stored origin).
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
@@ -913,6 +916,8 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
         }
         if operator_note is not None:
             request["operator_note"] = operator_note
+        if note_origin:
+            request["note_origin"] = note_origin
         return _dispatch_run_request(
             project_name,
             loop_name,
@@ -963,6 +968,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
             claim_held=claim_held,
             nested_under=nested_under,
             operator_note=operator_note,
+            note_origin=note_origin,
         )
         return _run_loop(
             spec,
