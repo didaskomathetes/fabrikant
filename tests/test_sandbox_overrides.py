@@ -209,7 +209,8 @@ def test_validate_refuses_a_request_above_the_specs_own_limit(tmp_path, block, r
         ({"memory_request": "2g", "memory": "1Gi"}, {"memory_request"}),
     ],
 )
-def test_validate_memory_request_parses_decimal_si_separately(tmp_path, block, refused):
+def test_validate_memory_request_parses_decimal_si_separately(monkeypatch, tmp_path, block, refused):
+    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "128Mi")
     _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
 
 
@@ -227,12 +228,14 @@ def test_validate_memory_request_parses_decimal_si_separately(tmp_path, block, r
 def test_validate_refuses_a_limit_below_the_default_request_on_kubernetes(monkeypatch, tmp_path, block, refused):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "64Mi")
     _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
 
 
 def test_validate_ignores_the_default_request_off_kubernetes(monkeypatch, tmp_path):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "32Mi")
     _assert_refused(_spec_with_sandbox({"cpus": "50m", "memory": "64Mi"}, tmp_path), set())
 
 
@@ -257,3 +260,65 @@ def _assert_refused(spec: dict, keys: set[str]) -> None:
     with pytest.raises(ValueError) as exc:
         specs._validate_spec(spec)
     assert {key for key in _REQUEST_KEYS if f"sandbox.{key} '" in str(exc.value)} == keys
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("memory", v) for v in ("lots", "-1g", "2 Gi", "1.5g", "4g!")]
+    + [("cpus", v) for v in ("two", "-1", "2 cores", "0.5m", "2g")],
+)
+def test_schema_rejects_malformed_limits(key, value):
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("memory", v) for v in ("", "8g", "512m", "2Gi", "1073741824")] + [("cpus", v) for v in ("", "2", "0.5", "500m")],
+)
+def test_schema_accepts_valid_limits(key, value):
+    jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("memory", "lots"), ("memory", "1.5g"), ("cpus", "two"), ("cpus", "0.5m")],
+)
+def test_from_spec_rejects_malformed_limits(key, value):
+    with pytest.raises(ValueError, match=key):
+        sandbox.SandboxOverrides.from_spec({"sandbox": {key: value}})
+
+
+def test_from_spec_accepts_valid_limits():
+    ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"memory": "8g", "cpus": "0.5"}})
+    assert (ov.memory, ov.cpus) == ("8g", "0.5")
+
+
+def test_from_spec_rejects_memory_below_work_size_at_validate_and_apply(monkeypatch, tmp_path):
+    with pytest.raises(ValueError, match="1g"):
+        specs._validate_spec(_spec_with_sandbox({"memory": "1g"}, tmp_path))
+    with pytest.raises(ValueError, match="1g"):
+        sandbox.SandboxOverrides(memory="1g").apply(sandbox.SandboxConfig(memory="4g", work_size="2g"))
+    # A smaller deployment work_size allows it; equal is enough.
+    sandbox.SandboxOverrides(memory="1g").apply(sandbox.SandboxConfig(memory="4g", work_size="1g"))
+    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "512m")
+    specs._validate_spec(_spec_with_sandbox({"memory": "1g"}, tmp_path))
+
+
+def test_memory_size_parser_handles_binary_and_decimal_units():
+    from decimal import Decimal
+
+    from fabrikant.sandbox_config import _memory_size_bytes
+
+    assert _memory_size_bytes("1024") == Decimal(1024)
+    assert _memory_size_bytes("2g") == Decimal(2 * 1024**3)
+    assert _memory_size_bytes("2Gi") == Decimal(2 * 1024**3)
+    assert _memory_size_bytes("500M") == Decimal(500 * 1000**2)
+    assert _memory_size_bytes("2GB") == Decimal(2 * 1024**3)
+    assert _memory_size_bytes("bad") is None
+
+
+def test_apply_ignores_malformed_work_size_for_the_memory_check():
+    # Deployment work_size is operator config; a malformed value skips the comparison rather than crashing.
+    out = sandbox.SandboxOverrides(memory="1g").apply(sandbox.SandboxConfig(memory="4g", work_size="bad"))
+    assert out.memory == "1g"

@@ -29,6 +29,7 @@ import shlex
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from types import ModuleType
 from typing import Any
 
@@ -198,6 +199,24 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
 }
 
 _TRUTHY = ("1", "true", "yes", "on")
+
+# Resource limit formats accepted by the schema (Docker/Kubernetes quantities).
+_MEMORY_LIMIT_RE = re.compile(r"^[0-9]+(?:[kmgtKMGT][bB]?|[KMGT]i)?$")
+_CPU_LIMIT_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]{1,3})?|[0-9]+m)$")
+_MEMORY_SIZE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])([ib])?)?", re.IGNORECASE)
+
+
+def _memory_size_bytes(size: str) -> Decimal | None:
+    """Parse a memory quantity to bytes (binary for ``*i`` and lowercase bare suffixes); None if malformed."""
+    m = _MEMORY_SIZE_RE.fullmatch(size)
+    if not m:
+        return None
+    value, suffix, marker = Decimal(m[1]), m[2], m[3]
+    if suffix is None:
+        return value
+    power = " kmgt".index(suffix.lower())
+    base = 1000 if marker is None and suffix.isupper() else 1024
+    return value * base**power
 
 
 class SandboxError(RuntimeError):
@@ -428,8 +447,9 @@ class SandboxConfig:
         """The env configuration plus the active run spec's `sandbox:` overrides (image and resources).
 
         The engine binds the run spec for the whole run (``hosting.spec_context``); outside a run there is no
-        spec, so this equals :meth:`from_env`. The hosting import is local: hosting does not import sandbox,
-        so there is no import cycle."""
+        spec, so this equals :meth:`from_env`. The local import reads the run spec through the hosting
+        context helper (ADR 0062): both packages are importable together, but this keeps the run-spec
+        binding out of module import time."""
         from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
 
         overrides = _s().SandboxOverrides.from_spec(current_spec())
@@ -518,10 +538,16 @@ class SandboxOverrides:
         raw = (spec or {}).get(_s().SANDBOX_SPEC_KEY)
         if not isinstance(raw, Mapping):
             return cls()
+        memory = str(raw.get("memory") or "").strip()
+        cpus = str(raw.get("cpus") or "").strip()
+        if memory and not _MEMORY_LIMIT_RE.fullmatch(memory):
+            raise ValueError(t("sandbox.invalid_resource_limit", key="memory", value=memory))
+        if cpus and not _CPU_LIMIT_RE.fullmatch(cpus):
+            raise ValueError(t("sandbox.invalid_resource_limit", key="cpus", value=cpus))
         return cls(
             image=str(raw.get("image") or "").strip(),
-            memory=str(raw.get("memory") or "").strip(),
-            cpus=str(raw.get("cpus") or "").strip(),
+            memory=memory,
+            cpus=cpus,
             cpu_request=str(raw.get("cpu_request") or "").strip(),
             memory_request=str(raw.get("memory_request") or "").strip(),
         )
@@ -540,10 +566,16 @@ class SandboxOverrides:
                 raise ValueError(
                     t(_s()._IMAGE_NAME_NOT_CONFIGURED, name=self.image, env_var=_s().image_name_env_var(self.image))
                 )
+        memory = self.memory or cfg.memory
+        limit_bytes, work_bytes = _memory_size_bytes(memory), _memory_size_bytes(cfg.work_size)
+        if limit_bytes is not None and work_bytes is not None and limit_bytes < work_bytes:
+            raise ValueError(
+                t("sandbox.memory_below_work_size", memory=memory, work_size=cfg.work_size),
+            )
         return replace(
             cfg,
             image=image or cfg.image,
-            memory=self.memory or cfg.memory,
+            memory=memory,
             cpus=self.cpus or cfg.cpus,
             cpu_request=self.cpu_request or cfg.cpu_request,
             memory_request=self.memory_request or cfg.memory_request,

@@ -992,6 +992,13 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
                     limit=limit,
                 )
             )
+    if overrides.memory:
+        work_size = sandbox.SandboxConfig.from_env().work_size
+        limit_bytes, work_bytes = _memory_bytes(overrides.memory), _memory_bytes(work_size)
+        if limit_bytes is not None and work_bytes is not None and limit_bytes < work_bytes:
+            errs.append(
+                _t("specs.sandbox_memory_below_work_size", memory=overrides.memory, work_size=work_size),
+            )
     return errs
 
 
