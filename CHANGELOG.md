@@ -145,7 +145,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 - `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
   applies or recovers them. Without a global token the stale check failed with "could not read Username" and an
-  approval was refused (#1047).
+  approval was refused. For a project with its own token file, a global `GITHUB_TOKEN` no longer counts for these
+  requests, as in runs and trigger polls: the file must contain a valid `GITHUB_TOKEN` (#1047).
 - Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
   and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without

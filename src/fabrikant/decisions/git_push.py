@@ -197,17 +197,20 @@ class Project:
             raise RequestInvalid(t("git_push.project_unusable", project=name, error=e)) from e
         return cls(name, spec, top, origin_url(top, push=True), PushPolicy.from_spec(spec))
 
+    @classmethod
     @contextlib.contextmanager
-    def credentials(self) -> Iterator[None]:
-        """Run the block with the project's own code-host identity (``github_env_file``) and provider.
+    def active(cls, name: str | None, *, shared: bool = False) -> Iterator[Project]:
+        """The project ``name``; the block runs with its own code-host identity (``github_env_file``) and provider.
 
-        The server checks and applies requests outside a run, where nothing else has activated them: git would then
-        ask the remote without the project's token."""
+        The server checks and applies requests outside a run, where nothing else has activated them: git and the host
+        API would then be asked without the project's token. The project is read fresh, because its policy may have
+        changed; ``shared`` reuses the one of the current reconcile poll (:func:`cached`)."""
         from ..hosting import spec_context  # hosting imports gitops; load lazily
 
-        spec = dict(self.spec)
+        proj = cached(("git_push.project", name), lambda: cls.load(name)) if shared else cls.load(name)
+        spec = dict(proj.spec)
         with gitops.project_github(spec), spec_context(spec):
-            yield
+            yield proj
 
     def protected(self, paths: Iterable[str]) -> set[str]:
         paths = list(paths)
@@ -500,19 +503,18 @@ def _check_patch(patch: str, message: str) -> None:
         raise RequestInvalid(t("git_push.binary", paths=", ".join(binary)))
 
 
-P = ParamSpec("P")
-R = TypeVar("R")
+Params = ParamSpec("Params")
+Result = TypeVar("Result")
 
 
 def _with_project(
-    method: Callable[Concatenate[GitPush, DecisionRequest, Project, P], R],
-) -> Callable[Concatenate[GitPush, DecisionRequest, P], R]:
-    """Call ``method`` with the request's :class:`Project`, under its credentials (:meth:`Project.credentials`)."""
+    method: Callable[Concatenate[GitPush, DecisionRequest, Project, Params], Result],
+) -> Callable[Concatenate[GitPush, DecisionRequest, Params], Result]:
+    """Call ``method`` with the request's :class:`Project`, under its credentials (:meth:`Project.active`)."""
 
     @functools.wraps(method)
-    def call(self: GitPush, req: DecisionRequest, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        proj = cached(("git_push.project", req.project), lambda: Project.load(req.project))
-        with proj.credentials():
+    def call(self: GitPush, req: DecisionRequest, /, *args: Params.args, **kwargs: Params.kwargs) -> Result:
+        with Project.active(req.project) as proj:
             return method(self, req, proj, *args, **kwargs)
 
     return call
@@ -531,11 +533,6 @@ class GitPush(Kind):
         branch, base, message, patch, new_branch, merged = _parse_fields(subject)
         _check_size(message, patch)
         _check_patch(patch, message)
-        proj = Project.load(project)
-        try:
-            check_target(proj, branch, run_id)  # before any git work
-        except GitError as e:
-            raise RequestInvalid(str(e)) from e
         stored: dict[str, Any] = {
             "branch": branch,
             "base_sha": base,
@@ -545,15 +542,19 @@ class GitPush(Kind):
         }
         if merged:
             stored["merged"] = list(merged)
-        with proj.credentials():
+        with Project.active(project) as proj:
             self._check_on_remote(proj, stored, run_id)
         return stored
 
     @staticmethod
     def _check_on_remote(proj: Project, stored: Mapping[str, Any], run_id: str | None) -> None:
-        """Refuse (:class:`RequestInvalid`) a subject whose base commits are not published, whose patch does not apply
-        on its base, or whose changes the push policy does not allow."""
+        """Refuse (:class:`RequestInvalid`) a subject whose branch must not be pushed, whose base commits are not
+        published, whose patch does not apply on its base, or whose changes the push policy does not allow."""
         branch = str(stored["branch"])
+        try:
+            check_target(proj, branch, run_id)  # before any git work; asks the host for its protected branches
+        except GitError as e:
+            raise RequestInvalid(str(e)) from e
         for sha in (str(stored["base_sha"]), *merged_of(stored)):
             proj.ensure_base(branch, sha)
             if not proj.published(sha):
@@ -577,10 +578,9 @@ class GitPush(Kind):
         s = req.subject
         files = split_patch(str(s["patch"]))
         protected = set(req.context.get("protected_paths") or [])
-        with contextlib.suppress(RequestInvalid, GitError):
-            proj = Project.load(req.project)
-            with proj.credentials():  # a base commit missing locally is fetched
-                protected |= proj.protected(proj.touched(s))  # what git apply changes, not what the headers say
+        # Under the project's credentials: a base commit missing locally is fetched.
+        with contextlib.suppress(RequestInvalid, GitError), Project.active(req.project) as proj:
+            protected |= proj.protected(proj.touched(s))  # what git apply changes, not what the headers say
         rows = [
             {
                 "path": f.path,
@@ -602,14 +602,19 @@ class GitPush(Kind):
             "files": rows,
         }
 
-    @_with_project
-    def stale_reason(self, req: DecisionRequest, proj: Project) -> str:
+    def stale_reason(self, req: DecisionRequest) -> str:
+        with Project.active(req.project, shared=True) as proj:
+            return self._stale_reason(req, proj)
+
+    @staticmethod
+    def _stale_reason(req: DecisionRequest, proj: Project) -> str:
         """Stale once the remote branch moved off ``base_sha`` (or, for a new branch, exists now), a base commit is
         not published, or the patch no longer applies on its base. The remote is asked, not a tracking ref; an error
         asking it (or fetching the base) raises — unknown, never stale."""
         s = req.subject
         branch, base = str(s["branch"]), str(s["base_sha"])
-        remote = cached(("git_push.remote_head", str(proj.top), branch), lambda: proj.remote_head(branch))
+        # The project is part of the key: the answer (or error) depends on its credentials.
+        remote = cached(("git_push.remote_head", proj.name, str(proj.top), branch), lambda: proj.remote_head(branch))
         if s["new_branch"] and remote is not None:
             return t("git_push.stale_branch_exists", branch=branch, remote=remote[:12])
         if not s["new_branch"] and remote != base:
