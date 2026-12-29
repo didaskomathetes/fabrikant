@@ -108,6 +108,16 @@ def test_kill_switch_aggregates_all_trusted_sources_per_interval():
     assert ks.audit[-1].source == "probe" and ks.audit[-1].reason.startswith("unhealthy sample")
 
 
+def test_kill_switch_unhealthy_sample_is_sticky_within_an_interval():
+    policy = live.KillSwitchPolicy(trusted_sources=frozenset({"probe"}), trip_after=1, reset_after=2)
+    ks = live.KillSwitch(policy)
+    ks.handle(_sample(False, source="probe"))
+    ks.handle(_sample(True, source="probe"))
+    ks.tick()
+    assert ks.tripped
+    assert ks.audit[-1].source == "probe" and "unhealthy sample" in ks.audit[-1].reason
+
+
 def test_kill_switch_missing_trusted_source_is_a_breach_even_with_healthy_samples():
     policy = live.KillSwitchPolicy(trusted_sources=frozenset({"probe", "scheduler"}), trip_after=1, reset_after=2)
     ks = live.KillSwitch(policy)

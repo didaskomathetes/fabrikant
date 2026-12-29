@@ -272,7 +272,9 @@ class KillSwitch:
             if source not in self.policy.trusted_sources:
                 decision = self._record("ignored", "untrusted source", signal, source)
             else:
-                self._interval[(source, signal)] = event.attributes.get("healthy") is True
+                key = (source, signal)
+                healthy = event.attributes.get("healthy") is True
+                self._interval[key] = self._interval.get(key, True) and healthy
         self._after(decision, None)
 
     def tick(self) -> None:
