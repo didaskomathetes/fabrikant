@@ -165,10 +165,10 @@ token; the registry checks the role on every call; 64 calls per token.
 only for that user's role. Inside the container it is the CLI's credential, so whoever controls the CLI can replay it
 until it expires; the model cannot read it because the CLIs get no tool besides MCP (`claude`: no built-in tools,
 strict MCP config; `copilot`: the allowlist `--available-tools` names only the fabrikant tools, and shell, write,
-read, url and memory are denied besides; `opencode`: no tools in the chat at all). For copilot 1.0.108 the tool list
-of a request was checked with a stand-in model; a model reply through the real service and a real tool call are not
-yet checked against pinned real CLIs (#370). On the network it travels in clear text between the chat proxy and the
-listener (#365). With Docker, `docker inspect` shows it while the container lives (docker socket = host root, #369).
+read, url and memory are denied besides; `opencode`: no tools in the chat at all). For copilot 1.0.129 the tool list
+of a request, a call of an offered tool and the refusal of other calls were checked with a stand-in model; a model
+reply through the real service is not checked yet, and none of it runs in CI (#370). On the network it travels in
+clear text between the chat proxy and the listener (#365). With Docker, `docker inspect` shows it while the container lives (docker socket = host root, #369).
 
 **Prompt injection** (issue text in run logs, agent output, spec comments). The worst case: the model reads more
 fabrikant data (masked, the same the user sees in the UI) and answers the user with it, or — with `spec_change`
