@@ -17,7 +17,13 @@ import types
 from typing import Any
 
 from .core import (
+    _CPU_RE as _CPU_RE,
+)
+from .core import (
     _IMAGE_STEP_TYPES as _IMAGE_STEP_TYPES,
+)
+from .core import (
+    _MEMORY_RE as _MEMORY_RE,
 )
 from .core import (
     _STEP_PUSH_GATE_KEYS as _STEP_PUSH_GATE_KEYS,
@@ -62,6 +68,9 @@ from .core import (
     _checked_push_identities as _checked_push_identities,
 )
 from .core import (
+    _cpu_cores as _cpu_cores,
+)
+from .core import (
     _fix_round_int as _fix_round_int,
 )
 from .core import (
@@ -96,6 +105,9 @@ from .core import (
 )
 from .core import (
     _logged_retry_warnings as _logged_retry_warnings,
+)
+from .core import (
+    _memory_bytes as _memory_bytes,
 )
 from .core import (
     _review_model_warnings as _review_model_warnings,
@@ -177,6 +189,9 @@ from .core import (
 )
 from .core import (
     _validate_retry_cron as _validate_retry_cron,
+)
+from .core import (
+    _validate_sandbox_requests as _validate_sandbox_requests,
 )
 from .core import (
     _validate_shell_env as _validate_shell_env,

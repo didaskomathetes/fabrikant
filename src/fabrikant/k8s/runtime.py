@@ -105,6 +105,8 @@ class KubernetesRuntime:
             helper_paths=tuple(dict.fromkeys(str(h) for h in helpers)),
             memory=cfg.memory,
             cpus=cfg.cpus,
+            cpu_request=cfg.cpu_request,
+            memory_request=cfg.memory_request,
             work_size=cfg.work_size,
             tmp_size=cfg.tmp_size,
             user=cfg.user,

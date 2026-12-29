@@ -1,15 +1,17 @@
-"""SchemaPerTest.drop: the per-test PostgreSQL schema is dropped after the test, a failed drop is logged."""
+"""pg_support: each test gets a copy of the migrated template, dropped after the test; a failed drop is logged."""
 
 from __future__ import annotations
 
 import logging
+import os
 
 import pg_support
 import pytest
-from pg_support import SchemaPerTest
+from pg_support import DatabasePerTest, template_database
 from sqlalchemy.exc import OperationalError
 
 SERVER_URL = "postgresql+psycopg://user:pw@127.0.0.1:5432/postgres"
+TEMPLATE = "template_x"
 
 
 class _FakeConn:
@@ -57,23 +59,25 @@ def engines(monkeypatch):
     return made, state
 
 
-def test_drop_without_created_schema_opens_no_connection(engines):
+def test_drop_without_created_database_opens_no_connection(engines):
     made, _ = engines
-    SchemaPerTest(SERVER_URL).drop()
+    DatabasePerTest(SERVER_URL, TEMPLATE).drop()
     assert made == []
 
 
-def test_drop_removes_the_created_schema(engines, monkeypatch):
+def test_drop_removes_the_created_database(engines, monkeypatch):
     made, _ = engines
     monkeypatch.delenv(pg_support.config.DB_URL_ENV, raising=False)
-    db = SchemaPerTest(SERVER_URL)
+    db = DatabasePerTest(SERVER_URL, TEMPLATE)
     url = db()
-    assert db._schema in url
+    assert url == f"postgresql+psycopg://user:pw@127.0.0.1:5432/{db._name}"
+    assert db() == url  # created once
+    assert [e.executed for e in made] == [[f"CREATE DATABASE {db._name} TEMPLATE {TEMPLATE}"]]
     db.drop()
     drop_engine = made[-1]
     assert drop_engine.executed == [
         f"SET lock_timeout = {pg_support.DROP_LOCK_TIMEOUT_MS}",
-        f"DROP SCHEMA IF EXISTS {db._schema} CASCADE",
+        f"DROP DATABASE IF EXISTS {db._name} WITH (FORCE)",
     ]
     assert drop_engine.disposed
 
@@ -81,16 +85,16 @@ def test_drop_removes_the_created_schema(engines, monkeypatch):
 def test_failed_drop_is_logged_and_does_not_raise(engines, monkeypatch, caplog):
     made, state = engines
     monkeypatch.delenv(pg_support.config.DB_URL_ENV, raising=False)
-    db = SchemaPerTest(SERVER_URL)
+    db = DatabasePerTest(SERVER_URL, TEMPLATE)
     db()
-    state["fail_on"] = "DROP SCHEMA"
+    state["fail_on"] = "DROP DATABASE"
     with caplog.at_level(logging.WARNING, logger=pg_support.__name__):
         db.drop()
-    assert db._schema in caplog.text
+    assert db._name in caplog.text
     assert made[-1].disposed
 
 
-def test_schema_counts_as_created_even_if_url_rendering_fails(engines, monkeypatch):
+def test_database_counts_as_created_even_if_url_rendering_fails(engines, monkeypatch):
     made, _ = engines
     monkeypatch.delenv(pg_support.config.DB_URL_ENV, raising=False)
 
@@ -98,8 +102,29 @@ def test_schema_counts_as_created_even_if_url_rendering_fails(engines, monkeypat
         raise ValueError("bad url")
 
     monkeypatch.setattr(pg_support, "make_url", broken_make_url)
-    db = SchemaPerTest(SERVER_URL)
+    db = DatabasePerTest(SERVER_URL, TEMPLATE)
     with pytest.raises(ValueError):
         db()
     db.drop()
-    assert made[-1].executed[-1] == f"DROP SCHEMA IF EXISTS {db._schema} CASCADE"
+    assert made[-1].executed[-1] == f"DROP DATABASE IF EXISTS {db._name} WITH (FORCE)"
+
+
+def test_own_database_url_of_a_test_wins(engines, monkeypatch):
+    made, _ = engines
+    monkeypatch.setenv(pg_support.config.DB_URL_ENV, "sqlite:///own.db")
+    monkeypatch.setattr(pg_support.config, "db_url", lambda: os.environ[pg_support.config.DB_URL_ENV])
+    assert DatabasePerTest(SERVER_URL, TEMPLATE)() == "sqlite:///own.db"
+    assert made == []
+
+
+def test_template_is_dropped_when_its_migration_fails(engines, monkeypatch):
+    made, _ = engines
+
+    def broken_migrate(engine):
+        raise RuntimeError("migration failed")
+
+    monkeypatch.setattr("fabrikant.runstore_sql.migrate", broken_migrate)
+    with pytest.raises(RuntimeError, match="migration failed"), template_database(SERVER_URL):
+        pass
+    created = made[0].executed[0].removeprefix("CREATE DATABASE ")
+    assert made[-1].executed[-1] == f"DROP DATABASE IF EXISTS {created} WITH (FORCE)"
