@@ -9,6 +9,7 @@ from fabrikant.steprecords import (
     check_record_name,
     effective_status,
     effective_summary,
+    effective_timeout_reason,
     fix_record_name,
     parse_record_kind,
     retry_record_name,
@@ -54,6 +55,8 @@ def test_extra_record_from_dict_round_trips_to_dict():
             "failure_kind": "transient",
             "summary": "s",
             "output": "o",
+            "timeout_reason": "idle",
+            "progress": {"running_nodeids": ["tests/test_a.py::test_b"]},
             "usage": {"total_tokens": 7},
         },
         1.239,
@@ -65,6 +68,8 @@ def test_extra_record_from_dict_round_trips_to_dict():
         name="legacy", type="agent", status="pass", duration_s=0.0
     )
     assert ExtraRecord.from_dict({"duration_s": "bad", "usage": {}}).usage is None
+    bad = ExtraRecord.from_dict({"timeout_reason": "bogus", "progress": []})
+    assert bad.timeout_reason is None and bad.progress is None
 
 
 def test_record_names_are_fixed_english_in_german(monkeypatch):
@@ -108,3 +113,14 @@ def test_canceled_base_record_overrides_an_earlier_failed_retry():
     }
     assert effective_status(step) == "canceled"
     assert effective_summary(step) == "canceled during fix"
+
+
+def test_effective_timeout_reason_prefers_own_then_deciding_rerun():
+    """A timed-out retry after a non-timeout failure supplies the step's timeout reason; its own wins first."""
+    extra = {"name": "test · retry 1", "type": "shell", "status": "timeout", "timeout_reason": "idle"}
+    base_fail = {"name": "test", "type": "shell", "status": "fail", "extra_records": [extra]}
+    assert effective_timeout_reason(base_fail) == "idle"
+    base_timeout = {"name": "test", "type": "shell", "status": "timeout", "timeout_reason": "deadline"}
+    assert effective_timeout_reason({**base_timeout, "extra_records": [extra]}) == "deadline"
+    assert effective_timeout_reason({**base_fail, "timeout_reason": "bogus"}) == "idle"
+    assert effective_timeout_reason({"name": "test", "type": "shell", "status": "fail"}) is None

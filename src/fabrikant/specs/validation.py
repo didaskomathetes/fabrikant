@@ -173,6 +173,16 @@ def _validate_report_log(st: dict, where: str) -> list[str]:
     return []
 
 
+def _validate_stale_after(st: dict, where: str) -> list[str]:
+    """Shell-step idle rule (``stale_after``, issue #675): off other step types, finite number > 0 seconds."""
+    if st.get("type") != "shell" or "stale_after" not in st:
+        return []
+    value = st["stale_after"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return [_t("steps.shell.stale_after_invalid", value=value)]
+    return []
+
+
 def _validate_helpers(st: dict, where: str) -> list[str]:
     """`helpers`: extra script paths mounted next to `cmd` references, sandboxed shell steps only."""
     if st.get("type") != "shell" or st.get("sandboxed") is not True:
@@ -872,6 +882,7 @@ def _validate_loop_step(spec: dict, lname: str, i: int, st: dict) -> list[str]:
     if "done_marker" in st:
         errs += _validate_done_marker(st, where)
     errs += _validate_report_log(st, where)
+    errs += _validate_stale_after(st, where)
     if "fix_round" in st:
         errs += _validate_fix_round(st, where)
     stype = st.get("type")

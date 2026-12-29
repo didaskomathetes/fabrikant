@@ -604,7 +604,8 @@ ROUTES: tuple[Route, ...] = (
         "finished runs), `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`) and `rounds` "
         "(fix rounds from stored gate-fix and `pr_review` extra records, with `rounds_by_step`, "
         "`round_duration_s` and `round_duration_s_by_step`; round durations cover fix sessions in seconds, "
-        "gate re-run excluded). Rates are `null` without data",
+        "gate re-run excluded), `step_cpu_seconds` (count/total/avg/max) and `step_memory_peak_bytes` (count/avg/max, "
+        "no total: a sum of peaks means nothing) of sampled step pods. Rates are `null` without data",
         query="project=&from=&to=",
     ),
     Route(

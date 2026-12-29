@@ -40,9 +40,9 @@ import os
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .. import connections, egress, llm
+from .. import connections, egress, llm, sandbox
 from ..billing import Billing
-from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_runtime
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_runtime, runtime_for
 from ..i18n import t as _t
 from ..memory import gateway, run_proposals
 from ..sandbox import SandboxError
@@ -241,11 +241,21 @@ def memory_mcp_config() -> dict[str, dict[str, object]]:
     """The memory gateway as an opencode remote MCP server for the current session, or ``{}``.
 
     Only the opaque session id goes into the header; the gateway credential and the run token never do.
-    Without an active gateway session (reading not allowed) or a configured service URL there is no entry."""
+    Without an active gateway session (reading not allowed), a configured service URL or a resolvable
+    gateway address there is no entry: the step runs without memory."""
     session_id = gateway.current_session_id()
     url = gateway.mcp_url()
     if not session_id or not url:
         return {}
+    resolve = getattr(runtime_for(sandbox.sandbox_enabled()), "sandbox_url", None)
+    if callable(resolve):
+        try:
+            url = str(resolve(url))
+        except SandboxError as e:
+            log.warning(_t("backends.opencode_cli.memory_gateway_unavailable", error=e))
+            return {}
+        if not url:
+            return {}
     return {
         gateway.MCP_SERVER_NAME: {
             "type": "remote",

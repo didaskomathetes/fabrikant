@@ -153,7 +153,7 @@ def validate_loop(name: str, loop: Mapping[str, object]) -> list[str]:
 # ``None``: the trigger passes caller-chosen variables (any name). Kept in sync by tests/test_push_binding.py.
 ENGINE_VARS = frozenset(
     {"project", "root", "spec_path", "workdir", "loop", "trigger", "note", "run_id", "fabrikant_home"}
-    | {"fabrikant_scripts", "branch", "head"}
+    | {"fabrikant_scripts", "fabrikant_python", "branch", "head"}
 )
 TRIGGER_VARS: dict[str, frozenset[str] | None] = {
     "cron": frozenset(),

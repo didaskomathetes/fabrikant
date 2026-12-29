@@ -88,7 +88,7 @@ def test_upgrade_head_on_empty_db_matches_schema(tmp_path):
     engine.dispose()
     assert diff == []
     assert tables == set(metadata.tables) | {"alembic_version"}
-    assert version == "0031"
+    assert version == "0033"
 
 
 @sqlite_only
@@ -759,6 +759,27 @@ def test_usage_cache_tokens_round_trip_and_migration_keeps_usage_rows(sql, tmp_p
             "SELECT prompt_tokens, cache_read_tokens, cache_write_tokens, billing FROM step_usage"
         ).one()
         assert tuple(row) == (7, None, None, None)
+    engine.dispose()
+
+
+def test_migration_0032_to_0033_keeps_usage_rows_and_downgrades(tmp_path):
+    """0033 adds the resource columns (#681): old rows stay with NULL (= unknown); the downgrade drops only them."""
+    engine = make_engine(f"sqlite:///{tmp_path / 'res.db'}")
+    migrate(engine, "0032")
+    with engine.begin() as conn:
+        _seed_step(conn)
+        conn.execute(text("INSERT INTO step_usage (run_id, step_idx, prompt_tokens) VALUES ('r1', 0, 7)"))
+    migrate(engine)
+    with engine.connect() as conn:
+        row = conn.exec_driver_sql("SELECT prompt_tokens, cpu_seconds, memory_peak_bytes FROM step_usage").one()
+        assert tuple(row) == (7, None, None)
+    cfg = alembic_config()
+    with engine.connect() as conn, conn.begin():
+        cfg.attributes["connection"] = conn
+        command.downgrade(cfg, "0032")
+    with engine.connect() as conn:
+        assert "cpu_seconds" not in {c["name"] for c in inspect(conn).get_columns("step_usage")}
+        assert conn.exec_driver_sql("SELECT prompt_tokens FROM step_usage").scalar() == 7
     engine.dispose()
 
 

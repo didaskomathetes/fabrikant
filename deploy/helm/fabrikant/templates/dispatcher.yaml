@@ -16,6 +16,11 @@ account may not. Without the runtime the runs execute in the dispatcher itself, 
 {{- $_ := set $managed "FABRIKANT_LAUNCHER" "k8s-job" }}
 {{- end }}
 {{- $dbSecret := include "fabrikant.dbUrlSecret" . }}
+{{- if (.Values.memoryGateway).enabled }}
+{{- /* The dispatcher executes the runs (via run Jobs with the Kubernetes runtime): it registers the
+memory gateway as a remote MCP server and resolves it for sandboxed steps. */ -}}
+{{- $_ := set $managed "FABRIKANT_MEMORY_GATEWAY_URL" (include "fabrikant.memoryGatewayUrl" .) }}
+{{- end }}
 {{- /* The run Job pods (#651, ADR 0075 stage 3): they run under their own ServiceAccount (#653) and carry
 the database URL as a secretKeyRef of the pod spec — never as an RBAC Secret rule. They are created in the
 release namespace, where the dispatcher's Role lives — whatever the step namespace is (FABRIKANT_K8S_RUN_JOB_NAMESPACE). */ -}}
@@ -43,6 +48,12 @@ run Job pods would fail at run time, so the render fails instead. */ -}}
 {{- range $key := ((($.Values.dispatcher).runJobSecretKeys) | default list) }}
 {{- $secretRefs = concat $secretRefs (list (dict "name" $key "secret" $.Values.existingSecret "key" $key)) }}
 {{- end }}
+{{- end }}
+{{- if (.Values.memoryGateway).enabled }}
+{{- $secretRefs = concat $secretRefs (list (dict
+  "name" "FABRIKANT_MEMORY_GATEWAY_TOKEN"
+  "secret" (include "fabrikant.memoryGatewayTokenSecret" .)
+  "key" (include "fabrikant.memoryGatewayTokenKey" .))) }}
 {{- end }}
 {{- if $secretRefs }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_SECRET_ENV" ($secretRefs | toJson) }}
@@ -74,8 +85,16 @@ there (#797.2). */ -}}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_CA" (dict "secret" . "key" $.Values.database.tls.caKey | toJson) }}
 {{- end }}
 {{- end }}
+{{- if (.Values.memoryGateway).enabled }}
+{{- /* The run Job pods register the memory gateway for agent sessions too. */ -}}
+{{- $runJobEnv = concat $runJobEnv (list
+  (dict "name" "FABRIKANT_MEMORY_GATEWAY_URL" "value" (include "fabrikant.memoryGatewayUrl" .))) }}
+{{- end }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_ENV" ($runJobEnv | toJson) }}
 {{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) }}
+{{- if (.Values.memoryGateway).enabled }}
+{{- $reserved = concat $reserved (list "FABRIKANT_MEMORY_GATEWAY_URL" "FABRIKANT_MEMORY_GATEWAY_TOKEN") }}
+{{- end }}
 {{- if ne (((.Values.dispatcher).serviceAccount).create) false }}
 apiVersion: v1
 kind: ServiceAccount
@@ -161,6 +180,13 @@ spec:
             - name: FABRIKANT_DB_URL
               valueFrom:
                 secretKeyRef: {name: {{ . }}, key: {{ include "fabrikant.dbUrlKey" $ }}}
+            {{- end }}
+            {{- if (.Values.memoryGateway).enabled }}
+            - name: FABRIKANT_MEMORY_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fabrikant.memoryGatewayTokenSecret" . }}
+                  key: {{ include "fabrikant.memoryGatewayTokenKey" . }}
             {{- end }}
             {{- range $name, $value := .Values.env }}
             {{- if or (hasKey $managed $name) (has $name $reserved) }}

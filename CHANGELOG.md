@@ -6,6 +6,33 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
+- The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
+  `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).
+  A too-large request names its size, the limit and the setting; a message over its own limit is refused with its
+  own text (#345).
+- Opt-in CPU/memory usage of step pods on Kubernetes (preview, #681): `metrics.enabled` in the `fabrikant-steps` chart
+  adds a Role/RoleBinding (`get`/`list` on `pods.metrics.k8s.io`), `FABRIKANT_K8S_POD_METRICS=true` turns the sampling
+  on; both are off by default. Peak and average values are stored next to `step_usage` (a missing sample stays unknown,
+  never zero) and exported as `fabrikant_step_cpu_seconds` and `fabrikant_step_memory_peak_bytes`. Step pods now also
+  carry the step name as label.
+- Bundled `self-improve` loop template preview (#684): deterministic host export of recent runs, running
+  runs, aggregates, KPIs, Prometheus lines, active memories, project metadata and earlier suggestions;
+  a sandboxed analysis agent with no code-host token that writes falsifiable suggestions (and memory
+  proposals only through the ADR 0095 file); and deterministic publish that drops invalid suggestions or
+  unknown run ids, keeps at most three and writes `<data>/self-improve/<run_id>.suggestions.{json,md}`.
+  The packaged helpers are `self_improve_export.py` and `self_improve_publish.py`; the trigger is manual
+  by default (cron example commented) and nothing is posted to a code host.
+- Memory gateway preview on Kubernetes (#671): the `fabrikant-steps` chart can deploy the optional gateway
+  (`memoryGateway.enabled`, default off) with the fabrikant image, its Service, and NetworkPolicies that admit only
+  sandbox pods and the engine to the gateway port and only the gateway to the server port. Both charts reference
+  `FABRIKANT_MEMORY_GATEWAY_TOKEN` through a `secretKeyRef` (never a rendered value); the server chart adds
+  `FABRIKANT_MEMORY_GATEWAY_URL`. The credential is excluded from agent processes, sandbox environments and session
+  files. The manual cluster check is documented in `docs/memory.md`.
+- Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
+
 ### Breaking changes
 
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM

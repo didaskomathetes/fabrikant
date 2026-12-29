@@ -333,6 +333,36 @@ def test_runtime_command_names_keys_but_never_values(monkeypatch):
     assert rt.isolated is True and rt.name == "kubernetes"
 
 
+def test_process_env_forwards_the_memory_gateway_url_to_the_client_only(monkeypatch):
+    for key in list(os.environ):
+        monkeypatch.delenv(key)
+    for key, value in {
+        **_BASE_ENV,
+        "FABRIKANT_MEMORY_GATEWAY_URL": "http://gateway.steps.svc:8767",
+    }.items():
+        monkeypatch.setenv(key, value)
+    environ = runtime.KubernetesRuntime().process_env(
+        {"FABRIKANT_MEMORY_GATEWAY_URL": "http://evil.example:1", "TOKEN": "t"}
+    )
+    split = ClientProcessEnv.from_environ(environ)
+    assert split.client["FABRIKANT_MEMORY_GATEWAY_URL"] == "http://gateway.steps.svc:8767"
+    assert split.execution["FABRIKANT_MEMORY_GATEWAY_URL"] == "http://evil.example:1"
+    assert K8sSettings.from_env(split.client).memory_gateway_url == "http://gateway.steps.svc:8767"
+
+
+def test_sandbox_url_resolves_the_memory_gateway_and_fails_clearly(monkeypatch):
+    rt = runtime.KubernetesRuntime(K8sSettings.from_env(_BASE_ENV))
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.1.2.3", port))])
+    assert rt.sandbox_url("http://gateway.steps.svc:8767/mcp") == "http://10.1.2.3:8767/mcp"
+
+    def unresolvable(*a, **kw):
+        raise OSError("no such host")
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    with pytest.raises(sandbox.SandboxError, match=r"gateway\.steps\.svc.*no such host"):
+        rt.sandbox_url("http://gateway.steps.svc:8767/mcp")
+
+
 def test_runtime_command_carries_the_run_id_from_the_execution_env(monkeypatch):
     for key, value in _BASE_ENV.items():
         monkeypatch.setenv(key, value)
@@ -1532,6 +1562,40 @@ def test_execute_streams_input_runs_and_brings_the_result_back(tmp_path, monkeyp
     assert env == b"TOKEN=s3cret\n"
     assert [c[0] for c in fake.calls] == ["create", "upload", "upload", "run", "delete"]
     assert manifests.ENV_FILE in fake.calls[2][1] and "umask 077" in fake.calls[2][1]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError("no such host"), socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")],
+)
+def test_execute_without_memory_starts_when_the_gateway_does_not_resolve(tmp_path, monkeypatch, caplog, error):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"BUNDLE")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(b"RESULT")
+    fake.install(monkeypatch)
+
+    def unresolvable(*a, **kw):
+        raise error
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    settings = K8sSettings(
+        namespace="ns",
+        isolation="off",
+        memory_gateway_url="http://gateway.steps.svc:8767",
+    )
+    out = io.BytesIO()
+    with caplog.at_level("WARNING"):
+        code = client.execute(
+            _req(in_bundle=str(bundle), out_dir=str(out_dir)),
+            settings,
+            b"",
+            {},
+            {STDOUT_CHANNEL: out},
+        )
+    assert code == 0 and out.getvalue() == b"out"
+    assert "gateway.steps.svc" in caplog.text and str(error) in caplog.text
 
 
 def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monkeypatch):
