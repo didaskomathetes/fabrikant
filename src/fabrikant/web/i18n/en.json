@@ -26,6 +26,7 @@
   "run.trace.approval": "approval required",
   "run.trace.warning": "warning",
   "run.trace.events": "events",
+  "run.trace.round": "round {n}",
   "run.trace.prompt": "prompt",
   "run.trace.tool_call": "tool call",
   "run.trace.message": "message",

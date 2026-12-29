@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The `issue` step's `create` action accepts an optional `dedup_key` (substituted, empty/whitespace = off): an open issue in the same repository carrying that hidden key and written by the step's own login gets one comment with this run's title and body instead of a duplicate, and the emit variables name the existing issue; lookup/comment failures or an unknown own login fail the step without creating anything, and a truncated lookup creates the issue with a warning (#82).
 - Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
   rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
   `{note}` itself; `extra_context: false` does not suppress it (#597).
@@ -67,11 +68,15 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
-- Approving an irreversible merge in the inbox UI or with `fabrikant approve` now asks for explicit confirmation
-  naming the merge action and head commit; the confirmation is skipped by `fabrikant approve --yes` (`-y`) and
+- Approving an irreversible merge in the inbox UI, with `fabrikant approve` or with `fabrikant requests approve` now asks for explicit confirmation
+  naming the merge action and head commit; the confirmation is skipped by `--yes` (`-y`) and
   when stdin is not a terminal, so scripts keep working. In the inbox, reject comes before approve and no longer
   asks for confirmation, approve and reject are visually distinct, a note that sounds like a rejection warns before
   approving, and plain Enter in a note field no longer submits (#661).
+- The trace view groups each step's prompt, tool calls and messages into a collapsible step header (name, type,
+  round, status, duration); the running step is open, review rounds show their round, and clicking a step in the
+  overview or log step bar jumps to its trace header (#260).
+
 - Run logs under the `database` store (`FABRIKANT_RUN_LOG_STORE=database`, the default on Kubernetes) fall back to
   legacy log files at the `file` store location (`FABRIKANT_RUN_LOG_DIR`, or the runs directory by default) while
   no database log exists, so pre-upgrade logs stay readable from the API, UI and live stream. The first append

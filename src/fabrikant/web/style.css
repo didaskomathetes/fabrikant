@@ -434,9 +434,11 @@ button.ghost.danger:hover:not(:disabled) { color: var(--err); border-color: var(
 .trace-step.pass { border-left-color: var(--ok); }
 .trace-step.fail, .trace-step.error, .trace-step.timeout { border-left-color: var(--err); }
 .trace-step.skipped { border-left-color: var(--line); }
-.trace-stephead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.trace-stephead { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; cursor: pointer; list-style: none; }
+.trace-stephead::-webkit-details-marker { display: none; }
+.trace-step[open] > .trace-stephead { margin-bottom: 4px; }
 .trace-stepname { font-weight: 700; color: var(--text); }
-.trace-steptype { color: var(--dim); font-size: 11px; }
+.trace-steptype, .trace-round, .trace-status { color: var(--dim); font-size: 11px; }
 .trace-dur, .trace-usage, .trace-count { color: var(--dim); font-size: 11px; margin-left: 4px; }
 .trace-icon { margin-right: 4px; }
 .trace-step.pass .trace-icon { color: var(--ok); }
@@ -638,8 +640,13 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 
 /* Step bar in the log tab: active step pulses, click filters the log */
 .logsteps { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; position: sticky; top: 0; background: var(--panel); padding: 4px 0; }
+.logchipwrap { display: inline-flex; align-items: center; gap: 2px; }
 .logchip { font: inherit; font-size: 11px; padding: 2px 8px; border-radius: 10px; cursor: pointer;
   background: transparent; color: var(--dim); border: 1px solid var(--line); }
+.logchiptrace { font: inherit; font-size: 11px; padding: 2px 5px; border-radius: 10px; cursor: pointer;
+  background: transparent; color: var(--dim); border: 1px solid var(--line); }
+.logchiptrace:hover { color: var(--acc); border-color: var(--acc); }
+.runstep[data-trace-step] { cursor: pointer; }
 .logchip.active { color: var(--text); border-color: var(--acc); }
 .logchip.pass .rsicon { color: var(--ok); }
 .logchip.fail .rsicon { color: var(--err); }
