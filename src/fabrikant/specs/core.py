@@ -288,6 +288,9 @@ from .validation import (
     _validate_spec_scalars as _validate_spec_scalars,
 )
 from .validation import (
+    _validate_stale_after as _validate_stale_after,
+)
+from .validation import (
     _validate_step_agent as _validate_step_agent,
 )
 from .validation import (

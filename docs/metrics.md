@@ -50,6 +50,17 @@ worktree: `report_log` is ignored with a warning and no test progress attributes
 |---|---|---|---|
 | `fabrikant_step_last_output_age_seconds` | gauge | `project`, `run_id`, `step` | seconds since the last stdout/stderr output of a running shell step |
 | `fabrikant_step_cpu_rate` | gauge | `project`, `run_id`, `step` | CPU seconds per wall second of a running shell step; absent when the CPU source is unknown |
+| `fabrikant_shell_step_timeouts_total` | counter | `project`, `loop`, `step`, `reason` | shell-step timeouts derived from the run store, by reason `deadline` or `idle` (issue #675) |
+
+## Shell-step idle rule (hang detection)
+
+A shell step can set `stale_after` (seconds, off by default). It ends the step as `timeout` with
+`timeout_reason: idle` when its output has been silent and its CPU near idle
+(`FABRIKANT_STEP_IDLE_CPU_THRESHOLD`) for that window; a silent but busy step is not ended. Unknown
+CPU never fires the rule and the run log warns. Before ending, the process group gets SIGTERM and
+`FABRIKANT_STEP_IDLE_GRACE` seconds before SIGKILL. The step keeps its declared `failure_kind` and
+records the last progress sample (`progress`, including still-running test nodeids from `report_log`).
+A normal timeout records `timeout_reason: deadline`. Records without the field stay valid.
 
 **Kubernetes run Jobs (`FABRIKANT_LAUNCHER=k8s-job`):** the interval is forwarded to the run Job pod,
 so the orchestrator samples its shell steps, but the gauges live in the memory of that run Job process.

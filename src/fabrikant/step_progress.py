@@ -428,12 +428,14 @@ class CpuSource(Protocol):
 
 
 class ProcessTreeCpuSource:
-    """CPU seconds of a host process group, summed from ``/proc/<pid>/stat`` (all group members).
+    """CPU seconds of a host process session, summed from ``/proc/<pid>/stat`` (all session members).
 
     Includes the reaped-children fields ``cutime``/``cstime`` so short-lived compiler or test workers
-    do not disappear from the total once they exit. The group id is the pid of the session leader
-    started by :func:`fabrikant.procs.run_group`. A missing/unreadable ``/proc`` entry means the
-    source cannot tell and returns ``None``.
+    do not disappear from the total once they exit. The session id is the pid of the session leader
+    started by :func:`fabrikant.procs.run_group`; matching the session (not just the process group)
+    also counts children that move to their own process group, such as GNU ``timeout`` or shells with
+    job control. Note that ``killpg`` only reaches the leader's process group, not such a child.
+    A missing/unreadable ``/proc`` entry means the source cannot tell and returns ``None``.
     """
 
     def __init__(self, pid: int | None = None, *, proc_root: str = "/proc", ticks: int = _PROC_TICKS):
@@ -442,11 +444,11 @@ class ProcessTreeCpuSource:
         self._ticks = ticks
 
     def set_pid(self, pid: int) -> None:
-        """Bind the process group once the client process has started."""
+        """Bind the session once the client process has started."""
         self.pid = pid
 
     def cpu_seconds(self) -> float | None:
-        """Summed user+system CPU seconds of the process group, or ``None`` when unavailable."""
+        """Summed user+system CPU seconds of the process session, or ``None`` when unavailable."""
         if not self.pid:
             return None
         total = 0
@@ -466,8 +468,8 @@ class ProcessTreeCpuSource:
         except OSError:
             return []
 
-    def _entry_group_ticks(self, entry: str, pgid: int) -> int | None:
-        """CPU ticks of ``/proc/<entry>/stat`` when it belongs to ``pgid``; ``None`` otherwise."""
+    def _entry_group_ticks(self, entry: str, session_id: int) -> int | None:
+        """CPU ticks of ``/proc/<entry>/stat`` when it belongs to ``session_id``; ``None`` otherwise."""
         if not entry.isdigit():
             return None
         try:
@@ -475,7 +477,7 @@ class ProcessTreeCpuSource:
                 raw = f.read()
         except OSError:
             return None
-        # /proc/<pid>/stat: pid (comm) state ppid pgrp ... utime stime cutime cstime ...
+        # /proc/<pid>/stat: pid (comm) state ppid pgrp session ... utime stime cutime cstime ...
         # comm may contain spaces/parentheses, so split after the last ')'.
         _, sep, rest = raw.rpartition(")")
         if not sep:
@@ -484,7 +486,7 @@ class ProcessTreeCpuSource:
         if len(fields) < 15:
             return None
         try:
-            if int(fields[2]) != pgid:
+            if int(fields[3]) != session_id:
                 return None
             return sum(int(value) for value in fields[11:15])
         except ValueError:
@@ -555,6 +557,9 @@ class StepProgressSampler:
         cpu_source: CpuSource | None = None,
         report_source: ReportLogSource | None = None,
         report_log: ReportLogSource | None = None,
+        stale_after: float | None = None,
+        idle_cpu_threshold: float = 0.0,
+        on_cpu_unknown: Callable[[], None] | None = None,
     ):
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("step progress interval must be a finite number > 0")
@@ -573,6 +578,12 @@ class StepProgressSampler:
         self._last_output_at: float | None = None
         self._last_cpu: float | None = None
         self._last_cpu_at: float | None = None
+        self._stale_after = stale_after
+        self._idle_cpu_threshold = idle_cpu_threshold
+        self._on_cpu_unknown = on_cpu_unknown
+        self._cpu_unknown_reported = False
+        self._last_active_at = self._clock()
+        self._last_sample: dict[str, Any] | None = None
 
     def set_cpu_source(self, source: CpuSource | None) -> None:
         """Use ``source`` for CPU samples (the runner selects host process tree or cgroup)."""
@@ -602,6 +613,7 @@ class StepProgressSampler:
             else:
                 self._stdout_bytes += nbytes
             self._last_output_at = now
+            self._last_active_at = now
 
     def _snapshot(self) -> tuple[int, int, float | None, float | None, float | None]:
         with self._lock:
@@ -641,13 +653,57 @@ class StepProgressSampler:
             "cpu_known": cpu is not None,
         }
         attributes.update(self._report_attributes())
+        self._update_idle_state(now, attributes)
         # Check and emit under the lock shared with stop(): a sample whose CPU read outlived
         # stop()'s join must not emit after the step has ended.
         with self._emit_lock:
+            self._last_sample = dict(attributes)
             if self._stop.is_set():
                 return attributes
             self._emit_safely(attributes)
         return attributes
+
+    def _update_idle_state(self, now: float, attributes: dict[str, Any]) -> None:
+        """Track the idle window: silent output and CPU rate at/below threshold continuously.
+
+        Unmeasured time (CPU unknown or no rate yet) never counts as idle, so the window
+        resets until a measured idle rate is available."""
+        if self._stale_after is None:
+            return
+        cpu_known = bool(attributes.get("cpu_known"))
+        if not cpu_known:
+            report = False
+            with self._lock:
+                self._last_active_at = now
+                if not self._cpu_unknown_reported:
+                    self._cpu_unknown_reported = True
+                    report = True
+            if report and self._on_cpu_unknown is not None:
+                self._on_cpu_unknown()
+            return
+        rate = attributes.get("cpu_rate")
+        if rate is None or rate > self._idle_cpu_threshold:
+            with self._lock:
+                self._last_active_at = now
+
+    def stale_due(self, now: float | None = None) -> bool:
+        """Whether the step has been output-silent and CPU-idle for at least ``stale_after`` seconds."""
+        if self._stale_after is None:
+            return False
+        current = self._clock() if now is None else now
+        with self._lock:
+            sample = self._last_sample
+            if sample is None or not sample.get("cpu_known"):
+                return False
+            age = sample.get("last_output_age_s")
+            if age is not None and age < self._stale_after:
+                return False
+            return current - self._last_active_at >= self._stale_after
+
+    def last_sample(self) -> dict[str, Any] | None:
+        """The most recent progress sample (including running test nodeids), if any."""
+        with self._emit_lock:
+            return dict(self._last_sample) if self._last_sample is not None else None
 
     def _emit_safely(self, attributes: dict[str, Any]) -> None:
         try:
@@ -675,6 +731,7 @@ class StepProgressSampler:
         }
         final.update(self._report_attributes())
         with self._emit_lock:
+            self._last_sample = dict(final)
             self._emit_safely(final)
 
     def _report_attributes(self) -> dict[str, Any]:
