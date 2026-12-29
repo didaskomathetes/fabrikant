@@ -25,10 +25,12 @@ from .request import PodRequest, pod_name
 from .settings import (
     CHAT_PROXY_URL_VAR,
     ISOLATION_VAR,
+    MEMORY_GATEWAY_URL_VAR,
     ClientProcessEnv,
     K8sSettings,
     SettingsError,
     client_env,
+    resolve_memory_gateway_url,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -119,7 +121,20 @@ class KubernetesRuntime:
 
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
-        return ClientProcessEnv(client=client_env(), execution=env).to_environ()
+        client = client_env()
+        if self.settings.memory_gateway_url:
+            client[MEMORY_GATEWAY_URL_VAR] = self.settings.memory_gateway_url
+        return ClientProcessEnv(client=client, execution=env).to_environ()
+
+    def sandbox_url(self, url: str) -> str:
+        """``url`` with its host resolved to an address here (pods have no DNS), preserving the path.
+
+        Raises:
+            SandboxError: the URL is invalid or its host does not resolve."""
+        try:
+            return resolve_memory_gateway_url(url)
+        except SettingsError as e:
+            raise SandboxError(str(e)) from e
 
     def cpu_source(self, session_id: str):
         """CPU source of a running pod: its cgroup ``cpu.stat`` (``None`` when unavailable)."""

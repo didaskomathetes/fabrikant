@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -16,6 +17,7 @@ from ..config import STEP_PROGRESS_INTERVAL_ENV
 from ..decisions.runlink import PUBLIC_URL_ENV
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
+from ..memory.gateway import SERVICE_URL_VAR as MEMORY_GATEWAY_URL_VAR
 from ..runrequest import RUN_REQUEST_ENV
 from ..sandbox import (
     CPUS_VAR,
@@ -29,6 +31,8 @@ from ..sandbox import (
     USER_VAR,
     WORK_SIZE_VAR,
 )
+
+log = logging.getLogger(__name__)
 
 NAMESPACE_VAR = "FABRIKANT_K8S_NAMESPACE"
 CONTEXT_VAR = "FABRIKANT_K8S_CONTEXT"
@@ -163,6 +167,7 @@ class K8sSettings:
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
     chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
     chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
+    memory_gateway_url: str = ""  # the memory gateway base URL as the engine reaches it
     # Run orchestrator Jobs (ADR 0075 stage 3): rendered from configuration, never secret values.
     run_job_image: str = ""
     run_job_service_account: str = DEFAULT_RUN_JOB_SERVICE_ACCOUNT
@@ -225,9 +230,12 @@ class K8sSettings:
                 if not value:
                     raise SettingsError(t("k8s.settings.isolation_needs", var=var, isolation_var=ISOLATION_VAR))
             proxy_address(proxy_url)  # validates the form
-        chat_proxy_url = env.get(CHAT_PROXY_URL_VAR, "").strip()
-        if chat_proxy_url:
-            proxy_address(chat_proxy_url, CHAT_PROXY_URL_VAR)
+        chat_proxy_url = _url_setting(env, CHAT_PROXY_URL_VAR)
+        try:
+            memory_gateway_url = _url_setting(env, MEMORY_GATEWAY_URL_VAR)
+        except SettingsError:
+            log.warning(t("k8s.settings.memory_gateway_invalid", var=MEMORY_GATEWAY_URL_VAR))
+            memory_gateway_url = ""
         pull_secrets = tuple(
             item.strip() for item in env.get(RUN_JOB_IMAGE_PULL_SECRETS_VAR, "").split(",") if item.strip()
         )
@@ -242,6 +250,7 @@ class K8sSettings:
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
+            memory_gateway_url=memory_gateway_url,
             run_job_image=env.get(RUN_JOB_IMAGE_VAR, "").strip(),
             run_job_service_account=env.get(RUN_JOB_SERVICE_ACCOUNT_VAR, "").strip() or DEFAULT_RUN_JOB_SERVICE_ACCOUNT,
             run_job_ttl_seconds=_non_negative_int(env, RUN_JOB_TTL_VAR, DEFAULT_RUN_JOB_TTL_SECONDS),
@@ -271,18 +280,36 @@ class K8sSettings:
         )
 
     def with_proxy_ip(self) -> K8sSettings:
-        """These settings with the proxy's host name resolved here, where DNS works.
+        """These settings with the proxy's and memory gateway's host names resolved here, where DNS works.
 
-        Execution pods have no DNS (ADR 0075, #115), so they get the proxy as an address. A server in the
-        cluster resolves a Service name; outside the cluster configure the Service's address.
+        Execution pods have no DNS (ADR 0075, #115), so they get the proxy and the memory gateway as an
+        address. A server in the cluster resolves a Service name; outside the cluster configure its address.
+        An invalid or unresolvable memory gateway only loses memory reads (a warning, then empty); the proxies
+        fail closed.
 
         Raises:
-            ProxyTemporarilyUnresolved: the name service failed temporarily.
-            SettingsError: the host name does not resolve."""
-        proxy_url, chat_proxy_url = _with_ip(self.proxy_url), _with_ip(self.chat_proxy_url)
-        if (proxy_url, chat_proxy_url) == (self.proxy_url, self.chat_proxy_url):
+            ProxyTemporarilyUnresolved: the proxy's name service failed temporarily.
+            SettingsError: a proxy host name is invalid or does not resolve."""
+        proxy_url, chat_proxy_url = resolve_url(self.proxy_url), resolve_url(self.chat_proxy_url)
+        memory_gateway_url = self.memory_gateway_url
+        if memory_gateway_url:
+            try:
+                memory_gateway_url = resolve_memory_gateway_url(memory_gateway_url)
+            except SettingsError as e:
+                log.warning(t("k8s.settings.memory_gateway_unavailable", error=e))
+                memory_gateway_url = ""
+        if (proxy_url, chat_proxy_url, memory_gateway_url) == (
+            self.proxy_url,
+            self.chat_proxy_url,
+            self.memory_gateway_url,
+        ):
             return self
-        return replace(self, proxy_url=proxy_url, chat_proxy_url=chat_proxy_url)
+        return replace(
+            self,
+            proxy_url=proxy_url,
+            chat_proxy_url=chat_proxy_url,
+            memory_gateway_url=memory_gateway_url,
+        )
 
     def profile_proxy(self, profile: str) -> str:
         """The proxy URL of an execution of egress ``profile`` (the chat proxy for chat pods).
@@ -292,24 +319,75 @@ class K8sSettings:
         return self.chat_proxy_url if check_profile(profile) == EGRESS_CHAT else self.proxy_url
 
 
-def _with_ip(url: str) -> str:
-    """``url`` with its host resolved here (pods have no DNS); empty stays empty."""
+def resolve_url(url: str, *, var: str = PROXY_URL_VAR) -> str:
+    """``url`` with its host resolved here (pods have no DNS), preserving its path; empty stays empty.
+
+    Raises:
+        ProxyTemporarilyUnresolved: the name service failed temporarily.
+        SettingsError: the URL is invalid or its host does not resolve."""
     if not url:
         return url
-    host, port = proxy_address(url)
+    host, port = proxy_address(url, var)
+    try:
+        ip = _resolve_host(host, port)
+    except OSError as e:
+        raise _resolution_error(e, t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+    return url if ip == host else _with_host(url, ip, port)
+
+
+def resolve_memory_gateway_url(url: str) -> str:
+    """``url`` with its host resolved here (pods have no DNS), preserving its path; empty stays empty.
+
+    Credentials in the URL are dropped: the result goes into the sandbox.
+
+    Raises:
+        ProxyTemporarilyUnresolved: the name service failed temporarily.
+        SettingsError: the URL is invalid or its host does not resolve."""
+    if not url:
+        return url
+    host, port = proxy_address(url, MEMORY_GATEWAY_URL_VAR)
+    try:
+        ip = _resolve_host(host, port)
+    except OSError as e:
+        raise _resolution_error(e, t("k8s.settings.memory_gateway_unresolved", host=host, error=e)) from e
+    return _with_host(url, ip, port)
+
+
+def _resolve_host(host: str, port: int) -> str:
+    """``host`` if it is already an IP address, else the IP address it resolves to here; raises OSError."""
     try:
         ipaddress.ip_address(host)
-        return url
+        return host
     except ValueError:
         pass
     try:
-        ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
-    except OSError as e:
-        temporary = isinstance(e, socket.gaierror) and e.errno == socket.EAI_AGAIN
-        error_type = ProxyTemporarilyUnresolved if temporary else SettingsError
-        raise error_type(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+        return str(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0])
+    except UnicodeError as e:  # IDNA cannot encode the name (an empty or over-long label)
+        raise OSError(str(e)) from e
+
+
+def _resolution_error(error: OSError, message: str) -> SettingsError:
+    """The error a failed resolution raises: temporary ``EAI_AGAIN`` may heal, everything else is permanent."""
+    temporary = isinstance(error, socket.gaierror) and error.errno == socket.EAI_AGAIN
+    return (ProxyTemporarilyUnresolved if temporary else SettingsError)(message)
+
+
+def _with_host(url: str, ip: str, port: int) -> str:
+    """``url`` with its host and port replaced by the resolved address ``ip`` and ``port``."""
     literal = f"[{ip}]" if ":" in str(ip) else str(ip)
-    return f"http://{literal}:{port}"
+    parts = urlsplit(url)
+    return parts._replace(netloc=f"{literal}:{port}").geturl()
+
+
+def _url_setting(env: Mapping[str, str], var: str) -> str:
+    """Read and strip ``env[var]``; when set, validate that it is an ``http://host:port`` URL.
+
+    Raises:
+        SettingsError: the value is not of that form."""
+    value = env.get(var, "").strip()
+    if value:
+        proxy_address(value, var)
+    return value
 
 
 def _positive_int(env: Mapping[str, str], var: str, default: int) -> int:
@@ -542,7 +620,9 @@ class ClientProcessEnv:
 
 
 def proxy_address(url: str, var: str = PROXY_URL_VAR) -> tuple[str, int]:
-    """Host and port of an ``http://host:port`` proxy URL (``var`` names the setting in the error).
+    """Host and port of an ``http://host:port`` proxy URL.
+
+    The error names the setting ``var`` but not the value: a URL may carry credentials.
 
     Raises:
         SettingsError: not of that form."""
@@ -552,5 +632,5 @@ def proxy_address(url: str, var: str = PROXY_URL_VAR) -> tuple[str, int]:
     except ValueError:
         host, port, scheme = None, None, ""
     if scheme != "http" or not host or not port:
-        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=url))
+        raise SettingsError(t("k8s.settings.invalid_url", var=var))
     return host, port
