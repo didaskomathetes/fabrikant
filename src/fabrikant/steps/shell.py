@@ -68,7 +68,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import cancellation, config, hosting, pushpolicy, sandbox, step_artifacts
+from .. import cancellation, config, egress, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..envvars import RUN_ID_ENV
@@ -493,6 +493,48 @@ def _cancel_check(ctx: dict) -> Callable[[], bool] | None:
     return lambda: cancellation.requested(str(project), str(run_id))
 
 
+def _egress_failure(sandboxed: bool, emit) -> dict | None:
+    """Ensure the local egress proxy before a sandboxed shell step; return a step failure or None."""
+    if not sandboxed:
+        return None
+    try:
+        egress.ensure_sandbox_proxy(egress.AGENT_PROFILE)
+    except egress.EgressProxyError as e:
+        msg = t("steps.shell.sandbox_failed", error=e)
+        emit(f"  ERROR: {msg}")
+        return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="egress-proxy")
+    return None
+
+
+def _execute_prepared(
+    ctx: dict,
+    step: dict,
+    cmd: str,
+    workdir: str,
+    env: dict[str, str],
+    timeout: int,
+    sandboxed: bool,
+    helpers: list[str],
+    emit,
+) -> tuple[subprocess.CompletedProcess[str], _ArtifactExchange]:
+    """Run the prepared command with optional progress sampling; clean up artifacts on every outcome."""
+    artifacts = _ArtifactExchange.load(ctx, step, workdir, sandboxed, emit)
+    exec_cmd = artifacts.prepare(cmd, emit)
+    progress = _progress_sampler(ctx, step, emit, sandboxed=sandboxed)
+    if progress is not None:
+        progress.start()
+    try:
+        exec_options = {} if progress is None else {"progress": progress}
+        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx), **exec_options)
+        artifacts.collect()
+    finally:
+        if progress is not None:
+            progress.stop()
+            progress.finish()
+        artifacts.cleanup()
+    return p, artifacts
+
+
 def _step_shell(ctx: dict, step: dict, emit) -> dict:
     """Run a shell step: guard, resolve, execute (host or sandbox), then turn the output into the result."""
     raw_cmd = step["cmd"]
@@ -512,6 +554,8 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
     workdir = step_workdir(ctx, step)
     sandboxed = _use_sandbox(step, emit)
+    if (egress_failure := _egress_failure(sandboxed, emit)) is not None:
+        return egress_failure
     role = str(step.get("github_identity") or "").strip()
     # Worktree-first only in the sandbox and only without a token: otherwise the trusted spec-directory
     # helper must run, not a same-named script the PR under test ships (it would get the token).
@@ -527,22 +571,10 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     # Log the template (with {placeholders}), NOT the substituted command:
     # substituted values can contain secrets/untrusted text.
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
-    artifacts = _ArtifactExchange.load(ctx, step, workdir, sandboxed, emit)
-    exec_cmd = artifacts.prepare(cmd, emit)
-    progress = _progress_sampler(ctx, step, emit, sandboxed=sandboxed)
-    if progress is not None:
-        progress.start()
     try:
-        exec_options = {} if progress is None else {"progress": progress}
-        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx), **exec_options)
-        artifacts.collect()
+        p, artifacts = _execute_prepared(ctx, step, cmd, workdir, env, timeout, sandboxed, helpers, emit)
     except sandbox.SandboxError as e:
         return _sandbox_failure(e, emit)
-    finally:
-        if progress is not None:
-            progress.stop()
-            progress.finish()
-        artifacts.cleanup()
     out = _ShellOutput.parse(p.stdout or "", p.stderr or "", done_marker=step.get("done_marker") is True)
     if out.created_issues:  # also when the step failed: the issues were created before the failure
         register_created_issues(ctx, out.created_issues)

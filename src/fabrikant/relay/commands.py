@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Protocol
 
-from .. import httpsafe, procs, runs, sandbox
+from .. import egress, httpsafe, procs, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
 from ..gitops import IDENTITY_ENV_VARS, cleared_tokens, process_env
 from ..hosting.gitlab import TOKEN_FILE_ENV as GITLAB_TOKEN_FILE_ENV
@@ -405,6 +405,7 @@ def _execute_verify(
     The host path runs in its own process group (`procs.run_group`), so a timeout kills the whole
     command tree."""
     if sandbox.sandbox_enabled():
+        egress.ensure_sandbox_proxy(egress.AGENT_PROFILE)
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
     host_env = process_env() if host_tokens else _verify_host_env()

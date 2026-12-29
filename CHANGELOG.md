@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The `issue` step's `create` action accepts an optional `dedup_key` (substituted, empty/whitespace = off): an open issue in the same repository carrying that hidden key and written by the step's own login gets one comment with this run's title and body instead of a duplicate, and the emit variables name the existing issue; lookup/comment failures or an unknown own login fail the step without creating anything, and a truncated lookup creates the issue with a warning (#82).
 - Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
   rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
   `{note}` itself; `extra_context: false` does not suppress it (#597).
@@ -159,6 +160,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Local Docker/Podman installs with the sandbox enabled ensure the egress proxies at server start and before every
+  sandboxed step (agent, shell, CLI-backed `llm` and relay verify): a stopped proxy is started once, a running proxy
+  is never recreated, and a proxy that cannot be ensured fails the step as `environment` before the agent or command
+  starts. `/api/health` now exposes the local proxy state and reports `status: "degraded"` while a configured proxy
+  is down. Installations that configure their own sandbox network or proxy URL are unchanged; Kubernetes and
+  installations with the sandbox off are unchanged.
 - Alert deduplication and `issue` step `create_from_file` now share one issue lookup that pages through the
   hosting provider, skips pull requests and can be limited to issues by a given author; behaviour and page limits
   are unchanged (#1165).
