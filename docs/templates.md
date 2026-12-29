@@ -290,6 +290,17 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `human_label` | `"needs human"` | do not review escalated PRs (ADR 0059) |
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
 
+### `self-improve`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `model` | **required** | analysis model (configuration, ADR 0022) |
+| `backend` | `"claude_code"` | agent backend of the analysis |
+| `runs` | `20` | number of last runs to export |
+| `followups` | `3` | number of earlier suggestion files included for follow-up verdicts |
+| `prompt_file` | `"prompts/self_improve.prompt.md"` | bundled prompt (resolved in the package) |
+| `timeout` | `1800` | timeout of the analysis agent session, in seconds |
+
 <!-- [[[end]]] -->
 
 **Failed fix rounds (`develop`, `hotfix`):** with the opt-in `escalate_on_fix_failure: true` (default `false`), when a
