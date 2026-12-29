@@ -202,6 +202,7 @@ def _issue_from(raw: dict) -> Issue:
     number = int(raw["iid"])
     raw_id = raw.get("id")
     issue_id = int(raw_id) if raw_id is not None and not isinstance(raw_id, bool) else number
+    author = raw.get("author") or {}
     return Issue(
         number=number,
         title=str(raw.get("title", "")),
@@ -213,6 +214,7 @@ def _issue_from(raw: dict) -> Issue:
         milestone=_milestone_id(raw),
         id=issue_id,
         raw=raw,
+        author=str(author.get("username", "")),
     )
 
 

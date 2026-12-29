@@ -44,7 +44,9 @@ from .base import (
     WebhookEvent,
     change_key,
     is_github_host,
+    normalize_login,
     repo_host,
+    same_login,
 )
 from .github import GitHubProvider
 from .gitlab import GitLabProvider, gitlab_host, gitlab_token
@@ -102,10 +104,12 @@ __all__ = [
     "gitlab_host",
     "gitlab_token",
     "load_entry_points",
+    "normalize_login",
     "register_provider",
     "registered_providers",
     "repo_host",
     "resolve_kind",
+    "same_login",
     "spec_context",
     "subprocess_env",
 ]

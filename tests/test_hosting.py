@@ -2688,3 +2688,120 @@ def test_unreadable_host_error_carries_no_part_of_the_url(password):
     assert exc.value.__cause__ is None
     assert exc.value.__context__ is None or exc.value.__suppress_context__
     assert "sec" not in str(exc.value)
+
+
+# --------------------------------------------------------------------------- issue author and provider login
+
+
+def test_issue_author_read_from_github_and_gitlab_payloads():
+    from fabrikant.hosting.github import _issue_from as gh_issue
+    from fabrikant.hosting.gitlab import _issue_from as gl_issue
+
+    assert gh_issue({"number": 1, "user": {"login": "alice"}}).author == "alice"
+    assert gh_issue({"number": 1}).author == ""
+    assert gl_issue({"iid": 2, "author": {"username": "bob"}}).author == "bob"
+    assert gl_issue({"iid": 2}).author == ""
+
+
+def test_same_login_normalizes_and_never_matches_unknown():
+    from fabrikant.hosting import normalize_login, same_login
+
+    assert same_login("app/Fab[bot]", "fab")
+    assert same_login("Alice", "alice")
+    assert normalize_login("app/Fab[bot]") == "fab"
+    for first, second in (("", ""), (" ", "app/"), ("", "alice"), ("alice", ""), ("alice", "bob")):
+        assert not same_login(first, second)
+    issue = Issue(1, "t", "", "open", [], "", author="fab[bot]")
+    assert issue.is_authored_by("fab") is True
+    assert Issue(1, "t", "", "open", [], "").is_authored_by("") is False
+
+
+def test_github_issue_create_get_list_carry_author(monkeypatch):
+    response = {"number": 3, "title": "t", "user": {"login": "alice"}}
+
+    def fake_api(self, method, path, body=None):
+        return [response] if "issues?" in path else response
+
+    monkeypatch.setattr(GitHubProvider, "_api", fake_api)
+    provider = GitHubProvider()
+    assert provider.create_issue("o/r", "t").author == "alice"
+    assert provider.get_issue("o/r", 3).author == "alice"
+    assert [i.author for i in provider.list_issues("o/r")] == ["alice"]
+
+
+def test_gitlab_issue_carries_author(monkeypatch):
+    payload = {"iid": 3, "title": "t", "author": {"username": "bob"}}
+    monkeypatch.setattr(
+        GitLabProvider,
+        "_request",
+        lambda self, method, path, *a, **k: [payload] if "/issues?" in path else payload,
+    )
+    provider = GitLabProvider()
+    assert provider.get_issue("o/r", 3).author == "bob"
+    assert provider.create_issue("o/r", "t").author == "bob"
+    assert [i.author for i in provider.list_issues("o/r")] == ["bob"]
+
+
+def test_github_authenticated_login_with_user_token(monkeypatch):
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghp_user")
+    seen: list[tuple[str, str]] = []
+
+    def fake_api(self, method, path, payload=None):
+        seen.append((method, path))
+        return {"login": "alice"}
+
+    monkeypatch.setattr(GitHubProvider, "_api", fake_api)
+    assert GitHubProvider().authenticated_login() == "alice"
+    assert seen == [("GET", "/user")]
+    monkeypatch.setattr(GitHubProvider, "_api", lambda self, method, path, payload=None: None)
+    assert GitHubProvider().authenticated_login() == ""
+
+
+def test_github_authenticated_login_with_app_installation_token(monkeypatch, tmp_path):
+    from fabrikant import ghapp
+
+    key = tmp_path / "key.pem"
+    key.write_text("key")
+    monkeypatch.setenv("BUILDER_APP_ID", "1")
+    monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(key))
+    monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_install")
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key_path: "jwt")
+    calls: list[tuple[str, str, str]] = []
+
+    def fake_jwt_api(method, url, jwt, payload):
+        calls.append((method, url, jwt))
+        return {"slug": "fabrikant-builder"}
+
+    monkeypatch.setattr(github_mod, "_app_jwt_api", fake_jwt_api)
+    login = GitHubProvider().authenticated_login()
+    assert login == "fabrikant-builder[bot]"
+    assert calls == [("GET", "https://api.github.com/app", "jwt")]
+    created = github_mod._issue_from({"number": 1, "user": {"login": login}})
+    assert created.is_authored_by(login)
+
+
+def test_github_authenticated_login_app_unknown_is_empty(monkeypatch, tmp_path):
+    from fabrikant import ghapp
+
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_install")
+    # unknown role / missing config -> unknown, never guessed
+    assert GitHubProvider(role="other").authenticated_login() == ""
+    for key in ("BUILDER_APP_ID", "BUILDER_APP_KEY_FILE", "BUILDER_INSTALLATION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    assert GitHubProvider().authenticated_login() == ""
+    # configured but the host refuses /app or reports no slug -> unknown
+    key = tmp_path / "key.pem"
+    key.write_text("key")
+    monkeypatch.setenv("BUILDER_APP_ID", "1")
+    monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(key))
+    monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key_path: "jwt")
+    monkeypatch.setattr(github_mod, "_app_jwt_api", lambda *a: {"slug": ""})
+    assert GitHubProvider().authenticated_login() == ""
+    monkeypatch.setattr(github_mod, "_app_jwt_api", lambda *a: _raise_runtime())
+    assert GitHubProvider().authenticated_login() == ""
+
+
+def _raise_runtime():
+    raise RuntimeError("refused")
