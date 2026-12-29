@@ -171,7 +171,9 @@ backends (#184), short-lived secrets (proposed in #932), a default connection pe
 
 **Rollout.** The settings page requires the mode from 0.5.0 on. A secret stored without a mode, earlier or by an API
 client that does not send the field, is not an error yet: its steps run on the server-wide login and a warning names
-the connection. The same holds for a step's own `password`. In 0.6.0 both become the error described above.
+the connection. A step's own `password` without a mode stays unused with a warning too: the step
+runs with its connection's secret if that has a mode, otherwise on the server-wide login. In 0.6.0 both become the
+error described above.
 
 **Consequences.**
 
