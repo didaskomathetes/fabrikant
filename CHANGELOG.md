@@ -155,6 +155,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Local Docker/Podman installs with the sandbox enabled ensure the egress proxies at server start and before every
+  sandboxed step (agent, shell, CLI-backed `llm` and relay verify): a stopped proxy is started once, a running proxy
+  is never recreated, and a proxy that cannot be ensured fails the step as `environment` before the agent or command
+  starts. `/api/health` now exposes the local proxy state and reports `status: "degraded"` while a configured proxy
+  is down. Installations that configure their own sandbox network or proxy URL are unchanged; Kubernetes and
+  installations with the sandbox off are unchanged.
 - Alert deduplication and `issue` step `create_from_file` now share one issue lookup that pages through the
   hosting provider, skips pull requests and can be limited to issues by a given author; behaviour and page limits
   are unchanged (#1165).

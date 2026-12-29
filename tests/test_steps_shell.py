@@ -19,6 +19,12 @@ from fabrikant.steps import shell as shell_step
 NOOP = lambda m: None  # noqa: E731
 
 
+@pytest.fixture(autouse=True)
+def _egress_proxy_running(monkeypatch):
+    """Step tests mock the runtime/sandbox; the egress preflight is covered in test_egress_ensure.py."""
+    monkeypatch.setattr("fabrikant.egress.ensure_running", lambda *a, **k: "running")
+
+
 def _ctx(tmp_path, **extra):
     return {"workdir": str(tmp_path), **extra}
 

@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
-from . import config, sandbox
+from . import config, egress, sandbox
 from .backends._oneshot import OneShotCliBackend
 from .backends.claude_code import ClaudeCodeBackend
 from .backends.copilot import COPILOT_NO_TOOLS, CopilotBackend
@@ -387,6 +387,9 @@ def _call(
     if (mcp is not None or chat) and not sandboxed:
         # The copilot's tools only ever reach a sandboxed CLI (ADR 0078, "Chat copilot", 4).
         raise LlmCliError(t("llm_cli.mcp_needs_sandbox", var=sandbox.ENABLE_VAR), FailureKind.ENVIRONMENT)
+    if sandboxed:
+        profile = egress.CHAT_PROFILE if (mcp is not None or chat) else egress.AGENT_PROFILE
+        egress.ensure_sandbox_proxy(profile)
     if cli == OPENCODE:
         if mcp is not None:  # see offers_tools
             raise LlmCliError(t("llm_cli.mcp_unsupported", cli=cli), FailureKind.ENVIRONMENT)
@@ -420,7 +423,7 @@ def complete(
         raise LlmCliError(f"unknown CLI '{cli}' (allowed: {', '.join(CLIS)})", FailureKind.ENVIRONMENT)
     try:
         res = _call(cli, model, system, user, timeout, cancel_event, mcp, chat)
-    except (sandbox.SandboxError, OSError) as e:  # container or CLI could not be started
+    except (sandbox.SandboxError, OSError, egress.EgressProxyError) as e:  # container or CLI could not be started
         raise LlmCliError(f"{cli}: {e}", FailureKind.ENVIRONMENT) from e
     if res["status"] != "done":
         text = str(res.get("text") or "")

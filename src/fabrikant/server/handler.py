@@ -16,6 +16,7 @@ from .. import (
     alerts,
     auth,
     config,
+    egress,
     mcp_hosted,
     observability_live,
     oidc,
@@ -736,8 +737,21 @@ def _check_sandbox_runtime() -> None:
         raise
     if problem:
         _logger.warning(t("server.sandbox_runtime_problem", name=runtime.name, problem=problem))
+    if runtime.name in egress.LOCAL_RUNTIMES and not problem:
+        _ensure_egress_proxies()
     if n := runtime.sweep():
         _logger.info("removed %s orphaned sandbox executions", n)
+
+
+def _ensure_egress_proxies() -> None:
+    """Start the local egress proxies at server start when they are down (logs the outcome; never fatal)."""
+    for profile in egress.local_proxy_profiles():
+        try:
+            state = egress.ensure_running(profile)
+        except egress.EgressProxyError as e:
+            _logger.warning(t("server.egress_proxy_problem", proxy=profile.container, error=e))
+        else:
+            _logger.info(t("server.egress_proxy_ok", proxy=profile.container, state=state))
 
 
 def _pending_spec_changes():
