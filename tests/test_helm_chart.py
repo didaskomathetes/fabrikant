@@ -1210,6 +1210,10 @@ def test_extra_volumes_and_mounts_render_into_server_dispatcher_and_run_job_env(
     ]
     dispatcher = _dispatcher(objects)["spec"]["template"]["spec"]
     [dispatcher_container] = dispatcher["containers"]
+    assert {
+        "name": "github-app-key",
+        "secret": {"secretName": "github-app-key", "items": [{"key": "app.pem", "path": "app.pem"}]},
+    } in dispatcher["volumes"]
     assert {"name": "github-app-key", "mountPath": "/etc/fabrikant/github-app", "readOnly": True} in (
         dispatcher_container["volumeMounts"]
     )

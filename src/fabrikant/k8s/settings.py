@@ -270,7 +270,14 @@ class K8sSettings:
         run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
         run_job_affinity = _run_job_affinity(env.get(RUN_JOB_AFFINITY_VAR, "").strip())
         run_job_extra_volumes = _extra_volumes(env.get(RUN_JOB_EXTRA_VOLUMES_VAR, "").strip())
-        run_job_extra_volume_mounts = _extra_volume_mounts(env.get(RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR, "").strip())
+        available_volumes = {volume["name"] for volume in run_job_extra_volumes}
+        if run_job_volume is not None:
+            available_volumes.add("data")
+        if run_job_ca is not None:
+            available_volumes.add("db-ca")
+        run_job_extra_volume_mounts = _extra_volume_mounts(
+            env.get(RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR, "").strip(), available_volumes
+        )
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
@@ -589,14 +596,19 @@ def _extra_volumes(raw: str) -> tuple[dict[str, Any], ...]:
     return tuple(volumes)
 
 
-def _extra_volume_mounts(raw: str) -> tuple[dict[str, Any], ...]:
-    """Parse ``RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR``: JSON list of volumeMount specs; empty: ``()``."""
+def _extra_volume_mounts(raw: str, available_volumes: set[str]) -> tuple[dict[str, Any], ...]:
+    """Parse ``RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR``: JSON list of volumeMount specs; empty: ``()``.
+
+    Each mount must reference a volume that exists in the run Job pod: one of the extra volumes, or
+    the reserved ``data`` (with ``RUN_JOB_VOLUME_VAR``) or ``db-ca`` (with ``RUN_JOB_CA_VAR``)."""
     if not raw:
         return ()
     invalid = SettingsError(_invalid_value(RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR, raw))
     mounts: list[dict[str, Any]] = []
     for item in _json_list(raw, RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR):
         mount = _volume_spec(item, invalid)
+        if mount["name"] not in available_volumes:
+            raise invalid
         mount_path = mount.get("mountPath")
         if not isinstance(mount_path, str) or not mount_path.startswith("/") or mount_path == "/":
             raise invalid

@@ -125,10 +125,21 @@ extraVolumeMounts:
 
 The same `extraVolumes` and `extraVolumeMounts` are mounted into the dispatcher pod and passed to the run Job
 pods (`FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES` / `FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS`), so host steps in a
-dispatcher deployment can mint tokens with the same key files. Mount a project's `github_env_file` from a Secret
-the same way and point the spec at the mounted path. The pod runs as uid 10001: make sure the mounted files are
-readable by that user (a Secret defaults to mode `0444`). Do not put a Helm 4 post-renderer in front of the
-Deployment for this: `helm upgrade` without it would silently drop the mount.
+dispatcher deployment can mint tokens with the same key files. Run Job pods do not inherit `existingSecret` as
+environment variables: put the identity's environment keys (`<NAME>_APP_ID`, `<NAME>_APP_KEY_FILE`,
+`<NAME>_INSTALLATION_ID` and the same for `push_identity`/`ci_identity`) into `dispatcher.runJobSecretKeys` so
+they reach the run Job pods, while the key file itself comes from the mounted volume.
+
+GitHub App installation tokens expire after an hour. Both the builder and reviewer apps need the scheduled
+`token-refresh` loop (or `scripts/gh-token-refresh.py` from cron, with `--role reviewer` for the reviewer app),
+which rewrites the token file and its `<KEY>_EXPIRES_AT` entries; the token file must therefore be writable by
+the pod (for example on the data volume or an `emptyDir`), not mounted read-only from a Secret. A token file
+mounted from a Secret suits only long-lived tokens such as a PAT. Mount a project's `github_env_file` from a
+Secret the same way only for such long-lived tokens, and point the spec at the mounted path.
+
+The pod runs as uid 10001: make sure the mounted files are readable by that user (a Secret volume defaults to
+mode `0644`). Do not put a Helm 4 post-renderer in front of the Deployment for this: `helm upgrade` without it
+would silently drop the mount.
 
 ## Upgrading from 0.3.x (0.4.0)
 

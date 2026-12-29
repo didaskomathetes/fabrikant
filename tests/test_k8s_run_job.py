@@ -510,6 +510,9 @@ def test_invalid_extra_volumes_are_refused(raw):
         '[{"name": "key", "mountPath": "/"}]',
         '[{"name": "key", "mountPath": "/etc/../key"}]',
         '[{"name": "key", "mountPath": "/etc/key", "readOnly": "yes"}]',
+        '[{"name": "key", "mountPath": "/etc/key"}]',
+        '[{"name": "data", "mountPath": "/data"}]',
+        '[{"name": "db-ca", "mountPath": "/etc/fabrikant/db-ca"}]',
     ],
 )
 def test_invalid_extra_volume_mounts_are_refused(raw):
@@ -522,6 +525,27 @@ def test_invalid_extra_volume_mounts_are_refused(raw):
                 RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR: raw,
             }
         )
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "name"),
+    [
+        ({RUN_JOB_VOLUME_VAR: json.dumps({"claim": "data", "mountPath": "/data"})}, "data"),
+        ({RUN_JOB_CA_VAR: json.dumps({"secret": "db", "key": "ca.crt"})}, "db-ca"),
+    ],
+)
+def test_extra_volume_mount_may_mount_the_reserved_volumes_present_in_the_run_job_pod(extra_env, name):
+    mounts = [{"name": name, "mountPath": f"/mnt/{name}", "readOnly": True}]
+    settings = K8sSettings.from_env(
+        {
+            "FABRIKANT_K8S_NAMESPACE": "ns",
+            "FABRIKANT_K8S_INSTALLATION": "inst",
+            "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+            RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR: json.dumps(mounts),
+            **extra_env,
+        }
+    )
+    assert settings.run_job_extra_volume_mounts == tuple(mounts)
 
 
 def test_manifest_carries_the_client_and_sandbox_environment_of_the_server():

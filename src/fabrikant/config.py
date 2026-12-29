@@ -1128,7 +1128,9 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS",
         _X,
-        "Kubernetes run job: JSON list of extra volumeMount specs of the orchestrator container",
+        "Kubernetes run job: JSON list of extra volumeMount specs of the orchestrator container; each mount "
+        "name must be one of FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES or a reserved pod volume present in the run "
+        "Job (data, db-ca)",
     ),
     EnvVar(
         "FABRIKANT_RUN_REQUEST",
