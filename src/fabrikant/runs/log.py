@@ -167,9 +167,15 @@ class FileRunLogStore(RunLogStore):
 
 
 class DatabaseRunLogStore(RunLogStore):
-    """Ordered ``bytea``/``BLOB`` chunks in the run store (``run_log_chunks``, migration 0016)."""
+    """Ordered ``bytea``/``BLOB`` chunks in the run store (``run_log_chunks``, migration 0016).
+
+    Legacy file logs (``file`` store location) are a read fallback while no database log exists and are
+    seeded once, before the first append's bytes, when that append creates the database log."""
 
     name = StoreName.DATABASE
+
+    def __init__(self, legacy: FileRunLogStore | None = None, env: Mapping[str, str] | None = None):
+        self._legacy = legacy if legacy is not None else _file_store_from_env(env)
 
     @staticmethod
     def _sql() -> SqlRunStore:
@@ -177,26 +183,47 @@ class DatabaseRunLogStore(RunLogStore):
 
         return sql_store()
 
+    def _legacy_bytes(self, project: str, run_id: str) -> bytes:
+        """Leading bytes (up to the cap) of the run's legacy log file, if any."""
+        return self._legacy.read_from(project, run_id, 0, limit=MAX_BYTES)
+
     def append(self, project: str, run_id: str, data: bytes) -> int:
         _check_writable(project, run_id)
         from .store_sql import RunLogTooLargeError
 
+        sql = self._sql()
+        # Seed only when the run has no database log yet: an existing database log is authoritative,
+        # so the file is not even read (and a racing append re-checks under the head lock below).
+        seed = self._legacy_bytes(project, run_id) if not sql.runlog_exists(None, run_id) else None
         # The cap and the chunk coalescing happen inside the append transaction, under the head lock
         # (ADR 0083): a separate size read here would race concurrent appends past the cap.
         try:
-            return self._sql().runlog_append(project, run_id, data, chunk_bytes=CHUNK_BYTES, max_bytes=MAX_BYTES)
+            return sql.runlog_append(project, run_id, data, chunk_bytes=CHUNK_BYTES, max_bytes=MAX_BYTES, seed=seed)
         except RunLogTooLargeError as e:
             raise RunLogTooLarge(t("runlog.too_large", run_id=run_id, size=e.size, limit=e.limit)) from e
 
     def read_from(self, project: str | None, run_id: str, offset: int = 0, *, limit: int | None = None) -> bytes:
         if not _valid(project, run_id):
             return b""
-        return self._sql().runlog_read(project, run_id, offset, limit)
+        sql = self._sql()
+        if sql.runlog_exists(None, run_id):
+            return sql.runlog_read(project, run_id, offset, limit)
+        return self._legacy.read_from(project, run_id, offset, limit=limit)
 
     def exists(self, project: str | None, run_id: str) -> bool:
         if not _valid(project, run_id):
             return False
-        return self._sql().runlog_exists(project, run_id)
+        sql = self._sql()
+        if sql.runlog_exists(None, run_id):
+            return sql.runlog_exists(project, run_id)
+        return self._legacy.exists(project, run_id)
+
+
+def _file_store_from_env(env: Mapping[str, str] | None = None) -> FileRunLogStore:
+    """The ``file`` store root from ``FABRIKANT_RUN_LOG_DIR`` (or the runs directory by default)."""
+    env = os.environ if env is None else env
+    directory = env.get(DIR_ENV, "").strip()
+    return FileRunLogStore(Path(directory) if directory else None)
 
 
 def configured_store_name(env: Mapping[str, str] | None = None) -> StoreName:
@@ -221,9 +248,8 @@ def store_for(name: str, env: Mapping[str, str] | None = None) -> RunLogStore:
     except ValueError:
         raise RunLogError(t("runlog.unknown_store", var=STORE_ENV, value=name, known=", ".join(StoreName))) from None
     if store is StoreName.DATABASE:
-        return DatabaseRunLogStore()
-    directory = env.get(DIR_ENV, "").strip()
-    return FileRunLogStore(Path(directory) if directory else None)
+        return DatabaseRunLogStore(env=env)
+    return _file_store_from_env(env)
 
 
 def configured_store(env: Mapping[str, str] | None = None) -> RunLogStore:
