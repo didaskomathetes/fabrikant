@@ -232,6 +232,9 @@ failure text (deduplicated; codex prints banners, warnings and the prompt before
   `pr_review` review rounds ignore that variable and run `--sandbox read-only`; on a host where the Codex
   sandbox can't start, the review's commands fail rather than run unconfined — set `sandbox` on the step to decide
   otherwise (see [read-only review rounds](#read-only-review-rounds-pr_review)).
+- **Project configuration:** codex skips a repository's `.codex/config.toml`, including its MCP servers, unless the
+  folder is trusted, and says so on stderr (checked with 0.179.0). In the agent container no folder is trusted, so
+  that file has no effect there.
 - **Tokens yes, cost no:** `codex exec --json` reports tokens per turn (incl. `cached_input_tokens`) but no USD
   cost — the step counts as `unpriced`.
 - **Tool calls in the trace:** completed `command_execution`, `file_change`, `mcp_tool_call` and `web_search` items
@@ -256,8 +259,8 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
   `--available-tools=<list>`: only those tools exist for the model. Such a restricted run never gets
   `--allow-all-tools`; approvals are `step.tools` (default `read`, never `FABRIKANT_COPILOT_TOOLS`) and
   `--disable-builtin-mcps` turns the built-in MCP servers (e.g. GitHub) off. In `-p` mode the CLI loads no
-  repository hooks and no workspace MCP servers (`.mcp.json`, `.github/mcp.json`) of an untrusted folder; the
-  switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS`,
+  repository hooks and no workspace MCP servers (`.mcp.json`, `.github/mcp.json`, `.copilot/mcp-config.json`) of an
+  untrusted folder; the switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS`,
   `GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP`) are not on the agent env allowlist — don't add them with
   `FABRIKANT_AGENT_ENV_EXTRA`. MCP servers in the operator's `~/.copilot/mcp-config.json` and plugins are not
   turned off by the flags: keep that config empty on a host that reviews untrusted PRs.

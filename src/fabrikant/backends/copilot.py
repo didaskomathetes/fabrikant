@@ -15,9 +15,9 @@ Hard limit: `step.available_tools` (tool names, e.g. `view,glob,grep`) →
 restricted run never gets `--allow-all-tools`: approvals are `step.tools`
 or `read` (not the env default), and the built-in MCP servers (e.g. the
 GitHub one) are off. In `-p` mode the CLI loads no repository hooks and no
-workspace MCP servers (`.mcp.json`, `.github/mcp.json`) of an untrusted
-folder; the switches that would (`COPILOT_ALLOW_ALL`,
-`GITHUB_COPILOT_PROMPT_MODE_*`) are not on the agent env allowlist (ADR 0050).
+workspace MCP servers (`.mcp.json`, `.github/mcp.json`, `.copilot/mcp-config.json`)
+of an untrusted folder; the switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_*`)
+are not on the agent env allowlist (ADR 0050).
 
 Auth: `COPILOT_GITHUB_TOKEN` > `GH_TOKEN` > `GITHUB_TOKEN` (fine-grained
 PAT with "Copilot Requests") — deployment environment, not spec.
@@ -63,8 +63,8 @@ _STATUS_COMPLETED = "completed"
 _STATUS_FAILED = "failed"
 # Key for a tool's free-text (non-object) arguments, e.g. `apply_patch`'s patch.
 _RAW_ARGS_KEY = "input"
-#: copilot's ``--available-tools`` is an allowlist of what the model sees; an empty value is no filter at all
-#: (copilot 1.0.108 drops empty entries and then offers every tool), so "no tools" is a name that matches none.
+#: copilot's ``--available-tools`` is an allowlist of what the model sees. "No tools" is a name that matches none:
+#: an empty value means that only in newer versions (checked with 1.0.129), while 1.0.108 then offers every tool.
 COPILOT_NO_TOOLS = "builtin:fabrikant-no-tools"
 # Restricted run (`available_tools`): approve reads only unless the step names approvals itself.
 RESTRICTED_DEFAULT_APPROVALS = "read"
@@ -85,7 +85,7 @@ def _jsonl_events(out: str):
 
 @dataclass(frozen=True, slots=True)
 class _SessionError:
-    """Structured fields of the Copilot ``session.error`` event (1.0.108 schema, read defensively)."""
+    """Structured fields of the Copilot ``session.error`` event (1.0.129 schema, read defensively)."""
 
     error_type: str = ""
     error_code: str = ""
@@ -214,8 +214,8 @@ class CopilotBackend(OneShotCliBackend):
             cmd += ["--model", self.model]
         if self.available_tools is not None:
             # Restricted: a hard limit on the tools that exist, approvals only for those named — never
-            # `--allow-all-tools`. An empty list means "no tools at all": copilot reads an empty value as no
-            # filter, so it gets a name that matches no tool.
+            # `--allow-all-tools`. An empty list means "no tools at all": older copilot versions read an
+            # empty value as no filter, so it gets a name that matches no tool.
             return [
                 *cmd,
                 f"--available-tools={self.available_tools or COPILOT_NO_TOOLS}",
