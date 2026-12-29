@@ -457,3 +457,102 @@ def test_private_hosts_reject_invalid_entries(needs_helm, tmp_path):
     for name, entry in bad.items():
         result = _render_raw({"egressProxy": {"privateHosts": [entry]}}, tmp_path)
         assert result.returncode != 0, f"{name} must be rejected"
+
+
+# ── the memory gateway preview (ADR 0095, #671) ──
+MEM = [
+    "--set",
+    "memoryGateway.enabled=true",
+    "--set",
+    "memoryGateway.serverUrl=http://fabrikant.fabrikant.svc:8321",
+    "--set",
+    "memoryGateway.tokenSecret=gw-token",
+]
+
+
+def test_memory_gateway_is_off_by_default(needs_helm):
+    names = {o["metadata"]["name"] for o in _render()}
+    assert not {n for n in names if "memory-gateway" in n}
+    [rule] = _by_name(_render(), "NetworkPolicy")["steps-fabrikant-steps-to-proxy"]["spec"]["egress"]
+    assert rule["ports"] == [{"protocol": "TCP", "port": egress.PROXY_PORT_IN_CONTAINER}]
+
+
+def test_memory_gateway_deploys_next_to_the_proxy_with_a_secret_reference(needs_helm):
+    objects = _render(*MEM)
+    assert not [o for o in objects if o["kind"] == "Secret"]
+    deployment = _by_name(objects, "Deployment")["steps-fabrikant-steps-memory-gateway"]
+    pod = deployment["spec"]["template"]["spec"]
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    [container] = pod["containers"]
+    assert container["securityContext"] == manifests.CONTAINER_SECURITY
+    assert container["command"] == ["fabrikant", "memory-gateway", "serve"]
+    env = {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+    assert env["FABRIKANT_MEMORY_GATEWAY_SERVER_URL"] == "http://fabrikant.fabrikant.svc:8321"
+    assert env["FABRIKANT_MEMORY_GATEWAY_LISTEN"] == "0.0.0.0:8767"
+    assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+        "secretKeyRef": {"name": "gw-token", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+    }
+    service = _by_name(objects, "Service")["steps-fabrikant-steps-memory-gateway"]["spec"]
+    assert service["ports"] == [{"name": "mcp", "port": 8767, "targetPort": "mcp"}]
+
+
+def test_memory_gateway_policies_only_sandbox_to_gateway_and_gateway_to_server(needs_helm):
+    policies = _by_name(_render(*MEM), "NetworkPolicy")
+    to_proxy = policies["steps-fabrikant-steps-to-proxy"]["spec"]["egress"]
+    assert len(to_proxy) == 2
+    assert to_proxy[1] == {
+        "to": [
+            {
+                "podSelector": {
+                    "matchLabels": {"fabrikant.dev/installation": "inst", "fabrikant.dev/component": "memory-gateway"}
+                }
+            }
+        ],
+        "ports": [{"protocol": "TCP", "port": 8767}],
+    }
+    gateway = policies["steps-fabrikant-steps-memory-gateway"]["spec"]
+    assert gateway["podSelector"]["matchLabels"] == {
+        "fabrikant.dev/installation": "inst",
+        "fabrikant.dev/component": "memory-gateway",
+    }
+    assert gateway["ingress"] == [
+        {
+            "from": [
+                {
+                    "podSelector": {
+                        "matchLabels": {"fabrikant.dev/installation": "inst", "fabrikant.dev/component": "sandbox"}
+                    }
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 8767}],
+        }
+    ]
+    assert gateway["egress"] == [
+        {
+            "to": [
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "fabrikant"}},
+                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "fabrikant"}},
+                }
+            ],
+            "ports": [{"protocol": "TCP", "port": 8321}],
+        }
+    ]
+
+
+def test_memory_gateway_requires_server_url_and_token_secret(needs_helm):
+    for setting, message in (
+        ("memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token", "memoryGateway.serverUrl"),
+        (
+            "memoryGateway.enabled=true,memoryGateway.serverUrl=http://fabrikant.fabrikant.svc:8321",
+            "memoryGateway.tokenSecret",
+        ),
+    ):
+        result = subprocess.run(
+            ["helm", "template", "steps", str(CHART), "--set", setting],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0 and message in result.stderr

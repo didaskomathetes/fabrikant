@@ -420,3 +420,32 @@ def test_unknown_profiles_fail_closed():
         PodRequest.from_json(_chat_request(profile="bogus").to_json())
     assert PodRequest.from_json(_chat_request().to_json()).profile == sandbox.EGRESS_CHAT
     assert settings.profile_proxy("") == settings.proxy_url
+
+
+def test_memory_gateway_token_never_reaches_the_sandbox(monkeypatch):
+    """The gateway credential stays server/gateway side: not in the pod, env file or agent env."""
+    from fabrikant import agentenv
+    from fabrikant.k8s import client
+
+    token = "gateway-secret-value"
+    monkeypatch.setenv("FABRIKANT_MEMORY_GATEWAY_TOKEN", token)
+    monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", "FABRIKANT_MEMORY_GATEWAY_TOKEN")
+    settings = K8sSettings.from_env(ISOLATED)
+    req = PodRequest(
+        session_id="s",
+        image="img",
+        ref="r",
+        cmd=("true",),
+        env_keys=("FABRIKANT_MEMORY_GATEWAY_TOKEN", "TOKEN"),
+        in_bundle="/b",
+        out_dir="/o",
+    )
+    pod = manifests.execution_pod(settings, req)
+    assert token not in str(pod)
+    assert "FABRIKANT_MEMORY_GATEWAY_TOKEN" not in str(pod)
+    assert token.encode() not in client.env_file(
+        req.env_keys,
+        {"FABRIKANT_MEMORY_GATEWAY_TOKEN": token, "TOKEN": "ok"},
+        manifests.container_env(settings, req.profile),
+    )
+    assert "FABRIKANT_MEMORY_GATEWAY_TOKEN" not in agentenv.build_agent_env()

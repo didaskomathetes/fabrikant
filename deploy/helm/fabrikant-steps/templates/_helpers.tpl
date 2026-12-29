@@ -72,3 +72,7 @@ capabilities:
 {{- define "steps.chatComponents" -}}
 [chat-sandbox, chat-netcheck]
 {{- end }}
+
+{{- define "steps.memoryGatewayName" -}}
+{{- printf "%s-memory-gateway" (include "steps.fullname" .) }}
+{{- end }}

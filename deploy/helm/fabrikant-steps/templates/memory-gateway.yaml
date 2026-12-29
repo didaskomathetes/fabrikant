@@ -1,0 +1,130 @@
+{{- if .Values.memoryGateway.enabled }}
+{{- $gw := .Values.memoryGateway }}
+{{- $selector := dict "fabrikant.dev/installation" (toString .Values.installation) "fabrikant.dev/component" "memory-gateway" }}
+{{- $serverUrl := required "memoryGateway.serverUrl is required when memoryGateway.enabled" (coalesce $gw.serverUrl $gw.url $gw.serverURL $gw.fabrikantUrl $gw.fabrikantURL) }}
+{{- $tokenSecret := required "memoryGateway.tokenSecret is required when memoryGateway.enabled" (coalesce $gw.tokenSecret $gw.tokenSecretName $gw.existingSecret $gw.secretName $gw.tokenSecretRef) }}
+{{- $tokenKey := default "FABRIKANT_MEMORY_GATEWAY_TOKEN" (coalesce $gw.tokenKey $gw.tokenSecretKey $gw.secretKey) }}
+# The memory gateway (ADR 0095, preview): MCP read tools in the egress network; it calls the fabrikant server
+# with its own credential (a Secret reference, never a value) and never the sandbox.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "steps.memoryGatewayName" . }}
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- toYaml $selector | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $selector | nindent 8 }}
+      annotations:
+        checksum/config: {{ printf "%s %s" (toJson $gw) (include "steps.image" .) | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "steps.podSecurity" . | nindent 8 }}
+      containers:
+        - name: memory-gateway
+          image: {{ include "steps.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["fabrikant", "memory-gateway", "serve"]
+          securityContext:
+            {{- include "steps.containerSecurity" . | nindent 12 }}
+          env:
+            - {name: FABRIKANT_NO_ENV_FILE, value: "1"}
+            - {name: FABRIKANT_HOME, value: /tmp}
+            - {name: FABRIKANT_MEMORY_GATEWAY_SERVER_URL, value: {{ $serverUrl | quote }}}
+            - {name: FABRIKANT_MEMORY_GATEWAY_LISTEN, value: {{ printf "0.0.0.0:%d" (int $gw.port) | quote }}}
+            - name: FABRIKANT_MEMORY_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenSecret }}
+                  key: {{ $tokenKey }}
+          ports:
+            - {name: mcp, containerPort: {{ $gw.port }}}
+          readinessProbe:
+            tcpSocket: {port: mcp}
+            periodSeconds: 10
+          resources:
+            {{- toYaml $gw.resources | nindent 12 }}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {sizeLimit: 16Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "steps.memoryGatewayName" . }}
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- toYaml $selector | nindent 4 }}
+  ports:
+    - {name: mcp, port: {{ $gw.port }}, targetPort: mcp}
+---
+# Sandbox pods may reach the gateway's port (in addition to the egress proxy).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "steps.fullname" . }}-to-memory-gateway
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ .Values.installation | toString | quote }}
+      fabrikant.dev/component: sandbox
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ .Values.installation | toString | quote }}
+              fabrikant.dev/component: memory-gateway
+      ports:
+        - {protocol: TCP, port: {{ $gw.port }}}
+---
+# The gateway accepts sandbox pods only and reaches the fabrikant server only — nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "steps.fullname" . }}-memory-gateway
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      fabrikant.dev/installation: {{ .Values.installation | toString | quote }}
+      fabrikant.dev/component: memory-gateway
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ .Values.installation | toString | quote }}
+              fabrikant.dev/component: sandbox
+      ports:
+        - {protocol: TCP, port: {{ $gw.port }}}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml $gw.serverNamespaceSelector | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $gw.serverPodSelector | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ $gw.serverPort }}}
+{{- end }}

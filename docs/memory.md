@@ -92,3 +92,31 @@ Every signed-in user reads every memory (ADR 0079, decision 7):
 Stage 1 has no delete: `expire` (a `memory_change` request a human approves) is the only way to take a memory out of
 use, so the history of every memory stays complete. Deleting a memory — e.g. one that holds personal data — follows
 in a step of its own, with its own amendment to ADR 0079.
+
+
+## Memory gateway preview on Kubernetes
+
+The memory gateway is an egress-side service next to the proxy (ADR 0095 §9). The server side and the gateway
+service are implemented; the preview is off by default in both Helm charts. The sandbox presents only an opaque
+session id and never sees the gateway credential or a run token.
+
+Enable it for a Kubernetes installation:
+
+1. Create the gateway credential as a Secret in the server release namespace and in the step namespace (the chart
+   never renders a value; both pods read it through `secretKeyRef`):
+   `kubectl -n fabrikant create secret generic fabrikant-gateway --from-literal=FABRIKANT_MEMORY_GATEWAY_TOKEN=<long-random-token>`
+   and the same Secret in the step namespace (or reference an existing Secret with `tokenSecret`).
+2. Upgrade the steps chart with the gateway on and the server Service URL:
+   `helm upgrade steps deploy/helm/fabrikant-steps -n fabrikant-steps --reuse-values --set memoryGateway.enabled=true --set memoryGateway.serverUrl=http://fabrikant.fabrikant.svc:8321 --set memoryGateway.tokenSecret=fabrikant-gateway`
+3. Upgrade the server chart with the gateway on and the matching Secret reference:
+   `helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set memoryGateway.enabled=true --set memoryGateway.tokenSecret=fabrikant-gateway`
+   (with the Kubernetes sandbox runtime on, the engine reaches the gateway at the default Service URL of a
+   `steps` release; override it with `memoryGateway.url`).
+4. Create/approve a memory in the UI or with the API so there is something readable.
+5. Run a manual check: start a run with an `opencode` agent step (the backend that registers the gateway as an MCP
+   server). Ask the agent to call `memory_list` and read the approved memory with `memory_get`; confirm the run log
+   records the read in the run's memory refs. In a sandboxed shell step, confirm `FABRIKANT_MEMORY_GATEWAY_TOKEN`
+   is absent from the environment, mounted files and session files (`env | grep FABRIKANT_MEMORY` prints nothing).
+
+Disable it again with `memoryGateway.enabled=false` in both charts; without the value the rendered manifests stay
+as before.

@@ -182,6 +182,8 @@ SANDBOX_ENV_STRIP: tuple[str, ...] = (
     "XDG_DATA_HOME",
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
+    # Server-side credentials that must never enter a sandbox.
+    "FABRIKANT_MEMORY_GATEWAY_TOKEN",
 )
 
 # Container defaults — set AFTER the env loop (Docker: the last -e wins).

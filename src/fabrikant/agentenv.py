@@ -67,6 +67,9 @@ COPILOT_AUTH_VARS: tuple[str, ...] = ("COPILOT_GITHUB_TOKEN",)
 
 # Env name for the operator addition (comma-separated names).
 EXTRA_ALLOWLIST_VAR = "FABRIKANT_AGENT_ENV_EXTRA"
+# Server-side credentials that must never reach an agent process or a sandbox, even when listed in the
+# allowlist or the extra list. The memory gateway credential authenticates the gateway, never the sandbox.
+NEVER_AGENT_ENV: frozenset[str] = frozenset({"FABRIKANT_MEMORY_GATEWAY_TOKEN"})
 
 
 def extra_allowlist_names(environ: Mapping[str, str] | None = None) -> frozenset[str]:
@@ -109,7 +112,7 @@ def build_agent_env(
     server-wide part even when `FABRIKANT_AGENT_ENV_EXTRA` lists them (never from `extra`).
     """
     allowed = set(AGENT_ENV_ALLOWLIST) | extra_allowlist_names()
-    env = {k: v for k, v in os.environ.items() if k in allowed and not (drop and drop(k))}
+    env = {k: v for k, v in os.environ.items() if k in allowed and k not in NEVER_AGENT_ENV and not (drop and drop(k))}
     if extra:
         env.update(extra)
     return env

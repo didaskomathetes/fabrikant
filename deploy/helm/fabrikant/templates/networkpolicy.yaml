@@ -94,6 +94,18 @@ spec:
         {{- end }}
       ports:
         - {protocol: TCP, port: {{ .Values.containerPort }}}
+    {{- if (.Values.memoryGateway).enabled }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "sandbox.kubernetes.namespace is required when memoryGateway.enabled" .Values.sandbox.kubernetes.namespace | quote }}
+          podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ .Values.sandbox.kubernetes.installation | quote }}
+              fabrikant.dev/component: memory-gateway
+      ports:
+        - {protocol: TCP, port: {{ .Values.containerPort }}}
+    {{- end }}
   egress:
     # Pods in the release namespace (the bundled database).
     - to:

@@ -103,6 +103,30 @@ chat:
     requests: {cpu: 10m, memory: 32Mi}
     limits: {memory: 256Mi}
 
+# The memory gateway (ADR 0095, preview): a Deployment and Service next to the egress proxy. It serves the
+# memory read tools to sandbox pods and calls the fabrikant server with its own credential. Off by default.
+memoryGateway:
+  # Deploy the memory gateway and its NetworkPolicies (sandbox pods -> gateway, gateway -> server).
+  enabled: false
+  # Base URL of the fabrikant server as the gateway reaches it, e.g. http://fabrikant.fabrikant.svc:8321.
+  # Required when enabled.
+  serverUrl: ""
+  # Where the fabrikant server pods run (the gateway's only NetworkPolicy egress peer).
+  serverNamespaceSelector: {kubernetes.io/metadata.name: fabrikant}
+  serverPodSelector: {app.kubernetes.io/name: fabrikant}
+  # TCP port of the fabrikant server.
+  serverPort: 8321
+  # Port the gateway listens on and its Service exposes.
+  port: 8767
+  # Secret in this namespace that holds the gateway credential (never a value in a manifest).
+  tokenSecret: ""
+  # Key of that Secret (the variable the gateway reads).
+  tokenKey: FABRIKANT_MEMORY_GATEWAY_TOKEN
+  # Requests and limits of the gateway pod (ephemeral-storage: the /tmp emptyDir and logs).
+  resources:
+    requests: {cpu: 10m, memory: 32Mi, ephemeral-storage: 32Mi}
+    limits: {memory: 256Mi, ephemeral-storage: 64Mi}
+
 # The accounts that create execution pods here (the server's ServiceAccount), e.g.
 #   - {name: fabrikant, namespace: fabrikant}
 # They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace.

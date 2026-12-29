@@ -139,3 +139,25 @@ FABRIKANT_CHAT_MCP_LISTEN: {{ printf "0.0.0.0:%d" (int (include "fabrikant.chatM
 FABRIKANT_CHAT_MCP_URL: {{ printf "http://%s-chat-mcp.%s.svc:%d" (include "fabrikant.fullname" .) .Release.Namespace (int (include "fabrikant.chatMcpPort" .)) | quote }}
 {{- end }}
 {{- end }}
+
+{{- define "fabrikant.memoryGatewayUrl" -}}
+{{- $gw := (.Values.memoryGateway) | default dict }}
+{{- $explicit := coalesce $gw.url $gw.serverUrl $gw.serverURL $gw.fabrikantUrl $gw.fabrikantURL }}
+{{- if $explicit }}
+{{- $explicit }}
+{{- else }}
+{{- $ns := required "sandbox.kubernetes.namespace is required for the default memoryGateway.url" .Values.sandbox.kubernetes.namespace }}
+{{- printf "http://steps-fabrikant-steps-memory-gateway.%s.svc:%d" $ns (int (default 8767 $gw.port)) }}
+{{- end }}
+{{- end }}
+
+{{- define "fabrikant.memoryGatewayTokenSecret" -}}
+{{- $gw := (.Values.memoryGateway) | default dict }}
+{{- $secret := coalesce $gw.tokenSecret $gw.tokenSecretName $gw.existingSecret $gw.secretName $gw.tokenSecretRef .Values.existingSecret }}
+{{- required "memoryGateway.enabled needs memoryGateway.tokenSecret or existingSecret" $secret }}
+{{- end }}
+
+{{- define "fabrikant.memoryGatewayTokenKey" -}}
+{{- $gw := (.Values.memoryGateway) | default dict }}
+{{- default "FABRIKANT_MEMORY_GATEWAY_TOKEN" (coalesce $gw.tokenKey $gw.tokenSecretKey $gw.secretKey) }}
+{{- end }}

@@ -974,3 +974,63 @@ def test_server_network_policy_rejects_invalid_allowed_ports(needs_helm):
     )
     assert result.returncode != 0
     assert "allowedPorts" in result.stderr
+
+
+# ── the memory gateway preview (ADR 0095, #671) ──
+def test_memory_gateway_is_off_by_default(needs_helm):
+    _, _, env = _server(_render())
+    assert "FABRIKANT_MEMORY_GATEWAY_URL" not in env
+    assert "FABRIKANT_MEMORY_GATEWAY_TOKEN" not in env
+
+
+def test_memory_gateway_sets_url_and_token_secret_reference(needs_helm):
+    objects = _render(
+        "--set",
+        K8S + ",memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token",
+    )
+    _, _, env = _server({"Deployment": objects["Deployment"]})
+    assert env["FABRIKANT_MEMORY_GATEWAY_URL"] == "http://steps-fabrikant-steps-memory-gateway.steps.svc:8767"
+    assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+        "secretKeyRef": {"name": "gw-token", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+    }
+    pod = objects["Deployment"]["spec"]["template"]["spec"]
+    assert "gw-token" in json.dumps(pod)
+    assert not any(v == "gw-token" for item in pod["containers"][0]["env"] for v in item.values())
+
+
+def test_memory_gateway_token_can_come_from_existing_secret(needs_helm):
+    objects = _render("--set", K8S + ",existingSecret=env-secret,memoryGateway.enabled=true")
+    _, _, env = _server({"Deployment": objects["Deployment"]})
+    assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+        "secretKeyRef": {"name": "env-secret", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+    }
+
+
+def test_memory_gateway_needs_a_secret_reference(needs_helm):
+    result = _helm("template", "fabrikant", str(CHART), "--set", K8S + ",memoryGateway.enabled=true")
+    assert result.returncode != 0 and "tokenSecret" in result.stderr
+
+
+def test_memory_gateway_admits_only_the_gateway_in_the_server_network_policy(needs_helm):
+    objects = _render_all(
+        "--set",
+        K8S + ",networkPolicy.enabled=true,networkPolicy.apiServerAddresses={10.0.0.1},"
+        "memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token",
+    )
+    [policy] = [o for o in objects if o["kind"] == "NetworkPolicy"]
+    ingress = policy["spec"]["ingress"]
+    assert ingress[0]["from"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}}]
+    assert ingress[1] == {
+        "from": [
+            {
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "steps"}},
+                "podSelector": {
+                    "matchLabels": {
+                        "fabrikant.dev/installation": "default",
+                        "fabrikant.dev/component": "memory-gateway",
+                    }
+                },
+            }
+        ],
+        "ports": [{"protocol": "TCP", "port": 8321}],
+    }
