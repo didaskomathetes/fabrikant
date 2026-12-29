@@ -771,6 +771,10 @@ $("#detail").addEventListener("click", onDetailClick);
 $("#graphctx").addEventListener("click", onGraphCtxClick);
 $("#schedpanel").addEventListener("click", onSchedClick);
 $("#inbox").addEventListener("click", onInboxClick);
+$("#runlog").addEventListener("click", (e) => {
+  const el = e.target.closest("[data-trace-step]");
+  if (el) openTraceStep(el.dataset.traceStep);
+});
 $("#runactions").addEventListener("click", (e) => {
   const el = e.target.closest("[data-act=run-resume]");
   if (el) { void resumeDecidedRun(el.dataset.project, el.dataset.run); return; }

@@ -545,6 +545,71 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     assert "/tmp/report.md" in page.eval_on_selector("#runlog .trace-artifact", "el => el.textContent")
 
 
+def test_trace_groups_events_by_step_and_collapses(page, fabrikant_home):
+    """#260: trace events sit inside their step; steps collapse, the running step is open, review
+    rounds show their round in the header, and the overview jumps to the step's trace header."""
+    from fabrikant import sessionlog
+
+    rid = "20260101T000001Z-uitest-trace-steps"
+    put_run(
+        "uitest",
+        {
+            "id": rid,
+            "project": "uitest",
+            "loop": "lint",
+            "status": "running",
+            "trigger": "manual",
+            "started": "2026-01-01T00:00:00Z",
+            "steps": [
+                {"name": "first", "type": "agent", "status": "pass", "duration_s": 2.0},
+                {"name": "review · round 2", "type": "agent", "status": "running"},
+            ],
+        },
+    )
+    lg = sessionlog.SessionLog(rid, "uitest", "lint")
+    lg.start()
+    lg.event("step_start", step_name="first", step_type="agent")
+    lg.event("prompt", step_name="first", step_type="agent", text="first prompt")
+    lg.event("tool_call", step_name="first", step_type="agent", tool={"name": "bash", "cmd": "echo hi"})
+    lg.event("message", step_name="first", step_type="agent", text="first answer")
+    lg.event("step_done", step_name="first", step_type="agent", status="pass", duration_s=2.0)
+    lg.event("step_start", step_name="review · round 2", step_type="agent")
+    lg.event("prompt", step_name="review · round 2", step_type="agent", text="round two prompt")
+
+    _select_project(page)
+    _open_run(page, rid)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.click('#runtabs [data-tab="trace"]')
+    page.wait_for_function("document.querySelectorAll('#runlog .trace-step').length === 2")
+    first = page.locator('#runlog .trace-step[data-step="first"]')
+    second = page.locator('#runlog .trace-step[data-step="review · round 2"]')
+    # Each event is inside its own step; the first finished step is collapsed, the running one open.
+    assert first.locator(".trace-event").count() == 3
+    assert second.locator(".trace-event").count() == 1
+    assert first.get_attribute("open") is None
+    assert second.get_attribute("open") is not None
+    assert not first.locator(".trace-events").is_visible()
+    assert second.locator(".trace-events").is_visible()
+    # Header shows name, type, round, status and duration.
+    head = first.locator(".trace-stephead").inner_text()
+    assert "first" in head and "[agent]" in head and "2s" in head
+    assert first.locator(".trace-status").inner_text().strip()
+    assert second.locator(".trace-stepname").inner_text() == "review"
+    assert "2" in second.locator(".trace-round").inner_text()
+    # Collapsing/expanding hides and shows the step's events.
+    first.locator(".trace-stephead").click()
+    assert first.locator(".trace-events").is_visible()
+    first.locator(".trace-stephead").click()
+    assert not first.locator(".trace-events").is_visible()
+    # The overview step is an anchor into the trace header (opens the step).
+    page.click('#runtabs [data-tab="overview"]')
+    page.click('#runlog .runstep[data-trace-step="first"]')
+    page.wait_for_function(
+        "() => document.querySelector('#runtabs [data-tab=trace]').classList.contains('active')"
+        " && document.querySelector('#runlog .trace-step[data-step=first]')?.open"
+    )
+
+
 def test_run_log_live_update_and_follow_toggle(page, fabrikant_home):
     """New log lines of a running run appear without a reload; "follow" controls auto-scroll."""
     rid = "20260103T000000Z-uitest-live"

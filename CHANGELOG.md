@@ -67,6 +67,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- The trace view groups each step's prompt, tool calls and messages into a collapsible step header (name, type,
+  round, status, duration); the running step is open, review rounds show their round, and clicking a step in the
+  overview or log step bar jumps to its trace header (#260).
+
 - Run logs under the `database` store (`FABRIKANT_RUN_LOG_STORE=database`, the default on Kubernetes) fall back to
   legacy log files at the `file` store location (`FABRIKANT_RUN_LOG_DIR`, or the runs directory by default) while
   no database log exists, so pre-upgrade logs stay readable from the API, UI and live stream. The first append
