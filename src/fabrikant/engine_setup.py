@@ -116,6 +116,9 @@ class _Run:
     checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
     agent_sessions: list[str] = field(default_factory=list)  # agent session ids across a pause (ADR 0075, #141)
     restored_checkpoints: dict[str, str] = field(default_factory=dict)  # checkpoint ctx vars restored on resume
+    # Record-slot offset on a legacy resume whose paused step was anchored at another loop index (#67):
+    # loop step k (0-based) reads/writes record["steps"][k + step_offset].
+    step_offset: int = 0
 
 
 def _persist(project: str, run_id: str, record: dict) -> None:
@@ -228,7 +231,7 @@ def _resume_record(
     if record.get("waiting_step") == step_run.TIER_STEP:
         start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
     elif not restored_snapshot:
-        start_i = _anchor_resume_index(loop, record, start_i, start.loop_name)
+        start_i = _anchor_resume_index(loop, record, start_i, start.loop_name, spec)
     return record, start_i, expected_status
 
 
@@ -324,17 +327,21 @@ def _paused_step_name(record: dict, fallback_i: int) -> str:
     return ""
 
 
-def _anchor_resume_index(loop: dict, record: dict, fallback_i: int, loop_name: str) -> int:
+def _anchor_resume_index(loop: dict, record: dict, fallback_i: int, loop_name: str, spec: dict | None = None) -> int:
     """Zero-based index of the paused step in the loop's current steps, matched by name.
 
     A legacy record (no spec snapshot) resumes against the current spec: an index could skip later
-    steps after an earlier step was removed (issue #67). A missing or ambiguous name fails clearly
-    instead of guessing. Records without a paused-step name keep the old index fallback."""
+    steps after an earlier step was removed (issue #67). If the spec is unchanged the recorded index
+    stays valid. Otherwise only explicit step names are anchors: a positional ``step-N`` name would
+    match a different unnamed step after a removal. A missing or ambiguous name fails clearly instead
+    of guessing. Records without a paused-step name keep the old index fallback."""
+    if spec is not None and record.get("spec_hash") and record["spec_hash"] == _spec_hash(spec):
+        return fallback_i
     name = _paused_step_name(record, fallback_i)
     if not name:
         return fallback_i
     steps = loop.get("steps") or []
-    matches = [i for i, step in enumerate(steps) if step.get("name", f"step-{i + 1}") == name]
+    matches = [i for i, step in enumerate(steps) if step.get("name") == name]
     if len(matches) == 1:
         return matches[0]
     if not matches:

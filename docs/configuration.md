@@ -428,8 +428,9 @@ for a neighbour file a named script loads). Nothing else is stored and the spec 
 a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from
 there instead of the server's spec directory, and a resumed run always continues with its snapshot, never with
 a meanwhile-changed spec.
-A record paused before snapshots existed resumes against the current spec, anchoring the paused step by name
-(a removed or ambiguous paused step fails with a conflict message instead of skipping steps). A named file that
+A record paused before snapshots existed resumes against the current spec, anchoring the paused step by its explicit
+name (an unnamed paused step in a changed spec, or a removed or ambiguous paused step, fails with a conflict
+message instead of skipping steps). A named file that
 cannot be part of the snapshot is refused at load/`fabrikant validate` time with an error naming the file and the step, instead of failing in a pod: a missing
 `prompt_file` or `snapshot_files` entry (in any loop — the spec is invalid until it exists next to the spec or
 via the installation/package fallbacks for prompts), an absolute `prompt_file` outside the spec directory (and

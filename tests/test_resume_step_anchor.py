@@ -31,6 +31,18 @@ def _drop_snapshot(run_id: str) -> None:
         conn.execute(delete(spec_snapshots).where(spec_snapshots.c.run_id == run_id))
 
 
+def _unnamed_steps(tmp_path, name: str, *, include_first: bool = True, gate_after: bool = False) -> str:
+    parts = []
+    if include_first:
+        parts.append(f"- name: first\n  type: shell\n  cmd: touch {tmp_path}/{name}-first\n")
+    parts.append(f"- type: shell\n  cmd: touch {tmp_path}/{name}-gated\n  approval_when:\n    label: [close]\n")
+    after = f"- type: shell\n  cmd: touch {tmp_path}/{name}-after\n"
+    if gate_after:
+        after += "  approval_when:\n    label: [close]\n"
+    parts.append(after)
+    return "".join(parts)
+
+
 def _steps(tmp_path, name: str, *, include_first: bool = True, include_gated: bool = True) -> str:
     parts = []
     if include_first:
@@ -58,6 +70,52 @@ def test_legacy_resume_after_removed_earlier_step_runs_paused_and_later_steps(ru
     assert resumed["status"] == "pass"
     assert (tmp_path / f"{name}-gated").exists()
     assert (tmp_path / f"{name}-after").exists()
+    assert [(s.get("name"), s["status"]) for s in resumed["steps"]] == [
+        ("first", "pass"),
+        ("gated", "pass"),
+        ("after", "pass"),
+    ]
+
+
+def test_legacy_resume_unnamed_paused_step_conflicts_when_earlier_step_removed(
+    runs_dir, projects_dir, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    name = "anchor_unnamed_changed"
+    _write_spec(projects_dir, tmp_path, name, _unnamed_steps(tmp_path, name, gate_after=True))
+    paused = run_loop(name, "s", initial_vars={"label": "close"})
+    assert paused["status"] == "needs_approval" and paused["waiting_step"] == "step-2"
+    _drop_snapshot(paused["id"])
+
+    _write_spec(projects_dir, tmp_path, name, _unnamed_steps(tmp_path, name, include_first=False, gate_after=True))
+    approve_gate(name, paused["id"])
+    with pytest.raises(SetupError) as exc:
+        run_loop(name, "s", resume_id=paused["id"])
+
+    message = str(exc.value)
+    assert "Resume conflict" in message and "step-2" in message and "s" in message
+    assert not (tmp_path / f"{name}-gated").exists()
+    assert not (tmp_path / f"{name}-after").exists()
+
+
+def test_legacy_resume_unnamed_paused_step_keeps_index_when_spec_unchanged(runs_dir, projects_dir, tmp_path):
+    name = "anchor_unnamed_unchanged"
+    _write_spec(projects_dir, tmp_path, name, _unnamed_steps(tmp_path, name))
+    paused = run_loop(name, "s", initial_vars={"label": "close"})
+    assert paused["status"] == "needs_approval" and paused["waiting_step"] == "step-2"
+    _drop_snapshot(paused["id"])
+
+    approve_gate(name, paused["id"])
+    resumed = run_loop(name, "s", resume_id=paused["id"])
+
+    assert resumed["status"] == "pass"
+    assert (tmp_path / f"{name}-gated").exists()
+    assert (tmp_path / f"{name}-after").exists()
+    assert [(s.get("name"), s["status"]) for s in resumed["steps"]] == [
+        ("first", "pass"),
+        ("step-2", "pass"),
+        ("step-3", "pass"),
+    ]
 
 
 def test_legacy_resume_fails_clearly_when_paused_step_was_removed(runs_dir, projects_dir, tmp_path, monkeypatch):
@@ -138,6 +196,50 @@ def test_legacy_resume_keeps_earlier_tolerated_failure_after_step_removed(runs_d
     approve_gate(name, paused["id"])
     resumed = run_loop(name, "s", resume_id=paused["id"])
     assert resumed["status"] == "fail"
+    assert [(s.get("name"), s["status"]) for s in resumed["steps"]] == [
+        ("red", "fail"),
+        ("gated", "pass"),
+    ]
+
+
+def test_legacy_resume_keeps_tolerated_failure_across_two_gates(runs_dir, projects_dir, tmp_path):
+    name = "anchor_two_gates"
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        name,
+        "- name: a\n  type: shell\n  cmd: 'true'\n"
+        "- name: g1\n  type: shell\n  cmd: 'exit 1'\n  gate: false\n"
+        "  approval_when:\n    label: [close]\n"
+        "- name: b\n  type: shell\n  cmd: 'true'\n"
+        "- name: g2\n  type: shell\n  cmd: 'true'\n  approval_when:\n    label: [close]\n",
+    )
+    paused = run_loop(name, "s", initial_vars={"label": "close"})
+    assert paused["status"] == "needs_approval" and paused["waiting_step"] == "g1"
+    _drop_snapshot(paused["id"])
+
+    _write_spec(
+        projects_dir,
+        tmp_path,
+        name,
+        "- name: g1\n  type: shell\n  cmd: 'exit 1'\n  gate: false\n"
+        "  approval_when:\n    label: [close]\n"
+        "- name: b\n  type: shell\n  cmd: 'true'\n"
+        "- name: g2\n  type: shell\n  cmd: 'true'\n  approval_when:\n    label: [close]\n",
+    )
+    approve_gate(name, paused["id"])
+    first_resume = run_loop(name, "s", resume_id=paused["id"])
+    assert first_resume["status"] == "needs_approval" and first_resume["waiting_step"] == "g2"
+
+    approve_gate(name, paused["id"])
+    final = run_loop(name, "s", resume_id=paused["id"])
+    assert final["status"] == "fail"
+    assert [(s.get("name"), s["status"]) for s in final["steps"]] == [
+        ("a", "pass"),
+        ("g1", "fail"),
+        ("b", "pass"),
+        ("g2", "pass"),
+    ]
 
 
 def test_resume_anchor_helpers_fall_back_without_a_recorded_paused_step():

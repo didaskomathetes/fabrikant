@@ -654,7 +654,12 @@ def _gate_before_step(rn: _Run, step: dict, i: int, resuming: bool, start_i: int
         if (reused := _reused_gate_approval(rn, approval, step_index=i, when=when)) is not None:
             _apply_reused_approval(rn, reused, approval)
         else:
-            _set_step_record(rn.record, i, {"name": sname, "type": step["type"], "status": "waiting"})
+            _set_step_record(
+                rn.record,
+                i,
+                {"name": sname, "type": step["type"], "status": "waiting"},
+                offset=getattr(rn, "step_offset", 0),
+            )
             return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
     grant = _grant_decision(rn, sname, resumed=resumed_step)
     if grant is not _Grant.GO:
@@ -688,7 +693,7 @@ def _execute_and_apply_outcome(rn: _Run, loop: dict, step: dict, i: int) -> tupl
     # the error is noted, the loop continues, the run ends as fail.
     if step.get("gate", True):
         record["status"] = _ABORT_STATUS[outcome]
-        rn.aborted_by = i - 1
+        rn.aborted_by = i - 1 + getattr(rn, "step_offset", 0)
         return "stop", False
     return "continue", True
 
@@ -1170,7 +1175,19 @@ def _run_loop(
     log, emit = _run_log(project_name, loop_name, start.trigger, run_id, record)
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.
-    rn = _Run(spec, project_name, start.trigger, run_id, run_dir, record, log, emit, worktree=with_worktree)
+    recorded_i = _resume_point(record["steps"]) if start.resume_id else start_i
+    rn = _Run(
+        spec,
+        project_name,
+        start.trigger,
+        run_id,
+        run_dir,
+        record,
+        log,
+        emit,
+        worktree=with_worktree,
+        step_offset=recorded_i - start_i if start.resume_id else 0,
+    )
     for line in notes:
         emit(line)
     paused = _execute_run(rn, spec, loop, start, start_i, record, log, emit)
