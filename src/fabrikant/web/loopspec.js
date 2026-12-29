@@ -257,7 +257,7 @@ function formatRun(rec) {
     out += `<div class="runstep ${esc(s.status)}">
       <span class="rsicon">${STEP_ICONS[s.status] || "✖"}</span>
       <span class="rsname">${esc(s.name)}</span>
-      <span class="rstype">[${esc(s.type)}]</span>${kindBadge(s, FAILED_STEP_STATUSES)}${verdictBadge(s)}
+      <span class="rstype">[${esc(s.type)}]</span>${kindBadge(s, FAILED_STEP_STATUSES)}${timeoutReasonBadge(s)}${verdictBadge(s)}
       ${s.duration_s ? `<span class="rsdur">${s.duration_s}s</span>` : ""}
       <span class="rssummary">${esc(s.summary || "")}</span>
       ${s.output ? `<pre class="rsoutput">${esc(s.output.slice(-3000))}</pre>` : ""}
@@ -265,6 +265,15 @@ function formatRun(rec) {
   }
   if (rec.error) out += `<div class="runerr">${esc(t("run.error", { error: rec.error }))}</div>`;
   return out;
+}
+
+function timeoutReasonBadge(s) {
+  if (!s || s.status !== "timeout" || !s.timeout_reason) return "";
+  const key = `run.timeoutReason.${s.timeout_reason}`;
+  const label = tOr(key, s.timeout_reason);
+  const running = (s.progress && (s.progress.running_nodeids || s.progress.running_tests)) || [];
+  const title = running.length ? ` title="${esc(running.join(", "))}"` : "";
+  return `<span class="badge timeout-reason"${title}>${esc(label)}</span>`;
 }
 
 // Show a run record in the panel (tab "overview"). Stores the record for the
