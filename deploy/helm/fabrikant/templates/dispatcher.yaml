@@ -91,6 +91,12 @@ there (#797.2). */ -}}
   (dict "name" "FABRIKANT_MEMORY_GATEWAY_URL" "value" (include "fabrikant.memoryGatewayUrl" .))) }}
 {{- end }}
 {{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_ENV" ($runJobEnv | toJson) }}
+{{- with .Values.extraVolumes }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES" (toJson .) }}
+{{- end }}
+{{- with .Values.extraVolumeMounts }}
+{{- $_ := set $managed "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS" (toJson .) }}
+{{- end }}
 {{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) }}
 {{- if (.Values.memoryGateway).enabled }}
 {{- $reserved = concat $reserved (list "FABRIKANT_MEMORY_GATEWAY_URL" "FABRIKANT_MEMORY_GATEWAY_TOKEN") }}
@@ -213,6 +219,9 @@ spec:
               mountPath: /etc/fabrikant/db-ca
               readOnly: true
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       affinity:
         {{- include "fabrikant.affinity" (dict
           "user" .Values.affinity
@@ -233,6 +242,9 @@ spec:
             secretName: {{ .Values.database.tls.caSecret }}
             items:
               - {key: {{ .Values.database.tls.caKey }}, path: ca.crt}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
 ---
 # The dispatcher serves nothing: without an ingress rule, this NetworkPolicy denies all ingress to its pods.

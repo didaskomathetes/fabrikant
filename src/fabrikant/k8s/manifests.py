@@ -34,6 +34,8 @@ from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
 from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label, step_label
 from .settings import (
+    RUN_JOB_CA_VOLUME,
+    RUN_JOB_DATA_VOLUME,
     RUN_JOB_IMAGE_VAR,
     K8sSettings,
     SecretEnvRef,
@@ -64,9 +66,6 @@ RUN_JOB_COMMAND = ["fabrikant"]
 RUN_JOB_ARGS = ["run-job"]
 #: Mount point of the database CA Secret of a run Job pod (mirrors the chart's ``PGSSLROOTCERT`` path).
 RUN_JOB_CA_DIR = "/etc/fabrikant/db-ca"
-RUN_JOB_CA_VOLUME = "db-ca"
-#: Name of the data PersistentVolumeClaim volume of a run Job pod (mounted when configured).
-RUN_JOB_DATA_VOLUME = "data"
 #: Topology key of the run Job pod affinity: nodes are identified by hostname.
 RUN_JOB_AFFINITY_TOPOLOGY_KEY = "kubernetes.io/hostname"
 
@@ -351,7 +350,9 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
     ``FABRIKANT_AGENT_ENV_EXTRA`` when :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_secret_name`
     names the Secret that carries them; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_ca`
     mounts the database CA certificate read-only, and :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_volume`
-    mounts the shared data PersistentVolumeClaim.
+    mounts the shared data PersistentVolumeClaim; :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_extra_volumes`
+    and :attr:`~fabrikant.k8s.settings.K8sSettings.run_job_extra_volume_mounts` add the chart's extra volumes
+    and mounts (e.g. a GitHub App private key or env file).
 
     Raises:
         SettingsError: ``settings.run_job_image`` is empty."""
@@ -406,6 +407,10 @@ def run_job(settings: K8sSettings, request: RunRequest, host: Mapping[str, str] 
                 },
             }
         )
+    if settings.run_job_extra_volumes:
+        volumes.extend(dict(volume) for volume in settings.run_job_extra_volumes)
+    if settings.run_job_extra_volume_mounts:
+        volume_mounts.extend(dict(mount) for mount in settings.run_job_extra_volume_mounts)
     if volume_mounts:
         container["volumeMounts"] = volume_mounts
         pod_spec["volumes"] = volumes

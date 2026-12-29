@@ -337,6 +337,55 @@
           "maximum": 65535
         }
       }
+    },
+    "extraVolumes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "not": {
+              "enum": [
+                "data",
+                "tmp",
+                "db-ca"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "extraVolumeMounts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "mountPath"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "not": {
+              "const": "tmp"
+            }
+          },
+          "mountPath": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^/.+",
+            "not": {
+              "pattern": "(^|/)\\.\\.(/|$)"
+            }
+          }
+        }
+      }
     }
   }
 }

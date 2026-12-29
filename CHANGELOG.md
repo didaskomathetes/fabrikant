@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The `fabrikant` Helm chart mounts extra key and env files into the server and dispatcher pods (and passes
+  them to the run Job pods) with `extraVolumes` and `extraVolumeMounts` (#358); both default to empty, so the
+  rendered manifests are unchanged, and the chart README documents mounting a GitHub App private key and a
+  project `github_env_file`.
 - Hosting port: `Issue.author` carries the login of the issue writer on GitHub and GitLab, and
   `Provider.authenticated_login` reports the provider's own login also for a GitHub App installation token when
   the token came from the role's configured App (otherwise unknown); unknown logins never compare equal
