@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -33,6 +34,12 @@ log = logging.getLogger("fabrikant.trigger_health")
 REPO_ALERTS_KEY = "_repo_alerts"
 # Stale-state TTL (ADR 0077): outages of removed/renamed projects end after this.
 ALERT_TTL = timedelta(days=30)
+# Project-spec setting for an opt-in reminder during a long outage (e.g. ``7d``); off by default.
+REMINDER_SETTING = "trigger_degraded_reminder"
+# Reserved top-level key of the state file: last reminder (or initial alert) per repo.
+REPO_REMINDERS_KEY = "_repo_reminders"
+_REMINDER_UNITS_S = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
+_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw]?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -60,6 +67,31 @@ class DegradedTrigger:
 def state_path() -> Path:
     """Location of the persisted trigger-health state."""
     return config.STATE_DIR / "trigger-health.json"
+
+
+def parse_reminder(value: object) -> timedelta | None:
+    """Parse the opt-in long-outage reminder interval (``7d``, ``12h``, seconds).
+
+    Unset/empty, zero and invalid values disable the reminder; an invalid value
+    logs a warning naming the setting. Negative values are invalid too."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raw = ""
+    elif isinstance(value, (int, float)):
+        raw = str(value)
+    else:
+        raw = str(value).strip()
+    if not raw:
+        return None
+    match = _DURATION_RE.match(raw)
+    seconds = float(match.group(1)) * _REMINDER_UNITS_S[match.group(2) or "s"] if match else None
+    if seconds is None or seconds < 0 or seconds == float("inf"):
+        log.warning("invalid %s setting %r; long-outage reminder stays off", REMINDER_SETTING, value)
+        return None
+    if seconds == 0:
+        return None
+    return timedelta(seconds=seconds)
 
 
 def auth_status(error: BaseException | None) -> int | None:
@@ -106,14 +138,23 @@ def _prune(data: dict[str, dict]) -> dict[str, dict]:
     """
     cutoff = (datetime.now(UTC) - ALERT_TTL).isoformat(timespec="seconds")
     out: dict[str, dict] = {}
+    fresh_alerts: dict[str, str] = {}
     for k, v in data.items():
         if k == REPO_ALERTS_KEY:
             # Per-repo TTL: drop only the stale repo-alerts, keep the fresh ones (a project's
             # removal ends its alerts after the TTL, not the whole repo-alert memory).
             if isinstance(v, dict):
-                out[k] = {repo: t for repo, t in v.items() if isinstance(t, str) and t > cutoff}
+                fresh_alerts = {repo: t for repo, t in v.items() if isinstance(t, str) and t > cutoff}
+                out[k] = fresh_alerts
+        elif k == REPO_REMINDERS_KEY:
+            continue  # pruned with the repo-alerts below
         elif _last_update(v) > cutoff:
             out[k] = v
+    reminders = data.get(REPO_REMINDERS_KEY)
+    if isinstance(reminders, dict):
+        out[REPO_REMINDERS_KEY] = {
+            repo: t for repo, t in reminders.items() if repo in fresh_alerts and isinstance(t, str)
+        }
     return out
 
 
@@ -141,8 +182,15 @@ def _entry(
     )
 
 
-def record_failure(project: str, loop: str, trigger: str, repo: str, status: int) -> bool:
-    """Record a 401/403 poll failure; return ``True`` when an alert is due.
+def record_failure(
+    project: str,
+    loop: str,
+    trigger: str,
+    repo: str,
+    status: int,
+    reminder: timedelta | None = None,
+) -> bool:
+    """Record a 401/403 poll failure; return ``True`` when an alert or reminder is due.
 
     The broken thing is the repo's credential, not the loop: the alert is deduped
     **per repo** — the first degraded loop of an outage returns ``True`` (one alert
@@ -150,14 +198,35 @@ def record_failure(project: str, loop: str, trigger: str, repo: str, status: int
     is still recorded, so the UI shows every affected trigger. Repeated failures
     update ``status``, refresh ``updated_at`` and the repo-alert memory without a
     new alert, so an ongoing outage never expires while it keeps failing.
+
+    With ``reminder`` configured, an ongoing outage returns ``True`` again once
+    that interval has passed since the last alert/reminder; ``None`` (default)
+    keeps the reminder off.
     """
     key = _key(project, loop, trigger)
-    now = datetime.now(UTC).isoformat(timespec="seconds")
+    now_dt = datetime.now(UTC)
+    now = now_dt.isoformat(timespec="seconds")
     with _lock:
         data = _load()
         alerts = data.setdefault(REPO_ALERTS_KEY, {})
+        reminders = data.setdefault(REPO_REMINDERS_KEY, {})
         new_alert = repo not in alerts
         alerts[repo] = now  # keep the alert memory alive while this repo keeps failing
+        last_reminder = reminders.get(repo)
+        if not isinstance(last_reminder, str) or not last_reminder:
+            reminders[repo] = now
+            last_reminder = now
+        remind = False
+        if not new_alert and reminder is not None:
+            try:
+                last_dt = datetime.fromisoformat(last_reminder)
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=UTC)
+            except ValueError:
+                last_dt = now_dt
+            if now_dt - last_dt >= reminder:
+                reminders[repo] = now
+                remind = True
         raw = data.get(key)
         if raw is not None:
             try:
@@ -174,10 +243,10 @@ def record_failure(project: str, loop: str, trigger: str, repo: str, status: int
                 entry = _entry(project, loop, trigger, repo, status, now, now)
             data[key] = entry.to_dict()
             _persist(data)
-            return False
+            return remind
         data[key] = _entry(project, loop, trigger, repo, status, now, now).to_dict()
         _persist(data)
-        return new_alert
+        return new_alert or remind
 
 
 def record_success(project: str, loop: str, trigger: str) -> bool:
@@ -192,10 +261,12 @@ def record_success(project: str, loop: str, trigger: str) -> bool:
             return False
         repo = str(data[key].get("repo", ""))
         del data[key]
+        reserved = (REPO_ALERTS_KEY, REPO_REMINDERS_KEY)
         if repo and not any(
-            isinstance(v, dict) and v.get("repo") == repo for k, v in data.items() if k != REPO_ALERTS_KEY
+            isinstance(v, dict) and v.get("repo") == repo for k, v in data.items() if k not in reserved
         ):
             data.get(REPO_ALERTS_KEY, {}).pop(repo, None)
+            data.get(REPO_REMINDERS_KEY, {}).pop(repo, None)
         _persist(data)
         return True
 
@@ -206,7 +277,7 @@ def entries(project: str | None = None) -> list[DegradedTrigger]:
         data = _load()
     out: list[DegradedTrigger] = []
     for key, raw in data.items():
-        if key == REPO_ALERTS_KEY:  # repo-alert memory, not an outage entry
+        if key in (REPO_ALERTS_KEY, REPO_REMINDERS_KEY):  # repo-alert memory, not an outage entry
             continue
         try:
             entry = DegradedTrigger(

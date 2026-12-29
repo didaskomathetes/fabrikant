@@ -441,15 +441,17 @@ class PollMixin:
         """Report a failed trigger poll; 401/403 additionally marks the project degraded.
 
         The poll interval already throttles this to once per interval. The state
-        change and its alert happen only when the outage is new (`record_failure`
-        returns ``False`` on every further failed poll)."""
+        change and its alert happen only when the outage is new (or when the opt-in
+        `trigger_degraded_reminder` interval is due; `record_failure` returns
+        ``False`` on every other failed poll)."""
         status = trigger_health.auth_status(error)
         if status is None:
             _logger.warning("%s poll %s failed: %s", trigger, repo, error)
             return
-        new_outage = trigger_health.record_failure(name, lname, trigger, repo, status)
+        reminder = trigger_health.parse_reminder(spec.get(trigger_health.REMINDER_SETTING))
+        alert_due = trigger_health.record_failure(name, lname, trigger, repo, status, reminder=reminder)
         _logger.warning("%s poll %s failed: HTTP %s", trigger, repo, status)
-        if new_outage:
+        if alert_due:
             _logger.warning("%s degraded: %s rejected %s with HTTP %s", name, trigger, repo, status)
             self._notify_outage(spec, name, lname, trigger, repo, status)
 
