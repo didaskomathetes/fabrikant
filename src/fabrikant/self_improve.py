@@ -35,6 +35,8 @@ MAX_SUGGESTIONS = 3
 DEFAULT_FOLLOWUPS = 3
 #: Default relative directory inside the worktree/session for export and suggestions.
 SESSION_DIR = f"{config.HARNESS_DIR}/self-improve"
+#: Host-only directory (never carried into the sandbox) with the trusted run-id list for publish.
+PRIVATE_SESSION_DIR = f"{config.HARNESS_PRIVATE_DIR}/self-improve"
 #: Files export writes into the output directory.
 EXPORT_RUNS = "runs.json"
 EXPORT_RUNNING = "running.json"
@@ -238,8 +240,8 @@ def _aggregates(runs: list[Run]) -> dict[str, Any]:
 def _active_memories(project: str) -> list[dict[str, Any]]:
     try:
         versions = memory_store().active(project)
-    except Exception:  # memory tables unavailable in a bare fixture store
-        return []
+    except Exception as e:
+        raise SelfImproveError(t("self_improve.memories_unavailable", error=str(e)[:200])) from e
     return [
         {
             "memory_id": v.memory_id,
@@ -278,15 +280,19 @@ def _project_info(project: str) -> dict[str, Any]:
     return info
 
 
-def _followups(out_dir_root: Path, limit: int) -> list[dict[str, Any]]:
+def _followups(out_dir_root: Path, limit: int, project: str) -> list[dict[str, Any]]:
     if not out_dir_root.is_dir():
         return []
     files = sorted(out_dir_root.glob("*.suggestions.json"), key=lambda p: (p.name, p.stat().st_mtime), reverse=True)
     out: list[dict[str, Any]] = []
-    for path in files[:limit]:
+    for path in files:
+        if len(out) >= limit:
+            break
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("project") != project:
             continue
         out.append({"file": path.name, "data": data})
     return out
@@ -294,6 +300,15 @@ def _followups(out_dir_root: Path, limit: int) -> list[dict[str, Any]]:
 
 def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _sibling_private_dir(session_dir: Path) -> Path:
+    """Map ``<root>/.fabrikant-session/…`` to the host-only ``<root>/.fabrikant-harness/…`` sibling."""
+    parts = session_dir.parts
+    if config.HARNESS_DIR in parts:
+        idx = parts.index(config.HARNESS_DIR)
+        return Path(*parts[:idx], config.HARNESS_PRIVATE_DIR, *parts[idx + 1 :])
+    return Path(PRIVATE_SESSION_DIR)
 
 
 def export_project(
@@ -304,8 +319,12 @@ def export_project(
     followups: int = DEFAULT_FOLLOWUPS,
     now: datetime | None = None,
     data_dir: Path | None = None,
+    private_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Write the self-improve export files into ``out_dir``; returns a short manifest."""
+    """Write the self-improve export files into ``out_dir``; returns a short manifest.
+
+    Also writes the trusted run-id list into the host-only ``private_dir`` (default
+    ``.fabrikant-harness/self-improve`` relative to the workdir), which publish validates against."""
     if runs_limit < 1:
         raise SelfImproveError(t("self_improve.runs_limit_positive"))
     now = now or datetime.now().astimezone()
@@ -319,12 +338,15 @@ def export_project(
         EXPORT_KPIS: kpis.kpi_report(all_runs),
         EXPORT_MEMORIES: {"project": project, "memories": _active_memories(project)},
         EXPORT_PROJECT: _project_info(project),
-        EXPORT_FOLLOWUPS: {"files": _followups((data_dir or config.DATA_DIR) / "self-improve", followups)},
+        EXPORT_FOLLOWUPS: {"files": _followups((data_dir or config.DATA_DIR) / "self-improve", followups, project)},
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     for name, value in exports.items():
         _write_json(out_dir / name, value)
     (out_dir / EXPORT_PROMETHEUS).write_text(kpis.render_prometheus(all_runs) + "\n", encoding="utf-8")
+    trusted = private_dir or _sibling_private_dir(out_dir.parent)
+    trusted.mkdir(parents=True, exist_ok=True)
+    _write_json(trusted / EXPORT_RUNS, {"project": project, "runs": [{"id": run.id} for run in window]})
     return {"files": [*sorted(exports), EXPORT_PROMETHEUS], "runs": len(window), "running": len(running)}
 
 
@@ -339,12 +361,14 @@ def _present(value: Any) -> bool:
     )
 
 
-def _known_run_ids(export_dir: Path) -> set[str]:
-    path = export_dir / EXPORT_RUNS
+def _known_run_ids(run_ids_dir: Path) -> set[str]:
+    path = run_ids_dir / EXPORT_RUNS
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise SelfImproveError(t("self_improve.export_unreadable", path=path, error=str(e)[:200])) from e
+    if not isinstance(data, dict):
+        raise SelfImproveError(t("self_improve.export_unreadable", path=path, error="not an object"))
     return {str(run["id"]) for run in data.get("runs", []) if isinstance(run, dict) and run.get("id")}
 
 
@@ -387,12 +411,13 @@ def publish_suggestions(
     project: str,
     run_id: str,
     suggestions_path: Path,
-    export_dir: Path,
+    private_dir: Path | None = None,
     *,
     out_dir: Path | None = None,
     max_suggestions: int = MAX_SUGGESTIONS,
 ) -> dict[str, Any]:
-    """Validate the agent's suggestions and write ``<run_id>.suggestions.{json,md}``."""
+    """Validate the agent's suggestions against the host-only run-id list and write
+    ``<run_id>.suggestions.{json,md}``."""
     if not valid_run_id(run_id):
         raise SelfImproveError(t("self_improve.invalid_run_id", run_id=run_id))
     try:
@@ -403,7 +428,7 @@ def publish_suggestions(
         ) from e
     if not isinstance(raw, dict):
         raise SelfImproveError(t("self_improve.suggestions_not_object"))
-    run_ids = _known_run_ids(export_dir)
+    run_ids = _known_run_ids(private_dir or _sibling_private_dir(suggestions_path.parent))
     followups = (
         [f for f in raw.get("followups", []) if _followup_ok(f)] if isinstance(raw.get("followups"), list) else []
     )
@@ -412,7 +437,7 @@ def publish_suggestions(
     dropped = len(suggestions_raw) - len(suggestions)
     target = out_dir or config.DATA_DIR / "self-improve"
     target.mkdir(parents=True, exist_ok=True)
-    payload = {"followups": followups, "suggestions": suggestions}
+    payload = {"project": project, "run_id": run_id, "followups": followups, "suggestions": suggestions}
     json_path = target / f"{run_id}.suggestions.json"
     md_path = target / f"{run_id}.suggestions.md"
     _write_json(json_path, payload)

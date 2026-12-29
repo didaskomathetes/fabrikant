@@ -12,14 +12,25 @@ import sys
 from pathlib import Path
 
 from fabrikant.i18n import t
-from fabrikant.self_improve import MAX_SUGGESTIONS, SESSION_DIR, SelfImproveError, publish_suggestions
+from fabrikant.self_improve import (
+    MAX_SUGGESTIONS,
+    PRIVATE_SESSION_DIR,
+    SESSION_DIR,
+    SelfImproveError,
+    publish_suggestions,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="Project name")
     parser.add_argument("--run-id", required=True, help="Current run id (output file prefix)")
-    parser.add_argument("--export", type=Path, default=Path(SESSION_DIR) / "export", help="Export directory")
+    parser.add_argument(
+        "--private-dir",
+        type=Path,
+        default=Path(PRIVATE_SESSION_DIR),
+        help="Host-only directory with the trusted run-id list (default: .fabrikant-harness/self-improve)",
+    )
     parser.add_argument("--suggestions", type=Path, default=Path(SESSION_DIR) / "suggestions.json")
     parser.add_argument("--out-dir", type=Path, help="Output directory (default: <data>/self-improve)")
     parser.add_argument("--max", type=int, default=MAX_SUGGESTIONS, help="At most this many suggestions are kept")
@@ -33,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
             args.project,
             args.run_id,
             args.suggestions,
-            args.export,
+            args.private_dir,
             out_dir=args.out_dir,
             max_suggestions=args.max,
         )

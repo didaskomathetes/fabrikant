@@ -6,9 +6,10 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+import yaml
 from helpers import put_run
 
-from fabrikant import self_improve
+from fabrikant import config, self_improve
 from fabrikant.runstore import sql_store
 
 
@@ -61,8 +62,14 @@ def test_export_writes_files_aggregates_and_never_env(tmp_path, monkeypatch):
     _seed("p", "r3", status="running", finished="", started="2026-01-01T12:00:00+00:00")
     _events("r1", "2026-01-01T10:00:00+00:00", "2026-01-01T10:00:40+00:00")
     out = tmp_path / "export"
+    private = tmp_path / "private"
     manifest = self_improve.export_project(
-        "p", out, runs_limit=2, now=datetime(2026, 1, 1, 12, 0, 10, tzinfo=UTC), data_dir=tmp_path / "data"
+        "p",
+        out,
+        runs_limit=2,
+        now=datetime(2026, 1, 1, 12, 0, 10, tzinfo=UTC),
+        data_dir=tmp_path / "data",
+        private_dir=private,
     )
     assert manifest["runs"] == 2 and manifest["running"] == 1
     for name in self_improve.EXPORT_FILES:
@@ -70,6 +77,9 @@ def test_export_writes_files_aggregates_and_never_env(tmp_path, monkeypatch):
         assert "super-secret-value" not in (out / name).read_text()
     runs = json.loads((out / self_improve.EXPORT_RUNS).read_text())
     assert [r["id"] for r in runs["runs"]] == ["r3", "r2"]
+    trusted = json.loads((private / self_improve.EXPORT_RUNS).read_text())
+    assert trusted["project"] == "p" and [r["id"] for r in trusted["runs"]] == ["r3", "r2"]
+    assert "super-secret-value" not in (private / self_improve.EXPORT_RUNS).read_text()
     assert runs["runs"][0]["steps"][0]["tokens"] == 15
     running = json.loads((out / self_improve.EXPORT_RUNNING).read_text())
     assert running["runs"][0]["id"] == "r3"
@@ -82,6 +92,19 @@ def test_export_writes_files_aggregates_and_never_env(tmp_path, monkeypatch):
 
     assert 'project="p"' in (out / self_improve.EXPORT_PROMETHEUS).read_text()
     assert kpis.kpi_report([])["total"]["runs"] == 0
+
+
+def test_export_private_run_ids_follow_the_worktree_layout(tmp_path):
+    _seed("p", "r1")
+    session = tmp_path / config.HARNESS_DIR / "self-improve"
+    out = session / "export"
+    self_improve.export_project("p", out, data_dir=tmp_path / "data")
+    trusted = tmp_path / config.HARNESS_PRIVATE_DIR / "self-improve" / self_improve.EXPORT_RUNS
+    assert json.loads(trusted.read_text())["runs"] == [{"id": "r1"}]
+    suggestions = session / "suggestions.json"
+    suggestions.write_text(json.dumps({"suggestions": [_suggestion()]}))
+    result = self_improve.publish_suggestions("p", "r1", suggestions, out_dir=tmp_path / "out")
+    assert [s["id"] for s in result["suggestions"]] == ["s1"]
 
 
 def test_longest_event_gap_and_without_events():
@@ -99,10 +122,26 @@ def test_export_rejects_non_positive_limit(tmp_path):
 def test_followups_reads_previous_files(tmp_path):
     target = tmp_path / "self-improve"
     target.mkdir()
-    (target / "old.suggestions.json").write_text(json.dumps({"suggestions": []}))
+    (target / "old.suggestions.json").write_text(json.dumps({"project": "p", "suggestions": []}))
     (target / "bad.suggestions.json").write_text("not json")
-    found = self_improve._followups(target, 5)
+    found = self_improve._followups(target, 5, "p")
     assert any(item["file"] == "old.suggestions.json" for item in found)
+
+
+def test_followups_are_scoped_to_project_and_limit_after_filter(tmp_path):
+    target = tmp_path / "self-improve"
+    target.mkdir()
+    (target / "20260101T000000Z-a1.suggestions.json").write_text(json.dumps({"project": "a", "suggestions": []}))
+    (target / "20260101T000001Z-a2.suggestions.json").write_text(json.dumps({"project": "a", "suggestions": []}))
+    (target / "20260101T000002Z-b1.suggestions.json").write_text(json.dumps({"project": "b", "suggestions": []}))
+    (target / "20260101T000003Z-b2.suggestions.json").write_text(json.dumps({"project": "b", "suggestions": []}))
+    assert [item["file"] for item in self_improve._followups(target, 1, "a")] == [
+        "20260101T000001Z-a2.suggestions.json"
+    ]
+    assert [item["file"] for item in self_improve._followups(target, 5, "a")] == [
+        "20260101T000001Z-a2.suggestions.json",
+        "20260101T000000Z-a1.suggestions.json",
+    ]
 
 
 def _suggestion(**extra):
@@ -153,10 +192,43 @@ def test_publish_drops_invalid_and_unknown_run_keeps_valid(tmp_path):
     result = self_improve.publish_suggestions("p", "r1", path, export, out_dir=tmp_path / "out")
     assert [s["id"] for s in result["suggestions"]] == ["s1", "s2", "s3"]
     assert [f["id"] for f in result["followups"]] == ["old"]
+    assert result["project"] == "p" and result["run_id"] == "r1"
     assert "3/7" in result["summary"]
     assert (tmp_path / "out" / "r1.suggestions.json").is_file()
+    published = json.loads((tmp_path / "out" / "r1.suggestions.json").read_text())
+    assert published["project"] == "p" and published["run_id"] == "r1"
     md = (tmp_path / "out" / "r1.suggestions.md").read_text()
     assert "Follow-up verdicts" in md and "Tune timeout" in md
+
+
+def test_publish_ignores_tampered_public_export_run_ids(tmp_path):
+    export = _export(tmp_path)
+    (export / "runs.json").write_text(json.dumps({"runs": [{"id": "r1"}, {"id": "r999"}]}))
+    trusted = tmp_path / "private"
+    trusted.mkdir()
+    (trusted / "runs.json").write_text(json.dumps({"runs": [{"id": "r1"}]}))
+    payload = {"suggestions": [_suggestion(id="invented", evidence=[{"run_id": "r999", "fact": "x"}])]}
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps(payload))
+    result = self_improve.publish_suggestions("p", "r1", path, trusted, out_dir=tmp_path / "out")
+    assert result["suggestions"] == []
+
+
+def test_publish_and_followups_are_scoped_to_project(tmp_path):
+    out = tmp_path / "out"
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "runs.json").write_text(json.dumps({"runs": [{"id": "r1"}]}))
+    path = tmp_path / "s.json"
+    path.write_text(json.dumps({"suggestions": [_suggestion()]}))
+    self_improve.publish_suggestions("a", "20260101T000001Z-a1", path, private, out_dir=out)
+    self_improve.publish_suggestions("b", "20260101T000002Z-b1", path, private, out_dir=out)
+    self_improve.publish_suggestions("a", "20260101T000000Z-a0", path, private, out_dir=out)
+    found_a = self_improve._followups(out, 1, "a")
+    found_b = self_improve._followups(out, 1, "b")
+    assert [item["file"] for item in found_a] == ["20260101T000001Z-a1.suggestions.json"]
+    assert [item["file"] for item in found_b] == ["20260101T000002Z-b1.suggestions.json"]
+    assert found_a[0]["data"]["project"] == "a" and found_b[0]["data"]["project"] == "b"
 
 
 def test_publish_errors(tmp_path):
@@ -190,7 +262,18 @@ def test_project_info_and_memories(tmp_path, monkeypatch):
     info = self_improve._project_info("unknown-project")
     assert info["project"] == "unknown-project"
     monkeypatch.setattr(self_improve, "memory_store", lambda: (_ for _ in ()).throw(RuntimeError("no db")))
-    assert self_improve._active_memories("p") == []
+    with pytest.raises(self_improve.SelfImproveError):
+        self_improve._active_memories("p")
+
+
+def test_template_uses_server_python_and_exports_fabrikant_home():
+    path = config.PACKAGE_DIR / "templates" / "self-improve.loop.yaml"
+    steps = {step["name"]: step for step in yaml.safe_load(path.read_text())["loop"]["steps"]}
+    for name in ("export", "publish"):
+        step = steps[name]
+        assert '"{fabrikant_python}"' in step["cmd"]
+        assert "python3" not in step["cmd"]
+        assert step["env"] == {"FABRIKANT_HOME": "{fabrikant_home}"}
 
 
 def test_percentile_edge_cases():

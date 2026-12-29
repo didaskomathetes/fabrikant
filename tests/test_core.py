@@ -1,6 +1,7 @@
 """Core: now_id, list_runs, gate logic (run_loop), spec loading, HTTP auth."""
 
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +159,13 @@ def test_ctx_exposes_fabrikant_scripts(runs_dir, projects_dir):
     e = _write_spec(projects_dir, "tctx_scripts", [{"name": "s1", "cmd": "echo {fabrikant_scripts}"}])
     rec = fabrikant.run_loop(e, "t")
     assert rec["steps"][0]["summary"] == str(fabrikant.config.shipped_scripts_dir())
+
+
+def test_ctx_exposes_fabrikant_python(runs_dir, projects_dir):
+    """{fabrikant_python}: the server interpreter that can import fabrikant for packaged helpers."""
+    e = _write_spec(projects_dir, "tctx_python", [{"name": "s1", "cmd": "echo {fabrikant_python}"}])
+    rec = fabrikant.run_loop(e, "t")
+    assert rec["steps"][0]["summary"] == sys.executable
 
 
 def test_run_loop_respects_given_run_id(runs_dir, projects_dir):

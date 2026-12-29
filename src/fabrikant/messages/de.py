@@ -1721,6 +1721,7 @@ MESSAGES: dict[str, str] = {
     "replay.sandbox_unknown": "⚠ Replay {run_id!r}: Sandbox-Konfiguration des Original-Runs ist unbekannt — Umgebungsgleichheit nicht geprüft (--allow-unknown-environment)",
     "replay.sandbox_unknown_refused": "Original-Run {run_id!r}: Sandbox-Konfiguration der Baseline ist unbekannt — einen Run mit aufgezeichneter Sandbox-Konfiguration replayen oder --allow-unknown-environment übergeben, um es trotzdem auszuführen",
     "self_improve.runs_limit_positive": "die Anzahl der zu exportierenden Runs muss mindestens 1 sein",
+    "self_improve.memories_unavailable": "aktive Memories konnten nicht gelesen werden: {error}",
     "self_improve.export_unreadable": "Self-Improve-Export {path} ist nicht lesbar: {error}",
     "self_improve.invalid_run_id": "ungültige Run-ID: {run_id}",
     "self_improve.suggestions_unreadable": "Vorschlagsdatei {path} ist nicht lesbar: {error}",

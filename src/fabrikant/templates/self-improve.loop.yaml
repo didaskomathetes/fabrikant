@@ -23,9 +23,12 @@ loop:
     - name: export
       type: shell
       cmd: >-
-        python3 "{fabrikant_scripts}/self_improve_export.py"
+        "{fabrikant_python}" "{fabrikant_scripts}/self_improve_export.py"
         --project "{project}" --runs "{runs}" --followups "{followups}"
         --out .fabrikant-session/self-improve/export
+        --private-dir .fabrikant-harness/self-improve
+      env:
+        FABRIKANT_HOME: "{fabrikant_home}"
       timeout: 120
       failure_kind: outcome
     - name: analyze
@@ -39,9 +42,11 @@ loop:
     - name: publish
       type: shell
       cmd: >-
-        python3 "{fabrikant_scripts}/self_improve_publish.py"
+        "{fabrikant_python}" "{fabrikant_scripts}/self_improve_publish.py"
         --project "{project}" --run-id "{run_id}"
-        --export .fabrikant-session/self-improve/export
+        --private-dir .fabrikant-harness/self-improve
         --suggestions .fabrikant-session/self-improve/suggestions.json
+      env:
+        FABRIKANT_HOME: "{fabrikant_home}"
       timeout: 120
       failure_kind: outcome

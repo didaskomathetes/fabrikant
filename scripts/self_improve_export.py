@@ -13,7 +13,13 @@ from datetime import datetime
 from pathlib import Path
 
 from fabrikant.i18n import t
-from fabrikant.self_improve import DEFAULT_FOLLOWUPS, SESSION_DIR, SelfImproveError, export_project
+from fabrikant.self_improve import (
+    DEFAULT_FOLLOWUPS,
+    PRIVATE_SESSION_DIR,
+    SESSION_DIR,
+    SelfImproveError,
+    export_project,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -22,6 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runs", type=int, default=20, help="Number of last runs to export (default: 20)")
     parser.add_argument("--followups", type=int, default=DEFAULT_FOLLOWUPS, help="Previous suggestion files to include")
     parser.add_argument("--out", type=Path, default=Path(SESSION_DIR) / "export", help="Output directory")
+    parser.add_argument(
+        "--private-dir",
+        type=Path,
+        default=Path(PRIVATE_SESSION_DIR),
+        help="Host-only directory for the trusted run-id list (default: .fabrikant-harness/self-improve)",
+    )
     parser.add_argument("--now", help="Current time (ISO) for running-run ages; default: now")
     return parser
 
@@ -36,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
             runs_limit=args.runs,
             followups=args.followups,
             now=now,
+            private_dir=args.private_dir,
         )
     except (SelfImproveError, ValueError) as e:
         print(t("self_improve.error", error=e), file=sys.stderr)
