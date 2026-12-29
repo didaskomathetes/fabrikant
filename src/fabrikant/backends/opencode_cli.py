@@ -85,8 +85,6 @@ OPENCODE_BUILTIN_PROVIDER = "opencode"
 #: The built-in provider's API host (free models route through opencode.ai): it has no endpoint of its own, so
 #: this is the host the egress refusal hint (``403 Filtered``) names for it.
 OPENCODE_BUILTIN_HOST = egress.OPENCODE_API_HOST
-#: MCP server name of the memory gateway in the generated opencode config.
-MEMORY_MCP_SERVER = "fabrikant-memory"
 # Provider ids opencode 2.x carries built-in. A connection whose name is one of these would shadow the
 # built-in provider in the generated config and route through the wrong endpoint (issue #405), so it is
 # registered under a safe internal name instead (ADR 0052 amendment, decision 3).
@@ -249,7 +247,7 @@ def memory_mcp_config() -> dict[str, dict[str, object]]:
     if not session_id or not url:
         return {}
     return {
-        MEMORY_MCP_SERVER: {
+        gateway.MCP_SERVER_NAME: {
             "type": "remote",
             "url": url,
             "headers": {gateway.SESSION_HEADER: session_id},
@@ -442,11 +440,10 @@ class OpenCodeCliBackend(OneShotCliBackend):
             self._target = ModelTarget.resolve(self.model)
         return self._target
 
-    def send_prompt(self, session_id: str, prompt: str, directory: str) -> None:
+    def session_prompt(self, prompt: str) -> str:
+        """The step's prompt plus the memory read tools, if this session has them; the agent step sends and logs it."""
         # Same condition as the config's MCP entry: the prompt names the read tools only when they are registered.
-        if memory_mcp_config():
-            prompt += run_proposals.read_tools_note()
-        super().send_prompt(session_id, prompt, directory)
+        return prompt + run_proposals.read_tools_note() if memory_mcp_config() else prompt
 
     # ------------------------------------------------------------------ Hooks
     def _cli(self) -> str:
