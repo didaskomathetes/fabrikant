@@ -152,3 +152,50 @@ def test_apply_extra_records_upserts_live_published_slot_and_appends_new_ones():
         ("review · fix 1", "pass"),
         ("review · check 1", "pass"),
     ]
+
+
+def test_apply_extra_records_never_replaces_records_stored_before_this_invocation():
+    """A fresh loop after resume may reuse names: stored pre-pause records stay, the new copy is stored once."""
+    old = {
+        "name": "review · round 2",
+        "type": "agent",
+        "status": "pass",
+        "summary": "old",
+        "usage": {"total_tokens": 1},
+    }
+    new_running = {"name": "review · round 2", "type": "agent", "status": "running", "summary": "new"}
+    step_record = {EXTRA_RECORDS_KEY: [old, new_running]}
+    res = {
+        EXTRA_RECORDS_KEY: [
+            {
+                "name": "review · round 2",
+                "type": "agent",
+                "status": "pass",
+                "summary": "new",
+                "usage": {"total_tokens": 2},
+            }
+        ]
+    }
+    extras = engine_step._apply_extra_records(step_record, res, existing=1)
+    assert [(e.name, e.status) for e in extras] == [("review · round 2", "pass")]
+    records = step_record[EXTRA_RECORDS_KEY]
+    assert len(records) == 2
+    assert records[0] == old
+    assert records[1]["summary"] == "new" and records[1]["status"] == "pass"
+    assert records[1]["usage"] == {"total_tokens": 2}
+
+
+def test_upsert_extra_skips_stored_records_when_no_live_copy_exists():
+    step_record = {
+        EXTRA_RECORDS_KEY: [
+            {"name": "review · fix 1", "type": "agent", "status": "pass", "summary": "old"},
+            {"name": "review · check 1", "type": "shell", "status": "pass"},
+        ]
+    }
+    extra = ExtraRecord(name="review · fix 1", type="agent", status="pass", duration_s=1.0, summary="new")
+    engine_step._upsert_extra(step_record, extra, existing=2)
+    assert [(r["name"], r.get("summary")) for r in step_record[EXTRA_RECORDS_KEY]] == [
+        ("review · fix 1", "old"),
+        ("review · check 1", None),
+        ("review · fix 1", "new"),
+    ]

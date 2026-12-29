@@ -240,13 +240,16 @@ function splitChainExtraName(name) {
 }
 
 // Effective status like steprecords.effective_status: a same-type extra record (gate retry) decides the
-// outcome, except a canceled base record; a fix-session extra never turns a failed gate green.
+// outcome, except a canceled base record; a fix-session extra never turns a failed gate green, but a
+// running extra marks the step as running.
 function chainEffectiveState(base, extras) {
   if (!base) return "pending";
   if (base.status === "canceled") return "canceled";
   let state = base.status || "pending";
   for (const extra of extras) {
-    if (extra && extra.type === base.type && extra.status) state = extra.status;
+    if (!extra || !extra.status) continue;
+    if (extra.type === base.type) state = extra.status;
+    else if (extra.status === "running") state = "running";
   }
   return state;
 }

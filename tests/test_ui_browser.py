@@ -660,6 +660,96 @@ def test_run_overview_live_repeated_step_shows_current_round_running(page, fabri
     assert page.eval_on_selector("#runlog .chainstep.running", "el => getComputedStyle(el).animationName") != "none"
 
 
+def test_opened_running_run_polls_and_updates_the_overview_chain(page, fabrikant_home):
+    """A running run opened from the run list keeps polling: the overview chain advances to its live state."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    run_id = "20260106T000000Z-uitest-opened-running"
+    spec = {
+        "name": "uitest",
+        "loops": {
+            "lint": {
+                "steps": [
+                    {"name": "gate", "type": "shell", "fix_round": {"max": 2}},
+                    {"name": "later", "type": "shell"},
+                ]
+            }
+        },
+    }
+    put_run(
+        "uitest",
+        {
+            "id": run_id,
+            "project": "uitest",
+            "loop": "lint",
+            "status": "running",
+            "trigger": "manual",
+            "started": "2026-01-06T00:00:00Z",
+            "steps": [
+                {
+                    "name": "gate",
+                    "type": "shell",
+                    "status": "fail",
+                    "summary": "red",
+                    "extra_records": [
+                        {"name": "gate · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "gate · retry 1", "type": "shell", "status": "fail", "summary": "red"},
+                        {"name": "gate · fix 2", "type": "agent", "status": "running"},
+                    ],
+                }
+            ],
+        },
+    )
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .runchain .chainstep.running")
+    gate = page.evaluate(
+        """() => {
+            const el = document.querySelector('#runlog .runchain .chainstep');
+            return {
+                cls: el.className,
+                round: el.querySelector('.chainround')?.textContent || '',
+                icon: el.querySelector('.rsicon').textContent,
+            };
+        }"""
+    )
+    assert {"running", "repeat"} <= set(gate["cls"].split())
+    assert gate["round"] == "Runde 2" and gate["icon"] == "▶"
+
+    rec = stored_run(run_id, "uitest")
+    rec["status"] = "pass"
+    rec["steps"][0]["extra_records"] = [
+        {"name": "gate · fix 1", "type": "agent", "status": "pass"},
+        {"name": "gate · retry 1", "type": "shell", "status": "fail", "summary": "red"},
+        {"name": "gate · fix 2", "type": "agent", "status": "pass"},
+        {"name": "gate · retry 2", "type": "shell", "status": "pass", "summary": "green"},
+    ]
+    rec["steps"].append({"name": "later", "type": "shell", "status": "pass", "summary": "ok"})
+    put_run("uitest", rec)
+    page.wait_for_function(
+        """() => {
+            const el = document.querySelector('#runlog .runchain .chainstep');
+            return el && el.classList.contains('pass') && !el.classList.contains('running');
+        }""",
+        timeout=6000,
+    )
+    steps = page.evaluate(
+        """() => [...document.querySelectorAll('#runlog .runchain .chainstep')].map((el) => ({
+            name: el.querySelector('.rsname').textContent,
+            cls: el.className,
+            round: el.querySelector('.chainround')?.textContent || '',
+        }))"""
+    )
+    assert [(s["name"], "pass" in s["cls"].split(), s["round"]) for s in steps] == [
+        ("gate", True, "Runde 2"),
+        ("later", True, ""),
+    ]
+
+
 def test_run_modal_trace_tab(page, fabrikant_home):
     """#128: trace tab shows the chronological step timeline from the session log:
     step header (status, duration, usage), agent events as drill-down, artifact list."""

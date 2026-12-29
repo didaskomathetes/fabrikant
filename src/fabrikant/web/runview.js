@@ -601,6 +601,10 @@ function openRun(id, project) {
     .then((rec) => {
       openRunPanel(`${rec.project} / ${rec.loop} · ${id}`, rec.status);
       setRunRecord(rec);
+      clearTimeout(state.runTimer);
+      if (rec.status === "running" || rec.status === "queued") {
+        state.runTimer = setTimeout(() => void pollRunById(rec.project, rec.id), 1500);
+      }
     })
     .catch(() => setHealth(false));
 }
