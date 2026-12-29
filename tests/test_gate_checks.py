@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from typing import Any
+
 import pytest
 
 from fabrikant import cli, engine, hosting
@@ -23,14 +26,18 @@ def _english(monkeypatch):
 class _Host:
     """A code host whose PR has one head and whose required checks answer is fixed (or raises)."""
 
-    def __init__(self, checks=None, *, error=None, head=HEAD):
+    def __init__(self, checks=None, *, error=None, head=HEAD, base="main", pr_error=None):
         self.checks = checks
         self.error = error
         self.head = head
+        self.base = base
+        self.pr_error = pr_error
         self.calls = 0
 
     def get_pr(self, repo, number):
-        return PullRequest(number, "t", "", "open", [], "", "feat", self.head, "main")
+        if self.pr_error is not None:
+            raise self.pr_error
+        return PullRequest(number, "t", "", "open", [], "", "feat", self.head, self.base)
 
     def required_checks(self, repo, number):
         self.calls += 1
@@ -132,7 +139,89 @@ def test_a_gate_that_does_not_lead_to_a_merge_has_no_snapshot(project, monkeypat
     host = _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",))))
     _rec, req = _run("plain", pr_number="7")
     assert "head_checks" not in req.subject
+    assert "irreversible" not in req.subject
     assert host.calls == 0
+
+
+def test_a_merge_gate_marks_irreversible_and_names_the_merge_action(project, monkeypatch):
+    monkeypatch.setattr(engine, "_step_human_gate", _critical)
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",))))
+    _rec, req = _run("critical", pr_number="7")
+    assert req.subject["irreversible"] is True
+    assert req.subject["merge_action"] == "Merge PR #7 into main (squash)"
+    assert req.subject["head_sha"] == HEAD
+
+    _rec2, req2 = _run("merge_self", pr_number="8")
+    assert req2.subject["irreversible"] is True
+    assert req2.subject["merge_action"] == "Merge PR #8 into main (squash)"
+
+
+def test_a_merge_gate_names_the_prs_real_base_from_the_host(project, monkeypatch):
+    monkeypatch.setattr(engine, "_step_human_gate", _critical)
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",)), base="release/1.0"))
+    _rec, req = _run("critical", pr_number="7")
+    assert req.subject["merge_action"] == "Merge PR #7 into release/1.0 (squash)"
+
+    _rec2, req2 = _run("merge_self", pr_number="8")
+    assert req2.subject["merge_action"] == "Merge PR #8 into release/1.0 (squash)"
+
+
+def test_a_merge_gate_omits_the_base_when_the_host_cannot_report_it(project, monkeypatch):
+    monkeypatch.setattr(engine, "_step_human_gate", _critical)
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",)), pr_error=RuntimeError("502")))
+    _rec, req = _run("critical", pr_number="7", pr_head_sha=HEAD)
+    assert req.subject["merge_action"] == "Merge PR #7 (squash)"
+    assert "main" not in req.subject["merge_action"]
+
+
+def test_a_merge_gate_ignores_a_configured_base_when_the_host_read_fails(project, monkeypatch):
+    monkeypatch.setattr(engine, "_step_human_gate", _critical)
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",)), pr_error=RuntimeError("502")))
+    _rec, req = _run("critical", pr_number="7", pr_head_sha=HEAD, base="develop")
+    assert req.subject["merge_action"] == "Merge PR #7 (squash)"
+
+
+@pytest.mark.parametrize(
+    ("dep_pr", "action"),
+    [
+        ("12", "Merge PR #12 into main (squash) — the head shown belongs to PR #7"),
+        ("7", "Merge PR #7 into main (squash)"),
+        ("", "Merge PR #7 into main (squash)"),
+        (None, "Merge PR (squash) — the head shown belongs to PR #7"),
+    ],
+)
+def test_a_merge_gate_names_the_pr_the_step_resolves(project, monkeypatch, dep_pr, action):
+    from fabrikant import engine_gates
+
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD)))
+    ctx = {"pr_number": "7"} | ({} if dep_pr is None else {"dep_pr": dep_pr})
+    spec = {"github": "o/r", "loops": {"l": {"steps": [{"name": "m", "type": "pr_merge", "pr": "{dep_pr}"}]}}}
+    rn: Any = SimpleNamespace(ctx=ctx, record={"loop": "l"}, spec=spec, emit=lambda *_a: None)
+    approval: Any = SimpleNamespace(step="m", pr="")
+    fields = engine_gates._gate_merge_fields(rn, approval, step_index=0)
+    assert fields == {"irreversible": True, "merge_action": action}
+
+
+def test_a_merge_gate_reads_the_base_in_the_repo_of_the_merge_step(monkeypatch):
+    from fabrikant import engine_gates
+
+    hosts = {"o/tracker": _Host(base="main"), "o/r": _Host(base="release/1.0")}
+    monkeypatch.setattr(hosting, "get_provider", lambda repo, **_kw: hosts[repo])
+    merge = {"name": "m", "type": "pr_merge", "repo": "o/r"}
+    spec = {"loops": {"l": {"triggers": [{"type": "on_issue", "repo": "o/tracker"}], "steps": [merge]}}}
+    rn: Any = SimpleNamespace(ctx={"pr_number": "8"}, record={"loop": "l"}, spec=spec, emit=lambda *_a: None)
+    approval: Any = SimpleNamespace(step="m", pr="")
+    fields = engine_gates._gate_merge_fields(rn, approval, step_index=0)
+    assert fields["merge_action"] == "Merge PR #8 into release/1.0 (squash)"
+
+
+def test_merge_step_helper_handles_named_steps_and_missing_loops():
+    from fabrikant.decisions import gate_checks
+
+    spec = {"loops": {"merge": {"steps": [{"name": "gate"}, {"name": "m", "type": "pr_merge", "method": "rebase"}]}}}
+    assert gate_checks.merge_step(spec, "merge", "gate", 1) == {"name": "m", "type": "pr_merge", "method": "rebase"}
+    assert gate_checks.merge_step(spec, "missing", "pr_merge", None) == {"name": "pr_merge", "type": "pr_merge"}
+    assert gate_checks.merge_step(spec, "missing", "apply", None) is None
 
 
 @pytest.mark.parametrize(

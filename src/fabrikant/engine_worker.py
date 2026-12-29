@@ -20,6 +20,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import config, datadog, pause, slack
+from .context import NOTE_ORIGIN_FIELD, note_origin_for
 from .failures import Failure, classify_exception
 from .i18n import t as _t
 from .launcher import LauncherStatus, RunLauncher, create_launcher
@@ -331,6 +332,7 @@ def run_request(
     claim_held: bool = False,
     nested_under: str = "",
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> dict:
     """Execute one run through the launcher's serialized request contract (ADR 0057/0075).
 
@@ -350,6 +352,7 @@ def run_request(
         replay_of=replay_of,
         note=note,
         operator_note=operator_note,
+        note_origin=note_origin,
         actor=actor,
         resume_id=resume_id,
         chain_key=chain_key,
@@ -384,6 +387,8 @@ def run_request(
         }
         if operator_note is not None:
             kwargs["operator_note"] = operator_note
+        if note_origin:
+            kwargs["note_origin"] = note_origin
         try:
             return eng.run_loop(name, lname, **kwargs)
         finally:
@@ -418,6 +423,7 @@ def _safe_run(
     on_claimed: Callable[[], None] | None = None,
     on_rejected: Callable[[], None] | None = None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ):
     """Start a trigger run in the worker pool; discard instead of waiting if no slot is free.
 
@@ -438,6 +444,7 @@ def _safe_run(
         on_claimed=on_claimed,
         on_rejected=on_rejected,
         operator_note=operator_note,
+        note_origin=note_origin,
     )
 
 
@@ -456,6 +463,7 @@ def start_run(
     on_claimed: Callable[[], None] | None = None,
     on_rejected: Callable[[], None] | None = None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> bool:
     """The one start use case for every run (manual and trigger, ADR 0015/0019/0075).
 
@@ -478,6 +486,7 @@ def start_run(
             run_id=run_id or config.new_run_id(lname),
             note=note,
             operator_note=operator_note,
+            note_origin=note_origin,
             initial_vars=initial_vars,
             actor=actor,
         )
@@ -495,6 +504,7 @@ def start_run(
             done=done,
             on_claimed=on_claimed,
             operator_note=operator_note,
+            note_origin=note_origin,
         )
 
     # Resolve the launcher before mutating `_queued_triggers`: an unknown
@@ -520,6 +530,7 @@ def start_run(
         finished=finished,
         done=done,
         operator_note=operator_note,
+        note_origin=note_origin,
     )
     work = functools.partial(
         _run_trigger_work,
@@ -536,6 +547,7 @@ def start_run(
         on_claimed=on_claimed,
         on_rejected=on_rejected,
         operator_note=operator_note,
+        note_origin=note_origin,
     )
     _submit_trigger_work(launcher, name, lname, work, qkey, finished, run_id, done)
     return True
@@ -554,12 +566,21 @@ def _start_dispatcher_trigger(
     done: threading.Event | None,
     on_claimed: Callable[[], None] | None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> bool:
     """Dispatcher mode: the server only enqueues; `fabrikant dispatch` claims and executes the record."""
     run_id = run_id or config.new_run_id(lname)
     if persist:
         _eng()._write_queued_record(
-            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+            name,
+            lname,
+            run_id,
+            trigger,
+            note,
+            initial_vars,
+            actor,
+            operator_note=operator_note,
+            note_origin=note_origin,
         )
     _run_callback(on_claimed, name, lname)
     if done is not None:
@@ -616,13 +637,22 @@ def _persist_trigger_record(
     finished: threading.Event,
     done: threading.Event | None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> None:
     """Write the queued placeholder before submitting; roll back the in-memory entry on failure."""
     if not persist:
         return
     try:
         _eng()._write_queued_record(
-            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+            name,
+            lname,
+            run_id,
+            trigger,
+            note,
+            initial_vars,
+            actor,
+            operator_note=operator_note,
+            note_origin=note_origin,
         )
     except Exception:
         _clear_queued_trigger(qkey, finished, done)
@@ -669,6 +699,7 @@ def _execute_claimed_trigger(
     on_claimed: Callable[[], None] | None,
     on_rejected: Callable[[], None] | None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> None:
     """Claim and execute one queued trigger work item, failing its placeholder on error."""
     # From here on the claim (active run) or the record protects against duplicates.
@@ -690,6 +721,8 @@ def _execute_claimed_trigger(
         }
         if operator_note is not None:
             run_kwargs["operator_note"] = operator_note
+        if note_origin:
+            run_kwargs["note_origin"] = note_origin
         run_request(name, lname, **run_kwargs)
     except Exception as e:
         log.exception("Trigger run %s/%s failed: %s", name, lname, e)
@@ -713,6 +746,7 @@ def _run_trigger_work(
     on_claimed: Callable[[], None] | None,
     on_rejected: Callable[[], None] | None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> None:
     """Pool/system-lane work item: execute the trigger and release its completion event."""
     try:
@@ -728,6 +762,7 @@ def _run_trigger_work(
             on_claimed=on_claimed,
             on_rejected=on_rejected,
             operator_note=operator_note,
+            note_origin=note_origin,
         )
     finally:
         _finish_inflight_trigger(qkey, finished)
@@ -840,6 +875,7 @@ def _write_queued_record(
     replay_of: str = "",
     chain_key: str = "",
     operator_note: str | None = None,
+    note_origin: str = "",
 ):
     """Placeholder record (status `queued`): the UI shows the waiting state, and a
     server restart resumes the run (requeue_queued_runs). run_loop
@@ -850,6 +886,7 @@ def _write_queued_record(
         "loop": lname,
         "trigger": trigger,
         "note": note,
+        NOTE_ORIGIN_FIELD: note_origin_for(trigger, actor, note_origin),
         "started": config.utcnow().isoformat(),
         "status": "queued",
         # Copy: the store redacts string values in place (observability.redact_run_record);
@@ -882,6 +919,7 @@ def start_priority_run(
     initial_vars: dict | None = None,
     actor: str | None = None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> bool:
     """Start a manual run (UI/API/chat) in a daemon thread — never discard.
 
@@ -897,6 +935,7 @@ def start_priority_run(
         run_id=run_id,
         note=note,
         operator_note=operator_note,
+        note_origin=note_origin,
         initial_vars=initial_vars,
         actor=actor,
         priority=True,
@@ -913,12 +952,21 @@ def _start_priority_run(
     initial_vars: dict | None = None,
     actor: str | None = None,
     operator_note: str | None = None,
+    note_origin: str = "",
 ) -> bool:
     """Priority path of `start_run`: blocking claim, queued record only when busy (ADR 0015)."""
     if config.execution_is_dispatcher():
         # Dispatcher mode: always enqueue; `fabrikant dispatch` claims and executes the run.
         _eng()._write_queued_record(
-            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+            name,
+            lname,
+            run_id,
+            trigger,
+            note,
+            initial_vars,
+            actor,
+            operator_note=operator_note,
+            note_origin=note_origin,
         )
         return True
     queued = False
@@ -941,6 +989,8 @@ def _start_priority_run(
             }
             if operator_note is not None:
                 run_kwargs["operator_note"] = operator_note
+            if note_origin:
+                run_kwargs["note_origin"] = note_origin
             run_request(name, lname, **run_kwargs)
         except Exception as e:
             log.exception("Run %s/%s failed: %s", name, lname, e)
@@ -954,7 +1004,15 @@ def _start_priority_run(
         nonlocal queued
         queued = True
         _eng()._write_queued_record(
-            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+            name,
+            lname,
+            run_id,
+            trigger,
+            note,
+            initial_vars,
+            actor,
+            operator_note=operator_note,
+            note_origin=note_origin,
         )
 
     try:
@@ -1135,6 +1193,7 @@ def _requeue_trigger_run(run: dict, trigger: Any, variables: dict | None, operat
         if gate is not None
         else _slack_claimed_callback(run["project"], run["loop"], str(trigger), variables)
     )
+    extra: dict[str, Any] = {"note_origin": str(run[NOTE_ORIGIN_FIELD])} if run.get(NOTE_ORIGIN_FIELD) else {}
     return start_run(
         run["project"],
         run["loop"],
@@ -1147,6 +1206,7 @@ def _requeue_trigger_run(run: dict, trigger: Any, variables: dict | None, operat
         persist=False,
         done=gate,
         on_claimed=on_claimed,
+        **extra,
     )
 
 
@@ -1154,6 +1214,7 @@ def _requeue_run(run: dict, trigger: Any, variables: dict | None, operator_note:
     """Requeue one persisted record through its origin path; False if a trigger copy is still in flight."""
     if _is_trigger_origin(str(trigger)):
         return _requeue_trigger_run(run, trigger, variables, operator_note)
+    extra: dict[str, Any] = {"note_origin": str(run[NOTE_ORIGIN_FIELD])} if run.get(NOTE_ORIGIN_FIELD) else {}
     start_priority_run(
         run["project"],
         run["loop"],
@@ -1163,6 +1224,7 @@ def _requeue_run(run: dict, trigger: Any, variables: dict | None, operator_note:
         operator_note=operator_note,
         initial_vars=variables,
         actor=run.get("started_by"),
+        **extra,
     )
     return True
 

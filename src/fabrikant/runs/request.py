@@ -37,6 +37,7 @@ _FIELDS = (
     "spec_snapshot",
     "note",
     "operator_note",
+    "note_origin",
     "actor",
     "resume_id",
     "dispatch_id",
@@ -126,6 +127,8 @@ class RunRequest:
     note: str = ""
     # Prompt/operator note when it differs from the display ``note`` (e.g. engine-generated labels).
     operator_note: str | None = None
+    # Recorded origin of the note (``mcp`` = untrusted); empty for legacy/derived requests.
+    note_origin: str = ""
     actor: str | None = None
     resume_id: str | None = None
     dispatch_id: str = ""  # unique token of one dispatch; a resume without one gets a fresh UUID
@@ -157,6 +160,7 @@ class RunRequest:
             "replay_of",
             "spec_snapshot",
             "note",
+            "note_origin",
             "chain_key",
             "dispatch_id",
             "held_scope",
@@ -194,6 +198,8 @@ class RunRequest:
         }
         if self.operator_note is not None:
             data["operator_note"] = self.operator_note
+        if self.note_origin:
+            data["note_origin"] = self.note_origin
         if self.lease_token:
             data["lease_token"] = self.lease_token
         if self.record_claimed:
@@ -238,6 +244,7 @@ class RunRequest:
             spec_snapshot=data.get("spec_snapshot", ""),
             note=data.get("note", ""),
             operator_note=data.get("operator_note"),
+            note_origin=data.get("note_origin", ""),
             actor=data.get("actor"),
             resume_id=data.get("resume_id"),
             dispatch_id=data.get("dispatch_id", ""),

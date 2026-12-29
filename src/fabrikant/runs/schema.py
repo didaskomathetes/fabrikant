@@ -140,6 +140,7 @@ runs = Table(
     Column("finished", Text),
     Column("trigger", Text),
     Column("note", Text),
+    Column("note_origin", Text),
     Column("spec_hash", Text),
     Column("waiting_step", Text),
     Column("resumed", Boolean),

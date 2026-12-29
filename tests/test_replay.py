@@ -195,6 +195,39 @@ def test_replay_run_legacy_record_falls_back_to_record_note(projects_dir, runs_d
     assert calls[0]["operator_note"] == "LEGACY NOTE"
 
 
+def test_replay_run_keeps_original_note_origin_untrusted(projects_dir, runs_dir, monkeypatch):
+    _write_spec(projects_dir, "p", loops={"l": {"steps": [{"type": "shell", "cmd": "true"}]}})
+    orig = _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        vars={},
+        note="MCP NOTE",
+        note_origin="mcp",
+        trigger="approve",
+    )
+    calls = []
+
+    def _fake_run_loop(*args, **kwargs):
+        calls.append(kwargs)
+        return _fake_replay_record(orig)
+
+    monkeypatch.setattr(replay, "run_loop", _fake_run_loop)
+    replay.replay_run("orig-1", "p")
+    assert calls[0]["note"] == "replay of orig-1"
+    assert calls[0]["operator_note"] == "MCP NOTE"
+    assert calls[0]["note_origin"] == "mcp"
+
+    # Legacy record without note_origin, started through MCP, is also replayed untrusted.
+    legacy = _write_run(runs_dir, "p", "orig-2", status="pass", loop="l", vars={}, note="OLD", trigger="mcp")
+    calls.clear()
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: calls.append(k) or _fake_replay_record(legacy))
+    replay.replay_run("orig-2", "p")
+    assert calls[0]["note_origin"] == "mcp"
+
+
 def test_replay_run_unknown_run(projects_dir, runs_dir):
     _write_spec(projects_dir, "p")
     with pytest.raises(replay.ReplayError, match="not found"):

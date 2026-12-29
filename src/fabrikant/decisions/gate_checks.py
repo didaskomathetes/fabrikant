@@ -19,8 +19,8 @@ def is_pr_merge_step(step: object) -> bool:
     return isinstance(step, Mapping) and (step.get("type") == "pr_merge" or step.get("name") == "pr_merge")
 
 
-def gate_leads_to_merge(spec: Mapping[str, Any], loop_name: str, step: str, step_index: object) -> bool:
-    """Whether a run gate leads to a merge: its step or next loop step is ``pr_merge``."""
+def merge_step(spec: Mapping[str, Any], loop_name: str, step: str, step_index: object) -> Mapping[str, Any] | None:
+    """The ``pr_merge`` step a run gate leads to: the waiting step itself or the next loop step."""
     loop = (spec.get("loops") or {}).get(loop_name)
     loop = loop if isinstance(loop, Mapping) else {}
     steps = [s for s in (loop.get("steps") or []) if isinstance(s, Mapping)]
@@ -28,8 +28,19 @@ def gate_leads_to_merge(spec: Mapping[str, Any], loop_name: str, step: str, step
     if index is None or not 1 <= index <= len(steps):
         index = next((i for i, s in enumerate(steps, 1) if s.get("name") == step), None)
     if index is None:
-        return step == "pr_merge"
-    return is_pr_merge_step(steps[index - 1]) or (index < len(steps) and is_pr_merge_step(steps[index]))
+        if step == "pr_merge":
+            return {"name": "pr_merge", "type": "pr_merge"}
+        return None
+    if is_pr_merge_step(steps[index - 1]):
+        return steps[index - 1]
+    if index < len(steps) and is_pr_merge_step(steps[index]):
+        return steps[index]
+    return None
+
+
+def gate_leads_to_merge(spec: Mapping[str, Any], loop_name: str, step: str, step_index: object) -> bool:
+    """Whether a run gate leads to a merge: its step or next loop step is ``pr_merge``."""
+    return merge_step(spec, loop_name, step, step_index) is not None
 
 
 def gate_repo(spec: Mapping[str, Any], loop_name: str) -> str:
