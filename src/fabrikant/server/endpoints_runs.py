@@ -59,13 +59,14 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
     return server_payloads.chains_or_empty()
 
 
-def _planned_chain(record: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
-    """The planned step chain from the run's stored spec snapshot; empty without a readable one."""
+def _with_planned_chain(record: dict[str, Any], run_id: str) -> dict[str, Any]:
+    """``record`` plus the planned step ``chain`` of its stored spec snapshot; unchanged without a readable one."""
     try:
         snapshot = STORE.get_spec_snapshot(str(record.get("id") or run_id))
     except (RunStoreError, OSError):
-        return []
-    return chain_from_snapshot(snapshot, str(record.get("loop") or ""))
+        return record
+    chain = chain_from_snapshot(snapshot, str(record.get("loop") or ""))
+    return {**record, "chain": chain} if chain else record
 
 
 def _waiting_decision(record: dict) -> dict | None:
@@ -164,9 +165,7 @@ class RunEndpointsMixin(HandlerBase):
             if is_queued_resume(r):
                 line = queued_resumes(load_records(project), {project: spec or {}})
                 r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
-            if chain := _planned_chain(r, rid):
-                r = {**r, "chain": chain}
-            r = mask_run_state(r)
+            r = mask_run_state(_with_planned_chain(r, rid))
         self._json(r, 200 if r else 404)
 
     def _report_response(self, report: Callable[..., Any]) -> None:

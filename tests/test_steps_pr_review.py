@@ -2587,7 +2587,9 @@ def test_fix_round_records_the_finished_session_when_the_push_raises(monkeypatch
     monkeypatch.setattr(pr_review, "push_branch", boom)
     with pytest.raises(RuntimeError, match="push failed"):
         pr_review_fix._fix_round([], "", ctx, {}, lambda _m: None, extra_name="review · fix 1")
-    assert [(e.status, e.summary) for e in pr_review._extras(ctx)] == [("pass", "agent done")]
+    (extra,) = pr_review._extras(ctx)
+    assert (extra.status, extra.summary) == ("pass", "agent done")
+    assert pr_review.t("steps.pr_review.fix_outcome_aborted") in extra.output
     assert live.published == [[("review · fix 1", "running")], [("review · fix 1", "pass")]]
 
 

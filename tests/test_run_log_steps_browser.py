@@ -345,3 +345,47 @@ def test_step_bar_shows_a_paused_step_as_waiting(page):
     )
     assert page.locator(".logchip.waiting", has_text="gate").count() == 1
     assert page.locator(".logchip.running").count() == 0
+
+
+_RESUMED_STATES = """() => v.chipPlan().filter((c) => !c.prelude).map((c) => [c.name, c.state, c.segs.length])"""
+
+
+@pytest.mark.parametrize("step_type", ["human_gate", "pr_review"])
+@pytest.mark.parametrize("ended_run", [False, True])
+def test_step_bar_joins_a_step_resumed_after_a_pause(page, step_type, ended_run):
+    """A resumed step starts a second time in the log: one chip, with the result of the newest start."""
+    page.evaluate(
+        """([type, ended]) => {
+            openRunPanel('uitest / two', 'running');
+            runPanelRec = {
+                id: 'r-resumed', project: 'uitest', loop: 'two', status: 'running',
+                chain: [{name: 'gate', type, repeat: type === 'pr_review'}, {name: 'after', type: 'shell', repeat: false}],
+                steps: [],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+            v.append(`[00:00:00] ▶ gate [${type}]\n`);
+            if (ended) v.append('[00:00:01] ■ paused\\n');
+            v.append(`[00:01:00] ▶ gate [${type}]\n`);
+        }""",
+        [step_type, ended_run],
+    )
+    assert page.evaluate(_RESUMED_STATES) == [["gate", "running", 2], ["after", "pending", 0]]
+    page.evaluate("() => v.append('[00:01:01] ✔ gate (1s) ok\\n[00:01:01] ▶ after [shell]\\n')")
+    assert page.evaluate(_RESUMED_STATES) == [["gate", "pass", 2], ["after", "running", 1]]
+    page.evaluate("() => v.append('[00:01:02] ✔ after (1s) ok\\n[00:01:02] ■ PASS\\n')")
+    assert page.evaluate(_RESUMED_STATES) == [["gate", "pass", 2], ["after", "pass", 1]]
+
+
+def test_step_bar_keeps_two_finished_steps_of_the_same_name_apart(page):
+    page.evaluate(
+        """() => {
+            openRunPanel('uitest / two', 'running');
+            const step = {name: 'same', type: 'shell', repeat: false};
+            runPanelRec = {
+                id: 'r-same', project: 'uitest', loop: 'two', status: 'running', chain: [step, step], steps: [],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+            v.append('[00:00:00] ▶ same [shell]\\n[00:00:01] ✔ same (1s) ok\\n[00:00:01] ▶ same [shell]\\n');
+        }"""
+    )
+    assert page.evaluate(_RESUMED_STATES) == [["same", "pass", 1], ["same", "running", 1]]

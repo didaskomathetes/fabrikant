@@ -106,7 +106,7 @@ function i18nApply() {
     const st = $("#runstatus").dataset.status;
     setRunStatus(st);
     renderRunActions(st);
-    if (runTab === "overview") $("#runlog").innerHTML = formatRun(runPanelRec);
+    if (runTab === "overview") updateRunOverview();
   }
 }
 

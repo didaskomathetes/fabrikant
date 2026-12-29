@@ -1089,6 +1089,7 @@ MESSAGES: dict[str, str] = {
     "steps.pr_review.fix_record_outcome": "Outcome: {outcome}",
     "steps.pr_review.fix_outcome_agent_failed": "agent session failed",
     "steps.pr_review.fix_outcome_no_changes": "no changes — waiting for a human decision",
+    "steps.pr_review.fix_outcome_aborted": "not finished — the round was aborted",
     "steps.pr_review.fix_outcome_check_failed": "not committed or pushed — fix check failed",
     "steps.pr_review.fix_outcome_push_refused": "push refused: {reason}",
     "steps.pr_review.fix_round_not_pushed": "Fix round: not pushed — {reason}",

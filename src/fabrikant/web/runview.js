@@ -87,16 +87,29 @@ class RunLogView {
     }
     return match;
   }
+  // A step that paused itself wrote no end marker and starts again on resume: both segments are one step.
+  startSegment(name, type) {
+    const paused = this.segs.findLast((s) => s.open && s.name === name && s.type === type);
+    const seg = this.addSegment(name, type, "running");
+    seg.open = true; // no end marker yet
+    if (paused) seg.paused = paused;
+  }
+  closeSegment(seg, state) {
+    for (let s = seg; s; s = s.paused) {
+      s.state = state;
+      s.open = false;
+    }
+  }
   addLine(line) {
     const body = line.replace(/\n$/, "");
     const start = LOG_STEP_START.exec(body);
-    if (start) this.addSegment(start[1], start[2], "running");
+    if (start) this.startSegment(start[1], start[2]);
     const end = start ? null : LOG_STEP_END.exec(body);
     const target = end ? this.endSegment(body.slice(end[0].length)) : null;
     const seg = target || this.current;
     seg.pre.appendChild(document.createTextNode(line));
     seg.empty = false;
-    if (target && target.state === "running") target.state = end[1] === "✔" ? "pass" : "fail";
+    if (target?.open) this.closeSegment(target, end[1] === "✔" ? "pass" : "fail");
     if (LOG_RUN_END.test(body)) this.finish();
   }
   // Run finished: a still "running" step (abort/timeout without ✔/✖) is no longer active.
@@ -191,10 +204,11 @@ class RunLogView {
         });
       } else {
         const i = this.segs.findIndex((s, idx) => !used.has(idx) && !s.prelude && s.name === item.name);
-        if (i >= 0) {
-          idxs.push(i);
-          used.add(i);
-        }
+        if (i >= 0) idxs.push(i);
+        this.segs.forEach((s, idx) => { // starts after a pause
+          if (s.paused && idxs.includes(this.segs.indexOf(s.paused))) idxs.push(idx);
+        });
+        idxs.forEach((idx) => used.add(idx));
       }
       if (!idxs.length) {
         chips.push({

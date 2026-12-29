@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+
+from fabrikant import config, engine
 from fabrikant.run_chain import ChainStep, build_chain, chain_from_snapshot
 from fabrikant.specs.snapshot import build_snapshot
 
@@ -69,7 +72,7 @@ def test_build_chain_tolerates_missing_and_junk_data():
     assert build_chain({"loops": {"x": {"steps": "nope"}}}, "x") == []
     assert build_chain({"loops": {"x": {"steps": [None, "junk", 42]}}}, "x") == []
     assert build_chain({"loops": {"x": {"steps": [{"type": "shell"}, {"name": "named"}]}}}, "x") == [
-        ChainStep("step-0", "shell", False),
+        ChainStep("step-1", "shell", False),
         ChainStep("named", "?", False),
     ]
     assert build_chain({"loops": {"x": {"steps": [{"name": "a", "type": "shell"}]}}}, "other") == []
@@ -101,3 +104,18 @@ def test_chain_from_snapshot_tolerates_missing_and_junk_snapshots():
     assert chain_from_snapshot({"spec": None}, "x") == []
     assert chain_from_snapshot({"spec": "not-a-mapping"}, "x") == []
     assert chain_from_snapshot({"spec": {"loops": {}}}, "missing") == []
+
+
+def test_unnamed_steps_get_the_names_the_engine_records(tmp_path, monkeypatch):
+    for attr in ("PROJECTS_DIR", "RUNS_DIR", "STATE_DIR"):
+        (tmp_path / attr).mkdir()
+        monkeypatch.setattr(config, attr, tmp_path / attr)
+    steps = [
+        {"type": "shell", "cmd": "true"},
+        {"type": "shell", "cmd": "true"},
+        {"type": "shell", "name": "c", "cmd": "true"},
+    ]
+    spec = {"name": "p", "root": str(tmp_path), "loops": {"x": {"triggers": [{"type": "manual"}], "steps": steps}}}
+    (tmp_path / "PROJECTS_DIR" / "p.fabrikant.yaml").write_text(json.dumps(spec))
+    record = engine.run_loop("p", "x", "manual")
+    assert [s["name"] for s in record["steps"]] == [s.name for s in build_chain(spec, "x")] == ["step-1", "step-2", "c"]

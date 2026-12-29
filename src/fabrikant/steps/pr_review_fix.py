@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -450,29 +451,38 @@ def _fix_round(
         _publish_extras(ctx)
 
     # The record stays `running` until the outcome is known: the run log gets each end only once. If the rest
-    # raises, the finished session is recorded as it ended.
+    # raises, the finished session is recorded with an outcome that says so.
     try:
         changed = _changed_files(before, _snapshot_files(ctx, base))
-        return _settle_fix_round(ctx, step, emit, base, head_before, res, findings, outcome, provider, repo, pr_number)
+        session = _FixSession(base, head_before, res, findings)
+        return _settle_fix_round(ctx, step, emit, session, outcome, provider, repo, pr_number)
     finally:
         if not settled:
-            outcome(str(res.get("summary") or ""), str(res.get("summary") or ""))
+            outcome(_pr().t("steps.pr_review.fix_outcome_aborted"), str(res.get("summary") or ""))
+
+
+@dataclass(frozen=True)
+class _FixSession:
+    """A finished fix session: where it worked, on which head and findings, and its step result."""
+
+    base: str
+    head_before: str
+    res: dict
+    findings: list[dict]
 
 
 def _settle_fix_round(
     ctx: dict,
     step: dict,
-    emit,
-    base: str,
-    head_before: str,
-    res: dict,
-    findings: list[dict],
-    outcome,
+    emit: Callable[[str], None],
+    session: _FixSession,
+    outcome: Callable[[str, str], None],
     provider: Provider | None,
     repo: str,
     pr_number: int,
 ) -> dict:
     """After the fix session: check, commit and push its work; ``outcome`` records how it ended."""
+    base, head_before, res, findings = session.base, session.head_before, session.res, session.findings
     if not res.get("ok"):
         outcome(_pr().t("steps.pr_review.fix_outcome_agent_failed"), str(res.get("summary") or ""))
         return res

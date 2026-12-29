@@ -53,7 +53,7 @@ def build_chain(spec: Mapping[str, Any] | None, loop_name: str) -> list[ChainSte
     if not isinstance(steps, list | tuple):
         return []
     out: list[ChainStep] = []
-    for i, step in enumerate(steps):
+    for i, step in enumerate(steps, 1):  # the engine numbers unnamed steps from 1
         if not isinstance(step, Mapping):
             continue
         name = str(step.get("name") or f"step-{i}")

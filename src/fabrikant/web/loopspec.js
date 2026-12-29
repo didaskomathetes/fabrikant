@@ -424,6 +424,7 @@ function showRunTab(tab) {
   if (!runPanelRec) return;
   if (tab === "overview") {
     runOverviewHtml = null; // the box showed another tab or run
+    box.innerHTML = ""; // its output scroll positions do not apply here
     updateRunOverview();
     box.scrollTop = 0;
   }

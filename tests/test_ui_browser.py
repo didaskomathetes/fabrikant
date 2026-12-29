@@ -811,6 +811,20 @@ def test_polling_keeps_the_scroll_position_of_the_overview(page, fabrikant_home)
     assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 40
 
 
+def test_output_scroll_positions_do_not_carry_over_to_another_run(page, fabrikant_home):
+    ids = ["20260108T000002Z-uitest-scroll-a", "20260108T000003Z-uitest-scroll-b"]
+    for run_id in ids:
+        _put_chain_run(run_id, [{"name": "first", "type": "shell", "status": "pass", "output": f"{run_id}\n" * 200}])
+    _select_project(page)
+    _open_run(page, ids[0])
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .rsoutput")
+    page.eval_on_selector("#runlog .rsoutput", "el => { el.scrollTop = 120; }")
+    page.evaluate("(rec) => setRunRecord({...rec, status: 'pass'})", stored_run(ids[1], "uitest"))
+    assert ids[1] in page.locator("#runlog .rsoutput").inner_text()
+    assert page.eval_on_selector("#runlog .rsoutput", "el => el.scrollTop") == 0
+
+
 def test_polling_keeps_the_scroll_position_inside_a_step_output(page, fabrikant_home):
     run_id = "20260108T000001Z-uitest-inner-scroll"
     first = {"name": "first", "type": "shell", "status": "running", "output": "line\n" * 200}
