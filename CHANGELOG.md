@@ -143,6 +143,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Resuming a paused run whose record predates spec snapshots matches the paused step by name in the current spec instead of skipping by index: removing an earlier step no longer skips the paused step and later steps, and a removed or duplicated paused step fails with a conflict message naming the step and loop (#67).
 - Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
   and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without
