@@ -1162,12 +1162,14 @@ class SqlRunStore(BaseRunStore):
             raise RunStoreError(f"chunk_bytes must be positive, not {chunk_bytes}")
         with self.write_tx() as conn:
             dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
             inserted = conn.execute(
                 dialect_insert(run_log_heads)
                 .values(run_id=run_id, project=project, next_seq=0, size=0)
                 .on_conflict_do_nothing()
+                .returning(run_log_heads.c.run_id)
             )
-            created = inserted.rowcount == 1
+            created = inserted.first() is not None
             head = (
                 conn.execute(select(run_log_heads).where(run_log_heads.c.run_id == run_id).with_for_update())
                 .mappings()
