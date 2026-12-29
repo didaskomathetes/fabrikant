@@ -16,8 +16,10 @@ decisions are in the ADRs. Agent-process isolation (env allowlist, egress proxy,
   local caller counts as the operator — a single-user convenience, not a boundary against an agent with shell
   access on the host (issue #341)
 - Pushing to a protected branch is refused by every push path: `main`/`master`, the repository's default branch, the
-  project's `protected_branches` and branches GitHub rulesets restrict (the spec's `protected:` list is legacy and
-  informational only). A run pushes only to its one bound branch, and a `git_push` request only to its run's
+  project's `protected_branches`, branches GitHub rulesets restrict and branches with push-restricting classic
+  GitHub protection when the token in use may read them (`administration: read`, a broad permission for a read-only
+  check, so it is optional and silently skipped without it) (the spec's `protected:` list is legacy and informational
+  only). A run pushes only to its one bound branch, and a `git_push` request only to its run's
   bound branch. The branch is bound at run start from the loop's branch template and the run's start variables, never
   from what steps, LLMs or agents produced (also not when a paused run resumes). Start variables are only as trusted
   as whoever can start runs: a manual, API or MCP start passes `initial_vars`, so anyone allowed to start a run of

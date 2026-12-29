@@ -544,8 +544,9 @@ class Provider(ABC):
         raise HostingNotSupported(f"{self.name}: default_branch")
 
     def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
-        """Types of the host's rules that apply to ``branch`` (e.g. GitHub ruleset rules ``pull_request``,
-        ``update``). Default: not supported (a documented gap: GitHub only so far)."""
+        """Types of the host's rules that restrict pushes to ``branch`` (e.g. GitHub ruleset rules
+        ``pull_request``, ``update``, or ``branch_protection`` for push-restricting classic branch protection
+        when the token may read it). Default: not supported (a documented gap: GitHub only so far)."""
         raise HostingNotSupported(f"{self.name}: branch_rules")
 
     @abstractmethod

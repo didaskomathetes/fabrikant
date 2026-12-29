@@ -5,13 +5,14 @@
 - The net patch decides: a push whose history touches a protected path its net patch does not is squashed into one
   commit and pushed by the builder; a ``git_push`` request must touch a ``decide`` path.
 - Protected branches: configured ``protected_branches`` ∪ the repository's default branch ∪ ``main``/``master``
-  ∪ branches the host's rulesets restrict.
+  ∪ branches the host's rulesets restrict ∪ classically protected branches when readable.
 """
 
 from __future__ import annotations
 
 import json
 import subprocess
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,7 @@ from fabrikant.failures import GitError
 from fabrikant.hosting import (
     GitHubProvider,
     HostingNotSupported,
+    HostingRefused,
     Issue,
     PullRequest,
     PushCredential,
@@ -482,7 +484,136 @@ def test_github_adapter_reads_default_branch_and_rules(monkeypatch):
     gh = GitHubProvider()
     assert gh.default_branch("o/r") == "trunk"
     assert gh.branch_rules("o/r", "release/1") == frozenset({"pull_request", "deletion"})
-    assert calls[-1].endswith("/repos/o/r/rules/branches/release%2F1")
+    assert "https://api.github.com/repos/o/r/rules/branches/release%2F1" in calls
+    assert calls[-1].endswith("/repos/o/r/branches/release%2F1/protection")
+
+
+def test_classic_branch_protection_is_included_when_readable(fake_host):
+    fake_host["host"] = _Host(rules={"stable": frozenset({"branch_protection"})})
+    spec = {"github": "o/r"}
+    assert branchprotection.is_protected("stable", spec)
+    assert not branchprotection.is_protected("feat", spec)
+
+
+def test_github_adapter_reads_classic_branch_protection_when_permitted(monkeypatch):
+    calls = []
+
+    def api(method, url, token, payload=None, accept=None):
+        calls.append(url)
+        if url.endswith("/rules/branches/release%2F1"):
+            return [{"type": "pull_request"}]
+        if url.endswith("/branches/release%2F1/protection"):
+            return {"required_status_checks": {"contexts": ["ci"]}, "enforce_admins": {"enabled": True}}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    monkeypatch.setattr(gitops, "_gh_token", lambda role: "t")
+    gh = GitHubProvider()
+    assert gh.branch_rules("o/r", "release/1") == frozenset({"pull_request", "branch_protection"})
+    assert calls[-1].endswith("/repos/o/r/branches/release%2F1/protection")
+
+
+@pytest.mark.parametrize("code", [403, 404])
+def test_github_adapter_skips_classic_protection_silently_without_permission_or_protection(monkeypatch, code):
+    import http.client
+
+    def api(method, url, token, payload=None, accept=None):
+        if url.endswith("/rules/branches/main"):
+            return [{"type": "pull_request"}]
+        if url.endswith("/branches/main/protection"):
+            raise urllib.error.HTTPError(url, code, "denied", http.client.HTTPMessage(), None)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    monkeypatch.setattr(gitops, "_gh_token", lambda role: "t")
+    assert GitHubProvider().branch_rules("o/r", "main") == frozenset({"pull_request"})
+
+
+def test_github_adapter_reads_classic_protection_with_a_project_token_file(monkeypatch, tmp_path):
+    env_file = tmp_path / "project.env"
+    env_file.write_text("GITHUB_TOKEN=ghs_project\n")
+    calls = []
+
+    def api(method, url, token, payload=None, accept=None):
+        calls.append((url, token))
+        if url.endswith("/rules/branches/main"):
+            return [{"type": "pull_request"}]
+        if url.endswith("/branches/main/protection"):
+            return {"required_pull_request_reviews": {"required_approving_review_count": 1}}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    with gitops.project_github({"github_env_file": str(env_file)}):
+        rules = GitHubProvider().branch_rules("o/r", "main")
+    assert rules == frozenset({"pull_request", "branch_protection"})
+    assert ("https://api.github.com/repos/o/r/branches/main/protection", "ghs_project") in calls
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"allow_force_pushes": {"enabled": False}},
+        {"allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}},
+        {"required_conversation_resolution": {"enabled": True}},
+        {"block_creations": {"enabled": True}},
+    ],
+)
+def test_github_adapter_ignores_classic_protection_that_does_not_block_pushes(monkeypatch, payload):
+    def api(method, url, token, payload_in=None, accept=None):
+        if url.endswith("/rules/branches/main"):
+            return []
+        if url.endswith("/branches/main/protection"):
+            return payload
+        raise AssertionError(url)
+
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    monkeypatch.setattr(gitops, "_gh_token", lambda role: "t")
+    assert GitHubProvider().branch_rules("o/r", "main") == frozenset()
+
+
+def test_github_adapter_ignores_unrelated_protection_payload(monkeypatch):
+    def api(method, url, token, payload=None, accept=None):
+        if url.endswith("/rules/branches/main"):
+            return [{"type": "pull_request"}]
+        if url.endswith("/branches/main/protection"):
+            return {"default_branch": "trunk"}
+        raise AssertionError(url)
+
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    monkeypatch.setattr(gitops, "_gh_token", lambda role: "t")
+    assert GitHubProvider().branch_rules("o/r", "main") == frozenset({"pull_request"})
+
+
+@pytest.mark.parametrize("payload", [{}, "not-a-dict"])
+def test_github_adapter_accepts_empty_classic_protection_payload(monkeypatch, payload):
+    def api(method, url, token, payload_in=None, accept=None):
+        if url.endswith("/rules/branches/main"):
+            return []
+        if url.endswith("/branches/main/protection"):
+            return payload
+        raise AssertionError(url)
+
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    monkeypatch.setattr(gitops, "_gh_token", lambda role: "t")
+    expected = frozenset({"branch_protection"}) if isinstance(payload, dict) else frozenset()
+    assert GitHubProvider().branch_rules("o/r", "main") == expected
+
+
+@pytest.mark.parametrize("code", [401, 500])
+def test_github_adapter_protection_read_errors_still_fail_closed(monkeypatch, code):
+    import http.client
+
+    def api(method, url, token, payload=None, accept=None):
+        if url.endswith("/rules/branches/main"):
+            return []
+        if url.endswith("/branches/main/protection"):
+            raise urllib.error.HTTPError(url, code, "error", http.client.HTTPMessage(), None)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    monkeypatch.setattr(gitops, "_gh_token", lambda role: "t")
+    with pytest.raises((HostingRefused, urllib.error.HTTPError)):
+        GitHubProvider().branch_rules("o/r", "main")
 
 
 def test_the_git_step_uses_the_project_protected_branches(host):

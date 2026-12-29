@@ -8,6 +8,10 @@ it is a detached ``HEAD`` or matches the effective set:
 - the built-in :data:`fabrikant.config.PROTECTED_DEFAULT` (``main``, ``master``);
 - a branch the host's rulesets restrict (:meth:`~fabrikant.hosting.Provider.branch_rules`: a rule of
   :data:`RESTRICTING_RULES` applies to it). This matters for a push identity that may bypass rulesets.
+- its push-restricting classic branch protection, when the token in use may read it. On GitHub that needs
+  ``administration: read`` (a broad permission for a read-only check), so a missing permission (403) is silently
+  skipped; the other sources still protect the branch. Classic rules that only forbid force pushes or deletions do
+  not block a normal push.
 
 Host answers are cached per repository (and branch) for :data:`CACHE_TTL_S`. A host without these operations
 (:class:`~fabrikant.hosting.HostingNotSupported`, a documented gap) or without credentials adds nothing; a host
@@ -34,7 +38,8 @@ REPO_KEY = "github"  # the project's repository on its code host (owner/name, as
 DETACHED = "HEAD"
 CACHE_TTL_S = 600.0
 # Ruleset rule types that stop a direct push: a pull request is required, or updates are restricted.
-RESTRICTING_RULES = frozenset({"pull_request", "update"})
+# `branch_protection` marks classic GitHub branch protection (added by the provider when readable).
+RESTRICTING_RULES = frozenset({"pull_request", "update", "branch_protection"})
 
 _log = logging.getLogger(__name__)
 _cache: dict[tuple[str, ...], tuple[float, Any]] = {}
