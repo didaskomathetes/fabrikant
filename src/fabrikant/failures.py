@@ -445,7 +445,10 @@ _GIT_ENVIRONMENT = re.compile(
     r"authentication failed|invalid username or (?:token|password)|bad credentials|permission denied \(publickey\)"
     r"|token\s+(?:(?:has|was|is)\s+)?(?:been\s+)?(?:expired|revoked|invalid)\b"
     r"|repository not found|could not read username|returned error: 40[13]|\b401\s+unauthorized\b"
-    r"|ssl certificate problem|certificate verify failed|could not resolve proxy|proxy connect aborted"
+    r"|ssl certificate problem|certificate verify failed|certificate verification|certificate has expired"
+    r"|certificate is not yet valid|certificate is not trusted|self-signed certificate"
+    r"|unable to get local issuer certificate|unable to verify the first certificate|host ?name mismatch"
+    r"|no alternative certificate subject name matches|could not resolve proxy|proxy connect aborted"
     r"|without ['\"`]?workflows['\"`]? permission",
     re.IGNORECASE,
 )
@@ -464,6 +467,8 @@ def git_permission_refusal(text: str) -> tuple[str, str] | None:
 _GIT_TRANSIENT = re.compile(
     r"could not resolve host|temporary failure in name resolution|failed to connect|connection timed out"
     r"|connection reset|operation timed out|early eof|rpc failed|remote end hung up"
+    r"|gnutls_handshake\(\) failed|handshake fail(?:ed|ure)|ssl_connect:|openssl ssl_(?:connect|read|write)"
+    r"|ssl_error_syscall|ssl_error_zero_return|non-properly terminated|gnutls (?:recv|send) error"
     r"|returned error: (?:429|5\d\d)",
     re.IGNORECASE,
 )

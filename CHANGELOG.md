@@ -215,6 +215,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Git network commands whose TLS handshake fails or is aborted (GnuTLS and OpenSSL wordings) are classified
+  `transient` and retried instead of failing the run at once; certificate problems keep the `environment` class
+  (#1199).
 - Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
   `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
   `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably
