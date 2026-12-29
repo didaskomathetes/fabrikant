@@ -416,6 +416,8 @@ MESSAGES: dict[str, str] = {
     "engine.unknown_step_type": "Unbekannter Step-Typ: {step_type}",
     "engine.resume_run_not_found": "Resume: Run {resume_id} nicht gefunden",
     "engine.resume_run_is_not_needs": "Resume: Run {v1} ist '{v2}', nicht needs_approval",
+    "engine.resume_step_removed": "Resume-Konflikt: pausierter Step '{step}' wurde entfernt oder umbenannt und ist nicht mehr in Loop '{loop}' (die Spec wurde während der Pause geändert); Step wiederherstellen oder neuen Run starten",
+    "engine.resume_step_ambiguous": "Resume-Konflikt: pausierter Step '{step}' kommt in Loop '{loop}' mehrfach vor; Step-Namen müssen für den Resume eindeutig sein",
     "engine.error": "✖ {sname} Fehler: {e}",
     "engine.skipped_ended_the_run": "übersprungen — {by} hat den Run beendet",
     "engine.checkpoint_recovered": "checkpoint: vom fehlgeschlagenen Run {run_id} wiederhergestellt ({sha})",
