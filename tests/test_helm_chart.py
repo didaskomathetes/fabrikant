@@ -1092,6 +1092,7 @@ def test_memory_gateway_needs_a_secret_reference(needs_helm):
         "https://gw.example:9000",
         "gw.example:9000",
         "http://gw.example:9000/path",
+        "http://user:pw@gw.example:9000",
     ],
 )
 def test_memory_gateway_url_must_be_http_host_port(needs_helm, url):

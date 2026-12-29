@@ -81,9 +81,13 @@ def test_memory_gateway_url_is_validated_resolved_and_keeps_its_path(monkeypatch
     from fabrikant.k8s.settings import MEMORY_GATEWAY_URL_VAR, resolve_memory_gateway_url
 
     with caplog.at_level("WARNING"):
-        invalid = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "not-a-url"})
+        invalid = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "https://s3cr3t@gateway:9000"})
     assert invalid.memory_gateway_url == ""
-    assert MEMORY_GATEWAY_URL_VAR in caplog.text and "not-a-url" in caplog.text
+    assert MEMORY_GATEWAY_URL_VAR in caplog.text and "s3cr3t" not in caplog.text
+    with pytest.raises(SettingsError, match=MEMORY_GATEWAY_URL_VAR) as excinfo:
+        resolve_memory_gateway_url("https://s3cr3t@gateway:9000")
+    assert "s3cr3t" not in str(excinfo.value)
+    assert resolve_memory_gateway_url("http://user:pw@10.1.2.3:8767/mcp") == "http://10.1.2.3:8767/mcp"
 
     settings = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "http://gateway.steps.svc:8767"})
     monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.1.2.3", port))])
@@ -92,7 +96,11 @@ def test_memory_gateway_url_is_validated_resolved_and_keeps_its_path(monkeypatch
     assert resolved.proxy_url == settings.proxy_url
     assert resolve_memory_gateway_url("http://gateway.steps.svc:8767/mcp") == "http://10.1.2.3:8767/mcp"
 
-    for error in (OSError("no such host"), socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")):
+    for error in (
+        OSError("no such host"),
+        socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"),
+        UnicodeError("label empty or too long"),
+    ):
 
         def unresolvable(*a, _error=error, **kw):
             raise _error

@@ -234,13 +234,7 @@ class K8sSettings:
         try:
             memory_gateway_url = _url_setting(env, MEMORY_GATEWAY_URL_VAR)
         except SettingsError:
-            log.warning(
-                t(
-                    "k8s.settings.memory_gateway_invalid",
-                    var=MEMORY_GATEWAY_URL_VAR,
-                    value=env.get(MEMORY_GATEWAY_URL_VAR, "").strip(),
-                )
-            )
+            log.warning(t("k8s.settings.memory_gateway_invalid", var=MEMORY_GATEWAY_URL_VAR))
             memory_gateway_url = ""
         pull_secrets = tuple(
             item.strip() for item in env.get(RUN_JOB_IMAGE_PULL_SECRETS_VAR, "").split(",") if item.strip()
@@ -344,6 +338,8 @@ def resolve_url(url: str, *, var: str = PROXY_URL_VAR) -> str:
 def resolve_memory_gateway_url(url: str) -> str:
     """``url`` with its host resolved here (pods have no DNS), preserving its path; empty stays empty.
 
+    Credentials in the URL are dropped: the result goes into the sandbox.
+
     Raises:
         ProxyTemporarilyUnresolved: the name service failed temporarily.
         SettingsError: the URL is invalid or its host does not resolve."""
@@ -354,7 +350,7 @@ def resolve_memory_gateway_url(url: str) -> str:
         ip = _resolve_host(host, port)
     except OSError as e:
         raise _resolution_error(e, t("k8s.settings.memory_gateway_unresolved", host=host, error=e)) from e
-    return url if ip == host else _with_host(url, ip, port)
+    return _with_host(url, ip, port)
 
 
 def _resolve_host(host: str, port: int) -> str:
@@ -364,7 +360,10 @@ def _resolve_host(host: str, port: int) -> str:
         return host
     except ValueError:
         pass
-    return str(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0])
+    try:
+        return str(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0])
+    except UnicodeError as e:  # IDNA cannot encode the name (an empty or over-long label)
+        raise OSError(str(e)) from e
 
 
 def _resolution_error(error: OSError, message: str) -> SettingsError:
@@ -621,7 +620,9 @@ class ClientProcessEnv:
 
 
 def proxy_address(url: str, var: str = PROXY_URL_VAR) -> tuple[str, int]:
-    """Host and port of an ``http://host:port`` proxy URL (``var`` names the setting in the error).
+    """Host and port of an ``http://host:port`` proxy URL.
+
+    The error names the setting ``var`` but not the value: a URL may carry credentials.
 
     Raises:
         SettingsError: not of that form."""
@@ -631,5 +632,5 @@ def proxy_address(url: str, var: str = PROXY_URL_VAR) -> tuple[str, int]:
     except ValueError:
         host, port, scheme = None, None, ""
     if scheme != "http" or not host or not port:
-        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=url))
+        raise SettingsError(t("k8s.settings.invalid_url", var=var))
     return host, port
