@@ -56,11 +56,11 @@ RUN apt-get update \
     && mkdir /data && chown fabrikant /data
 COPY --from=gh /usr/local/bin/gh /usr/local/bin/gh
 COPY --from=build /dist/*.whl /tmp/
-# Extras of a server on Kubernetes: the Kubernetes sandbox runtime and the PostgreSQL driver (ADR 0075).
-# Deliberately unpinned (hadolint DL3013): the wheel is this repo's own build artifact, its PyPI
-# extras float with the latest releases.
+# Extras of a server on Kubernetes: the Kubernetes sandbox runtime, the PostgreSQL driver and OIDC login
+# (ADR 0075, ADR 0046). Deliberately unpinned (hadolint DL3013): the wheel is this repo's own build artifact,
+# its PyPI extras float with the latest releases.
 # hadolint ignore=DL3013
-RUN wheel="$(ls /tmp/*.whl)" && pip install --no-cache-dir "${wheel}[k8s,postgres]" && rm /tmp/*.whl
+RUN wheel="$(ls /tmp/*.whl)" && pip install --no-cache-dir "${wheel}[k8s,postgres,oidc]" && rm /tmp/*.whl
 # Numeric uid (hadolint DL3066): useradd created exactly this uid, so the passwd entry (home,
 # pwd lookups) still resolves; /data is owned by it (FABRIKANT_HOME=/data).
 USER 10001:10001
