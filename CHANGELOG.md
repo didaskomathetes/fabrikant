@@ -113,6 +113,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- The agent sandbox image is based on Node 26 instead of Node 24. The Node 26 image no longer contains `yarn` and
+  `corepack`; `npm` and `npx` stay. If a lint or test command of a target repository calls `yarn` or `corepack`,
+  install them in your own image on top. The change applies once you rebuild the sandbox image, and images built on
+  top of it, such as the Godot image, need a rebuild too.
 - Agent sandbox image: claude-code 2.1.353, codex 0.179.0 and copilot 1.0.129. codex now skips a repository's
   `.codex/config.toml` and its MCP servers, because no folder is trusted in the container.
 - Five defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
