@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import threading
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -25,6 +24,7 @@ from . import config
 from .atomicfile import write_atomic
 from .failures import AUTH_HTTP_STATUSES
 from .hosting.base import HostingRefused
+from .retry import parse_duration
 
 _lock = threading.Lock()
 log = logging.getLogger("fabrikant.trigger_health")
@@ -38,8 +38,6 @@ ALERT_TTL = timedelta(days=30)
 REMINDER_SETTING = "trigger_degraded_reminder"
 # Reserved top-level key of the state file: last reminder (or initial alert) per repo.
 REPO_REMINDERS_KEY = "_repo_reminders"
-_REMINDER_UNITS_S = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
-_DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhdw]?)\s*$")
 
 
 @dataclass(frozen=True)
@@ -70,28 +68,17 @@ def state_path() -> Path:
 
 
 def parse_reminder(value: object) -> timedelta | None:
-    """Parse the opt-in long-outage reminder interval (``7d``, ``12h``, seconds).
+    """Parse the opt-in long-outage reminder interval (``7d``, ``12h``, ``30m``).
 
-    Unset/empty, zero and invalid values disable the reminder; an invalid value
-    logs a warning naming the setting. Negative values are invalid too."""
-    if value is None:
+    Unset/empty values disable the reminder; invalid or overflowing values log a
+    warning naming the setting and disable it."""
+    if value is None or not str(value).strip():
         return None
-    if isinstance(value, bool):
-        raw = ""
-    elif isinstance(value, (int, float)):
-        raw = str(value)
-    else:
-        raw = str(value).strip()
-    if not raw:
-        return None
-    match = _DURATION_RE.match(raw)
-    seconds = float(match.group(1)) * _REMINDER_UNITS_S[match.group(2) or "s"] if match else None
-    if seconds is None or seconds < 0 or seconds == float("inf"):
+    try:
+        return parse_duration(value)
+    except (ValueError, OverflowError):
         log.warning("invalid %s setting %r; long-outage reminder stays off", REMINDER_SETTING, value)
         return None
-    if seconds == 0:
-        return None
-    return timedelta(seconds=seconds)
 
 
 def auth_status(error: BaseException | None) -> int | None:
@@ -224,6 +211,7 @@ def record_failure(
                     last_dt = last_dt.replace(tzinfo=UTC)
             except ValueError:
                 last_dt = now_dt
+                reminders[repo] = now
             if now_dt - last_dt >= reminder:
                 reminders[repo] = now
                 remind = True

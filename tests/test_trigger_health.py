@@ -468,21 +468,17 @@ def test_cmd_list_text_shows_degraded_project(monkeypatch, capsys):
 
 
 def test_parse_reminder_units_and_invalid(caplog):
-    """The opt-in reminder parses `7d`/`12h`/`30m`/seconds; off/zero disabled, invalid warns."""
+    """The opt-in reminder parses durations like retry; off/invalid/overflowing warns."""
     from datetime import timedelta
 
     assert trigger_health.parse_reminder(None) is None
     assert trigger_health.parse_reminder("") is None
-    assert trigger_health.parse_reminder("0") is None
     assert trigger_health.parse_reminder("7d") == timedelta(days=7)
     assert trigger_health.parse_reminder("12h") == timedelta(hours=12)
     assert trigger_health.parse_reminder("30m") == timedelta(minutes=30)
     assert trigger_health.parse_reminder("45s") == timedelta(seconds=45)
-    assert trigger_health.parse_reminder("1.5w") == timedelta(weeks=1.5)
-    assert trigger_health.parse_reminder(90) == timedelta(seconds=90)
-    assert trigger_health.parse_reminder("bogus") is None
-    assert trigger_health.parse_reminder("-5d") is None
-    assert trigger_health.parse_reminder(True) is None
+    for invalid in ("0", "bogus", "-5d", "1.5w", 90, True, "1000000000d"):
+        assert trigger_health.parse_reminder(invalid) is None
     assert "trigger_degraded_reminder" in caplog.text
 
 
@@ -547,10 +543,13 @@ def test_reminder_missing_or_corrupt_timestamp_starts_now(monkeypatch, tmp_path)
         encoding="utf-8",
     )
     assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is False
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    repaired = raw[trigger_health.REPO_REMINDERS_KEY]["o/r"]
+    assert repaired != "not-a-date"
+    assert datetime.now(UTC) - datetime.fromisoformat(repaired) < timedelta(minutes=1)
 
     # A naive timestamp older than the interval is still accepted and reminds.
     old = (datetime.now(UTC) - timedelta(days=8)).replace(tzinfo=None).isoformat(timespec="seconds")
-    raw = json.loads(path.read_text(encoding="utf-8"))
     raw[trigger_health.REPO_REMINDERS_KEY]["o/r"] = old
     path.write_text(json.dumps(raw), encoding="utf-8")
     assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is True

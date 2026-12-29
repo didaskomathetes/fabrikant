@@ -147,7 +147,7 @@
       "description": "Legacy top-level form of notify.events."
     },
     "trigger_degraded_reminder": {
-      "type": "string",
+      "$ref": "#/$defs/duration",
       "description": "Opt-in reminder interval for a long trigger outage (e.g. `7d`, `12h`); the `trigger_degraded` alert is repeated after this interval while the outage lasts. Off by default."
     },
     "snapshot_files": {
