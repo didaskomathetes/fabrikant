@@ -208,7 +208,7 @@ class RunLogView {
         this.segs.forEach((s, idx) => { // starts after a pause
           if (s.paused && idxs.includes(this.segs.indexOf(s.paused))) idxs.push(idx);
         });
-        idxs.forEach((idx) => used.add(idx));
+        for (const idx of idxs) used.add(idx);
       }
       if (!idxs.length) {
         chips.push({
