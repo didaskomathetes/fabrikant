@@ -126,11 +126,73 @@ def test_replay_run_pins_inputs(projects_dir, runs_dir, monkeypatch):
     assert args[:2] == ("p", "l")
     assert kwargs["trigger"] == "replay"
     assert kwargs["note"] == "replay of orig-1"
+    assert kwargs["operator_note"] == ""  # no original note → no operator instructions in prompts
     assert kwargs["replay_of"] == "orig-1"
     assert kwargs["actor"] == "tester"
     assert kwargs["held_scope"] == "p"
     # Derived keys (workdir, run_id) are filtered out; trigger var is pinned.
     assert kwargs["initial_vars"] == {"issue_number": 7}
+
+
+def test_replay_run_delivers_original_operator_note_not_replay_label(projects_dir, runs_dir, monkeypatch):
+    _write_spec(projects_dir, "p", loops={"l": {"steps": [{"type": "shell", "cmd": "true"}]}})
+    orig = _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        vars={"issue_number": 7, "note": "ONLY slice 2", "workdir": "/old"},
+        note="relay #7 s1",
+    )
+    calls = []
+
+    def _fake_run_loop(*args, **kwargs):
+        calls.append(kwargs)
+        return _fake_replay_record(orig)
+
+    monkeypatch.setattr(replay, "run_loop", _fake_run_loop)
+    replay.replay_run("orig-1", project="p")
+    assert calls[0]["note"] == "replay of orig-1"  # display label stays
+    assert calls[0]["operator_note"] == "ONLY slice 2"  # prompts get the original operator note
+    assert calls[0]["replay_of"] == "orig-1"
+
+
+def test_replay_run_keeps_empty_operator_note_over_generated_display_note(projects_dir, runs_dir, monkeypatch):
+    _write_spec(projects_dir, "p", loops={"l": {"steps": [{"type": "shell", "cmd": "true"}]}})
+    orig = _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        vars={"note": ""},
+        note="one-time (scheduled 15:05): generated",
+    )
+    calls = []
+
+    def _fake_run_loop(*args, **kwargs):
+        calls.append(kwargs)
+        return _fake_replay_record(orig)
+
+    monkeypatch.setattr(replay, "run_loop", _fake_run_loop)
+    replay.replay_run("orig-1", project="p")
+    assert calls[0]["note"] == "replay of orig-1"
+    assert calls[0]["operator_note"] == ""
+
+
+def test_replay_run_legacy_record_falls_back_to_record_note(projects_dir, runs_dir, monkeypatch):
+    _write_spec(projects_dir, "p", loops={"l": {"steps": [{"type": "shell", "cmd": "true"}]}})
+    orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", vars={}, note="LEGACY NOTE")
+    calls = []
+
+    def _fake_run_loop(*args, **kwargs):
+        calls.append(kwargs)
+        return _fake_replay_record(orig)
+
+    monkeypatch.setattr(replay, "run_loop", _fake_run_loop)
+    replay.replay_run("orig-1", project="p")
+    assert calls[0]["operator_note"] == "LEGACY NOTE"
 
 
 def test_replay_run_unknown_run(projects_dir, runs_dir):

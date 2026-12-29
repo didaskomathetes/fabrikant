@@ -76,6 +76,17 @@ def _pinned_vars(record: dict, spec: dict) -> dict:
     }
 
 
+def _original_operator_note(record: dict) -> str:
+    """The original run's operator note (what reached its prompts), not the display ``note`` label.
+
+    New records persist it in ``vars['note']`` (including an explicit empty string); legacy records
+    fall back to the record ``note``."""
+    variables = record.get("vars")
+    if isinstance(variables, dict) and "note" in variables:
+        return str(variables["note"] or "")
+    return str(record.get("note") or "")
+
+
 def replay_run(
     run_id: str,
     project: str | None = None,
@@ -125,6 +136,7 @@ def replay_run(
         loop,
         trigger=trigger,
         note=f"{trigger} of {run_id}",
+        operator_note=_original_operator_note(orig),
         initial_vars=_pinned_vars(orig, spec) or None,
         actor=actor,
         held_scope=held_scope,

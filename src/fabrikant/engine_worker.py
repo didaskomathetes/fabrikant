@@ -24,7 +24,7 @@ from .failures import Failure, classify_exception
 from .i18n import t as _t
 from .launcher import LauncherStatus, RunLauncher, create_launcher
 from .runmodel import RunStatus
-from .runrequest import RunRequest
+from .runrequest import RunRequest, decode_queued_vars, encode_queued_vars
 from .runs import (
     RunClaim,
     list_runs,
@@ -330,6 +330,7 @@ def run_request(
     record_claimed: bool = False,
     claim_held: bool = False,
     nested_under: str = "",
+    operator_note: str | None = None,
 ) -> dict:
     """Execute one run through the launcher's serialized request contract (ADR 0057/0075).
 
@@ -348,6 +349,7 @@ def run_request(
         retry_of=retry_of,
         replay_of=replay_of,
         note=note,
+        operator_note=operator_note,
         actor=actor,
         resume_id=resume_id,
         chain_key=chain_key,
@@ -363,26 +365,27 @@ def run_request(
         # the direct core path (the launcher port requires start/wait since #644).
         eng = _eng()
         eng._enter_launcher_runner()
+        kwargs: dict[str, Any] = {
+            "trigger": trigger,
+            "note": note,
+            "resume_id": resume_id,
+            "initial_vars": initial_vars,
+            "run_id": run_id,
+            "held_scope": held_scope,
+            "actor": actor,
+            "attempt": attempt,
+            "retry_of": retry_of,
+            "chain_key": chain_key,
+            "replay_of": replay_of,
+            "lease_token": lease_token,
+            "record_claimed": record_claimed,
+            "claim_held": claim_held,
+            "nested_under": nested_under,
+        }
+        if operator_note is not None:
+            kwargs["operator_note"] = operator_note
         try:
-            return eng.run_loop(
-                name,
-                lname,
-                trigger=trigger,
-                note=note,
-                resume_id=resume_id,
-                initial_vars=initial_vars,
-                run_id=run_id,
-                held_scope=held_scope,
-                actor=actor,
-                attempt=attempt,
-                retry_of=retry_of,
-                chain_key=chain_key,
-                replay_of=replay_of,
-                lease_token=lease_token,
-                record_claimed=record_claimed,
-                claim_held=claim_held,
-                nested_under=nested_under,
-            )
+            return eng.run_loop(name, lname, **kwargs)
         finally:
             eng._leave_launcher_runner()
     handle = launcher.start(request)
@@ -414,6 +417,7 @@ def _safe_run(
     *,
     on_claimed: Callable[[], None] | None = None,
     on_rejected: Callable[[], None] | None = None,
+    operator_note: str | None = None,
 ):
     """Start a trigger run in the worker pool; discard instead of waiting if no slot is free.
 
@@ -433,6 +437,7 @@ def _safe_run(
         done=done,
         on_claimed=on_claimed,
         on_rejected=on_rejected,
+        operator_note=operator_note,
     )
 
 
@@ -450,6 +455,7 @@ def start_run(
     done: threading.Event | None = None,
     on_claimed: Callable[[], None] | None = None,
     on_rejected: Callable[[], None] | None = None,
+    operator_note: str | None = None,
 ) -> bool:
     """The one start use case for every run (manual and trigger, ADR 0015/0019/0075).
 
@@ -471,6 +477,7 @@ def start_run(
             trigger,
             run_id=run_id or config.new_run_id(lname),
             note=note,
+            operator_note=operator_note,
             initial_vars=initial_vars,
             actor=actor,
         )
@@ -487,6 +494,7 @@ def start_run(
             persist=persist,
             done=done,
             on_claimed=on_claimed,
+            operator_note=operator_note,
         )
 
     # Resolve the launcher before mutating `_queued_triggers`: an unknown
@@ -511,6 +519,7 @@ def start_run(
         qkey=qkey,
         finished=finished,
         done=done,
+        operator_note=operator_note,
     )
     work = functools.partial(
         _run_trigger_work,
@@ -526,6 +535,7 @@ def start_run(
         done=done,
         on_claimed=on_claimed,
         on_rejected=on_rejected,
+        operator_note=operator_note,
     )
     _submit_trigger_work(launcher, name, lname, work, qkey, finished, run_id, done)
     return True
@@ -543,11 +553,14 @@ def _start_dispatcher_trigger(
     persist: bool,
     done: threading.Event | None,
     on_claimed: Callable[[], None] | None,
+    operator_note: str | None = None,
 ) -> bool:
     """Dispatcher mode: the server only enqueues; `fabrikant dispatch` claims and executes the record."""
     run_id = run_id or config.new_run_id(lname)
     if persist:
-        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        _eng()._write_queued_record(
+            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+        )
     _run_callback(on_claimed, name, lname)
     if done is not None:
         done.set()
@@ -602,12 +615,15 @@ def _persist_trigger_record(
     qkey: tuple[str, str, str],
     finished: threading.Event,
     done: threading.Event | None,
+    operator_note: str | None = None,
 ) -> None:
     """Write the queued placeholder before submitting; roll back the in-memory entry on failure."""
     if not persist:
         return
     try:
-        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        _eng()._write_queued_record(
+            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+        )
     except Exception:
         _clear_queued_trigger(qkey, finished, done)
         raise
@@ -652,6 +668,7 @@ def _execute_claimed_trigger(
     qkey: tuple[str, str, str],
     on_claimed: Callable[[], None] | None,
     on_rejected: Callable[[], None] | None,
+    operator_note: str | None = None,
 ) -> None:
     """Claim and execute one queued trigger work item, failing its placeholder on error."""
     # From here on the claim (active run) or the record protects against duplicates.
@@ -662,17 +679,18 @@ def _execute_claimed_trigger(
         return
     _run_callback(on_claimed, name, lname)
     try:
-        run_request(
-            name,
-            lname,
-            trigger=trigger,
-            note=note,
-            initial_vars=initial_vars,
-            run_id=run_id,
-            held_scope=claim.scope,
-            claim_held=True,
-            actor=actor,
-        )
+        run_kwargs: dict[str, Any] = {
+            "trigger": trigger,
+            "note": note,
+            "initial_vars": initial_vars,
+            "run_id": run_id,
+            "held_scope": claim.scope,
+            "claim_held": True,
+            "actor": actor,
+        }
+        if operator_note is not None:
+            run_kwargs["operator_note"] = operator_note
+        run_request(name, lname, **run_kwargs)
     except Exception as e:
         log.exception("Trigger run %s/%s failed: %s", name, lname, e)
         _fail_queued_record(name, run_id, str(e), classify_exception(e))
@@ -694,6 +712,7 @@ def _run_trigger_work(
     done: threading.Event | None,
     on_claimed: Callable[[], None] | None,
     on_rejected: Callable[[], None] | None,
+    operator_note: str | None = None,
 ) -> None:
     """Pool/system-lane work item: execute the trigger and release its completion event."""
     try:
@@ -708,6 +727,7 @@ def _run_trigger_work(
             qkey=qkey,
             on_claimed=on_claimed,
             on_rejected=on_rejected,
+            operator_note=operator_note,
         )
     finally:
         _finish_inflight_trigger(qkey, finished)
@@ -819,6 +839,7 @@ def _write_queued_record(
     retry_of: str = "",
     replay_of: str = "",
     chain_key: str = "",
+    operator_note: str | None = None,
 ):
     """Placeholder record (status `queued`): the UI shows the waiting state, and a
     server restart resumes the run (requeue_queued_runs). run_loop
@@ -833,7 +854,7 @@ def _write_queued_record(
         "status": "queued",
         # Copy: the store redacts string values in place (observability.redact_run_record);
         # the caller's dict must keep the real trigger payload for the run itself.
-        "queued_vars": dict(initial_vars or {}),
+        "queued_vars": encode_queued_vars(initial_vars, note=note, operator_note=operator_note),
         "steps": [],
         "started_by": actor,
         "approved_by": None,
@@ -860,6 +881,7 @@ def start_priority_run(
     note: str = "",
     initial_vars: dict | None = None,
     actor: str | None = None,
+    operator_note: str | None = None,
 ) -> bool:
     """Start a manual run (UI/API/chat) in a daemon thread — never discard.
 
@@ -869,7 +891,15 @@ def start_priority_run(
     :class:`EnqueueError` if the worker does not start (claim/wait counter are then
     free again). Delegates to the one start use case (`start_run`, priority path)."""
     return start_run(
-        name, lname, trigger, run_id=run_id, note=note, initial_vars=initial_vars, actor=actor, priority=True
+        name,
+        lname,
+        trigger,
+        run_id=run_id,
+        note=note,
+        operator_note=operator_note,
+        initial_vars=initial_vars,
+        actor=actor,
+        priority=True,
     )
 
 
@@ -882,11 +912,14 @@ def _start_priority_run(
     note: str = "",
     initial_vars: dict | None = None,
     actor: str | None = None,
+    operator_note: str | None = None,
 ) -> bool:
     """Priority path of `start_run`: blocking claim, queued record only when busy (ADR 0015)."""
     if config.execution_is_dispatcher():
         # Dispatcher mode: always enqueue; `fabrikant dispatch` claims and executes the run.
-        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        _eng()._write_queued_record(
+            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+        )
         return True
     queued = False
 
@@ -897,17 +930,18 @@ def _start_priority_run(
                 log.info("Run %s/%s discarded: %s", name, lname, blocked)
                 _fail_queued_record(name, run_id, blocked)
                 return
-            run_request(
-                name,
-                lname,
-                trigger=trigger,
-                note=note,
-                initial_vars=initial_vars,
-                run_id=run_id,
-                held_scope=held.scope,
-                claim_held=True,
-                actor=actor,
-            )
+            run_kwargs: dict[str, Any] = {
+                "trigger": trigger,
+                "note": note,
+                "initial_vars": initial_vars,
+                "run_id": run_id,
+                "held_scope": held.scope,
+                "claim_held": True,
+                "actor": actor,
+            }
+            if operator_note is not None:
+                run_kwargs["operator_note"] = operator_note
+            run_request(name, lname, **run_kwargs)
         except Exception as e:
             log.exception("Run %s/%s failed: %s", name, lname, e)
             _fail_queued_record(name, run_id, str(e), classify_exception(e))
@@ -919,7 +953,9 @@ def _start_priority_run(
     def on_queued() -> None:
         nonlocal queued
         queued = True
-        _eng()._write_queued_record(name, lname, run_id, trigger, note, initial_vars, actor)
+        _eng()._write_queued_record(
+            name, lname, run_id, trigger, note, initial_vars, actor, operator_note=operator_note
+        )
 
     try:
         spawn_priority_worker(name, lname, initial_vars, work=work, on_queued=on_queued, on_start_error=on_start_error)
@@ -1087,7 +1123,7 @@ def _restart_cron_claimed(project: str, loop: str, gate: threading.Event) -> Cal
     return claimed
 
 
-def _requeue_trigger_run(run: dict, trigger: Any, variables: dict | None) -> bool:
+def _requeue_trigger_run(run: dict, trigger: Any, variables: dict | None, operator_note: str | None = None) -> bool:
     """Requeue a persisted scheduler-trigger record through the trigger path; False if still in flight."""
     # A requeued cron run covers the new Scheduler's on_start fire of its
     # loop: hand it a gate event (set when the run finishes) and register
@@ -1105,6 +1141,7 @@ def _requeue_trigger_run(run: dict, trigger: Any, variables: dict | None) -> boo
         trigger,
         run_id=run["id"],
         note=run.get("note", ""),
+        operator_note=operator_note,
         initial_vars=variables,
         actor=run.get("started_by"),
         persist=False,
@@ -1113,16 +1150,17 @@ def _requeue_trigger_run(run: dict, trigger: Any, variables: dict | None) -> boo
     )
 
 
-def _requeue_run(run: dict, trigger: Any, variables: dict | None) -> bool:
+def _requeue_run(run: dict, trigger: Any, variables: dict | None, operator_note: str | None = None) -> bool:
     """Requeue one persisted record through its origin path; False if a trigger copy is still in flight."""
     if _is_trigger_origin(str(trigger)):
-        return _requeue_trigger_run(run, trigger, variables)
+        return _requeue_trigger_run(run, trigger, variables, operator_note)
     start_priority_run(
         run["project"],
         run["loop"],
         trigger,
         run_id=run["id"],
         note=run.get("note", ""),
+        operator_note=operator_note,
         initial_vars=variables,
         actor=run.get("started_by"),
     )
@@ -1143,9 +1181,9 @@ def requeue_queued_runs() -> list[str]:
         if run.get("status") != "queued":
             continue
         trigger = run.get("trigger", "manual")
-        variables = run.get("queued_vars") or None
+        variables, operator_note = decode_queued_vars(run.get("queued_vars"))
         try:
-            if not _requeue_run(run, trigger, variables):
+            if not _requeue_run(run, trigger, variables or None, operator_note):
                 continue
         except RuntimeError as e:
             log.warning("Requeue %s failed: %s", run["id"], e)

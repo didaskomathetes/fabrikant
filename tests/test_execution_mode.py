@@ -210,6 +210,70 @@ def test_request_for_passes_queue_metadata_and_sanitizes_fields():
     assert bad.attempt == 0 and bad.initial_vars == {} and bad.trigger == "manual"
 
 
+def test_request_for_decodes_queued_operator_note_and_strips_reserved_key():
+    from fabrikant.runrequest import QUEUED_OPERATOR_NOTE_KEY
+
+    dispatcher = dispatch.Dispatcher(_Launcher())
+    req = dispatcher._request_for(
+        {
+            "id": "r1",
+            "project": "p",
+            "loop": "l",
+            "note": "relay #7 s1",
+            "queued_vars": {"issue_number": "7", QUEUED_OPERATOR_NOTE_KEY: ""},
+        },
+        _claim(),
+    )
+    assert req.note == "relay #7 s1"
+    assert req.operator_note == ""
+    assert req.initial_vars == {"issue_number": "7"}
+
+
+def test_dispatcher_claims_without_reserved_key_and_passes_operator_note(dispatcher_env, runs_dir, monkeypatch):
+    from fabrikant.runrequest import QUEUED_OPERATOR_NOTE_KEY
+
+    seen_vars = []
+    real_claim = runs.claim_run
+
+    def claim_spy(project, loop, variables=None, *a, **k):
+        seen_vars.append(variables)
+        return real_claim(project, loop, variables, *a, **k)
+
+    monkeypatch.setattr(runs, "claim_run", claim_spy)
+    put_run(
+        "p",
+        {
+            "id": "r1",
+            "project": "p",
+            "loop": "l",
+            "status": "queued",
+            "trigger": "manual",
+            "note": "relay #7 s1",
+            "queued_vars": {"k": "v", QUEUED_OPERATOR_NOTE_KEY: ""},
+        },
+    )
+    launcher = _Launcher()
+    dispatcher = dispatch.Dispatcher(launcher, poll_interval=0.01)
+    try:
+        assert dispatcher.run_once() == 1
+        assert _wait_for(lambda: not dispatcher._active)
+    finally:
+        dispatcher.stop()
+    assert seen_vars == [{"k": "v"}]  # reserved key never becomes a trigger variable
+    assert launcher.requests[0].initial_vars == {"k": "v"}
+    assert launcher.requests[0].note == "relay #7 s1"
+    assert launcher.requests[0].operator_note == ""
+
+
+def test_priority_start_dispatcher_transports_operator_note(dispatcher_env, runs_dir):
+    from fabrikant.runrequest import QUEUED_OPERATOR_NOTE_KEY
+
+    assert engine.start_priority_run("p", "l", "manual", run_id="r1", note="relay #7", operator_note="") is True
+    rec = stored_run("r1", "p")
+    assert rec["note"] == "relay #7"
+    assert rec["queued_vars"] == {QUEUED_OPERATOR_NOTE_KEY: ""}
+
+
 def test_dispatcher_claims_and_starts_queued_record_in_dispatcher_mode(dispatcher_env, runs_dir):
     put_run(
         "p",

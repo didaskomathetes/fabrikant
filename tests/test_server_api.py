@@ -613,6 +613,48 @@ def test_post_runs_with_vars(fabrikant_url, monkeypatch):
     assert calls[0]["initial_vars"] == {"issue_number": "42"}
 
 
+def test_post_runs_operator_note_stays_out_of_display_note(fabrikant_url, monkeypatch):
+    calls = []
+    done = threading.Event()
+
+    def fake_run_loop(*a, **k):
+        calls.append(k)
+        done.set()
+        return {}
+
+    monkeypatch.setattr(engine, "run_loop", fake_run_loop)
+    status, body, _ = _req(
+        f"{fabrikant_url}/api/runs",
+        "POST",
+        {"project": "uitest", "loop": "t", "note": "relay #7 s1", "operator_note": ""},
+    )
+    assert status == 200 and json.loads(body)["started"] is True
+    assert done.wait(timeout=5)
+    assert calls[0]["note"] == "relay #7 s1"
+    assert calls[0]["operator_note"] == ""
+
+
+def test_post_runs_without_operator_note_keeps_old_call_shape(fabrikant_url, monkeypatch):
+    calls = []
+    done = threading.Event()
+
+    def fake_run_loop(*a, **k):
+        calls.append(k)
+        done.set()
+        return {}
+
+    monkeypatch.setattr(engine, "run_loop", fake_run_loop)
+    status, _, _ = _req(f"{fabrikant_url}/api/runs", "POST", {"project": "uitest", "loop": "t"})
+    assert status == 200
+    assert done.wait(timeout=5)
+    assert "operator_note" not in calls[0]
+
+
+def test_post_runs_operator_note_must_be_string(fabrikant_url):
+    status, _, _ = _req(f"{fabrikant_url}/api/runs", "POST", {"project": "uitest", "loop": "t", "operator_note": 42})
+    assert status == 400
+
+
 def test_post_runs_vars_not_dict(fabrikant_url):
     status, _, _ = _req(
         f"{fabrikant_url}/api/runs", "POST", {"project": "uitest", "loop": "t", "vars": "issue_number=42"}

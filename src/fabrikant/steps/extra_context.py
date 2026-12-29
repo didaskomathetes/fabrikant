@@ -36,7 +36,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import hosting
-from ..context import _cap, _substitute, prompt_block, step_workdir, unresolved_issue_vars, untrusted_blocks
+from ..context import (
+    _cap,
+    _substitute,
+    neutralize_prompt_tags,
+    prompt_block,
+    step_workdir,
+    unresolved_issue_vars,
+    untrusted_blocks,
+)
 from ..decisions.runlink import GATE_DECISIONS_CTX, HUMAN_ANSWER_CTX, HumanAnswer
 from ..failures import failed
 from ..gitops import process_env
@@ -218,6 +226,45 @@ def unresolved_issue_vars_failure(template: str, ctx: dict, step: dict) -> dict 
     if not names:
         return None
     return failed(_t("steps.extra_context.unresolved_issue_vars", names=", ".join(names)), FailureKind.ENVIRONMENT)
+
+
+# Fixed English heading for the run-start note (model inputs never depend on FABRIKANT_LANG).
+RUN_NOTE_HEADER = "\n\n## Operator instructions\n\n"
+
+
+def run_note_text(ctx: dict) -> str:
+    """The operator note as prompt text: empty for a missing/whitespace-only note.
+
+    Prompt-block tags in the note are neutralized so it cannot close or fake a block."""
+    note = str(ctx.get("note") or "")
+    if not note.strip():
+        return ""
+    return neutralize_prompt_tags(note)
+
+
+def prompt_values(ctx: dict) -> dict:
+    """Substitution values for a prompt template: ``ctx`` with the neutralized operator note.
+
+    One helper for placeholder (``{note}``) and appended note delivery, so untrusted template
+    data can never re-expand the note and both paths carry the same neutralized text."""
+    values = dict(ctx)
+    values["note"] = run_note_text(ctx)
+    return values
+
+
+def render_run_note(ctx: dict) -> str:
+    """The run-start note as a trusted operator-instructions section; empty for a missing/whitespace-only note."""
+    note = run_note_text(ctx)
+    if not note:
+        return ""
+    return RUN_NOTE_HEADER + note
+
+
+def with_run_note(prompt: str, ctx: dict, template: str = "") -> str:
+    """Append the run-start note unless ``template`` already renders ``{note}`` (so it appears exactly once)."""
+    if "{note}" in template:
+        return prompt
+    return prompt + render_run_note(ctx)
 
 
 # A `<human_decision>` tag anywhere in a prompt before the engine appends the real block (trigger text substituted

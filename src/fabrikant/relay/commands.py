@@ -175,7 +175,13 @@ class RelayContext:
 
 def start_run(project: str, loop: str, issue: int, note: str) -> str:
     """Start/queue a run via the running fabrikant API (the dispatcher step ends immediately)."""
-    payload = {"project": project, "loop": loop, "note": note, "vars": {"issue_number": str(issue)}}
+    payload = {
+        "project": project,
+        "loop": loop,
+        "note": note,
+        "operator_note": "",
+        "vars": {"issue_number": str(issue)},
+    }
     headers = {"Content-Type": "application/json", "User-Agent": "fabrikant-relay"}
     if token := os.environ.get("FABRIKANT_TOKEN", "").strip():
         headers["Authorization"] = f"Bearer {token}"
