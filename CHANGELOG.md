@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The `issue` step's `create` action accepts an optional `dedup_key` (substituted, empty/whitespace = off): an open issue in the same repository carrying that hidden key and written by the step's own login gets one comment with this run's title and body instead of a duplicate, and the emit variables name the existing issue; lookup/comment failures or an unknown own login fail the step without creating anything, and a truncated lookup creates the issue with a warning (#82).
 - Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
   rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
   `{note}` itself; `extra_context: false` does not suppress it (#597).
@@ -64,6 +65,20 @@ All notable changes to fabrikant are documented here. The format follows
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
 - The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
+
+### Changed
+
+- The trace view groups each step's prompt, tool calls and messages into a collapsible step header (name, type,
+  round, status, duration); the running step is open, review rounds show their round, and clicking a step in the
+  overview or log step bar jumps to its trace header (#260).
+
+- Run logs under the `database` store (`FABRIKANT_RUN_LOG_STORE=database`, the default on Kubernetes) fall back to
+  legacy log files at the `file` store location (`FABRIKANT_RUN_LOG_DIR`, or the runs directory by default) while
+  no database log exists, so pre-upgrade logs stay readable from the API, UI and live stream. The first append
+  seeds the database log from the legacy file once, before the new bytes (concurrent first appends seed exactly
+  once, capped at 64 MiB); an over-cap file keeps its leading bytes up to the cap even when the new append is
+  rejected; once a database log exists it is authoritative and the file is no longer consulted. This supersedes
+  the 0.4.0 warning that existing file logs are not migrated or shown (#533).
 
 ### Breaking changes
 
@@ -145,6 +160,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Local Docker/Podman installs with the sandbox enabled ensure the egress proxies at server start and before every
+  sandboxed step (agent, shell, CLI-backed `llm` and relay verify): a stopped proxy is started once, a running proxy
+  is never recreated, and a proxy that cannot be ensured fails the step as `environment` before the agent or command
+  starts. `/api/health` now exposes the local proxy state and reports `status: "degraded"` while a configured proxy
+  is down. Installations that configure their own sandbox network or proxy URL are unchanged; Kubernetes and
+  installations with the sandbox off are unchanged.
 - Alert deduplication and `issue` step `create_from_file` now share one issue lookup that pages through the
   hosting provider, skips pull requests and can be limited to issues by a given author; behaviour and page limits
   are unchanged (#1165).

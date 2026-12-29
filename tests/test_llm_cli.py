@@ -15,6 +15,12 @@ from fabrikant.backends._oneshot import OneShotCliBackend
 from fabrikant.runmodel import FailureKind
 
 
+@pytest.fixture(autouse=True)
+def _egress_proxy_running(monkeypatch):
+    """The CLI provider mechanics are mocked here; the egress preflight is covered in test_egress_ensure.py."""
+    monkeypatch.setattr("fabrikant.egress.ensure_running", lambda *a, **k: "running")
+
+
 @pytest.fixture
 def clean_llm_env(monkeypatch, tmp_path):
     for k in list(os.environ):

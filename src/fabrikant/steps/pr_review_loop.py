@@ -186,11 +186,17 @@ def _reviewer_step(step: dict, backend: str) -> dict:
 
 
 def _review_diff(
-    diff: str, ctx: dict, step: dict, emit, previous: list[dict] | None = None
+    diff: str,
+    ctx: dict,
+    step: dict,
+    emit,
+    previous: list[dict] | None = None,
+    record_name: str | None = None,
 ) -> tuple[dict | None, dict]:
     """Cross-model review of the diff. Returns (verdict|None, backend result).
 
-    ``previous``: findings of the previous round — the reviewer verifies them first."""
+    ``previous``: findings of the previous round — the reviewer verifies them first.
+    ``record_name``: trace/record name of a later review round (default: the step name)."""
     model = (step.get("model") or "").strip()
     if err := _pr()._check_cold_critic(model, ctx, "pr_review"):
         return None, err
@@ -206,6 +212,8 @@ def _review_diff(
     prompt = _pr().with_human_decision(_pr().with_run_note(prompt, ctx, template), ctx)
     backend = _pr()._resolve_backend(step)
     review_step = _pr()._reviewer_step(step, backend)  # read-only by default
+    if record_name:
+        review_step = {**review_step, "name": record_name}
     res: dict = {}
     total_usage: dict | None = None
 
@@ -376,8 +384,10 @@ def _review_round(
             chars=len(diff),
         )
     )
+    step_name = str(step.get("name") or step.get("type") or "pr_review")
+    record_name = review_round_record_name(step_name, round_i + 1) if round_i > 0 else None
     t0 = time.monotonic()
-    verdict, res = _pr()._review_diff(diff, ctx, step, emit, state.previous)
+    verdict, res = _pr()._review_diff(diff, ctx, step, emit, state.previous, record_name=record_name)
     duration = time.monotonic() - t0
     summary = _review_record_summary(round_i, verdict, res)
     _pr()._record_review(ctx, step, round_i, verdict, res, duration, summary)

@@ -24,6 +24,7 @@ Step def:
     file: issues.json        # create_from_file: JSON array relative to the step workdir
     title: ...               # create (required), edit (optional)
     body: ...                # create/edit; edit + append: true appends to the existing body
+    dedup_key: ...           # create: optional key; an open own issue with this key gets a comment instead
     labels: [a, b]           # create/label: add (list or "a,b")
     remove_labels: [c]       # label: remove (missing labels are no error)
     state: open | closed     # edit (optional)
@@ -42,7 +43,9 @@ Step def:
     emit: open_issues        # list: target variable (default issues); one line per issue
     # block (ADR 0031): set native "blocked by" dependencies on issue `number`
     blocked_by: "#12, #14"   # references (#N or N, comma/space); foreign text is ignored
-All string fields are {vars}-substituted. `create` sets `issue_number`
+All string fields are {vars}-substituted. With `dedup_key` (non-empty after trimming), `create` looks for an open
+issue in the same repository authored by the step's own login whose body carries that key as a hidden marker; on a
+match it comments the run's title and body there instead of creating a duplicate and emits that issue. `create` sets `issue_number`
 (+ `issue_url`; with `emit` only the number in `emit`) in the variable store and registers the issue
 in `created_issues` as `repo#N` (the tier gate lists it), `list` the `emit` variable, `block` `blockers`
 (actually linked blockers, e.g. "#12, #14").
@@ -60,8 +63,10 @@ Created issues are registered in `created_issues`; the parent's `issue_number` i
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
+import logging
 import re
 import urllib.error
 import urllib.parse
@@ -69,7 +74,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..context import _cond_matches, _substitute, step_workdir
+from ..context import _cond_matches, _substitute, missing_vars, step_workdir
 from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import Provider, get_provider
 from ..hosting.base import HostingNotSupported, HostingRefused, Issue
@@ -77,6 +82,8 @@ from ..i18n import t
 from ..runmodel import FailureKind, register_created_issues
 from .issue_lookup import IssueLookup
 from .pr import normalize_labels, parse_labels
+
+log = logging.getLogger("fabrikant.issue")
 
 ACTIONS = ("create", "create_from_file", "edit", "label", "close", "list", "block")
 _NUMBERLESS = ("create", "list")  # actions without a required `number`
@@ -101,6 +108,9 @@ _FILE_KEYS = frozenset({"title", "body", "labels", "depends_on"})
 _TITLE_FORBIDDEN_PREFIX = "#"
 _EXISTING_REF_RE = re.compile(r"#(\d+)")
 _MARKER_RE = re.compile(r"<!--\s*fabrikant-issue-file parent=(\d+) entry=(\d+)\s*-->")
+_DEDUP_LOOKUP_MAX_PAGES = 20  # dedup lookup: at most 2000 recently updated issues
+_DEDUP_MARKER_PREFIX = "fabrikant-dedup:"
+_DEDUP_MARKER_RE = re.compile(rf"<!--\s*{_DEDUP_MARKER_PREFIX}[^>]*-->")
 
 
 def _labels(value: object, ctx: Mapping[str, object]) -> list[str]:
@@ -210,18 +220,89 @@ def _inherited_labels(step: dict, repo: str, number: str, provider: Provider, ct
     return [w for w in wanted if w in have]
 
 
-def _create(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -> dict:
-    title = (_text(step, "title", ctx) or "").strip()
-    if not title:
-        return _fail(t("steps.issue.create_title_missing"))
-    body = _text(step, "body", ctx) or ""
-    labels = _labels(step.get("labels"), ctx) + _inherited_labels(step, repo, number, provider, ctx)
-    issue = provider.create_issue(repo, title, body, list(dict.fromkeys(labels)) if labels else None)
-    register_created_issues(ctx, [f"{repo}#{issue.number}"])  # tier gate
+def _dedup_marker(key: str) -> str:
+    """Hidden body marker for ``key``; base64url keeps spaces/HTML comment chars out of the comment."""
+    token = base64.urlsafe_b64encode(key.encode("utf-8")).decode("ascii").rstrip("=")
+    return f"<!-- {_DEDUP_MARKER_PREFIX}{token} -->"
+
+
+def _strip_dedup_markers(text: str) -> str:
+    """Remove dedup markers quoted in ``text``: only the step itself marks an issue. Repeated until nothing changes,
+    because removing a nested marker can leave a valid one behind."""
+    while (stripped := _DEDUP_MARKER_RE.sub("", text)) != text:
+        text = stripped
+    return text
+
+
+def _find_dedup_issue(provider: Provider, repo: str, marker: str, author: str) -> Issue | None:
+    """Most recently updated open issue by ``author`` carrying ``marker``; warns if lookup truncates."""
+    candidates = IssueLookup(
+        provider,
+        repo,
+        state="open",
+        per_page=_PER_PAGE,
+        max_pages=_DEDUP_LOOKUP_MAX_PAGES,
+        author=author,
+    )
+    for item in candidates:
+        if item.state == "open" and marker in (item.body or ""):
+            return item
+    if candidates.truncated:
+        log.warning(
+            t("steps.issue.issue_dedup_lookup_d_pages_d"),
+            _DEDUP_LOOKUP_MAX_PAGES,
+            _DEDUP_LOOKUP_MAX_PAGES * _PER_PAGE,
+        )
+    return None
+
+
+def _emit_created(ctx: dict, step: dict, issue: Issue) -> None:
+    """Set the create action's emit variables from ``issue``."""
     emit = str(step.get("emit") or "issue_number")
     ctx[emit] = str(issue.number)
     if emit == "issue_number" and issue.url:
         ctx["issue_url"] = issue.url
+
+
+def _comment_on_duplicate(
+    ctx: dict, step: dict, repo: str, provider: Provider, marker: str, title: str, body: str
+) -> dict | None:
+    """Comment this run's title and body on the open issue carrying ``marker``: the step result, or ``None`` when
+    there is no such issue and a new one is to be created."""
+    try:
+        login = provider.authenticated_login().strip()
+    except HostingNotSupported:
+        login = ""
+    if not login:
+        return _fail(t("steps.issue.issue_dedup_login_unknown"), Failure(FailureKind.ENVIRONMENT))
+    existing = _find_dedup_issue(provider, repo, marker, login)
+    if existing is None:
+        return None
+    provider.create_comment(repo, existing.number, f"{title}\n\n{body}" if body else title)
+    _emit_created(ctx, step, existing)
+    summary = t("steps.issue.issue_dedup_commented", number=existing.number, url=existing.url)
+    return {"ok": True, "summary": summary.strip()}
+
+
+def _create(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -> dict:
+    title = (_text(step, "title", ctx) or "").strip()
+    if not title:
+        return _fail(t("steps.issue.create_title_missing"))
+    body = _strip_dedup_markers(_text(step, "body", ctx) or "")
+    dedup_key = _text(step, "dedup_key", ctx) or ""
+    if dedup_key.strip():
+        if missing := missing_vars(str(step["dedup_key"]), ctx):
+            # A literal placeholder would be one constant key that merges unrelated findings.
+            return _fail(t("steps.issue.issue_dedup_key_unresolved", names=", ".join(missing)))
+        marker = _dedup_marker(dedup_key)
+        done = _comment_on_duplicate(ctx, step, repo, provider, marker, title, body)
+        if done is not None:
+            return done
+        body = f"{body}\n\n{marker}" if body else marker
+    labels = _labels(step.get("labels"), ctx) + _inherited_labels(step, repo, number, provider, ctx)
+    issue = provider.create_issue(repo, title, body, list(dict.fromkeys(labels)) if labels else None)
+    register_created_issues(ctx, [f"{repo}#{issue.number}"])  # tier gate
+    _emit_created(ctx, step, issue)
     return {"ok": True, "summary": f"Issue #{issue.number} created {issue.url}".strip()}
 
 

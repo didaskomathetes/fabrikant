@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any
 
-from .. import cancellation, hosting, metrics, pushpolicy, sandbox
+from .. import cancellation, egress, hosting, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
@@ -1043,6 +1043,16 @@ def _run_agent_attempt(run: _AgentRun, number: int, started: float | None = None
     return _attempt_failed(run, attempt) if attempt.state.last["status"] == "failed" else _attempt_done(run, attempt)
 
 
+def _ensure_egress(emit) -> dict | None:
+    """Ensure the local egress proxy before a sandboxed agent session; return a step failure or None."""
+    try:
+        egress.ensure_sandbox_proxy(egress.AGENT_PROFILE)
+    except egress.EgressProxyError as e:
+        emit(f"  ERROR: {e}")
+        return failed(str(e), FailureKind.ENVIRONMENT)
+    return None
+
+
 def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
     """Agent step via a pluggable backend (opencode, copilot, …).
 
@@ -1070,6 +1080,8 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
     if (config_failure := _validate_agent_backend_config(backend_name, endpoint, model)) is not None:
         return config_failure
+    if (egress_failure := _ensure_egress(emit)) is not None:
+        return egress_failure
     try:
         be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
     except InvalidConnection as e:

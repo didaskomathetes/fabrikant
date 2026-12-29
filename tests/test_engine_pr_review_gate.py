@@ -95,6 +95,8 @@ def _patch_externals(monkeypatch, *, verdicts=None, clean_first_status=True):
         return {}
 
     def _agent(ctx, step, emit, backend, prompt):
+        if lg := ctx.get("log"):
+            lg.event("prompt", step_name=step.get("name", "agent"), step_type="agent", text=prompt)
         if "You are the developer" in prompt:
             calls["agent"].append(("fix", backend, step.get("model")))
             calls["prompts"].append(("fix", prompt))
@@ -251,6 +253,9 @@ def test_pr_review_gate_resume_fix_push_review_and_merge(runs_dir, projects_dir,
         assert done.count((name, "pass", {"total_tokens": 1})) == 1
     starts = [e["step_name"] for e in events if e["kind"] == "step_start"]
     assert starts.count(fix1) == 1 and starts.count(round2) == 1
+    # Agent events are logged under the record names of their review/fix session.
+    prompts = [e["step_name"] for e in events if e["kind"] == "prompt"]
+    assert prompts == ["review", fix1, fix2, round2]
 
 
 def test_pr_review_exhausted_rounds_fail_after_recording_every_round(runs_dir, projects_dir, tmp_path, monkeypatch):

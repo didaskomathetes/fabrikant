@@ -22,6 +22,12 @@ PROJECT = "proj"
 RUN_ID = "run-1"
 
 
+@pytest.fixture(autouse=True)
+def _egress_proxy_running(monkeypatch):
+    """Step tests mock the sandbox runtime; the egress preflight is covered in test_egress_ensure.py."""
+    monkeypatch.setattr("fabrikant.egress.ensure_running", lambda *a, **k: "running")
+
+
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
 

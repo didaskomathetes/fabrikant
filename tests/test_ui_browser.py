@@ -545,6 +545,190 @@ def test_run_modal_trace_tab(page, fabrikant_home):
     assert "/tmp/report.md" in page.eval_on_selector("#runlog .trace-artifact", "el => el.textContent")
 
 
+def test_trace_groups_events_by_step_and_collapses(page, fabrikant_home, monkeypatch):
+    """#260: trace events sit inside their step; steps collapse, review rounds/fix sessions show
+    their record name in the header, and the overview jumps to the step's trace header."""
+    from fabrikant import gitops, sessionlog
+    from fabrikant.engine import run_loop
+    from fabrikant.steps import pr_review
+
+    project = "prtrace"
+    root = fabrikant_home / f"root-{project}"
+    root.mkdir()
+    (fabrikant_home / "projects" / f"{project}.fabrikant.yaml").write_text(
+        "\n".join(
+            [
+                f"name: {project}",
+                f"root: {root}",
+                "loops:",
+                "  review:",
+                "    steps:",
+                "      - name: review",
+                "        type: pr_review",
+                "        repo: o/r",
+                "        model: review-model",
+                "        max_rounds: 1",
+            ]
+        )
+        + "\n"
+    )
+    old_head, new_head = "a" * 40, "b" * 40
+    pr_number, pr_head_ref = 7, "feature/x"
+    verdicts = [
+        json.dumps(
+            {"verdict": "changes_requested", "findings": [{"severity": "high", "text": "bug"}], "summary": "fix it"}
+        ),
+        json.dumps({"verdict": "approved", "findings": [], "summary": "ok"}),
+    ]
+    state = {"head": old_head, "reviews": 0}
+
+    def _api(method, url, token, payload=None, accept=None):
+        if method == "GET" and url.endswith(f"/pulls/{pr_number}/reviews"):
+            return []
+        if method == "GET" and url.endswith("/user"):
+            return {"login": "reviewer-app" if "reviewer" in token else "builder-app"}
+        if method == "GET" and url.endswith(f"/pulls/{pr_number}"):
+            return {
+                "number": pr_number,
+                "title": "test PR",
+                "state": "open",
+                "merged": False,
+                "mergeable": True,
+                "mergeable_state": "clean",
+                "html_url": f"https://github.com/o/r/pull/{pr_number}",
+                "head": {"sha": state["head"], "ref": pr_head_ref, "repo": {"full_name": "o/r"}},
+                "base": {"ref": "main", "repo": {"full_name": "o/r"}},
+                "user": {"login": "builder-app"},
+            }
+        if method == "GET" and "/rules/branches/" in url:
+            return []
+        if method == "GET" and url.endswith("/protection"):
+            return {}
+        if url.endswith("/graphql"):
+            return {"data": {"repository": {"pullRequest": {}}}}
+        return {}
+
+    def _agent(ctx, step, emit, backend, prompt):
+        name = step.get("name", "agent")
+        lg = ctx.get("log")
+        if lg is not None:
+            lg.event("prompt", step_name=name, step_type="agent", text=f"{name} prompt")
+            lg.event("tool_call", step_name=name, step_type="agent", tool={"name": "bash", "cmd": f"echo {name}"})
+            lg.event("message", step_name=name, step_type="agent", text=f"{name} answer")
+        if "You are the developer" in prompt:
+            return {"ok": True, "output": "fixed", "usage": {"total_tokens": 1}}
+        state["reviews"] += 1
+        return {"ok": True, "output": verdicts[state["reviews"] - 1], "usage": {"total_tokens": 1}}
+
+    def _git(ctx, base, *args):
+        if args == ("status", "--porcelain"):
+            return "M f.txt"
+        if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+            return pr_head_ref
+        if args == ("rev-parse", "HEAD"):
+            return new_head
+        return ""
+
+    def _push(base, branch):
+        state["head"] = new_head
+        return ""
+
+    monkeypatch.setattr(gitops, "_gh_api", _api)
+    monkeypatch.setattr(gitops, "_gh_token", lambda role="dev": f"tok-{role}")
+    monkeypatch.setattr(gitops, "_gh_token_safe", lambda role="dev": f"tok-{role}")
+    monkeypatch.setattr(gitops, "_gh_diff", lambda repo, n, tok: "diff --git a/f.txt b/f.txt\n")
+    monkeypatch.setattr(pr_review, "_step_agent_backend", _agent)
+    monkeypatch.setattr(pr_review, "_HEAD_SYNC_INTERVAL_S", 0)
+    monkeypatch.setattr(pr_review, "_git", _git)
+    monkeypatch.setattr(pr_review, "push_branch", _push)
+    rec = run_loop(
+        project,
+        "review",
+        trigger=f"on_pr:#{pr_number}",
+        initial_vars={
+            "pr_number": str(pr_number),
+            "pr_url": f"https://github.com/o/r/pull/{pr_number}",
+            "pr_head_ref": pr_head_ref,
+            "pr_head_sha": old_head,
+            "last_agent_backend": "opencode",
+            "last_agent_model": "builder-model",
+        },
+    )
+    assert rec["status"] == "pass"
+    rid = rec["id"]
+    # The real run logged each agent session under its own record name.
+    events = sessionlog.session_log_dump(rid)["events"]
+    assert [e["step_name"] for e in events if e["kind"] == "prompt"] == [
+        "review",
+        "review · fix 1",
+        "review · round 2",
+    ]
+
+    page.reload()
+    page.wait_for_selector("#projects .project")
+    _select_project(page, project)
+    _open_run(page, rid)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.wait_for_selector("#runlog .runstep .rsoutput")
+    # Clicking/selecting output text does not jump to the trace.
+    output = '#runlog .runstep[data-trace-step="review"] .rsoutput'
+    page.click(output)
+    page.wait_for_timeout(100)
+    assert page.eval_on_selector('#runtabs [data-tab="overview"]', "el => el.classList.contains('active')")
+    page.evaluate(
+        """sel => {
+            const pre = document.querySelector(sel);
+            const range = document.createRange();
+            range.selectNodeContents(pre);
+            const selection = getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+            pre.click();
+        }""",
+        output,
+    )
+    page.wait_for_timeout(100)
+    assert page.eval_on_selector('#runtabs [data-tab="overview"]', "el => el.classList.contains('active')")
+    # The overview row itself is an anchor into the trace header (opens the step).
+    page.click('#runlog .runstep[data-trace-step="review"] .rsname')
+    page.wait_for_function("document.querySelectorAll('#runlog .trace-step').length === 3")
+    review = page.locator('#runlog .trace-step[data-step="review"]')
+    fix1 = page.locator('#runlog .trace-step[data-step="review · fix 1"]')
+    round2 = page.locator('#runlog .trace-step[data-step="review · round 2"]')
+    # Each event is visibly inside the step it belongs to; no orphan agent blocks.
+    for name, block in (("review", review), ("review · fix 1", fix1), ("review · round 2", round2)):
+        assert block.count() == 1
+        assert block.locator(".trace-event").count() == 3
+        assert block.locator(".trace-event-prompt .trace-text").text_content() == f"{name} prompt"
+        assert block.locator(".trace-event-message .trace-text").text_content() == f"{name} answer"
+        assert f"echo {name}" in block.locator(".trace-event-tool_call .trace-tool").text_content()
+    assert page.locator("#runlog .trace-step").count() == 3
+    assert review.get_attribute("open") is not None
+    assert fix1.get_attribute("open") is None
+    assert round2.get_attribute("open") is None
+    assert not fix1.locator(".trace-events").is_visible()
+    # Header shows name, type, round and status.
+    head = review.locator(".trace-stephead").inner_text()
+    assert "review" in head and "[pr_review]" in head
+    assert review.locator(".trace-status").inner_text().strip()
+    assert round2.locator(".trace-stepname").inner_text() == "review"
+    assert "2" in round2.locator(".trace-round").inner_text()
+    # Collapsing/expanding hides and shows the step's events.
+    fix1.locator(".trace-stephead").click()
+    assert fix1.locator(".trace-events").is_visible()
+    fix1.locator(".trace-stephead").click()
+    assert not fix1.locator(".trace-events").is_visible()
+    # The extra record row jumps to its trace block, too.
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector('#runlog .runstep[data-trace-step="review · round 2"] .rsname')
+    page.click('#runlog .runstep[data-trace-step="review · round 2"] .rsname')
+    page.wait_for_function(
+        "() => document.querySelector('#runtabs [data-tab=trace]').classList.contains('active')"
+        " && [...document.querySelectorAll('#runlog .trace-step')].some(el =>"
+        " el.dataset.step === 'review · round 2' && el.open)"
+    )
+
+
 def test_run_log_live_update_and_follow_toggle(page, fabrikant_home):
     """New log lines of a running run appear without a reload; "follow" controls auto-scroll."""
     rid = "20260103T000000Z-uitest-live"

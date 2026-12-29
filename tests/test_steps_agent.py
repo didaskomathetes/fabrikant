@@ -17,6 +17,12 @@ from fabrikant.steps import agent_session
 
 
 @pytest.fixture(autouse=True)
+def _egress_proxy_running(monkeypatch):
+    """Agent mechanics tests mock the backend; the egress preflight is covered in test_egress_ensure.py."""
+    monkeypatch.setattr("fabrikant.egress.ensure_running", lambda *a, **k: "running")
+
+
+@pytest.fixture(autouse=True)
 def _no_memory_exchange(monkeypatch):
     """These tests drive the backend mechanics (with a mocked clock); the memory exchange (ADR 0095) has its own
     tests in test_memory_run_access.py."""

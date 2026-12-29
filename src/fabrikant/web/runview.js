@@ -21,6 +21,8 @@ class RunLogView {
     this.partial = "";
     this.filter = null; // null = all segments
     this.bar.addEventListener("click", (ev) => {
+      const trace = ev.target.closest("[data-trace-step]");
+      if (trace) { openTraceStep(trace.dataset.traceStep); return; }
       const chip = ev.target.closest("[data-seg]");
       if (chip) this.setFilter(chip.dataset.seg === "all" ? null : Number(chip.dataset.seg));
     });
@@ -80,8 +82,9 @@ class RunLogView {
     this.segs.forEach((s, i) => {
       if (s.prelude && s.empty) return;
       const icon = s.state === "running" ? "▶" : s.state === "pass" ? "✔" : "✖";
-      chips.push(`<button class="logchip ${esc(s.state)} ${this.filter === i ? "active" : ""}" data-seg="${i}" title="${esc(s.type)}">` +
-        `<span class="rsicon">${s.prelude ? "" : icon}</span>${esc(s.name)}</button>`);
+      const trace = s.prelude ? "" : `<button class="logchiptrace" data-trace-step="${esc(s.name)}" title="${esc(t("run.tab.trace"))}">↗</button>`;
+      chips.push(`<span class="logchipwrap"><button class="logchip ${esc(s.state)} ${this.filter === i ? "active" : ""}" data-seg="${i}" title="${esc(s.type)}">` +
+        `<span class="rsicon">${s.prelude ? "" : icon}</span>${esc(s.name)}</button>${trace}</span>`);
     });
     this.bar.innerHTML = chips.join("");
     this.segs.forEach((s, i) => {
@@ -211,10 +214,24 @@ function parseEventData(data) {
 // Fold the flat, chronological event list into ordered render blocks. Steps are
 // sequential, so agent events attach to the currently open step; run_start /
 // run_end / approval / warning become standalone timeline entries.
+const TRACE_TERMINAL_RUN_STATUSES = new Set(["pass", "fail", "error", "rejected", "canceled"]);
+
+function settleRunningTraceSteps(blocks, status) {
+  for (const b of blocks) if (b.type === "step" && b.status === "running") b.status = status;
+}
+
 function buildTraceBlocks(events) {
   const blocks = [];
   let cur = null; // currently open step block
   const openStep = (name, type) => {
+    // Agent events can precede the step's own record (extra records are logged at step end):
+    // reuse the running block of that name instead of opening a duplicate.
+    const existing = blocks.find((b) => b.type === "step" && b.name === name && b.status === "running");
+    if (existing) {
+      if (!existing.stepType && type) existing.stepType = type;
+      cur = existing;
+      return existing;
+    }
     cur = { type: "step", name, stepType: type || "", status: "running", durationS: null, usage: null, events: [] };
     blocks.push(cur);
     return cur;
@@ -228,19 +245,22 @@ function buildTraceBlocks(events) {
     } else if (kind === "step_start") {
       openStep(ev.step_name, ev.step_type);
     } else if (kind === "step_done") {
-      const b = cur && cur.name === ev.step_name ? cur : openStep(ev.step_name, ev.step_type);
+      const b = openStep(ev.step_name, ev.step_type);
       b.status = ev.status || "pass";
       b.durationS = d.duration_s ?? null;
       b.usage = d.usage ?? null;
     } else if (kind === "prompt" || kind === "tool_call" || kind === "message") {
-      if (!cur || cur.name !== ev.step_name) openStep(ev.step_name, ev.step_type || "agent");
-      cur.events.push({ role: kind, ts: ev.ts, text: d.text ?? "", tool: d.tool ?? null });
+      const fallback = !ev.step_name || ev.step_name === "agent";
+      const b = fallback && cur && cur.status === "running" ? cur : openStep(ev.step_name || "agent", ev.step_type || "agent");
+      b.events.push({ role: kind, ts: ev.ts, text: d.text ?? "", tool: d.tool ?? null });
     } else if (kind === "approval") {
+      settleRunningTraceSteps(blocks, "waiting");
       blocks.push({ type: "approval", ts: ev.ts, data: d });
       cur = null;
     } else if (kind === "warning") {
       blocks.push({ type: "warning", ts: ev.ts, data: d });
     } else if (kind === "run_end") {
+      settleRunningTraceSteps(blocks, ev.status || "fail");
       blocks.push({ type: "run_end", status: ev.status, ts: ev.ts });
       cur = null;
     }
@@ -256,6 +276,14 @@ function fmtStepUsage(u) {
   if (u.total_tokens) parts.push(`${fmtTokens(u.total_tokens)} ${t("run.tokens")}`);
   if (u.cost_usd) parts.push(`$${Number(u.cost_usd).toFixed(4)}`);
   return parts.join(" · ");
+}
+
+// A repeated review round's record name ends in " · round N"; split it for the step header.
+const TRACE_STEP_ROUND = /^(.*?) · round (\d+)$/;
+
+function splitTraceStepName(name) {
+  const m = TRACE_STEP_ROUND.exec(name || "");
+  return m ? { base: m[1], round: Number(m[2]) } : { base: name || "", round: null };
 }
 
 // One-line gist of a tool call for the trace summary: "bash: ls -la" (name + first argument).
@@ -283,7 +311,7 @@ function traceAgentEvent(e) {
   </details>`;
 }
 
-function traceBlock(b, verdicts = {}) {
+function traceBlock(b, verdicts = {}, index = 0) {
   if (b.type === "run_start")
     return `<div class="trace-entry trace-runstart"><span class="trace-icon">▶</span> ${esc(t("run.trace.started"))} · ${esc(t("run.trace.loop"))}: ${esc(b.loop || "")} · ${esc(t("run.trace.trigger"))}: ${esc(b.trigger || "")}${runPanelRec?.started_by ? ` · ${esc(fmtRunBy(runPanelRec.started_by))}` : ""}</div>`;
   if (b.type === "run_end")
@@ -294,22 +322,27 @@ function traceBlock(b, verdicts = {}) {
     const msg = (b.data && (b.data.message || b.data.text || b.data.warning)) || "";
     return `<div class="trace-entry trace-warning"><span class="trace-icon">⚠</span> ${esc(t("run.trace.warning"))}${msg ? `: ${esc(msg)}` : ""}</div>`;
   }
-  // step block
+  // step block: a collapsible step header (summary) with its events inside; the running step starts open
   const icon = STEP_ICONS[b.status] || "✖";
+  const { base, round } = splitTraceStepName(b.name);
+  const roundBadge = round != null ? `<span class="trace-round">${esc(t("run.trace.round", { n: round }))}</span>` : "";
   const dur = b.durationS != null ? `<span class="trace-dur">${fmtDur(Math.round(b.durationS))}</span>` : "";
   const usage = b.usage ? `<span class="trace-usage">${esc(fmtStepUsage(b.usage))}</span>` : "";
   const verdict = verdicts[b.name] ? verdictBadge({ verdict: verdicts[b.name] }) : "";
   const count = b.events.length ? `<span class="trace-count">${b.events.length} ${esc(t("run.trace.events"))}</span>` : "";
   const events = b.events.map(traceAgentEvent).join("");
-  return `<div class="trace-step ${esc(b.status)}">
-    <div class="trace-stephead">
+  const open = b.status === "running" ? " open" : "";
+  return `<details class="trace-step ${esc(b.status)}" id="trace-step-${index}" data-step="${esc(b.name)}"${open}>
+    <summary class="trace-stephead">
       <span class="trace-icon">${icon}</span>
-      <span class="trace-stepname">${esc(b.name)}</span>
+      <span class="trace-stepname">${esc(base)}</span>
       <span class="trace-steptype">[${esc(b.stepType || "")}]</span>
+      ${roundBadge}
+      <span class="trace-status">${esc(statusLabel(b.status))}</span>
       ${verdict}${dur}${usage}${count}
-    </div>
+    </summary>
     ${events ? `<div class="trace-events">${events}</div>` : ""}
-  </div>`;
+  </details>`;
 }
 
 function traceArtifacts(artifacts) {
@@ -322,7 +355,27 @@ function traceArtifacts(artifacts) {
   return `<div class="trace-artifacts"><div class="trace-artifacts-title">${esc(t("run.trace.artifacts"))}</div>${rows}</div>`;
 }
 
+// Jump from the step bar or overview to a step's trace header (opens a collapsed step).
+let pendingTraceStep = null;
+
+function focusTraceStep(name) {
+  // Duplicate step names (resumed steps): the last block has the final result.
+  const step = [...document.querySelectorAll("#runlog .trace-step")].filter((el) => el.dataset.step === name).at(-1);
+  if (!step) return;
+  step.open = true;
+  step.scrollIntoView({ block: "start" });
+}
+
+function openTraceStep(name) {
+  if (!name || !runPanelRec) return;
+  if (runTab === "trace") { focusTraceStep(name); return; }
+  pendingTraceStep = name;
+  showRunTab("trace");
+}
+
 async function loadTrace(box) {
+  const targetStep = pendingTraceStep;
+  pendingTraceStep = null;
   box.innerHTML = '<div class="runtrace"></div>';
   const list = box.firstChild;
   const id = runPanelRec.id;
@@ -335,6 +388,8 @@ async function loadTrace(box) {
   }
   if (runTab !== "trace" || !runPanelRec || runPanelRec.id !== id) return; // Tab/Run changed
   const blocks = buildTraceBlocks(data.events || []);
+  // A dead process has no run_end: settle still-running steps from the record's terminal status.
+  if (TRACE_TERMINAL_RUN_STATUSES.has(runPanelRec.status)) settleRunningTraceSteps(blocks, runPanelRec.status);
   const artifacts = data.artifacts || [];
   if (!blocks.length && !artifacts.length) {
     list.innerHTML = `<div style="color:var(--dim)">${esc(t("run.noTrace"))}</div>`;
@@ -343,7 +398,8 @@ async function loadTrace(box) {
   // Verdicts live in the run record (not the session log): map step name → verdict.
   const verdicts = {};
   for (const s of runPanelRec.steps || []) if (s && s.verdict) verdicts[s.name] = s.verdict;
-  list.innerHTML = blocks.map((b) => traceBlock(b, verdicts)).join("") + (artifacts.length ? traceArtifacts(artifacts) : "");
+  list.innerHTML = blocks.map((b, i) => traceBlock(b, verdicts, i)).join("") + (artifacts.length ? traceArtifacts(artifacts) : "");
+  if (targetStep) focusTraceStep(targetStep);
 }
 
 // Status badge in the run panel: raw status in data-status (the polling logic
