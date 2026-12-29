@@ -182,9 +182,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
-- An agent step timeout stops the session within a bounded grace period, records the step as `timeout`, and
-  classifies a hung session as `transient` so a loop with `retry.on: [transient]` retries it; a session that was
-  still working at the timeout stays `outcome` (#384).
+- The agent step `timeout` now covers the whole step instead of each attempt (#384). A stale or failed attempt
+  that restarted the session used to give the retry a fresh, full `timeout` budget, and the retry backoff was not
+  counted against the deadline, so attempts and their backoff could overrun the configured timeout by many minutes
+  before a final hung attempt reported it. Retries and their backoff now share one deadline, and no new session
+  starts once it is used up.
 - Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
   `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
   `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably

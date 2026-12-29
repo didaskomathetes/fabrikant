@@ -1030,6 +1030,168 @@ def test_agent_retries_transient_failure_then_succeeds(monkeypatch):
     assert "Retry" in "\n".join(emits)
 
 
+def test_agent_deadline_spans_all_attempts(monkeypatch):
+    """A stale first attempt and a hung retry share one step deadline: the step does not start
+    another full timeout for the second attempt."""
+    clock = {"t": 0.0}
+    stale = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    running = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+    class _StaleThenHung(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__([[stale], [running]])
+
+        def poll(self, sid, workdir):
+            if self.attempt == 1:
+                clock["t"] = 4.0
+            return super().poll(sid, workdir)
+
+    fake = _StaleThenHung()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+
+    def _wait(delay, **_kwargs):
+        clock["t"] += delay
+
+    monkeypatch.setattr(agent_step.cancellation, "wait", _wait)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": 10,
+        "retries": 2,
+    }
+    res = agent_step._step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is False and res["status"] == "timeout"
+    assert fake.attempt == 2  # stale first attempt + one hung retry, no third attempt
+    assert clock["t"] <= 10.0
+    assert res["failure_kind"] == "transient"
+
+
+def test_agent_deadline_expired_does_not_start_retry(monkeypatch):
+    """Once the step deadline is used up by an attempt, no further session is created."""
+    clock = {"t": 0.0}
+    stale = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "unexpected retry", "tokens": {}, "cost": 0, "tools": []}
+
+    class _StaleAtDeadline(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__([[stale], [done]])
+
+        def poll(self, sid, workdir):
+            clock["t"] = 10.0
+            return super().poll(sid, workdir)
+
+    fake = _StaleAtDeadline()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(agent_step.cancellation, "wait", lambda delay, **_kwargs: None)
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": 10,
+        "retries": 2,
+    }
+    res = agent_step._step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is False and res["status"] == "timeout"
+    assert fake.attempt == 1
+    assert clock["t"] <= 10.0
+
+
+def test_agent_await_attempt_sets_deadline_from_attempt_start(monkeypatch):
+    """Without an explicit step deadline the attempt's own start plus timeout is the deadline."""
+    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
+    fake = _RetryFakeBackend([[done]])
+    fake.attempt = 1
+    run = _agent_run({"workdir": "/tmp/wd"})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    run.timeout = 10
+    attempt = agent_step._AgentAttempt(
+        0, "ses_1", 2.0, agent_step._ToolCallCounter("fake", "m"), agent_step._Progress(started=2.0)
+    )
+    monkeypatch.setattr(agent_step.time, "time", lambda: 3.0)
+    assert agent_step._await_attempt(run, attempt) is True
+    assert run.deadline == 12.0
+
+
+def test_agent_run_attempt_after_deadline_does_not_create_a_session(monkeypatch):
+    """A retry call past the shared deadline returns the last timeout result without a new task."""
+    fake = _RetryFakeBackend([[{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}]])
+    fake.create_task = lambda *a, **k: pytest.fail("no session after the step deadline")
+    run = _agent_run({"workdir": "/tmp/wd"})
+    run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
+    run.deadline = 5.0
+    run.last_attempt = _cancel_attempt()
+    run.last_attempt.state.last = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    monkeypatch.setattr(agent_step.time, "time", lambda: 5.0)
+    res = agent_step._run_agent_attempt(run, 1)
+    assert res is not None and res["ok"] is False and res["status"] == "timeout"
+
+
+@pytest.mark.parametrize("wait_crosses_deadline", [False, True])
+def test_agent_done_auth_retry_stops_at_deadline(monkeypatch, wait_crosses_deadline):
+    """A done session with a blocked GitHub deliverable does not wait/retry past the step deadline."""
+    clock = {"t": 0.0 if wait_crosses_deadline else 5.0}
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+    waits: list[float] = []
+
+    def _wait(delay):
+        waits.append(delay)
+        if wait_crosses_deadline:
+            clock["t"] = 5.0
+
+    last = {
+        "status": "done",
+        "text": "Blocked — push failed: 401 Unauthorized",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    result, carry = agent_step._finish_done_agent_session(
+        "ses_1",
+        lambda _m: None,
+        None,
+        "agent",
+        last,
+        [],
+        0.0,
+        "fake",
+        "m",
+        {"carry": 1},
+        agent_step.Billing.UNKNOWN,
+        "dev",
+        0,
+        2,
+        _wait,
+        deadline=5.0,
+    )
+    assert result is None and carry == {"carry": 1}
+    assert waits == ([5] if wait_crosses_deadline else [])
+
+
 def test_agent_stale_retry_flushes_evidence_before_restart(monkeypatch):
     """#427: a stale session the retry heals still leaves its partial output and
     liveness line in the run log — the retry branch must not drop what `poll` collected."""
@@ -3144,3 +3306,122 @@ def test_agent_timeout_salvages_sandbox_work_and_logs_failure_warning(monkeypatc
     assert fake.salvaged == 1 and not fake.cancelled
     assert any("the result did not come back in time" in line for line in emits)
     assert res["ok"] is False and res["summary"].startswith("agent timeout after 1s (session ses_fake)")
+
+
+def test_agent_timeout_stubborn_process_is_stopped_within_grace_and_sandbox_removed(monkeypatch):
+    """A fake agent ignoring SIGTERM cannot keep the step running: after the step timeout the
+    salvage grace stays bounded, the process is killed, and the execution is discarded."""
+    import contextlib
+    import os
+    import signal
+    import subprocess
+    import sys
+
+    from fabrikant import procs
+    from fabrikant.backends import _oneshot
+    from fabrikant.backends._oneshot import _PipeDrain
+
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_oneshot, "_SALVAGE_STOP_SETTLE_S", 0.05)
+    monkeypatch.setattr(_oneshot, "_CANCEL_DRAIN_JOIN_S", 0.05)
+    monkeypatch.setattr(_oneshot, "_WAIT_POLL_S", 0.01)
+    monkeypatch.setattr(agent_session, "_POLL_INTERVAL_MIN_S", 0.05)
+    monkeypatch.setattr(agent_session, "_POLL_INTERVAL_MAX_S", 0.05)
+
+    class _StubbornExecution:
+        def __init__(self, proc):
+            self.proc = proc
+            self.calls: list[str] = []
+            self.alive = True
+
+        def stop_agent(self, timeout):
+            self.calls.append("stop_agent")
+            # The entrypoint signals TERM; the fake agent ignores it and stays alive.
+            with contextlib.suppress(OSError):
+                os.killpg(self.proc.pid, signal.SIGTERM)
+
+        def finish_sandbox(self):
+            self.calls.append("finish_sandbox")
+            self.alive = False
+            return False
+
+        def finish_host(self):
+            self.calls.append("finish_host")
+
+        def discard(self):
+            self.calls.append("discard")
+            if self.alive:
+                with contextlib.suppress(OSError):
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait(timeout=5)
+            self.alive = False
+
+        def diagnostics(self):
+            return ""
+
+    class _StubbornCli(agent_step.OneShotCliBackend):
+        name = "stubborn"
+
+        def __init__(self):
+            super().__init__()
+            self.execution: _StubbornExecution | None = None
+
+        def health(self):
+            return True
+
+        def diagnose(self):
+            return None
+
+        def create_task(self, workdir, title, permissions=None):
+            sid = "stubborn-1"
+            self._sessions[sid] = {"proc": None, "workdir": workdir, "started": time.time()}
+            return sid
+
+        def send_prompt(self, session_id, prompt, workdir):
+            s = self._sessions[session_id]
+            script = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            procs.track(proc)
+            self.execution = _StubbornExecution(proc)
+            s.update(proc=proc, drain=_PipeDrain(proc), execution=self.execution, isolated=True)
+
+        def _parse(self, out, err, returncode):
+            return {"status": "done", "text": "", "tokens": {}, "cost": 0, "tools": []}
+
+    fake = _StubbornCli()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    timeout = 1
+    grace = 0.2 + 0.05 + 0.05
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": timeout,
+    }
+    started = time.monotonic()
+    try:
+        res = agent_step._step_agent({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}, step, lambda _m: None)
+        elapsed = time.monotonic() - started
+        assert res["ok"] is False and res["status"] == "timeout"
+        assert elapsed <= timeout + grace + 0.5
+        assert fake.execution is not None
+        assert "stop_agent" in fake.execution.calls and "discard" in fake.execution.calls
+        assert fake.execution.alive is False
+        proc = fake._sessions["stubborn-1"]["proc"]
+        assert proc.poll() is not None
+    finally:
+        proc = fake._sessions.get("stubborn-1", {}).get("proc")
+        if proc is not None and proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        if fake.execution is not None and fake.execution.alive:
+            fake.execution.discard()
