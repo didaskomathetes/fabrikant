@@ -442,9 +442,10 @@ def _maybe_wait_for_approval(
     approval = eng._resolve_gate_head(rn, approval)
     if (reused := eng._reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
         eng._apply_reused_approval(rn, reused, approval)
-        res, new_extras = _dispatch_and_collect(rn, eff, step_record)
+        # The second dispatch has a publisher of its own, which would log the first one's records again.
+        eng._log_extra_records(rn, extra_records)
+        res, extra_records = _dispatch_and_collect(rn, eff, step_record)
         dur = round(time.time() - t0, 2)
-        extra_records = extra_records + new_extras
     if res.get("needs_approval"):
         eng._apply_base_record(step_record, res, stored_base=stored_base)
         eng._log_extra_records(rn, extra_records)
@@ -624,29 +625,16 @@ def _drop_running_fix_extras(rn: Any, step_record: dict, existing: int) -> None:
 
 
 def _start_fix_extra(rn: Any, step_record: dict, name: str, step_type: str, existing: int = 0) -> None:
-    rn.emit(f"▶ {name} [{step_type}]")
-    rn.log.event("step_start", step_name=name, step_type=step_type)
-    _upsert_extra(
-        step_record,
-        ExtraRecord(name=name, type=step_type, status=StepStatus.RUNNING.value, duration_s=0.0),
-        existing=existing,
-    )
+    extra = ExtraRecord(name=name, type=step_type, status=StepStatus.RUNNING.value, duration_s=0.0)
+    _log_extra_start(rn, extra)
+    _upsert_extra(step_record, extra, existing=existing)
     _persist_steps(rn)
 
 
 def _record_fix_extra(rn: Any, step_record: dict, extra: ExtraRecord, existing: int = 0) -> None:
     _upsert_extra(step_record, extra, existing=existing)
     _persist_steps(rn)
-    usage = {"usage": extra.usage} if extra.usage else {}
-    rn.log.event(
-        "step_done",
-        step_name=extra.name,
-        step_type=extra.type,
-        status=extra.status,
-        duration_s=extra.duration_s,
-        **usage,
-    )
-    rn.emit(f"{'✔' if extra.status == StepStatus.PASS else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
+    _log_extra_done(rn, extra)
 
 
 def _rerun_fix_gate(rn: Any, gate_step: dict) -> dict:

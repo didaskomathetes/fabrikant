@@ -2570,6 +2570,27 @@ def test_fix_round_exception_drops_running_placeholder(monkeypatch, tmp_path):
     assert live.published == [[("review · fix 1", "running")], []]
 
 
+def test_fix_round_records_the_finished_session_when_the_push_raises(monkeypatch, tmp_path):
+    from fabrikant.steprecords import LIVE_EXTRAS_CTX
+    from fabrikant.steps import pr_review_fix
+
+    live = _FakeLive()
+    ctx = {**_ctx(tmp_path), LIVE_EXTRAS_CTX: live}
+    monkeypatch.setattr(pr_review, "_fix_step", lambda ctx, step: {"backend": "b"})
+    monkeypatch.setattr(pr_review_fix, "_snapshot_files", lambda ctx, base: {})
+    monkeypatch.setattr(pr_review, "_git", lambda *a, **k: "M f.txt")
+    monkeypatch.setattr(pr_review, "_step_agent_backend", lambda *_a: {"ok": True, "summary": "agent done"})
+
+    def boom(*_args):
+        raise RuntimeError("push failed")
+
+    monkeypatch.setattr(pr_review, "push_branch", boom)
+    with pytest.raises(RuntimeError, match="push failed"):
+        pr_review_fix._fix_round([], "", ctx, {}, lambda _m: None, extra_name="review · fix 1")
+    assert [(e.status, e.summary) for e in pr_review._extras(ctx)] == [("pass", "agent done")]
+    assert live.published == [[("review · fix 1", "running")], [("review · fix 1", "pass")]]
+
+
 def test_later_review_round_exception_drops_running_placeholder(monkeypatch, tmp_path):
     from types import SimpleNamespace
 

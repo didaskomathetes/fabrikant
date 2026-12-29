@@ -59,6 +59,15 @@ def _chains_or_empty() -> list[retry_chains.RetryChain]:
     return server_payloads.chains_or_empty()
 
 
+def _planned_chain(record: dict[str, Any], run_id: str) -> list[dict[str, Any]]:
+    """The planned step chain from the run's stored spec snapshot; empty without a readable one."""
+    try:
+        snapshot = STORE.get_spec_snapshot(str(record.get("id") or run_id))
+    except (RunStoreError, OSError):
+        return []
+    return chain_from_snapshot(snapshot, str(record.get("loop") or ""))
+
+
 def _waiting_decision(record: dict) -> dict | None:
     """The decision request a ``needs_approval`` run waits on, as a list item (summary, status label) — the run's
     approval record holds only the reference (ADR 0078 stage 2); ``None`` if it waits on none or it is unreadable."""
@@ -155,11 +164,7 @@ class RunEndpointsMixin(HandlerBase):
             if is_queued_resume(r):
                 line = queued_resumes(load_records(project), {project: spec or {}})
                 r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
-            try:
-                snapshot = STORE.get_spec_snapshot(str(r.get("id") or rid))
-            except (RunStoreError, OSError):
-                snapshot = None
-            if chain := chain_from_snapshot(snapshot, str(r.get("loop") or "")):
+            if chain := _planned_chain(r, rid):
                 r = {**r, "chain": chain}
             r = mask_run_state(r)
         self._json(r, 200 if r else 404)

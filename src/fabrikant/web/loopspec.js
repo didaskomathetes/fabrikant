@@ -376,12 +376,25 @@ function setRunRecord(rec) {
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
-  else if (runTab === "overview") {
-    const box = $("#runlog");
-    const top = box.scrollTop; // live polling must not move the reader
-    box.innerHTML = formatRun(runPanelRec);
-    box.scrollTop = top;
-  } else if (runTab === "log" && runLogView) runLogView.render(); // chips without a log line (skipped) follow the record
+  else if (runTab === "overview") updateRunOverview();
+  else if (runTab === "log" && runLogView) runLogView.render(); // chips without a log line (skipped) follow the record
+}
+
+// Refresh the open overview for a polled record without moving the reader: an unchanged overview stays as it is
+// (text selection), a changed one keeps the scroll position of the panel and of each step's output box.
+let runOverviewHtml = null;
+function updateRunOverview() {
+  const html = formatRun(runPanelRec);
+  if (html === runOverviewHtml) return;
+  const box = $("#runlog");
+  const outputs = () => [...box.querySelectorAll(".runstep .rsoutput")];
+  const key = (el) => el.parentElement.dataset.traceStep;
+  const top = box.scrollTop;
+  const tops = new Map(outputs().map((el) => [key(el), el.scrollTop]));
+  box.innerHTML = html;
+  runOverviewHtml = html;
+  for (const el of outputs()) el.scrollTop = tops.get(key(el)) || 0;
+  box.scrollTop = top;
 }
 
 let runTab = "overview";
@@ -409,7 +422,11 @@ function showRunTab(tab) {
   $("#runfollowlabel").classList.toggle("hidden", tab !== "log");
   const box = $("#runlog");
   if (!runPanelRec) return;
-  if (tab === "overview") box.innerHTML = formatRun(runPanelRec);
+  if (tab === "overview") {
+    runOverviewHtml = null; // the box showed another tab or run
+    updateRunOverview();
+    box.scrollTop = 0;
+  }
   else if (tab === "log") startRunLog(box);
   else if (tab === "trace") void loadTrace(box);
   else void loadTranscript(box);

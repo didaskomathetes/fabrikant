@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 from fabrikant import engine, engine_step
 from fabrikant.runstore import STORE, RunStoreError
@@ -116,6 +117,37 @@ def test_live_extras_publishes_placeholders_and_logs_transitions_once(monkeypatc
     other = ExtraRecord(name="review · check 1", type="shell", status="pass", duration_s=0.5, kind=RecordKind.CHECK)
     live.log(other)
     assert [kind for kind, _ in rn.log.events] == ["step_start", "step_done", "step_start", "step_done"]
+
+
+def test_a_reused_gate_approval_logs_the_records_of_the_first_dispatch_once(monkeypatch):
+    """The step runs again with a publisher of its own: the first dispatch's records are not logged again."""
+    fix = ExtraRecord(name="review · fix 1", type="agent", status="pass", duration_s=1.0, kind=RecordKind.FIX)
+    second = ExtraRecord(name="review · fix 2", type="agent", status="pass", duration_s=1.0, kind=RecordKind.FIX)
+    step_record: dict[str, Any] = {"name": "review", "type": "pr_review", "status": "running"}
+    rn = _fake_run({"steps": [step_record]})
+    rn.ctx, rn.spec, rn.trigger, rn.agent_sessions = {}, {}, "manual", []
+    monkeypatch.setattr(engine_step, "_persist_steps", lambda _rn: None)
+    monkeypatch.setattr(engine, "_approval_context", lambda *_a, **_k: SimpleNamespace(merged=lambda _o: "approval"))
+    monkeypatch.setattr(engine, "_resolve_gate_head", lambda _rn, approval: approval)
+    monkeypatch.setattr(engine, "_reused_gate_approval", lambda *_a, **_k: "reused")
+    monkeypatch.setattr(engine, "_apply_reused_approval", lambda *_a: None)
+    results = [([fix], {"ok": True, "needs_approval": True}), ([second], {"ok": True})]
+
+    def dispatch(ctx, _step, _emit):
+        extras, res = results.pop(0)
+        ctx[LIVE_EXTRAS_CTX].publish(extras)
+        return {**res, EXTRA_RECORDS_KEY: [e.to_dict() for e in extras]}
+
+    monkeypatch.setattr(engine, "_dispatch_step", dispatch)
+    res, extras = engine_step._dispatch_and_collect(rn, {}, step_record)
+    waiting, res, extras, _dur = engine_step._maybe_wait_for_approval(
+        rn, {}, {}, step_record, "review", res, extras, 1, None, 0.0, 0.0
+    )
+    engine_step._log_extra_records(rn, extras)
+    assert waiting is None and res["ok"] is True
+    done = [fields["step_name"] for kind, fields in rn.log.events if kind == "step_done"]
+    assert done == ["review · fix 1", "review · fix 2"]
+    assert [e["name"] for e in step_record[EXTRA_RECORDS_KEY]] == ["review · fix 1", "review · fix 2"]
 
 
 def test_log_extra_records_routes_through_live_publisher_when_present(monkeypatch):

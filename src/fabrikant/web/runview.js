@@ -75,6 +75,7 @@ class RunLogView {
     this.partial = lines.pop();
     for (const line of lines) this.addLine(line + "\n");
     this.render();
+    if (text) followRunLog();
   }
   endSegment(rest) {
     let match = null;
@@ -106,6 +107,7 @@ class RunLogView {
   flush() {
     if (this.partial) { const rest = this.partial; this.partial = ""; this.addLine(rest); }
     this.render();
+    followRunLog();
   }
   setFilter(idx) {
     if (idx === null || idx === undefined || idx === "all" || idx === "") {
@@ -121,6 +123,7 @@ class RunLogView {
       this.filter = Number.isInteger(n) && n >= 0 ? n : null;
     }
     this.render();
+    followRunLog();
   }
   isFiltered(i) {
     if (this.filter === null) return true;
@@ -201,7 +204,9 @@ class RunLogView {
         continue;
       }
       const segs = idxs.map((i) => this.segs[i]);
-      const state = this.groupState(segs, item);
+      const logged = this.groupState(segs, item);
+      // A step that pauses for a person writes no end marker: only the record knows it waits.
+      const state = logged === "running" && entry.state === "waiting" ? "waiting" : logged;
       const latest = segs[segs.length - 1];
       chips.push({
         name: item.name,
@@ -220,6 +225,7 @@ class RunLogView {
     });
     return chips;
   }
+  // Never scrolls: a poll re-renders the bar for a fresh record while the user may be reading further up.
   render() {
     const chips = [`<button class="logchip ${this.filter === null ? "active" : ""}" data-seg="all">${esc(t("run.logAll"))}</button>`];
     for (const chip of this.chipPlan()) {
@@ -249,7 +255,6 @@ class RunLogView {
     this.segs.forEach((s, i) => {
       s.pre.classList.toggle("hidden", !this.isFiltered(i));
     });
-    followRunLog();
   }
 }
 

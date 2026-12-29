@@ -437,35 +437,42 @@ def _fix_round(
             _drop_extra(ctx, placeholder_idx)
         raise
     agent_duration = time.monotonic() - t0
-    changed = _changed_files(before, _snapshot_files(ctx, base))
-    idx = -1
-    if extra_name is not None:
-        record = ExtraRecord.from_result(
-            extra_name,
-            "agent",
-            {
-                **res,
-                "output": _fix_record_output(str(res.get("output") or ""), changed, str(res.get("summary") or "")),
-                "summary": str(res.get("summary") or ""),
-            },
-            agent_duration,
-            kind=RecordKind.FIX,
-        )
-        _replace_extra(ctx, placeholder_idx, record)
-        idx = placeholder_idx
+    changed: list[str] = []
+    settled = False
 
     def outcome(out: str, summary: str) -> None:
-        if idx >= 0:
-            _record_fix(
-                _extras(ctx),
-                idx,
-                res,
-                agent_duration,
-                _fix_record_output(str(res.get("output") or ""), changed, out),
-                summary,
-            )
-            _publish_extras(ctx)
+        nonlocal settled
+        if placeholder_idx < 0:
+            return
+        settled = True
+        record_output = _fix_record_output(str(res.get("output") or ""), changed, out)
+        _record_fix(_extras(ctx), placeholder_idx, res, agent_duration, record_output, summary)
+        _publish_extras(ctx)
 
+    # The record stays `running` until the outcome is known: the run log gets each end only once. If the rest
+    # raises, the finished session is recorded as it ended.
+    try:
+        changed = _changed_files(before, _snapshot_files(ctx, base))
+        return _settle_fix_round(ctx, step, emit, base, head_before, res, findings, outcome, provider, repo, pr_number)
+    finally:
+        if not settled:
+            outcome(str(res.get("summary") or ""), str(res.get("summary") or ""))
+
+
+def _settle_fix_round(
+    ctx: dict,
+    step: dict,
+    emit,
+    base: str,
+    head_before: str,
+    res: dict,
+    findings: list[dict],
+    outcome,
+    provider: Provider | None,
+    repo: str,
+    pr_number: int,
+) -> dict:
+    """After the fix session: check, commit and push its work; ``outcome`` records how it ended."""
     if not res.get("ok"):
         outcome(_pr().t("steps.pr_review.fix_outcome_agent_failed"), str(res.get("summary") or ""))
         return res

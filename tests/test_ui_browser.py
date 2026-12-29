@@ -811,6 +811,52 @@ def test_polling_keeps_the_scroll_position_of_the_overview(page, fabrikant_home)
     assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 40
 
 
+def test_polling_keeps_the_scroll_position_inside_a_step_output(page, fabrikant_home):
+    run_id = "20260108T000001Z-uitest-inner-scroll"
+    first = {"name": "first", "type": "shell", "status": "running", "output": "line\n" * 200}
+    _put_chain_run(run_id, [first])
+    _select_project(page)
+    _open_run(page, run_id)
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .rsoutput")
+    page.eval_on_selector("#runlog .rsoutput", "el => { el.scrollTop = 50; window.outputBox = el; }")
+    # An unchanged record leaves the elements alone, so a text selection survives as well.
+    page.evaluate("() => setRunRecord({...runPanelRec})")
+    assert page.evaluate("() => window.outputBox.isConnected && window.outputBox.scrollTop") == 50
+
+    rec = stored_run(run_id, "uitest")
+    rec["steps"][0]["status"] = "pass"
+    rec["steps"].append({"name": "second", "type": "shell", "status": "running"})
+    put_run("uitest", rec)
+    page.wait_for_selector("#runlog .chainstep.running:has-text('second')", timeout=6000)
+    assert page.eval_on_selector("#runlog .rsoutput", "el => el.scrollTop") == 50
+
+
+def test_polling_does_not_scroll_the_log_without_new_text(page, fabrikant_home):
+    """Following scrolls for new log text only: a poll that refreshes the step bar leaves the reader in place."""
+    page.evaluate(
+        """() => {
+            openRunPanel('uitest / lint', 'running');
+            runTab = 'log';
+            runPanelRec = {id: 'r-log', project: 'uitest', loop: 'lint', status: 'running', steps: [],
+                chain: [{name: 'first', type: 'shell', repeat: false}, {name: 'second', type: 'shell', repeat: false}]};
+            runLogView = new RunLogView(document.querySelector('#runlog'));
+            runLogView.append('[00:00:01] ▶ first [shell]\\n' + '[00:00:02]   line\\n'.repeat(300));
+        }"""
+    )
+    assert page.is_checked("#runfollow")
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") > 100
+    page.eval_on_selector("#runlog", "el => { el.scrollTop = 100; }")
+    page.evaluate(
+        """() => setRunRecord({...runPanelRec, steps: [
+            {name: 'first', type: 'shell', status: 'running'}, {name: 'second', type: 'shell', status: 'skipped'}]})"""
+    )
+    assert page.locator("#runlog .logchip.skipped").count() == 1
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 100
+    page.evaluate("() => runLogView.append('[00:00:03]   more\\n')")
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") > 100
+
+
 @pytest.mark.parametrize("action", ["close", "open_other"])
 def test_a_late_poll_answer_does_not_bring_back_its_run(page, fabrikant_home, action):
     """The answer of a poll that was on its way when the panel was closed or another run opened is dropped."""

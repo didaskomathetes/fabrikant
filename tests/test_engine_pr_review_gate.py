@@ -321,7 +321,7 @@ def test_pr_review_publishes_running_extras_while_it_runs(runs_dir, projects_dir
     assert snapshots == [
         ("agent", "review", []),
         ("agent", "review · fix 1", [("review · fix 1", "running")]),
-        ("shell", "true", [("review · fix 1", "pass"), ("review · check 1", "running")]),
+        ("shell", "true", [("review · fix 1", "running"), ("review · check 1", "running")]),
         (
             "agent",
             "review · round 2",
@@ -334,3 +334,8 @@ def test_pr_review_publishes_running_extras_while_it_runs(runs_dir, projects_dir
         ("review · check 1", "pass"),
         ("review · round 2", "pass"),
     ]
+    # The run log shows each end once, the fix round's with its final outcome instead of the agent's summary.
+    (log,) = (runs_dir / "review_live").glob("*.log")
+    ends = [line for line in log.read_text(encoding="utf-8").splitlines() if "✔ review · fix 1 (" in line]
+    assert len(ends) == 1
+    assert ends[0].endswith(step["extra_records"][0]["summary"]) and step["extra_records"][0]["summary"]

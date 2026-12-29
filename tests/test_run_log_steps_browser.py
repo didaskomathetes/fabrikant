@@ -327,3 +327,21 @@ def test_step_bar_running_repeated_step_is_one_chip_with_current_round(page):
     assert chips[0]["icon"] == "▶"
     assert chips[0]["segs"] == "1,2,3"
     assert chips[0]["round"] == "round 2"
+
+
+def test_step_bar_shows_a_paused_step_as_waiting(page):
+    """A step that waits for a person has no end marker in the log: its chip takes the state of the record."""
+    page.evaluate(
+        """() => {
+            openRunPanel('uitest / two', 'needs_approval');
+            runPanelRec = {
+                id: 'r-wait', project: 'uitest', loop: 'two', status: 'needs_approval',
+                chain: [{name: 'gate', type: 'human_gate', repeat: false}],
+                steps: [{name: 'gate', type: 'human_gate', status: 'waiting'}],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+            v.append('[00:00:00] ▶ gate [human_gate]\\n');
+        }"""
+    )
+    assert page.locator(".logchip.waiting", has_text="gate").count() == 1
+    assert page.locator(".logchip.running").count() == 0
