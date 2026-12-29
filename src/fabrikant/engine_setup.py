@@ -259,6 +259,29 @@ def _write_initial_record(
         )
 
 
+def _resolve_record(
+    spec: dict,
+    loop: dict,
+    start: RunStart,
+    run_dir,
+    *,
+    restored_snapshot: bool = False,
+) -> tuple[dict, str, int, RunStatus]:
+    """Load the resume record or build a new one; returns ``(record, run_id, start_i, expected_status)``.
+
+    Does not write the record yet: the caller may prepare resources (e.g. a resumed run's
+    worktree lease) before the record turns ``running``."""
+    if start.resume_id:
+        record, start_i, expected_status = _resume_record(spec, loop, start, restored_snapshot=restored_snapshot)
+        run_id = record["id"]
+    else:
+        run_id = start.run_id or config.new_run_id(start.loop_name)
+        record = _new_record(spec, loop, start, run_id)
+        start_i = 0
+        expected_status = RunStatus.NEEDS_APPROVAL
+    return record, run_id, start_i, expected_status
+
+
 def _init_record(
     spec: dict,
     loop: dict,
@@ -268,7 +291,7 @@ def _init_record(
     spec_snapshot: dict | None = None,
     restored_snapshot: bool = False,
 ) -> tuple[dict, str, int]:
-    """Load the record (resume) or create a new one; returns (record, run_id, start_i).
+    """Load the record (resume) or create a new one and write it; returns ``(record, run_id, start_i)``.
 
     ``start.record_claimed``: the dispatcher already moved the queued record to ``running`` (and
     either handed its run lease to this process via the request's lease token or marked the
@@ -284,14 +307,9 @@ def _init_record(
     ``start.replay_of`` (ADR 0061) links a replay run to the original.
     ``spec_snapshot`` (a fresh run's per-run snapshot, ADR 0075 stage 2) is written with the new
     record in the same store transaction, so the run never exists as ``running`` without it."""
-    if start.resume_id:
-        record, start_i, expected_status = _resume_record(spec, loop, start, restored_snapshot=restored_snapshot)
-        run_id = record["id"]
-    else:
-        run_id = start.run_id or config.new_run_id(start.loop_name)
-        record = _new_record(spec, loop, start, run_id)
-        start_i = 0
-        expected_status = RunStatus.NEEDS_APPROVAL
+    record, run_id, start_i, expected_status = _resolve_record(
+        spec, loop, start, run_dir, restored_snapshot=restored_snapshot
+    )
     _write_initial_record(
         start.project_name,
         run_id,
@@ -378,8 +396,9 @@ def _wait_for_pause_transition(rn: _Run, worktree_path: Path, *, resume: bool) -
 def _prepare_worktree_dir(rn: _Run, loop_name: str, resume: bool, initial_vars: dict | None) -> tuple[Path, Any]:
     """Create/pick up the run worktree, lease it when the spec has a repo, and recover a checkpoint."""
     spec = rn.spec
-    if spec.get("repo"):
-        # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028)
+    if spec.get("repo") and rn.lease is None:
+        # Lease before the worktree: a foreign cleanup never sees it without a lease (ADR 0028).
+        # A resume already leased it before its record turned `running` (issue #52).
         worktree_path = run_worktree_path(rn.project, rn.run_id)
         _eng()._wait_for_pause_transition(rn, worktree_path, resume=resume)
         rn.lease = WorktreeLease(worktree_path)

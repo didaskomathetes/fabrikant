@@ -164,6 +164,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A resumed run leases its worktree before its record turns `running`, so a server starting in that window no longer removes the resumed run's worktree as an orphan (#52).
 - Resuming a paused run whose record predates spec snapshots matches the paused step by name in the current spec instead of skipping by index: removing an earlier step no longer skips the paused step and later steps, and an unnamed paused step in a changed spec, or a removed or duplicated paused step, fails with a conflict message naming the step and loop (#67).
 - `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
   applies or recovers them. Without a global token the stale check failed with "could not read Username" and an

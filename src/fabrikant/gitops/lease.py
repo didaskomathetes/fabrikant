@@ -265,14 +265,27 @@ def _run_lease_held_elsewhere(project: str, run_id: str) -> bool:
     return run_lease.is_held_elsewhere(project, run_id)
 
 
+def _lease_held_by_this_process(wt: Path) -> bool:
+    """Whether an active :class:`HeartbeatLease` of this process holds ``wt``.
+
+    Startup cleanup normally runs before any local run, but a cleanup in the same process
+    (e.g. tests or a concurrent resume) must keep a worktree whose lease is active here."""
+    g = _g()
+    with g._active_leases_cond:
+        return bool(g._active_leases.get(g._lease_key(wt)))
+
+
 def _worktree_protected_from_cleanup(proj_dir: Path, wt: Path) -> bool:
-    """Whether ``wt`` belongs to a run that must survive startup cleanup (ADR 0028).
+    """Whether ``wt`` belongs to a run that must survive cleanup (ADR 0028).
 
     A paused run stays, as does a run whose shared run-liveness lease is held elsewhere
     (a run Job in another Pod/container has a different PID namespace, so its worktree-lease
-    PID is not visible here; ADR 0075 / ADR 0084). The store read runs outside `lease_lock`."""
+    PID is not visible here; ADR 0075 / ADR 0084), or one whose worktree lease is active in
+    this process. The store read runs outside `lease_lock`."""
     from ..runs import get_run
 
+    if _g()._lease_held_by_this_process(wt):
+        return True
     record = get_run(wt.name, proj_dir.name)
     if record and record.get("status") == "needs_approval":
         return True

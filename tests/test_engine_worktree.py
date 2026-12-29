@@ -97,6 +97,128 @@ def test_pause_keeps_worktree_and_resume_reuses_then_cleans(runs_dir, projects_d
     assert not wt.exists()
 
 
+def test_resume_leases_worktree_before_running_record(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """Issue #52: the resumed worktree lease is written before the record turns `running`.
+
+    A server starting in between sees the record as `needs_approval` (protected) or the
+    fresh lease (protected), never a `running` record without its worktree lease."""
+    from fabrikant import engine, gitops
+
+    name = _setup(
+        projects_dir,
+        tmp_path,
+        monkeypatch,
+        "- {name: gate, type: shell, cmd: 'true', approval: true}\n- {name: done, type: shell, cmd: 'true'}",
+    )
+    paused = run_loop(name, "s")
+    wt = tmp_path / "wt" / name / paused["id"]
+    approve_gate(name, paused["id"])
+    observed: list[tuple[str, bool, list]] = []
+    real_build_ctx = engine._build_ctx
+
+    def observing_build_ctx(rn, *args, **kwargs):
+        remaining = gitops.cleanup_orphaned_worktrees()
+        observed.append((stored_run(paused["id"], name)["status"], gitops.lease_path(wt).exists(), remaining))
+        return real_build_ctx(rn, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "_build_ctx", observing_build_ctx)
+    resumed = run_loop(name, "s", resume_id=paused["id"])
+    assert resumed["status"] == "pass", resumed
+    assert observed and observed[0][0] == "running" and observed[0][1] and observed[0][2] == []
+    assert not wt.exists()
+
+
+def test_resume_lease_failure_does_not_touch_running_record(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """A failing worktree lease leaves the resumed record at `needs_approval`."""
+    from fabrikant import engine, gitops
+
+    name = _setup(
+        projects_dir,
+        tmp_path,
+        monkeypatch,
+        "- {name: gate, type: shell, cmd: 'true', approval: true}\n- {name: done, type: shell, cmd: 'true'}",
+    )
+    paused = run_loop(name, "s")
+    wt = tmp_path / "wt" / name / paused["id"]
+    approve_gate(name, paused["id"])
+
+    class BoomLease:
+        def __init__(self, _wt):
+            pass
+
+        def start(self):
+            raise RuntimeError("lease disk full")
+
+        def release(self):
+            pass
+
+    monkeypatch.setattr(engine, "WorktreeLease", BoomLease)
+    try:
+        run_loop(name, "s", resume_id=paused["id"])
+    except RuntimeError as e:
+        assert "lease disk full" in str(e)
+    else:  # pragma: no cover
+        raise AssertionError("lease failure must propagate")
+    assert stored_run(paused["id"], name)["status"] == "needs_approval"
+    assert not gitops.lease_path(wt).exists()
+
+
+def test_resume_lease_timeout_on_claimed_record_persists_needs_approval(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """A dispatcher-claimed (`running`) resume that cannot wait for the pause transition returns to its gate."""
+    from fabrikant import config, engine, gitops
+    from fabrikant.runmodel import RunStatus
+
+    name = _setup(
+        projects_dir,
+        tmp_path,
+        monkeypatch,
+        "- {name: gate, type: shell, cmd: 'true', approval: true}\n- {name: done, type: shell, cmd: 'true'}",
+    )
+    paused = run_loop(name, "s")
+    wt = tmp_path / "wt" / name / paused["id"]
+    approve_gate(name, paused["id"])
+    claimed = dict(stored_run(paused["id"], name), status="running")
+    engine.STORE.write(name, paused["id"], claimed, expect=RunStatus.NEEDS_APPROVAL)
+    pause_lease = gitops.WorktreeLease(wt)
+    pause_lease.start()
+    monkeypatch.setattr(config, "WORKTREE_LEASE_TIMEOUT_S", 0.01)
+    try:
+        timed_out = run_loop(name, "s", resume_id=paused["id"], record_claimed=True)
+    finally:
+        pause_lease.release()
+    assert timed_out["status"] == "needs_approval"
+    assert stored_run(paused["id"], name)["status"] == "needs_approval"
+
+
+def test_resume_write_failure_releases_early_worktree_lease(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """If the resumed record cannot be written, the early worktree lease does not stay behind."""
+    from fabrikant import engine, gitops
+
+    name = _setup(
+        projects_dir,
+        tmp_path,
+        monkeypatch,
+        "- {name: gate, type: shell, cmd: 'true', approval: true}\n- {name: done, type: shell, cmd: 'true'}",
+    )
+    paused = run_loop(name, "s")
+    wt = tmp_path / "wt" / name / paused["id"]
+    approve_gate(name, paused["id"])
+
+    def fail_write(*args, **kwargs):
+        assert gitops.lease_path(wt).exists()
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(engine, "_write_initial_record", fail_write)
+    try:
+        run_loop(name, "s", resume_id=paused["id"])
+    except RuntimeError as e:
+        assert "store down" in str(e)
+    else:  # pragma: no cover
+        raise AssertionError("write failure must propagate")
+    assert not gitops.lease_path(wt).exists()
+    assert stored_run(paused["id"], name)["status"] == "needs_approval"
+
+
 def test_agent_state_merged_into_shared_state(runs_dir, projects_dir, tmp_path, monkeypatch):
     # like the agent: read the seeded state and add a key
     py = "import json; p='state/reviewed-prs.json'; d=json.load(open(p)); d['7']='sha7'; json.dump(d, open(p, 'w'))"
