@@ -189,7 +189,7 @@ def test_quantity_and_ids():
         "500Mi",
         "4Ki",
         "4k",  # bare K is lowered: Kubernetes has no uppercase-K decimal SI
-        "4k",
+        "4Ki",  # lowercase bare k stays the Docker form
     ]
     assert manifests._ids("") == (10001, 10001)
     assert manifests._ids("1000:2000") == (1000, 2000)
