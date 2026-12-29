@@ -137,4 +137,5 @@ kubectl -n fabrikant create secret generic fabrikant-oidc \
   --from-literal=FABRIKANT_OIDC_CLIENT_SECRET=<app-client-secret>
 ```
 
-The chart needs an image with the `fabrikant[oidc]` extra.
+The published server image supports both `local` and `oidc`; for pip installations install the extra:
+`pip install 'fabrikant[oidc]'`.

@@ -51,7 +51,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `imagePullSecrets` | list | `[]` | — | Secrets (`- name: ...`) for pulling the image from a private registry. |
 | `nameOverride` | string | `""` | — | Replaces the chart name in resource names. |
 | `fullnameOverride` | string | `""` | — | Replaces the full resource name prefix (default: release name and chart name). |
-| `auth.mode` | string | `"local"` | one of `"local"`, `"oidc"` | FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode. `oidc` needs an image with the `oidc` extra and the FABRIKANT_OIDC_* variables. |
+| `auth.mode` | string | `"local"` | one of `"local"`, `"oidc"` | FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode. `oidc` needs the FABRIKANT_OIDC_* variables; the published image supports both `local` and `oidc`. |
 | `auth.cookieSecure` | boolean | `true` | type `"boolean"` | FABRIKANT_COOKIE_SECURE=1: the browser sends the session cookie over HTTPS only. |
 | `existingSecret` | string | `""` | type `"string"` | Name of a Secret in the release namespace; each key becomes an environment variable of the server (FABRIKANT_TOKEN, FABRIKANT_SECRET_KEY, GITHUB_TOKEN, ...). FABRIKANT_DB_URL comes from `postgresql` or `database` below and wins over a key of the same name here. |
 | `postgresql.enabled` | boolean | `true` | type `"boolean"` | Deploy the bundled PostgreSQL; `false` needs `database.existingSecret`. |
