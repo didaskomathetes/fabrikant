@@ -896,6 +896,7 @@ MESSAGES: dict[str, str] = {
     "steps.human_gate.human_gate_always_emit": "  ⚠ Freigabe: {what}",
     "steps.human_gate.human_gate_pr_always_pause": "human_gate: PR #{pr_number} fragt immer — Pause",
     "steps.issue.issue_dedup_login_unknown": "create: eigener Login unbekannt — sichere Deduplizierung nicht möglich (dedup_key)",
+    "steps.issue.issue_dedup_key_unresolved": "create: Platzhalter ohne Wert in dedup_key: {names}",
     "steps.issue.issue_dedup_commented": "Issue #{number} ist für dedup_key bereits offen (Kommentar ergänzt) {url}",
     "steps.issue.issue_dedup_lookup_d_pages_d": "Issue-Dedup-Lookup: %d Seiten (%d Issues) ohne Match — Lookup abgebrochen, Duplikat möglich",
     "steps.issue.only_if_not_satisfied": "only_if nicht erfüllt",

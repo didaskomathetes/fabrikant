@@ -74,7 +74,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..context import _cond_matches, _substitute, step_workdir
+from ..context import _cond_matches, _substitute, missing_vars, step_workdir
 from ..failures import ConfigError, Failure, classify_http, failed
 from ..hosting import Provider, get_provider
 from ..hosting.base import HostingNotSupported, HostingRefused, Issue
@@ -110,6 +110,7 @@ _EXISTING_REF_RE = re.compile(r"#(\d+)")
 _MARKER_RE = re.compile(r"<!--\s*fabrikant-issue-file parent=(\d+) entry=(\d+)\s*-->")
 _DEDUP_LOOKUP_MAX_PAGES = 20  # dedup lookup: at most 2000 recently updated issues
 _DEDUP_MARKER_PREFIX = "fabrikant-dedup:"
+_DEDUP_MARKER_RE = re.compile(rf"<!--\s*{_DEDUP_MARKER_PREFIX}[^>]*-->")
 
 
 def _labels(value: object, ctx: Mapping[str, object]) -> list[str]:
@@ -225,6 +226,14 @@ def _dedup_marker(key: str) -> str:
     return f"<!-- {_DEDUP_MARKER_PREFIX}{token} -->"
 
 
+def _strip_dedup_markers(text: str) -> str:
+    """Remove dedup markers quoted in ``text``: only the step itself marks an issue. Repeated until nothing changes,
+    because removing a nested marker can leave a valid one behind."""
+    while (stripped := _DEDUP_MARKER_RE.sub("", text)) != text:
+        text = stripped
+    return text
+
+
 def _find_dedup_issue(provider: Provider, repo: str, marker: str, author: str) -> Issue | None:
     """Most recently updated open issue by ``author`` carrying ``marker``; warns if lookup truncates."""
     candidates = IssueLookup(
@@ -255,35 +264,40 @@ def _emit_created(ctx: dict, step: dict, issue: Issue) -> None:
         ctx["issue_url"] = issue.url
 
 
+def _comment_on_duplicate(
+    ctx: dict, step: dict, repo: str, provider: Provider, marker: str, title: str, body: str
+) -> dict | None:
+    """Comment this run's title and body on the open issue carrying ``marker``: the step result, or ``None`` when
+    there is no such issue and a new one is to be created."""
+    try:
+        login = provider.authenticated_login().strip()
+    except HostingNotSupported:
+        login = ""
+    if not login:
+        return _fail(t("steps.issue.issue_dedup_login_unknown"), Failure(FailureKind.ENVIRONMENT))
+    existing = _find_dedup_issue(provider, repo, marker, login)
+    if existing is None:
+        return None
+    provider.create_comment(repo, existing.number, f"{title}\n\n{body}" if body else title)
+    _emit_created(ctx, step, existing)
+    summary = t("steps.issue.issue_dedup_commented", number=existing.number, url=existing.url)
+    return {"ok": True, "summary": summary.strip()}
+
+
 def _create(ctx: dict, step: dict, repo: str, number: str, provider: Provider) -> dict:
     title = (_text(step, "title", ctx) or "").strip()
     if not title:
         return _fail(t("steps.issue.create_title_missing"))
-    body = _text(step, "body", ctx) or ""
-    dedup_key = _text(step, "dedup_key", ctx)
-    if dedup_key is not None and not dedup_key.strip():
-        dedup_key = None
-    if dedup_key is not None:
-        try:
-            login = provider.authenticated_login().strip()
-        except HostingNotSupported:
-            login = ""
-        if not login:
-            return _fail(t("steps.issue.issue_dedup_login_unknown"), Failure(FailureKind.ENVIRONMENT))
+    body = _strip_dedup_markers(_text(step, "body", ctx) or "")
+    dedup_key = _text(step, "dedup_key", ctx) or ""
+    if dedup_key.strip():
+        if missing := missing_vars(str(step["dedup_key"]), ctx):
+            # A literal placeholder would be one constant key that merges unrelated findings.
+            return _fail(t("steps.issue.issue_dedup_key_unresolved", names=", ".join(missing)))
         marker = _dedup_marker(dedup_key)
-        existing = _find_dedup_issue(provider, repo, marker, login)
-        if existing is not None:
-            comment = f"{title}\n\n{body}" if body else title
-            provider.create_comment(repo, existing.number, comment)
-            _emit_created(ctx, step, existing)
-            return {
-                "ok": True,
-                "summary": t(
-                    "steps.issue.issue_dedup_commented",
-                    number=existing.number,
-                    url=existing.url,
-                ).strip(),
-            }
+        done = _comment_on_duplicate(ctx, step, repo, provider, marker, title, body)
+        if done is not None:
+            return done
         body = f"{body}\n\n{marker}" if body else marker
     labels = _labels(step.get("labels"), ctx) + _inherited_labels(step, repo, number, provider, ctx)
     issue = provider.create_issue(repo, title, body, list(dict.fromkeys(labels)) if labels else None)

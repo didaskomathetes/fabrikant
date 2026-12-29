@@ -1421,6 +1421,26 @@ def test_create_dedup_comments_most_recently_updated_match(routed):
     assert [c for c in api.calls if "/comments" in c[1]][0][1].endswith("/issues/12/comments")
 
 
+@pytest.mark.parametrize("dedup_key", [None, "k"])
+def test_create_removes_quoted_dedup_markers_from_body(routed, dedup_key):
+    foreign = _dedup_marker_for("other")
+    nested = f"<!-- fabrikant-dedup:{foreign}x -->"
+    api = routed([("GET", "/user", {"login": "alice"}), ("GET", "/issues?", []), ("POST", "/issues", {"number": 50})])
+    step = {"action": "create", "repo": "o/r", "title": "t", "body": f"quoted {foreign} {nested} end"}
+    res = issue._step_issue({}, step | ({"dedup_key": dedup_key} if dedup_key else {}))
+    assert res["ok"] is True
+    body = next(c[2]["body"] for c in api.calls if c[0] == "POST")
+    assert foreign not in body and body.startswith("quoted ")
+    assert body.count("fabrikant-dedup:") == body.count(_dedup_marker_for("k")) == (1 if dedup_key else 0)
+
+
+def test_create_dedup_key_with_unresolved_placeholder_fails_without_a_request(routed):
+    api = routed([])
+    res = issue._step_issue({}, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "{finding_id}"})
+    assert res["ok"] is False and "finding_id" in res["summary"]
+    assert api.calls == []
+
+
 def test_create_dedup_unknown_login_fails_without_creating(routed):
     api = routed([("GET", "/user", {"login": ""}), ("POST", "/issues", {"number": 50})])
     res = issue._step_issue({}, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "k"})
