@@ -16,7 +16,8 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `init [<dir>]` | Scaffold a project directory (specs, fabrikant.env, plugin skeleton) |
 | `list [--json]` | Show projects + loops |
 | `validate [<specs>...] [--offline]` | Validate specs |
-| `project add <path> [--paused]` | Register the fabrikant spec of a target repository (ADR 0047) |
+| `project add <path> [--paused]` | Register the fabrikant spec of a target repository |
+| `project remove <path>` | Deregister the target repository's spec (removes no files or data) |
 | `template list` | List all templates (bundled + user dir) with required parameters |
 | `template create <name> [--project <PROJECT>] [--out <OUT>] [--force]` | Scaffold a new spec from a template |
 | `run <project> <loop> [--note <NOTE>] [--var <K=V>]` | Run a loop |
@@ -60,8 +61,9 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `list` | `--json` | Result as JSON (incl. run state) |
 | `validate` | `<specs>...` | Only these spec files (default: all sources) |
 | `validate` | `--offline` | Skip checks that depend on this machine, such as the root directory (for CI) |
-| `project` | `<path>` | Repo root containing .fabrikant/fabrikant.yaml |
-| `project` | `--paused` | Register the project paused (no triggers fire until resumed) |
+| `project add` | `<path>` | Repo root containing .fabrikant/fabrikant.yaml |
+| `project add` | `--paused` | Register the project paused (no triggers fire until resumed) |
+| `project remove` | `<path>` | Repo root containing .fabrikant/fabrikant.yaml |
 | `template create` | `<name>` | Template name (e.g. develop, docs, hotfix, dogfood) |
 | `template create` | `--project <PROJECT>` | Project name for the scaffolded spec (default: template name) |
 | `template create` | `--out <OUT>` | Output directory (default: the primary projects dir) |

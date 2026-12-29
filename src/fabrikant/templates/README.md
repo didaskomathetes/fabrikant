@@ -3,8 +3,10 @@
 Curated, documented loop templates for fabrikant (ADR 0067). A template
 is an [ADR 0047](../../../docs/adr/0047-spec-sources-vars-templates.md) file in this folder
 (`params:` + `loop:`, optionally `default_retry:`) that a spec can instantiate with `use:`/`with:`.
-`default_retry:` is the template's default retry policy (ADR 0036 amendment 2026-12-24); loop/project
-`retry:` blocks replace it, and it does not apply to cron-triggered or `insert:`/`steps:` loops.
+`default_retry:` is the template's default retry policy (ADR 0036 amendment 2026-12-24). It applies only if the
+project sets `template_retry: true` (the default from 0.6.0); loop/project `retry:` blocks replace it, and it does
+not apply to cron-triggered or `insert:`/`steps:` loops. Details:
+[docs/templates.md](../../../docs/templates.md#default-retry-policy).
 
 **Resolution order** (first hit wins): the user dir (`FABRIKANT_DATA/templates`)
 overrides the bundled dir (this folder) — same order as the engine.
@@ -47,10 +49,12 @@ early as `outcome` (before lint/test); a push refused by the host for the missin
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | `repo`, `prompt_file`, `test_cmd`, `builder_model` | **no** (no merge step; PR creation needs approval) |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | `repo`, `test_pathspec`, `lint_cmd`, `test_cmd`, `builder_model`, `reviewer_model` | **no** (no merge step; the engineer approves test, root cause and push) |
 | `escalation` | `needs human` items → waiting gate run (ADR 0059) | `repo` | n/a |
+| `self-improve` | read-only run/metric/memory analysis → falsifiable suggestions (preview, #684) | `model` | n/a (no code-host writes; manual trigger by default, cron example commented) |
 
 `review-pr` ends with a deterministic escalation check on the host: it runs the packaged
-`{fabrikant_scripts}/pr-status.py`, which needs an authenticated `gh` on `PATH` on GitHub (the server Docker image
-ships `gh`; pass `GH_TOKEN`). On GitLab it uses fabrikant's GitLab provider and token instead (the spec needs
+`{fabrikant_scripts}/pr-status.py` as the reviewer identity (`github_identity: reviewer`). On GitHub that needs the
+reviewer app token (`GITHUB_REVIEWER_TOKEN`) and `gh` on `PATH` (the server Docker image ships `gh`); without the
+token the step fails. On GitLab it uses the reviewer project access token (the spec needs
 `hosting: gitlab`; `python3` must be the Python fabrikant is installed in, as in the Docker image); it reads the
 verdicts from merge request notes with the review marker, written by the reviewer's account. The step is
 non-gating, so look for it in the run log if PRs are never escalated.

@@ -193,14 +193,19 @@ _STEP_FIELDS: Mapping[str, str] = {
     "summary": _TEXT,
     "output": _TEXT,
     "failure_kind": _TEXT,
+    "timeout_reason": _TEXT,
     "retry_after": _TEXT,
     "retry_blocked": _BOOL,
     "verdict": _TEXT,
 }
-_STEP_NESTED = ("usage", "review", "verify", EXTRA_RECORDS_KEY)
+_STEP_NESTED = ("usage", "resources", "review", "verify", EXTRA_RECORDS_KEY)
+_STEP_JSON = ("progress",)
 # Columns of an extra step record (ADR 0097): its own scalar fields; usage is stored inline in the same row.
 _EXTRA_RECORD_FIELDS: Mapping[str, str] = {
-    **{k: _STEP_FIELDS[k] for k in ("name", "type", "status", "duration_s", "summary", "output", "failure_kind")},
+    **{
+        k: _STEP_FIELDS[k]
+        for k in ("name", "type", "status", "duration_s", "summary", "output", "failure_kind", "timeout_reason")
+    },
     "kind": _TEXT,
 }
 
@@ -214,6 +219,13 @@ _USAGE_FIELDS: Mapping[str, str] = {
     "cache_read_tokens": _INT,
     "cache_write_tokens": _INT,
     "billing": _TEXT,
+}
+_RESOURCE_FIELDS: Mapping[str, str] = {
+    "cpu_seconds": _NUM,
+    "cpu_peak_cores": _NUM,
+    "memory_avg_bytes": _NUM,
+    "memory_peak_bytes": _INT,
+    "memory_samples": _INT,
 }
 _REVIEW_FIELDS: Mapping[str, str] = {"verdict": _TEXT, "model": _TEXT, "summary": _TEXT, "round": _INT}
 _FINDING_FIELDS = ("severity", "text", "suggestion")  # model fields of a finding (rest: foreign LLM fields)
@@ -336,13 +348,29 @@ def _encode_step(rows: RecordRows, run_id: str, idx: int, step: Any) -> None:
     data = _as_mapping(step, where)
     if data is None:
         raise InvalidRecordError(_t("runstore_sql.object_expected_is_none", where=where))
-    _reject_unknown(data, (*_STEP_FIELDS, *_STEP_NESTED), where)
+    _reject_unknown(data, (*_STEP_FIELDS, *_STEP_NESTED, *_STEP_JSON), where)
     key = {"run_id": run_id, "step_idx": idx}
-    rows.children[steps].append({"run_id": run_id, "idx": idx, **_scalar_columns(data, _STEP_FIELDS, where)})
+    rows.children[steps].append(
+        {
+            "run_id": run_id,
+            "idx": idx,
+            **_scalar_columns(data, _STEP_FIELDS, where),
+            "progress": _encode_progress(data, where),
+        }
+    )
     usage = _as_mapping(data.get("usage"), f"{where}.usage")
+    resources = _as_mapping(data.get("resources"), f"{where}.resources")
     if usage is not None:
         _reject_unknown(usage, tuple(_USAGE_FIELDS), f"{where}.usage")
-        rows.children[step_usage].append({**key, **_scalar_columns(usage, _USAGE_FIELDS, f"{where}.usage")})
+    if resources is not None:
+        _reject_unknown(resources, tuple(_RESOURCE_FIELDS), f"{where}.resources")
+    if usage is not None or resources is not None:
+        row = {**key}
+        if usage is not None:
+            row.update(_scalar_columns(usage, _USAGE_FIELDS, f"{where}.usage"))
+        if resources is not None:
+            row.update(_scalar_columns(resources, _RESOURCE_FIELDS, f"{where}.resources"))
+        rows.children[step_usage].append(row)
     review = _as_mapping(data.get("review"), f"{where}.review")
     if review is not None:
         _encode_review(rows, key, review, f"{where}.review")
@@ -356,12 +384,24 @@ def _encode_step(rows: RecordRows, run_id: str, idx: int, step: Any) -> None:
         _encode_extra_record(rows, {**key, "seq": seq}, extra, f"{where}.{EXTRA_RECORDS_KEY}[{seq}]")
 
 
+def _encode_progress(data: Mapping[str, Any], where: str) -> str | None:
+    """Optional ``progress`` sample as compact JSON text."""
+    progress = data.get("progress")
+    if progress is None:
+        return None
+    if not isinstance(progress, Mapping):
+        raise InvalidRecordError(
+            _t("runstore_sql.object_expected_is", where=f"{where}.progress", v2=type(progress).__name__)
+        )
+    return json.dumps(dict(progress), sort_keys=True, separators=(",", ":"))
+
+
 def _encode_extra_record(rows: RecordRows, key: Mapping[str, Any], extra: Any, where: str) -> None:
     """An extra visible step record (ADR 0097) → one ``step_records`` row, its usage inline."""
     data = _as_mapping(extra, where)
     if data is None:
         raise InvalidRecordError(_t("runstore_sql.object_expected_is_none", where=where))
-    _reject_unknown(data, (*_EXTRA_RECORD_FIELDS, "usage"), where)
+    _reject_unknown(data, (*_EXTRA_RECORD_FIELDS, "usage", *_STEP_JSON), where)
     usage = _as_mapping(data.get("usage"), f"{where}.usage") or {}
     _reject_unknown(usage, tuple(_USAGE_FIELDS), f"{where}.usage")
     rows.children[step_records].append(
@@ -369,6 +409,7 @@ def _encode_extra_record(rows: RecordRows, key: Mapping[str, Any], extra: Any, w
             **key,
             **_scalar_columns(data, _EXTRA_RECORD_FIELDS, where),
             **_scalar_columns(usage, _USAGE_FIELDS, f"{where}.usage"),
+            "progress": _encode_progress(data, where),
         }
     )
 
@@ -442,7 +483,9 @@ def _run_status(record: Mapping[str, Any]) -> RunStatus:
 def _decode_extra_record(row: Mapping[str, Any]) -> dict[str, Any]:
     """A ``step_records`` row → extra step record dict (ADR 0097); ``usage`` only when a session reported one."""
     out = {"name": row["name"], "type": row["type"], "status": row["status"]}
-    out |= _present(row, ("duration_s", "summary", "output", "failure_kind", "kind"))
+    out |= _present(row, ("duration_s", "summary", "output", "failure_kind", "timeout_reason", "kind"))
+    if row.get("progress"):
+        out["progress"] = json.loads(row["progress"])
     if usage := _present(row, tuple(_USAGE_FIELDS)):
         out["usage"] = usage
     return out
@@ -501,10 +544,27 @@ class _Children:
         key = (row["run_id"], row["idx"])
         out = {"name": row["name"], "type": row["type"], "status": row["status"]}
         out |= _present(
-            row, ("duration_s", "summary", "output", "failure_kind", "retry_after", "retry_blocked", "verdict")
+            row,
+            (
+                "duration_s",
+                "summary",
+                "output",
+                "failure_kind",
+                "timeout_reason",
+                "retry_after",
+                "retry_blocked",
+                "verdict",
+            ),
         )
+        if row.get("progress"):
+            out["progress"] = json.loads(row["progress"])
         if (usage := self.usage.get(key)) is not None:
-            out["usage"] = _present(usage, tuple(_USAGE_FIELDS))
+            resources = _present(usage, tuple(_RESOURCE_FIELDS))
+            if resources:
+                out["resources"] = resources
+            present = _present(usage, tuple(_USAGE_FIELDS))
+            if present or not resources:  # an empty usage of its own stays one (a session without numbers)
+                out["usage"] = present
         if (review := self.reviews.get(key)) is not None:
             out["review"] = _present(review, (*_REVIEW_FIELDS, "pr")) | {
                 "findings": [_present(f, _FINDING_FIELDS) for f in self.findings.get(key, [])]

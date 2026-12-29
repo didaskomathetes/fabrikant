@@ -17,6 +17,11 @@ It installs:
   this namespace, and `get` on the egress allowlist ConfigMap (the server's endpoint-host check reads it), nothing
   else,
 - a `helm test` pod that checks from inside the namespace that blocked traffic is blocked,
+- with `memoryGateway.enabled`, the optional **memory gateway** (ADR 0095 preview) next to the proxy: a Deployment
+  and Service for memory reads plus NetworkPolicies (sandbox pods may reach its port only; it reaches only the
+  server and the cluster DNS). Its `FABRIKANT_MEMORY_GATEWAY_TOKEN` is a `secretKeyRef` (`memoryGateway.tokenSecret`),
+  never a value; see
+  [docs/memory.md](../../../docs/memory.md#memory-gateway-preview-on-kubernetes),
 - with `chat.enabled`, the **chat profile** (ADR 0078 "Chat copilot"): a second proxy whose allowlist is only the
   chat CLIs' API hosts and the server's chat MCP listener (`chat.mcpUrl`), NetworkPolicies that let chat pods
   (component `chat-sandbox`) reach only that proxy and that proxy reach only DNS, the internet on 443 (and 80 unless

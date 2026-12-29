@@ -153,11 +153,12 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   - the connection states an explicit `auth_mode`; the kind is never derived from the secret's shape:
     `api_key` sends the secret as `ANTHROPIC_API_KEY` and requires the Anthropic API key prefix
     `sk-ant-api`; `subscription` sends it as `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` OAuth token)
-    and refuses a secret with that API key prefix. A `claude_code` connection with a secret but without
-    `auth_mode` is refused when saved, and steps using such an existing connection fail as `environment`
-    before any session starts. A step's own `auth_mode` applies only to a `password` set on the step itself
-    (a blank password counts as unset); when the secret comes from the connection, the connection's
-    `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
+    and refuses a secret with that API key prefix. Without an `auth_mode` the secret is **not
+    used**: the step runs on the server's Claude auth and a warning names the connection or step. From 0.6.0 this
+    is an error (`environment`). The settings page already asks for the mode when a secret is saved. A step's own
+    `auth_mode` applies only to a `password` set on the step itself (without it the password is not used either and
+    the connection's secret applies, if that has a mode; a blank password counts as unset); when the secret comes
+    from the connection, the connection's `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
     refused — enter a new secret or clear the old one;
   - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
     lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
@@ -231,6 +232,9 @@ failure text (deduplicated; codex prints banners, warnings and the prompt before
   `pr_review` review rounds ignore that variable and run `--sandbox read-only`; on a host where the Codex
   sandbox can't start, the review's commands fail rather than run unconfined — set `sandbox` on the step to decide
   otherwise (see [read-only review rounds](#read-only-review-rounds-pr_review)).
+- **Project configuration:** codex skips a repository's `.codex/config.toml`, including its MCP servers, unless the
+  folder is trusted, and says so on stderr (checked with 0.179.0). In the agent container no folder is trusted, so
+  that file has no effect there.
 - **Tokens yes, cost no:** `codex exec --json` reports tokens per turn (incl. `cached_input_tokens`) but no USD
   cost — the step counts as `unpriced`.
 - **Tool calls in the trace:** completed `command_execution`, `file_change`, `mcp_tool_call` and `web_search` items
@@ -255,8 +259,8 @@ One-shot: `send_prompt` starts `copilot --output-format json --no-ask-user [--mo
   `--available-tools=<list>`: only those tools exist for the model. Such a restricted run never gets
   `--allow-all-tools`; approvals are `step.tools` (default `read`, never `FABRIKANT_COPILOT_TOOLS`) and
   `--disable-builtin-mcps` turns the built-in MCP servers (e.g. GitHub) off. In `-p` mode the CLI loads no
-  repository hooks and no workspace MCP servers (`.mcp.json`, `.github/mcp.json`) of an untrusted folder; the
-  switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS`,
+  repository hooks and no workspace MCP servers (`.mcp.json`, `.github/mcp.json`, `.copilot/mcp-config.json`) of an
+  untrusted folder; the switches that would (`COPILOT_ALLOW_ALL`, `GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS`,
   `GITHUB_COPILOT_PROMPT_MODE_WORKSPACE_MCP`) are not on the agent env allowlist — don't add them with
   `FABRIKANT_AGENT_ENV_EXTRA`. MCP servers in the operator's `~/.copilot/mcp-config.json` and plugins are not
   turned off by the flags: keep that config empty on a host that reviews untrusted PRs.

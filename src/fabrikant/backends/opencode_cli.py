@@ -40,9 +40,9 @@ import os
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .. import connections, egress, llm
+from .. import connections, egress, llm, sandbox
 from ..billing import Billing
-from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_runtime
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, create_runtime, runtime_for
 from ..i18n import t as _t
 from ..memory import gateway, run_proposals
 from ..sandbox import SandboxError
@@ -85,8 +85,6 @@ OPENCODE_BUILTIN_PROVIDER = "opencode"
 #: The built-in provider's API host (free models route through opencode.ai): it has no endpoint of its own, so
 #: this is the host the egress refusal hint (``403 Filtered``) names for it.
 OPENCODE_BUILTIN_HOST = egress.OPENCODE_API_HOST
-#: MCP server name of the memory gateway in the generated opencode config.
-MEMORY_MCP_SERVER = "fabrikant-memory"
 # Provider ids opencode 2.x carries built-in. A connection whose name is one of these would shadow the
 # built-in provider in the generated config and route through the wrong endpoint (issue #405), so it is
 # registered under a safe internal name instead (ADR 0052 amendment, decision 3).
@@ -243,13 +241,23 @@ def memory_mcp_config() -> dict[str, dict[str, object]]:
     """The memory gateway as an opencode remote MCP server for the current session, or ``{}``.
 
     Only the opaque session id goes into the header; the gateway credential and the run token never do.
-    Without an active gateway session (reading not allowed) or a configured service URL there is no entry."""
+    Without an active gateway session (reading not allowed), a configured service URL or a resolvable
+    gateway address there is no entry: the step runs without memory."""
     session_id = gateway.current_session_id()
     url = gateway.mcp_url()
     if not session_id or not url:
         return {}
+    resolve = getattr(runtime_for(sandbox.sandbox_enabled()), "sandbox_url", None)
+    if callable(resolve):
+        try:
+            url = str(resolve(url))
+        except SandboxError as e:
+            log.warning(_t("backends.opencode_cli.memory_gateway_unavailable", error=e))
+            return {}
+        if not url:
+            return {}
     return {
-        MEMORY_MCP_SERVER: {
+        gateway.MCP_SERVER_NAME: {
             "type": "remote",
             "url": url,
             "headers": {gateway.SESSION_HEADER: session_id},
@@ -442,11 +450,10 @@ class OpenCodeCliBackend(OneShotCliBackend):
             self._target = ModelTarget.resolve(self.model)
         return self._target
 
-    def send_prompt(self, session_id: str, prompt: str, directory: str) -> None:
+    def session_prompt(self, prompt: str) -> str:
+        """The step's prompt plus the memory read tools, if this session has them; the agent step sends and logs it."""
         # Same condition as the config's MCP entry: the prompt names the read tools only when they are registered.
-        if memory_mcp_config():
-            prompt += run_proposals.read_tools_note()
-        super().send_prompt(session_id, prompt, directory)
+        return prompt + run_proposals.read_tools_note() if memory_mcp_config() else prompt
 
     # ------------------------------------------------------------------ Hooks
     def _cli(self) -> str:

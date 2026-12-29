@@ -153,10 +153,12 @@ the variable before the CLI starts. `claude` gets `--strict-mcp-config --allowed
 built-in tools; `copilot` gets `--additional-mcp-config` and the allowlist `--available-tools` with exactly the
 user's tools (`mcp:fabrikant-<tool>`, so the model sees no built-in tool), plus `--allow-tool fabrikant` and deny
 rules for `shell`, `write`, `read`, `url` and `memory` as a second layer. Without tools `copilot` gets
-`--available-tools builtin:fabrikant-no-tools`, a name that matches no tool: an empty `--available-tools` is no filter
-in copilot 1.0.108, which then offers all its tools. Both were checked against copilot 1.0.108 with a stand-in model
-(`COPILOT_PROVIDER_BASE_URL`) that records the tools of each request; a model reply through the real Copilot service
-and a real tool call are still to be verified (#370).
+`--available-tools builtin:fabrikant-no-tools`, a name that matches no tool: an empty `--available-tools` offers no
+tool in copilot 1.0.129, but all of them in 1.0.108. Both were checked against copilot 1.0.129 with a stand-in model
+(`COPILOT_PROVIDER_BASE_URL`) that records the tools of each request: without tools the model is offered none, with
+them exactly the user's tools. A call of an offered tool reaches the MCP server; a call of a built-in tool or of
+another tool of that server is refused as unknown. A model reply through the real Copilot service is still to be
+verified, and the check does not run in CI yet (#370).
 
 #### opencode in the chat: no tools
 
@@ -230,9 +232,10 @@ appears read-only (`env`); a UI connection with the same name overrides it.
   (replacing the server-wide Claude auth for its steps; see [backends.md](backends.md#claude_code)). A
   `claude_code` connection with a secret also needs an explicit **authentication mode** (`api_key` for an
   Anthropic API key, `subscription` for a `claude setup-token` OAuth token): the UI shows the selector only for
-  that driver, saving refuses a missing mode or a secret that does not fit it, and steps using an older
-  connection with a secret but no mode fail as `environment` until an admin sets the mode or removes the
-  secret. The mode is never derived from the secret's shape.
+  that driver and does not save a secret without a mode or one that does not fit it. A connection whose secret has
+  no mode, stored earlier or by an API client, runs on the server-wide Claude auth, with a warning in the log.
+  The same holds for a step's own `password` without `auth_mode`.
+  The mode is never derived from the secret's shape.
 - Secrets (API key, server password) are stored Fernet-encrypted in the `connections` table of the state DB
   (`FABRIKANT_DB_URL`) and are never returned via the API. Key: `FABRIKANT_SECRET_KEY`, otherwise
   `state/secret.key` (0600, generated automatically). Without the key, stored secrets are unusable — back up the

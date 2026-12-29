@@ -102,7 +102,13 @@ from . import snapshot as snapshot
 from . import sources
 from .expand import expand_spec
 from .validation import (
+    _CPU_RE as _CPU_RE,
+)
+from .validation import (
     _IMAGE_STEP_TYPES as _IMAGE_STEP_TYPES,
+)
+from .validation import (
+    _MEMORY_RE as _MEMORY_RE,
 )
 from .validation import (
     _STEP_PUSH_GATE_KEYS as _STEP_PUSH_GATE_KEYS,
@@ -130,6 +136,9 @@ from .validation import (
 )
 from .validation import (
     _checked_push_identities as _checked_push_identities,
+)
+from .validation import (
+    _cpu_cores as _cpu_cores,
 )
 from .validation import (
     _fix_round_int as _fix_round_int,
@@ -166,6 +175,9 @@ from .validation import (
 )
 from .validation import (
     _logged_retry_warnings as _logged_retry_warnings,
+)
+from .validation import (
+    _memory_bytes as _memory_bytes,
 )
 from .validation import (
     _review_model_warnings as _review_model_warnings,
@@ -249,6 +261,9 @@ from .validation import (
     _validate_retry_cron as _validate_retry_cron,
 )
 from .validation import (
+    _validate_sandbox_requests as _validate_sandbox_requests,
+)
+from .validation import (
     _validate_shell_env as _validate_shell_env,
 )
 from .validation import (
@@ -271,6 +286,9 @@ from .validation import (
 )
 from .validation import (
     _validate_spec_scalars as _validate_spec_scalars,
+)
+from .validation import (
+    _validate_stale_after as _validate_stale_after,
 )
 from .validation import (
     _validate_step_agent as _validate_step_agent,

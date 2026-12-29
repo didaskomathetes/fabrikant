@@ -15,7 +15,6 @@ from fabrikant.backends.opencode_cli import (
     OPENCODE_BUILTIN_HOST,
     OpenCodeCliBackend,
     OpenCodeConfig,
-    memory_mcp_config,
     parse_events,
     permission_rules,
 )
@@ -165,6 +164,46 @@ def test_config_registers_the_memory_gateway_only_during_a_memory_session(conn, 
         assert session_id and "mcp" not in json.loads(cfg.content())
 
 
+def test_config_uses_the_runtime_resolved_memory_gateway_url(conn, monkeypatch):
+    """On Kubernetes execution pods have no DNS: the config carries the resolved gateway address."""
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+    seen: list[str] = []
+
+    class _Resolver:
+        def sandbox_url(self, url):
+            seen.append(url)
+            return "http://10.1.2.3:8765/mcp"
+
+    monkeypatch.setattr(opencode_cli, "runtime_for", lambda isolated: _Resolver())
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    with gateway.session("r1", store=_MemoryStore()):  # type: ignore[arg-type]
+        data = json.loads(cfg.content())
+    assert seen == ["http://gateway.internal:8765/mcp"]
+    assert data["mcp"]["fabrikant-memory"]["url"] == "http://10.1.2.3:8765/mcp"
+    assert "gateway-secret-value" not in json.dumps(data)
+
+
+def test_config_omits_an_unresolvable_memory_gateway(conn, monkeypatch, caplog):
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+
+    class _Unresolvable:
+        def sandbox_url(self, url):
+            raise sandbox.SandboxError("the memory gateway host gateway.internal does not resolve here")
+
+    monkeypatch.setattr(opencode_cli, "runtime_for", lambda isolated: _Unresolvable())
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    with caplog.at_level("WARNING"), gateway.session("r1", store=_MemoryStore()):  # type: ignore[arg-type]
+        data = json.loads(cfg.content())
+    assert "mcp" not in data
+    assert "memory gateway" in caplog.text and "does not resolve" in caplog.text
+
+
 def test_builtin_config_also_registers_the_memory_gateway(conn, monkeypatch):
     builtin = _conn(name="opencode", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
     monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: builtin if name == "opencode" else None)
@@ -185,8 +224,6 @@ def test_builtin_config_also_registers_the_memory_gateway(conn, monkeypatch):
 @pytest.mark.parametrize("case", ["registered", "no_url", "registration_fails", "forbidden"])
 def test_prompt_names_the_read_tools_only_with_a_registered_gateway(conn, monkeypatch, case):
     """The prompt and the config agree: the tools are named exactly when the MCP entry is written."""
-    sent: list[str] = []
-    monkeypatch.setattr(OneShotCliBackend, "send_prompt", lambda self, sid, prompt, directory: sent.append(prompt))
 
     def _register(*_a, **_k):
         if case == "registration_fails":
@@ -199,14 +236,15 @@ def test_prompt_names_the_read_tools_only_with_a_registered_gateway(conn, monkey
     loop = {"access": {"memory-read": "forbidden"}} if case == "forbidden" else {}
 
     backend = OpenCodeCliBackend("", "lan/qwen")
+    config = OpenCodeConfig.from_connection("lan/qwen")
     with gateway.loop_policy(loop), gateway.session("r1", store=_MemoryStore()):  # type: ignore[arg-type]
-        backend.send_prompt("s", "Build it.", ".")
-        registered = bool(memory_mcp_config())
-    backend.send_prompt("s", "Build it.", ".")
+        prompt = backend.session_prompt("Build it.")
+        registered = "mcp" in json.loads(config.content())
 
     assert registered is (case == "registered")
-    assert ("`memory_list`" in sent[0]) is registered and sent[0].startswith("Build it.")
-    assert sent[1] == "Build it."
+    assert ("`memory_list`" in prompt) is registered and prompt.startswith("Build it.")
+    assert (f"`{gateway.MCP_SERVER_NAME}`" in prompt) is registered
+    assert backend.session_prompt("Build it.") == "Build it."
 
 
 def test_config_carries_secret_only_in_content(conn):

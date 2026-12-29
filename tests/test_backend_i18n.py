@@ -36,10 +36,12 @@ def test_all_used_keys_exist_and_no_unused_keys():
     from pathlib import Path
 
     src = Path(i18n.__file__).parent
+    # Packaged helper scripts also use the catalog and live under the repository's scripts/ in a checkout.
+    roots = [src, src.parents[1] / "scripts"]
     used = set()
     constants: list[tuple[str, str]] = []
     texts = []
-    for f in src.rglob("*.py"):
+    for f in (f for root in roots if root.is_dir() for f in root.rglob("*.py")):
         if "messages" in f.parts:
             continue
         text = f.read_text(encoding="utf-8")
@@ -47,10 +49,10 @@ def test_all_used_keys_exist_and_no_unused_keys():
         used |= set(re.findall(r"\b_?t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
         used |= set(re.findall(r"\bi18n\.t\(\s*[\"']([a-z0-9_.]+)[\"']", text))
         constants.extend(re.findall(r"^\s*([A-Z_][A-Z0-9_]*)\s*=\s*[\"']([a-z0-9_.]+)[\"']", text, re.M))
-    for text in texts:
-        for name, key in constants:
-            if re.search(rf"\b_?t\(\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\(\))?\.)*{re.escape(name)}\b", text):
-                used.add(key)
+    # Collect the constants passed to t() once: one search per constant and file took a minute.
+    passed_name = re.compile(r"\b_?t\(\s*(?:[A-Za-z_][A-Za-z0-9_]*(?:\(\))?\.)*([A-Za-z_][A-Za-z0-9_]*)\b")
+    passed = {name for text in texts for name in passed_name.findall(text)}
+    used |= {key for name, key in constants if name in passed}
     from fabrikant.approval import _TEXT_FIELDS
 
     used |= {f"approval.{name}" for name in _TEXT_FIELDS}  # built dynamically in approval.py

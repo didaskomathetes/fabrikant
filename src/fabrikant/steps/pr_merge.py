@@ -292,7 +292,7 @@ def _step_pr_merge(ctx: dict, step: dict, emit: Emit | None = None) -> dict:
             t("steps.pr_merge.queue_invalid", mode=queue_mode, allowed=", ".join(_QUEUE_MODES)),
             FailureKind.ENVIRONMENT,
         )
-    breaking_mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_DEFAULT).strip().lower()
+    breaking_mode = _mismatch_mode(step)
     if breaking_mode not in _BREAKING_MISMATCH_MODES:
         return failed(
             t(

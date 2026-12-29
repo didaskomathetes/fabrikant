@@ -44,6 +44,7 @@ _DERIVED_KEYS = frozenset(
         "run_id",
         "fabrikant_home",
         "fabrikant_scripts",
+        "fabrikant_python",
         "branch",
         "head",
     }

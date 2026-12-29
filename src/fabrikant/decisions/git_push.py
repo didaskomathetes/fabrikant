@@ -7,7 +7,8 @@ Subject (immutable, the thing itself — what is shown is what is pushed)::
 ``base_sha`` is the push boundary: the remote branch head, or for a new branch the remote commit the pending commits
 start from. Either way it must be published on the remote (reachable from one of its branch heads) and, for a
 request made from a push, an ancestor of the run's head. The patch is ``git diff`` text from ``base_sha`` to the
-run's head: stored and shown whole. Refused, never cut or masked: over :data:`PATCH_MAX_CHARS`, a binary change
+run's head: stored and shown whole. Refused, never cut or masked: over ``FABRIKANT_GIT_PUSH_MAX_CHARS`` (patch and
+message together, default 200,000 characters), a binary change
 (also one that only ``.gitattributes`` makes non-textual), a rename or copy header, a secret-shaped value in an added
 line or the message (a removed secret may be removed: that is the fix), or a patch that does not apply on
 ``base_sha``. Refused by the push policy every push service asks (:func:`check_policy`, at creation and again before
@@ -40,7 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
-from .. import gitops, pushpolicy, pushtarget
+from .. import config, gitops, pushpolicy, pushtarget
 from ..failures import GitError
 from ..gitops.auth import origin_url
 from ..i18n import t
@@ -53,8 +54,7 @@ from .staleness import cached
 
 KIND = "git_push"
 MERGED_MAX = 8  # published commits a request's change may have been merged with (an octopus beyond is refused)
-PATCH_MAX_CHARS = 200_000  # whole patch and message: larger requests are refused, never shown cut
-MESSAGE_MAX_CHARS = 10_000
+MESSAGE_MAX_CHARS = 10_000  # separate cap of the message; patch and message together are capped by the server setting
 FILE_VIEW_MAX_BYTES = 2_000_000  # the expanded file view (not part of the request, so not under its cap)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SPECIAL_MODES = frozenset({"120000", "160000"})  # symlink, submodule (gitlink)
@@ -444,6 +444,62 @@ def _require_str(subject: Mapping[str, Any], key: str) -> str:
     return value
 
 
+def _parse_merged(subject: Mapping[str, Any], base: str) -> list[str]:
+    merged = subject.get("merged", [])
+    if not isinstance(merged, list) or not all(isinstance(m, str) and SHA_RE.match(m) for m in merged):
+        raise RequestInvalid(t("git_push.bad_sha", key="merged"))
+    if len(merged) > MERGED_MAX or len(set(merged)) != len(merged) or base in merged:
+        raise RequestInvalid(t("git_push.bad_merged", limit=MERGED_MAX))
+    return merged
+
+
+def _parse_fields(subject: Mapping[str, Any]) -> tuple[str, str, str, str, bool, list[str]]:
+    """Validate and unpack the scalar fields of a subject (``branch``, ``base_sha``, ``message``, ``patch``,
+    ``new_branch`` and ``merged``)."""
+    branch = _require_str(subject, "branch")
+    try:
+        validate_branch_name(branch)
+    except ValueError as e:
+        raise RequestInvalid(str(e)) from e
+    base = _require_str(subject, "base_sha")
+    if not SHA_RE.match(base):
+        raise RequestInvalid(t("git_push.bad_sha", key="base_sha"))
+    message, patch = _require_str(subject, "message"), _require_str(subject, "patch")
+    new_branch = subject.get("new_branch", False)
+    if not isinstance(new_branch, bool):
+        raise RequestInvalid(t("git_push.field_required", key="new_branch"))
+    merged = _parse_merged(subject, base)
+    unknown = sorted(set(subject) - {"branch", "base_sha", "message", "patch", "new_branch", "merged"})
+    if unknown:
+        raise RequestInvalid(t("git_push.unknown_fields", fields=", ".join(unknown)))
+    return branch, base, message, patch, new_branch, merged
+
+
+def _check_size(message: str, patch: str) -> None:
+    """Refuse a message over its own cap, or patch and message together over the server setting."""
+    if len(message) > MESSAGE_MAX_CHARS:
+        raise RequestInvalid(t("git_push.message_too_large", size=len(message), limit=MESSAGE_MAX_CHARS))
+    size, limit = len(patch) + len(message), config.configured_git_push_max_chars()
+    if size > limit:
+        raise RequestInvalid(t("git_push.too_large", size=size, limit=limit, env=config.GIT_PUSH_MAX_CHARS_ENV))
+
+
+def _check_patch(patch: str, message: str) -> None:
+    """Refuse an empty, renamed, secret-bearing or non-textual patch (never cut or mask it)."""
+    files = split_patch(patch)
+    if not files:
+        raise RequestInvalid(t("git_push.empty_patch"))
+    if renamed := sorted({p for f in files for p in f.renamed_paths()}):
+        raise RequestInvalid(t("git_push.rename", paths=", ".join(renamed)))
+    # Only what the push adds is checked: a removed or unchanged line is already on the remote, and refusing
+    # it would refuse the very change that removes a hardcoded secret.
+    added = [ln for f in files for ln in f.added_lines()]
+    if found := secret_shapes("\n".join([*added, message])):
+        raise RequestInvalid(t("git_push.secret", what=", ".join(found)))
+    if binary := [f.path for f in files if f.binary]:
+        raise RequestInvalid(t("git_push.binary", paths=", ".join(binary)))
+
+
 P = ParamSpec("P")
 R = TypeVar("R")
 
@@ -472,41 +528,9 @@ class GitPush(Kind):
     server_context = frozenset({PUSHED_SHA_CONTEXT})  # the pushed commit, server-set by the effect
 
     def validate(self, subject: Mapping[str, Any], *, project: str | None, run_id: str | None = None) -> dict[str, Any]:
-        branch = _require_str(subject, "branch")
-        try:
-            validate_branch_name(branch)
-        except ValueError as e:
-            raise RequestInvalid(str(e)) from e
-        base = _require_str(subject, "base_sha")
-        if not SHA_RE.match(base):
-            raise RequestInvalid(t("git_push.bad_sha", key="base_sha"))
-        message, patch = _require_str(subject, "message"), _require_str(subject, "patch")
-        new_branch = subject.get("new_branch", False)
-        if not isinstance(new_branch, bool):
-            raise RequestInvalid(t("git_push.field_required", key="new_branch"))
-        merged = subject.get("merged", [])
-        if not isinstance(merged, list) or not all(isinstance(m, str) and SHA_RE.match(m) for m in merged):
-            raise RequestInvalid(t("git_push.bad_sha", key="merged"))
-        if len(merged) > MERGED_MAX or len(set(merged)) != len(merged) or base in merged:
-            raise RequestInvalid(t("git_push.bad_merged", limit=MERGED_MAX))
-        unknown = sorted(set(subject) - {"branch", "base_sha", "message", "patch", "new_branch", "merged"})
-        if unknown:
-            raise RequestInvalid(t("git_push.unknown_fields", fields=", ".join(unknown)))
-        size = len(patch) + len(message)
-        if size > PATCH_MAX_CHARS or len(message) > MESSAGE_MAX_CHARS:
-            raise RequestInvalid(t("git_push.too_large", size=size, limit=PATCH_MAX_CHARS))
-        files = split_patch(patch)
-        if not files:
-            raise RequestInvalid(t("git_push.empty_patch"))
-        if renamed := sorted({p for f in files for p in f.renamed_paths()}):
-            raise RequestInvalid(t("git_push.rename", paths=", ".join(renamed)))
-        # Only what the push adds is checked: a removed or unchanged line is already on the remote, and refusing
-        # it would refuse the very change that removes a hardcoded secret.
-        added = [ln for f in files for ln in f.added_lines()]
-        if found := secret_shapes("\n".join([*added, message])):
-            raise RequestInvalid(t("git_push.secret", what=", ".join(found)))
-        if binary := [f.path for f in files if f.binary]:
-            raise RequestInvalid(t("git_push.binary", paths=", ".join(binary)))
+        branch, base, message, patch, new_branch, merged = _parse_fields(subject)
+        _check_size(message, patch)
+        _check_patch(patch, message)
         proj = Project.load(project)
         try:
             check_target(proj, branch, run_id)  # before any git work

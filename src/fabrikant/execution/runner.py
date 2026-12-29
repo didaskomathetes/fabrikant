@@ -32,6 +32,7 @@ def run(
         subprocess.TimeoutExpired: the command ran longer than ``timeout``; the execution is discarded.
         SandboxUnavailable: no result came back because the runtime was unavailable (unreachable, pod gone).
         SandboxError: no result came back, or it was rejected."""
+    from .. import config
     from ..procs import run_group  # local: procs registers atexit hooks
     from ..sandbox import SandboxError, SandboxUnavailable
 
@@ -48,6 +49,7 @@ def run(
             cwd=execution.cwd,
             stdin=stdin,
             cancel=cancel,
+            stale_grace=config.configured_step_idle_grace(),
             **options,
         )
     except BaseException:

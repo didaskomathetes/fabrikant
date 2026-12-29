@@ -54,6 +54,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -198,6 +199,8 @@ steps = Table(
     Column("summary", Text),
     Column("output", Text),
     Column("failure_kind", Text),
+    Column("timeout_reason", Text),  # deadline | idle on timeout (#675)
+    Column("progress", Text),  # last progress sample of an idle timeout, JSON (#675)
     Column("retry_after", Text),
     Column("retry_blocked", Boolean),
     Column("verdict", Text),  # business outcome (migration 0003)
@@ -205,6 +208,7 @@ steps = Table(
     CheckConstraint(in_enum("status", StepStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
     CheckConstraint(f"failure_kind IS NULL OR {_FAILED_STEP}", name="failure_kind_only_failed"),
+    CheckConstraint("timeout_reason IS NULL OR timeout_reason IN ('deadline', 'idle')", name="timeout_reason"),
 )
 
 
@@ -227,12 +231,22 @@ def _usage_columns() -> list[Column]:
     ]
 
 
+_RESOURCE_COLUMNS = (
+    Column("cpu_seconds", Float),
+    Column("cpu_peak_cores", Float),
+    Column("memory_avg_bytes", Float),
+    Column("memory_peak_bytes", BigInteger),
+    Column("memory_samples", Integer),
+)
+
+
 step_usage = Table(
     "step_usage",
     metadata,
     Column("run_id", Text, primary_key=True),
     Column("step_idx", Integer, primary_key=True),
     *_usage_columns(),
+    *_RESOURCE_COLUMNS,
     _step_fk(),
 )
 
@@ -251,6 +265,8 @@ step_records = Table(
     Column("summary", Text),
     Column("output", Text),
     Column("failure_kind", Text),
+    Column("timeout_reason", Text),  # deadline | idle on timeout (#675)
+    Column("progress", Text),  # last progress sample of an idle timeout, JSON (#675)
     Column("kind", Text),  # stable extra-record kind (migration 0028)
     *_usage_columns(),
     CheckConstraint(in_enum("status", StepStatus), name="status"),

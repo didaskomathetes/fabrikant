@@ -110,6 +110,7 @@ from ..step_progress import (
 
 _logger = logging.getLogger(__name__)
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
+STALE_AFTER_KEY = "stale_after"  # step key (seconds): end a silent, CPU-idle shell step (issue #675)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GITLAB_TOKEN_ENV)  # only the role token goes into the container
 _TAIL_LINES = 8  # output lines the summary is taken from
 
@@ -222,19 +223,32 @@ def _progress_sampler(ctx: dict, step: dict, emit, *, sandboxed: bool = False) -
     ``report_log`` is ignored with a warning instead of reading a stale file on the host."""
     if sandboxed and step.get(REPORT_LOG_KEY, False) is not False:
         emit(f"  ⚠ {t('steps.shell.report_log_sandbox_unsupported', key=REPORT_LOG_KEY)}")
+    stale_after = step.get(STALE_AFTER_KEY)
     event_emit = getattr(emit, "event", None)
-    if not callable(event_emit):
-        return None
     interval = config.configured_step_progress_interval()
+    if stale_after is not None:
+        stale_float = float(stale_after)
+        interval = min(interval, stale_float / 4) if interval > 0 else max(0.01, stale_float / 4)
     if interval <= 0:
         return None
     step_name = str(ctx.get(CURRENT_STEP_CTX) or step.get("name") or "")
 
     def emit_progress(attributes: dict) -> None:
-        event_emit(STEP_PROGRESS_KIND, attributes, step=step_name)
+        if callable(event_emit):
+            event_emit(STEP_PROGRESS_KIND, attributes, step=step_name)
+
+    def warn_cpu_unknown() -> None:
+        emit(f"  ⚠ {t('steps.shell.stale_after_cpu_unavailable')}")
 
     report_source = None if sandboxed else _report_log_source(step, step_workdir(ctx, step))
-    return StepProgressSampler(emit_progress, interval=interval, report_source=report_source)
+    return StepProgressSampler(
+        emit_progress,
+        interval=interval,
+        report_source=report_source,
+        stale_after=float(stale_after) if stale_after is not None else None,
+        idle_cpu_threshold=config.configured_step_idle_cpu_threshold(),
+        on_cpu_unknown=warn_cpu_unknown if stale_after is not None else None,
+    )
 
 
 def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:

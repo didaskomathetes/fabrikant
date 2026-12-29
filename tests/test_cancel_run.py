@@ -83,11 +83,17 @@ def test_cancel_token_throttles_store_polling(monkeypatch):
     orig = cancellation.STORE.get_record
     proxy = SimpleNamespace(get_record=lambda *a, **k: calls.append(a) or orig(*a, **k))
     monkeypatch.setattr(cancellation, "STORE", proxy)
+    clock = [1000.0]  # a slow store lookup must not use up the interval
+    monkeypatch.setattr(cancellation, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     assert token.check() is False
+    clock[0] += cancellation.POLL_INTERVAL_S * 0.9
     assert token.check() is False  # inside POLL_INTERVAL_S: no second lookup
     assert len(calls) == 1
     assert token.check(force=True) is False
     assert len(calls) == 2
+    clock[0] += cancellation.POLL_INTERVAL_S
+    assert token.check() is False  # interval over: reads the store again
+    assert len(calls) == 3
 
 
 # ---------------------------------------------------------------- processes / sandbox

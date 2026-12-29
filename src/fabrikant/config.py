@@ -271,6 +271,7 @@ HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"  # NOSONAR # loopback bind default
 #: The release that changes the defaults fabrikant announces with a warning today.
+#: The templates, the spec schema, `fabrikant.env.example` and the docs name it in their own text.
 NEXT_DEFAULTS_RELEASE = "0.6.0"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
 # Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
@@ -311,6 +312,40 @@ KILL_SWITCH_ENV = "FABRIKANT_KILL_SWITCH"
 # Shell-step progress sampling (fabrikant.step_progress, #673): seconds between samples; 0 = disabled (default).
 STEP_PROGRESS_INTERVAL_ENV = "FABRIKANT_STEP_PROGRESS_INTERVAL"
 DEFAULT_STEP_PROGRESS_INTERVAL_S = 0.0
+# Shell-step idle timeout (fabrikant.step_progress, #675): CPU rate at or below this many CPU-seconds per
+# wall second counts as near idle; the SIGTERM grace period before the process group is killed.
+STEP_IDLE_CPU_THRESHOLD_ENV = "FABRIKANT_STEP_IDLE_CPU_THRESHOLD"
+DEFAULT_STEP_IDLE_CPU_THRESHOLD = 0.05
+STEP_IDLE_GRACE_ENV = "FABRIKANT_STEP_IDLE_GRACE"
+DEFAULT_STEP_IDLE_GRACE_S = 5.0
+# git_push decision requests (fabrikant.decisions.git_push): cap of patch and message together in characters.
+GIT_PUSH_MAX_CHARS_ENV = "FABRIKANT_GIT_PUSH_MAX_CHARS"
+DEFAULT_GIT_PUSH_MAX_CHARS = 200_000
+
+
+def _configured_nonnegative_float(env: str, default: float, *, environ: Mapping[str, str] | None = None) -> float:
+    """Parse an optional finite non-negative configuration float, warning and falling back on invalid values."""
+    raw = (os.environ if environ is None else environ).get(env, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _logger.warning("%s", t("config.number_invalid", env=env, value=raw))
+        return default
+    return value
+
+
+def configured_step_idle_cpu_threshold(environ: Mapping[str, str] | None = None) -> float:
+    """CPU rate (CPU-seconds per wall second) at or below which a shell step counts as near idle (#675)."""
+    return _configured_nonnegative_float(STEP_IDLE_CPU_THRESHOLD_ENV, DEFAULT_STEP_IDLE_CPU_THRESHOLD, environ=environ)
+
+
+def configured_step_idle_grace(environ: Mapping[str, str] | None = None) -> float:
+    """Seconds between SIGTERM and SIGKILL when a shell step is ended by its idle rule (#675)."""
+    return _configured_nonnegative_float(STEP_IDLE_GRACE_ENV, DEFAULT_STEP_IDLE_GRACE_S, environ=environ)
 
 
 def configured_step_progress_interval(environ: Mapping[str, str] | None = None) -> float:
@@ -329,6 +364,28 @@ def configured_step_progress_interval(environ: Mapping[str, str] | None = None) 
         _logger.warning("%s", t("config.step_progress_interval_invalid", env=STEP_PROGRESS_INTERVAL_ENV, value=raw))
         return DEFAULT_STEP_PROGRESS_INTERVAL_S
     return value
+
+
+def configured_git_push_max_chars(environ: Mapping[str, str] | None = None) -> int:
+    """Character cap of a ``git_push`` request's patch and message together (``FABRIKANT_GIT_PUSH_MAX_CHARS``).
+
+    Unset/empty → :data:`DEFAULT_GIT_PUSH_MAX_CHARS`. Anything but a positive whole number logs a warning
+    naming the setting and keeps the default cap instead of lifting or changing it."""
+    raw = (os.environ if environ is None else environ).get(GIT_PUSH_MAX_CHARS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_GIT_PUSH_MAX_CHARS
+    if re.fullmatch(r"[0-9]+", raw) and int(raw) > 0:
+        return int(raw)
+    _logger.warning(
+        "%s",
+        t(
+            "config.git_push_max_chars_invalid",
+            env=GIT_PUSH_MAX_CHARS_ENV,
+            value=raw,
+            default=DEFAULT_GIT_PUSH_MAX_CHARS,
+        ),
+    )
+    return DEFAULT_GIT_PUSH_MAX_CHARS
 
 
 STEP_TYPES = (
@@ -669,6 +726,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`0`",
     ),
     EnvVar(
+        "FABRIKANT_STEP_IDLE_CPU_THRESHOLD",
+        _G,
+        "CPU-seconds per wall second at or below which a shell step with `stale_after` counts as near idle (issue #675)",
+        "`0.05`",
+    ),
+    EnvVar(
+        "FABRIKANT_STEP_IDLE_GRACE",
+        _G,
+        "Seconds between SIGTERM and SIGKILL when a shell step's `stale_after` idle rule ends it (issue #675)",
+        "`5`",
+    ),
+    EnvVar(
         "FABRIKANT_TRIGGERS",
         _G,
         "Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are "
@@ -703,10 +772,17 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_COOKIE_NAME",
         _S,
         "Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`); "
-        "with secure cookies the default becomes `__Host-fabrikant_session` in 0.6.0",
+        f"with secure cookies the default becomes `__Host-fabrikant_session` in {NEXT_DEFAULTS_RELEASE}",
         "`fabrikant_session`",
     ),
     EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),
+    EnvVar(
+        "FABRIKANT_GIT_PUSH_MAX_CHARS",
+        _S,
+        "Character cap of a `git_push` decision request's patch and message together (positive whole number; "
+        "larger values mean larger stored requests and a larger diff to approve)",
+        "`200000`",
+    ),
     EnvVar("FABRIKANT_OIDC_ISSUER", _S, "OIDC issuer URL (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_ID", _S, "OIDC client ID (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_SECRET", _S, "OIDC client secret (required for `oidc`)", secret=True),
@@ -974,6 +1050,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, "
         "`false` = it logs a warning and starts",
         "`true`",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_POD_METRICS",
+        _X,
+        "Kubernetes runtime: sample step-pod CPU/memory from `pods.metrics.k8s.io` (needs the steps chart's "
+        "`metrics.enabled=true` grant); off preserves the existing behaviour",
+        "`false`",
     ),
     EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
     EnvVar("FABRIKANT_K8S_RUN_JOB_IMAGE", _X, "Kubernetes run job: image of the orchestrator container"),

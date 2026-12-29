@@ -75,8 +75,8 @@ def test_claude_chat_cmd_has_no_tools():
 
 
 def test_copilot_chat_cmd_has_no_tools():
-    """An empty `--available-tools` is no filter in copilot 1.0.108 (every tool is offered); a name that matches no
-    tool leaves the model none."""
+    """A name that matches no tool leaves the model none in every version; an empty `--available-tools` does so in
+    copilot 1.0.129, but offers every tool in 1.0.108."""
     cmd = llm_cli._CopilotChat(model="gpt-5.6-luna")._build_cmd()
     assert cmd[cmd.index("--available-tools") + 1] == llm_cli.COPILOT_NO_TOOLS != ""
     assert "--allow-all-tools" not in cmd

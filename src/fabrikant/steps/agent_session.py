@@ -797,14 +797,15 @@ def _start_agent_attempt(run: _AgentRun, number: int) -> _AgentAttempt:
         f"  agent({run.backend_name}): session {sid} model={run.model or '-'} cwd={run.workdir}"
         + (f" [attempt {number + 1}/{run.max_retries + 1}]" if run.max_retries else "")
     )
-    prompt = run.prompt
+    # Optional hook: what the backend adds for its session (tools it registers). Sent and logged alike.
+    full_prompt = prompt = getattr(run.be, "session_prompt", lambda text: text)(run.prompt)
     if number > 0 and run.identity_role and run.prior_session_started:
         prompt += EARLIER_SESSION_INTERRUPTED
     run.be.send_prompt(sid, prompt, run.workdir)
     if number == 0:
-        _emit_agent_prompt(run.emit, run.prompt)
+        _emit_agent_prompt(run.emit, full_prompt)
         if run.lg is not None:  # Full text for the transcript (UI), redacted in the SessionLog
-            run.lg.event("prompt", step_name=run.sname, step_type="agent", text=run.prompt)
+            run.lg.event("prompt", step_name=run.sname, step_type="agent", text=full_prompt)
     return _AgentAttempt(
         number, sid, started, _ToolCallCounter(run.backend_name, run.model), _Progress(started=started)
     )
@@ -1010,7 +1011,7 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     try:
         be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
     except InvalidConnection as e:
-        # A claude_code secret without an explicit auth_mode (or unfit for it) fails before any session starts.
+        # A claude_code secret that does not fit its auth_mode fails before any session starts.
         return failed(str(e), FailureKind.ENVIRONMENT)
     identity_role = str(step.get("github_identity") or "").strip()
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)

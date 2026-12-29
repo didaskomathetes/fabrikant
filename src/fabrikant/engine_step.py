@@ -25,6 +25,7 @@ from .runmodel import StepStatus
 from .runstore import RunStoreError
 from .secrets import _redact
 from .step_progress import CURRENT_STEP_CTX
+from .step_resources import StepResources, StepUsage, collect_usage, current_usage
 from .steprecords import (
     EXTRA_RECORDS_KEY,
     RUNNING_STEP_CTX,
@@ -208,6 +209,12 @@ def _step_fail(rn: Any, step: dict, step_record: dict, res: dict, dur: float) ->
         rn.emit("  " + "\n  ".join(failure_excerpt(out).render().splitlines()))
 
 
+def timeout_reason_of(exc: subprocess.TimeoutExpired) -> str:
+    """``deadline`` for the normal timeout, ``idle`` for the ``stale_after`` rule (#675)."""
+    reason = getattr(exc, "timeout_reason", "deadline")
+    return reason if reason in ("deadline", "idle") else "deadline"
+
+
 def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpired, ctx: Mapping[str, object]) -> dict:
     """Failed step result of a step that hit its ``timeout`` (ADR 0101, proposed).
 
@@ -215,18 +222,40 @@ def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpir
     a timeout does not invent a class of its own. The output read before the kill and the executed
     command go with it, redacted like a normal shell failure's output and command: a gate-fix round
     (ADR 0097) needs both for its prompt."""
-    summary = _t("engine.step_timeout", sname=sname, timeout=step.get("timeout", "?"))
+    reason = timeout_reason_of(exc)
+    sample = getattr(exc, "progress_sample", None) or {}
+    if reason == "idle":
+        running = sample.get("running_nodeids") or []
+        if running:
+            summary = _t(
+                "engine.step_idle_timeout_tests",
+                sname=sname,
+                stale_after=step.get("stale_after", "?"),
+                tests=", ".join(str(n) for n in running),
+            )
+        else:
+            summary = _t(
+                "engine.step_idle_timeout",
+                sname=sname,
+                stale_after=step.get("stale_after", "?"),
+            )
+    else:
+        summary = _t("engine.step_timeout", sname=sname, timeout=step.get("timeout", "?"))
     eng = _eng()
     partial = eng._as_text(exc.output).rstrip()
     stderr = eng._as_text(exc.stderr).strip()
     if stderr:
         partial += ("\n" if partial else "") + "[stderr]\n" + eng._as_text(exc.stderr).rstrip()
+    extra: dict[str, Any] = {"timeout_reason": reason}
+    if sample:
+        extra["progress"] = dict(sample)
     return eng.failed(
         summary,
         parse_kind(step.get("failure_kind")),
         status="timeout",
         output=cap_output(_redact(partial)),
         command=_redact(eng._executed_cmd(exc, step, ctx)),
+        **extra,
     )
 
 
@@ -265,6 +294,7 @@ def _step_canceled(
     step_record.pop("failure_kind", None)
     step_record.pop("retry_after", None)
     step_record.pop("retry_blocked", None)
+    step_record.pop("timeout_reason", None)
     if partial:
         step_record["output"] = cap_output(partial)
         rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
@@ -332,6 +362,8 @@ def _maybe_wait_for_approval(
         eng._apply_base_record(step_record, res, stored_base=stored_base)
         eng._log_extra_records(rn, extra_records)
         step_record.update(status="waiting")
+        if (usage := current_usage()) is not None:  # the pause stores the record before the step ends
+            _store_step_usage(step_record, usage)
         eng._pause_for_approval(rn, sname, approval, eng._approve_hint(rn, sname), step_index=i)
         return "waiting", res, extra_records, dur
     return None, res, extra_records, dur
@@ -383,13 +415,18 @@ def _handle_step_timeout(
     eng = _eng()
     dur = round(time.time() - t0, 2)
     res = eng._timeout_failure_result(step, sname, exc, rn.ctx)
+    reason = timeout_reason_of(exc)
     step_record.update(
         status="timeout",
         duration_s=dur,
         summary=res["summary"],
         output=res["output"],
+        timeout_reason=reason,
         **Failure(parse_kind(step.get("failure_kind"))).fields(),
     )
+    sample = getattr(exc, "progress_sample", None)
+    if sample:
+        step_record["progress"] = sample
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout", duration_s=dur)
     rn.emit(res["summary"], Level.WARNING)
     # An `outcome` gate that opts into `fix_round` gets its fix rounds like any other outcome
@@ -426,29 +463,38 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
     rn.emit(f"▶ {sname} [{step['type']}]")
     rn.log.event("step_start", step_name=sname, step_type=step["type"])
     step_record, stored_base = _prepare_step_record(rn, step, i, sname)
-    t0 = time.time()
-    eff = step
-    try:
-        eff = eng.with_default_repo(rn.spec, step)
-        eff = eng.effective_step(rn.spec, eff)
-        res, extra_records = _dispatch_and_collect(rn, eff, step_record)
-        dur = round(time.time() - t0, 2)
-        waiting, res, extra_records, dur = _maybe_wait_for_approval(
-            rn, eff, step, step_record, sname, res, extra_records, i, stored_base, t0, dur
-        )
-        if waiting is not None:
-            return waiting
-        if (fixed := eng._gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
-            eng._log_extra_records(rn, extra_records)
-            return fixed
-        return _finish_step_outcome(rn, step, step_record, i, res, extra_records, stored_base, dur)
-    except cancellation.RunCanceled as exc:
-        return eng._step_canceled(rn, sname, step["type"], step_record, exc, t0)
-    except subprocess.TimeoutExpired as exc:
-        # A timed-out step keeps its declared failure_kind (ADR 0101, proposed); status stays `timeout`.
-        return _handle_step_timeout(rn, step, eff, step_record, sname, exc, t0)
-    except Exception as e:
-        return _handle_step_error(rn, step, step_record, sname, e, t0)
+    with collect_usage(sname, StepResources.from_dict(step_record.get("resources"))) as usage:
+        t0 = time.time()
+        eff = step
+        try:
+            eff = eng.with_default_repo(rn.spec, step)
+            eff = eng.effective_step(rn.spec, eff)
+            res, extra_records = _dispatch_and_collect(rn, eff, step_record)
+            dur = round(time.time() - t0, 2)
+            waiting, res, extra_records, dur = _maybe_wait_for_approval(
+                rn, eff, step, step_record, sname, res, extra_records, i, stored_base, t0, dur
+            )
+            if waiting is not None:
+                return waiting
+            if (fixed := eng._gate_fix_rounds(rn, eff, step_record, res, dur)) is not None:
+                eng._log_extra_records(rn, extra_records)
+                return fixed
+            return _finish_step_outcome(rn, step, step_record, i, res, extra_records, stored_base, dur)
+        except cancellation.RunCanceled as exc:
+            return eng._step_canceled(rn, sname, step["type"], step_record, exc, t0)
+        except subprocess.TimeoutExpired as exc:
+            # A timed-out step keeps its declared failure_kind (ADR 0101, proposed); status stays `timeout`.
+            return _handle_step_timeout(rn, step, eff, step_record, sname, exc, t0)
+        except Exception as e:
+            return _handle_step_error(rn, step, step_record, sname, e, t0)
+        finally:
+            _store_step_usage(step_record, usage)
+
+
+def _store_step_usage(step_record: dict, usage: StepUsage) -> None:
+    """Store the CPU/memory usage of the step's sandbox sessions (unknown stays omitted)."""
+    if values := usage.total().to_dict():
+        step_record["resources"] = values
 
 
 def _skip_remaining(rn: Any, loop: dict, done_i: int) -> None:
@@ -689,4 +735,5 @@ __all__ = [
     "_stored_base_record",
     "_timeout_failure_result",
     "_with_connection",
+    "timeout_reason_of",
 ]

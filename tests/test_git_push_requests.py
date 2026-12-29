@@ -814,9 +814,34 @@ def test_secret_shaped_value_is_refused_not_masked(project):
 
 
 def test_oversize_patch_is_refused_not_cut(project, monkeypatch):
-    monkeypatch.setattr(git_push, "PATCH_MAX_CHARS", 100)
-    with pytest.raises(RequestInvalid, match="more than 100"):
+    monkeypatch.setattr(config, "DEFAULT_GIT_PUSH_MAX_CHARS", 100)
+    patch = _patch(project, "app.py", "x" * 200 + "\n")
+    with pytest.raises(
+        RequestInvalid, match=rf"{len(patch) + 1}.*more than the 100 allowed by FABRIKANT_GIT_PUSH_MAX_CHARS"
+    ):
+        _create(_subject(project, patch))
+
+
+def test_larger_setting_raises_the_cap(project, monkeypatch):
+    monkeypatch.setattr(config, "DEFAULT_GIT_PUSH_MAX_CHARS", 100)
+    monkeypatch.setenv(config.GIT_PUSH_MAX_CHARS_ENV, "500")
+    patch = _patch(project, WORKFLOW, "x" * 200 + "\n")
+    assert _create(_subject(project, patch)).status is S.PENDING
+
+
+def test_invalid_setting_is_reported_and_keeps_default_cap(project, monkeypatch, caplog):
+    monkeypatch.setattr(config, "DEFAULT_GIT_PUSH_MAX_CHARS", 100)
+    monkeypatch.setenv(config.GIT_PUSH_MAX_CHARS_ENV, "not-a-number")
+    with caplog.at_level("WARNING"), pytest.raises(RequestInvalid, match="more than the 100"):
         _create(_subject(project, _patch(project, "app.py", "x" * 200 + "\n")))
+    assert "FABRIKANT_GIT_PUSH_MAX_CHARS" in caplog.text
+
+
+def test_too_long_message_is_refused_with_its_own_limit(project, monkeypatch):
+    monkeypatch.setattr(config, "DEFAULT_GIT_PUSH_MAX_CHARS", 1_000_000)
+    message = "m" * (git_push.MESSAGE_MAX_CHARS + 1)
+    with pytest.raises(RequestInvalid, match=rf"message has {len(message)} characters, more than the 10000"):
+        _create(_subject(project, _patch(project, "app.py", "ok\n"), message=message))
 
 
 def test_patch_that_does_not_apply_is_refused(project):

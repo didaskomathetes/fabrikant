@@ -31,7 +31,8 @@ params:
   builder_timeout: 1800  # timeout of the builder agent step, in seconds
   poll: 30  # seconds between two polls of the trigger
   gate_always: true  # a person approves every merge; false = only critical ones
-# Default retry policy (ADR 0036 amendment 2026-12-24): a loop or project `retry:` block replaces it.
+# Default retry policy (ADR 0036 amendment 2026-12-24), used only with `template_retry: true` in the project (default
+# from 0.6.0); a loop or project `retry:` block replaces it.
 default_retry:
   max: 3
   backoff: [5m, 30m, 2h]
