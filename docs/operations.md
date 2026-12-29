@@ -114,16 +114,18 @@ neutral hint pointing at the proxy log, which shows whether the filter refused t
 
 ### Egress proxy after a host or VM restart
 
-On local Docker/Podman installations the egress proxies live outside the server process (`--restart unless-stopped`
-does not bring a container back if it was stopped, and a VM restart or a manually stopped container can leave the
-proxy down). The server now ensures the agent proxy — and the chat proxy when `FABRIKANT_CHAT_MCP_URL` is set — at
-startup, and every sandboxed agent or shell step ensures the agent proxy before running. A stopped proxy is started
-once; a running proxy is checked and never recreated. If the proxy is running but does not answer, or cannot be
-started, the sandboxed step fails as `environment` with a message naming the proxy before any agent or command runs.
-`fabrikant egress start` remains the explicit way to replace the proxy (for example after changing its allowlist or
-configuration), and `fabrikant egress status` still reports the running proxy's state. Kubernetes installations are
-unaffected: their egress proxy is managed by the step chart. `/api/health` exposes the local proxy state in `egress`
-and reports `status: "degraded"` while a configured local proxy is not answering; liveness (`ok`) stays `true`.
+On local Docker/Podman installations with the sandbox enabled the egress proxies live outside the server process
+(`--restart unless-stopped` does not bring a container back if it was stopped, and a VM restart or a manually
+stopped container can leave the proxy down). The server now ensures the agent proxy — and the chat proxy when
+`FABRIKANT_CHAT_MCP_URL` is set — at startup, and every sandboxed step (agent, shell, CLI-backed `llm` and relay
+verify) ensures the relevant proxy before running. A stopped proxy is started once; a running proxy is checked and
+never recreated. If the proxy is running but does not answer, or cannot be started, the sandboxed step fails as
+`environment` with a message naming the proxy before any agent or command runs. `fabrikant egress start` remains the
+explicit way to replace the proxy (for example after changing its allowlist or configuration), and
+`fabrikant egress status` still reports the running proxy's state. Kubernetes installations are unaffected: their
+egress proxy is managed by the step chart, and with the sandbox off no local proxy is checked. `/api/health` exposes
+the local proxy state in `egress` and reports `status: "degraded"` while the sandbox is enabled and a configured
+local proxy is not answering; liveness (`ok`) stays `true`.
 
 ### Proxy connection cap
 

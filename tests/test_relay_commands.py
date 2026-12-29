@@ -30,6 +30,13 @@ from fabrikant.runmodel import FailureKind
 NOW = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
 ISSUE = 7
 LABELS = Labels()
+
+
+@pytest.fixture(autouse=True)
+def _egress_proxy_running(monkeypatch):
+    monkeypatch.setattr("fabrikant.egress.ensure_running", lambda *a, **k: "running")
+
+
 BODY = """## Goal
 Import rows.
 

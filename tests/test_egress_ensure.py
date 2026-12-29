@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from fabrikant import egress, sandbox
+from fabrikant import egress, llm_cli, sandbox
 from fabrikant.backends._oneshot import OneShotCliBackend
 from fabrikant.execution import registry
+from fabrikant.relay import commands
 from fabrikant.runmodel import FailureKind
 from fabrikant.server import FabrikantHandler, endpoints_auth
 from fabrikant.server import handler as server
 from fabrikant.steps import agent_session, shell
+from fabrikant.steps import llm as llm_step
 
 
 def _state(profile=egress.AGENT_PROFILE, *, running=False, port_open=False, error=""):
@@ -97,12 +101,28 @@ def test_ensure_running_keeps_healthy_proxy_untouched(monkeypatch):
 
 
 def test_ensure_running_refuses_to_recreate_running_proxy_with_closed_port(monkeypatch):
+    monkeypatch.setattr(egress, "ANSWER_GRACE_TIMEOUT", 0.0)
     monkeypatch.setattr(egress, "proxy_state", lambda profile, env=None: _state(running=True, port_open=False))
     monkeypatch.setattr(egress, "start", lambda cfg: pytest.fail("running proxy must not be recreated"))
     with pytest.raises(egress.EgressProxyError) as exc_info:
         egress.ensure_running(env={})
     assert egress.PROXY_CONTAINER in str(exc_info.value)
     assert str(egress.DEFAULT_PORT) in str(exc_info.value)
+
+
+def test_ensure_running_waits_for_running_proxys_port_to_answer(monkeypatch):
+    """A container started just now is allowed a short grace period for its port to open."""
+    states = iter(
+        [
+            _state(running=True, port_open=False),
+            _state(running=True, port_open=False),
+            _state(running=True, port_open=True),
+        ]
+    )
+    monkeypatch.setattr(egress, "proxy_state", lambda profile, env=None: next(states))
+    monkeypatch.setattr(egress, "READY_POLL_INTERVAL", 0)
+    monkeypatch.setattr(egress, "start", lambda cfg: pytest.fail("a running proxy must not be restarted"))
+    assert egress.ensure_running(env={}) == "running"
 
 
 def test_ensure_running_reports_running_proxy_error(monkeypatch):
@@ -137,6 +157,47 @@ def test_ensure_running_wraps_invalid_config_failure(monkeypatch):
     monkeypatch.setattr(egress, "start", lambda cfg: pytest.fail("invalid config must not start"))
     with pytest.raises(egress.EgressProxyError, match=egress.PORT_VAR):
         egress.ensure_running(env={egress.PORT_VAR: "bad"})
+
+
+def test_ensure_running_concurrent_callers_start_the_proxy_once(monkeypatch):
+    barrier = threading.Barrier(2)
+    guard = threading.Lock()
+    running = {"value": False}
+    starts = []
+    local = threading.local()
+
+    def proxy_state(profile, env=None):
+        with guard:
+            snapshot = running["value"]
+        if not getattr(local, "checked", False):
+            local.checked = True
+            barrier.wait(timeout=5)
+        return _state(running=snapshot, port_open=snapshot)
+
+    def fake_start(cfg):
+        with guard:
+            starts.append(cfg)
+        time.sleep(0.05)
+        with guard:
+            running["value"] = True
+        return cfg.profile.container
+
+    monkeypatch.setattr(egress, "proxy_state", proxy_state)
+    monkeypatch.setattr(egress, "start", fake_start)
+    results: list[str] = []
+
+    def caller():
+        results.append(egress.ensure_running(env={}))
+
+    threads = [threading.Thread(target=caller) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5)
+    assert not any(t.is_alive() for t in threads)
+    assert sorted(results) == ["running", "started"]
+    assert len(starts) == 1
+    assert (egress.config.STATE_DIR / "egress-locks" / "agent.lock").is_file()
 
 
 # ---------------------------------------------------------------- server start + health
@@ -218,8 +279,12 @@ def test_server_start_skips_proxy_ensure_for_non_local_runtime(monkeypatch, logs
     assert logs() == ""
 
 
-def _health_payload(monkeypatch, health, *, runtime="docker"):
+def _health_payload(monkeypatch, health, *, runtime="docker", sandbox_on=True):
     monkeypatch.setenv(registry.RUNTIME_VAR, runtime)
+    if sandbox_on:
+        monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    else:
+        monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
     monkeypatch.setattr(endpoints_auth.egress, "health", lambda: health)
     handler = object.__new__(FabrikantHandler)
     sent = []
@@ -246,12 +311,20 @@ def test_health_endpoint_reports_ok_proxy_state(monkeypatch):
 
 def test_health_endpoint_skips_local_proxy_probe_on_kubernetes(monkeypatch):
     monkeypatch.setenv(registry.RUNTIME_VAR, "kubernetes")
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setattr(endpoints_auth.egress, "health", lambda: pytest.fail("must not probe local proxy on k8s"))
     handler = object.__new__(FabrikantHandler)
     sent = []
     handler._json = lambda obj, code=200, headers=None: sent.append((obj, code))
     handler._get_health()
     payload = sent[0][0]
+    assert payload["status"] == "ok" and payload["degraded"] is False and payload["egress"] == {}
+
+
+def test_health_endpoint_skips_local_proxy_probe_when_sandbox_is_off(monkeypatch):
+    """Default installs run without the sandbox: there is no local proxy to report as degraded."""
+    monkeypatch.setattr(endpoints_auth.egress, "health", lambda: pytest.fail("must not probe without the sandbox"))
+    payload = _health_payload(monkeypatch, {}, runtime="docker", sandbox_on=False)
     assert payload["status"] == "ok" and payload["degraded"] is False and payload["egress"] == {}
 
 
@@ -384,3 +457,73 @@ def test_shell_step_skips_proxy_when_not_sandboxed_or_sandbox_off(tmp_path, monk
         {"workdir": str(tmp_path)}, {"type": "shell", "cmd": "echo hi", "sandboxed": True}, lambda m: None
     )
     assert result["ok"] is True
+
+
+def test_llm_step_cli_provider_ensures_proxy_before_cli(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    calls = []
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: calls.append(profile) or "running")
+    monkeypatch.setattr(llm_cli, "_run", lambda *a: {"status": "done", "text": '{"a": 1}', "tokens": {}})
+    monkeypatch.setattr(
+        llm_step,
+        "_resolve_provider",
+        lambda step: {"name": "copilot", "url": "", "cli": "copilot", "model": "m", "key": ""},
+    )
+    res = llm_step._step_llm({"workdir": str(tmp_path)}, {"prompt": "x", "schema": {"a": "integer"}}, lambda m: None)
+    assert res["ok"] is True
+    assert calls == [egress.AGENT_PROFILE]
+
+
+def test_llm_step_cli_provider_proxy_failure_is_environment_before_cli(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    monkeypatch.setattr(
+        egress, "ensure_running", lambda profile: (_ for _ in ()).throw(egress.EgressProxyError("proxy unavailable"))
+    )
+    monkeypatch.setattr(llm_cli, "_run", lambda *a: pytest.fail("CLI must not start"))
+    monkeypatch.setattr(
+        llm_step,
+        "_resolve_provider",
+        lambda step: {"name": "copilot", "url": "", "cli": "copilot", "model": "m", "key": ""},
+    )
+    res = llm_step._step_llm({"workdir": str(tmp_path)}, {"prompt": "x"}, lambda m: None)
+    assert res["ok"] is False
+    assert res["failure_kind"] == FailureKind.ENVIRONMENT.value
+    assert "proxy unavailable" in res["summary"]
+
+
+def test_chat_cli_provider_ensures_chat_proxy(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    calls = []
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: calls.append(profile) or "running")
+    monkeypatch.setattr(llm_cli, "_run", lambda *a: {"status": "done", "text": "ok", "tokens": {}})
+    assert llm_cli.complete("copilot", "m", "s", "u", 10, chat=True) == ("ok", {})
+    assert calls == [egress.CHAT_PROFILE]
+
+
+def test_relay_verify_ensures_proxy_before_sandbox_shell(tmp_path, monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    calls = []
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: calls.append(profile) or "running")
+    monkeypatch.setattr(
+        sandbox,
+        "run_shell",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="ok\n", stderr=""),
+    )
+    assert commands.run_verify("echo hi", tmp_path, 5) == "ok"
+    assert calls == [egress.AGENT_PROFILE]
+
+
+def test_relay_verify_proxy_failure_is_environment_before_sandbox_shell(tmp_path, monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    monkeypatch.setattr(
+        egress, "ensure_running", lambda profile: (_ for _ in ()).throw(egress.EgressProxyError("proxy unavailable"))
+    )
+    monkeypatch.setattr(sandbox, "run_shell", lambda *a, **k: pytest.fail("verify command must not run"))
+    with pytest.raises(egress.EgressProxyError, match="proxy unavailable") as exc_info:
+        commands.run_verify("echo hi", tmp_path, 5)
+    assert exc_info.value.failure_kind is FailureKind.ENVIRONMENT

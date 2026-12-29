@@ -31,7 +31,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import config, metrics
+from .filelock import locked
 from .i18n import t
+from .runmodel import FailureKind
 
 # ------------------------------------------------------------- Constants
 PROXY_CONTAINER = "fabrikant-egress-proxy"
@@ -125,6 +127,8 @@ DEFAULT_IMAGE = "vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795e
 DOCKER_TIMEOUT = 60  # s, per docker call
 READY_TIMEOUT = 15.0  # s, how long `start` waits for the proxy port
 READY_POLL_INTERVAL = 0.25  # s
+#: Short grace period for an already-running proxy container's port to answer before failing.
+ANSWER_GRACE_TIMEOUT = 5.0  # s
 #: Local sandbox runtimes whose egress proxy lives on the host (:func:`ensure_running`).
 LOCAL_RUNTIMES = ("docker", "podman")
 
@@ -830,6 +834,8 @@ def is_running(profile: ProxyProfile = AGENT_PROFILE) -> bool:
 class EgressProxyError(RuntimeError):
     """The local egress proxy is down and could not be ensured (step failure class ``environment``)."""
 
+    failure_kind = FailureKind.ENVIRONMENT
+
 
 @dataclass(frozen=True)
 class ProxyState:
@@ -887,23 +893,73 @@ def health(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     return {"ok": ok, "degraded": not ok, "proxies": {name: state.to_dict() for name, state in states.items()}}
 
 
+def _proxy_lock(profile: ProxyProfile):
+    """Per-profile cross-process lock around ensure_running's re-check and start (CLI and dispatcher are
+    separate processes)."""
+    return locked(config.STATE_DIR / "egress-locks" / profile.name)
+
+
+def _wait_for_answer(profile: ProxyProfile, env: Mapping[str, str]) -> ProxyState:
+    """Poll a running container's port for a short grace period; return the latest state."""
+    deadline = time.monotonic() + ANSWER_GRACE_TIMEOUT
+    while True:
+        state = proxy_state(profile, env)
+        if state.healthy or not state.running or state.error or time.monotonic() >= deadline:
+            return state
+        time.sleep(READY_POLL_INTERVAL)
+
+
 def ensure_running(profile: ProxyProfile = AGENT_PROFILE, env: Mapping[str, str] | None = None) -> str:
     """Make sure ``profile``'s proxy is running and answers; never recreate a running one.
 
     Returns ``"running"`` when the proxy is healthy, ``"started"`` after one start attempt. Otherwise
-    raises :class:`EgressProxyError` with a clear cause (the step fails ``environment``)."""
+    raises :class:`EgressProxyError` with a clear cause (the step fails ``environment``). A running
+    container's port gets a short grace period to answer; check-then-start is serialised per profile by
+    a file lock so concurrent sandboxed steps cannot remove each other's freshly started proxy."""
+    env = os.environ if env is None else env
     state = proxy_state(profile, env)
     if state.healthy:
         return "running"
-    if state.running:
-        raise EgressProxyError(
-            t("egress.proxy_not_answering", v1=profile.container, v2=state.port, v3=state.error or "port closed")
-        )
-    try:
-        start(EgressConfig.from_env(env=env, profile=profile))
-    except (RuntimeError, OSError) as e:
-        raise EgressProxyError(t("egress.proxy_not_running", v1=profile.container, v2=e)) from e
+    waited = state.running
+    if waited:
+        state = _wait_for_answer(profile, env)
+        if state.healthy:
+            return "running"
+    with _proxy_lock(profile):
+        state = proxy_state(profile, env)
+        if state.healthy:
+            return "running"
+        if state.running:
+            if not waited:
+                state = _wait_for_answer(profile, env)
+                if state.healthy:
+                    return "running"
+            if state.running:
+                raise EgressProxyError(
+                    t(
+                        "egress.proxy_not_answering",
+                        v1=profile.container,
+                        v2=state.port,
+                        v3=state.error or "port closed",
+                    )
+                )
+        try:
+            start(EgressConfig.from_env(env=env, profile=profile))
+        except (RuntimeError, OSError) as e:
+            raise EgressProxyError(t("egress.proxy_not_running", v1=profile.container, v2=e)) from e
     return "started"
+
+
+def ensure_sandbox_proxy(profile: ProxyProfile = AGENT_PROFILE) -> None:
+    """Preflight before a sandboxed execution: ensure ``profile``'s proxy on local Docker/Podman.
+
+    No-op while the sandbox is off or for Kubernetes (its step chart manages the proxy). Raises
+    :class:`EgressProxyError` when the proxy is down and cannot be started."""
+    from . import sandbox  # local: sandbox imports egress
+    from .execution.registry import configured_runtime
+
+    if sandbox.sandbox_enabled() and configured_runtime() in LOCAL_RUNTIMES:
+        ensure_running(profile)
 
 
 def _filter_patterns(text: str) -> set[str]:

@@ -10,7 +10,7 @@ from __future__ import annotations
 import hmac
 import os
 
-from .. import alerts, auth, config, egress, oidc, webhook
+from .. import alerts, auth, config, egress, oidc, sandbox, webhook
 from ..execution.registry import configured_runtime
 from ..i18n import t
 from ..i18n import t as _t
@@ -172,10 +172,10 @@ class AuthEndpointsMixin(HandlerBase):
             self._static(oidc.CALLBACK_PATH.lstrip("/"))
 
     def _get_health(self) -> None:
-        """GET /api/health — liveness plus local egress-proxy state (``degraded`` while a proxy is down)."""
-        if configured_runtime() in egress.LOCAL_RUNTIMES:
+        """GET /api/health — liveness plus local egress-proxy state (``degraded`` while a sandboxed local proxy is down)."""
+        if sandbox.sandbox_enabled() and configured_runtime() in egress.LOCAL_RUNTIMES:
             egress_health = egress.health()
-        else:  # Kubernetes deployment: the step chart manages its proxy; no local proxy state applies.
+        else:  # Kubernetes manages its proxy in the step chart; without the sandbox no local proxy is used.
             egress_health = {"ok": True, "degraded": False, "proxies": {}}
         degraded = not egress_health["ok"]
         self._json(
