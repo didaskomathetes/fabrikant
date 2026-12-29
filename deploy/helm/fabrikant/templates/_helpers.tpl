@@ -142,7 +142,7 @@ FABRIKANT_CHAT_MCP_URL: {{ printf "http://%s-chat-mcp.%s.svc:%d" (include "fabri
 
 {{- define "fabrikant.memoryGatewayUrl" -}}
 {{- $gw := (.Values.memoryGateway) | default dict }}
-{{- $explicit := coalesce $gw.url $gw.serverUrl $gw.serverURL $gw.fabrikantUrl $gw.fabrikantURL }}
+{{- $explicit := $gw.url }}
 {{- if $explicit }}
 {{- $explicit }}
 {{- else }}
@@ -153,11 +153,11 @@ FABRIKANT_CHAT_MCP_URL: {{ printf "http://%s-chat-mcp.%s.svc:%d" (include "fabri
 
 {{- define "fabrikant.memoryGatewayTokenSecret" -}}
 {{- $gw := (.Values.memoryGateway) | default dict }}
-{{- $secret := coalesce $gw.tokenSecret $gw.tokenSecretName $gw.existingSecret $gw.secretName $gw.tokenSecretRef .Values.existingSecret }}
+{{- $secret := coalesce $gw.tokenSecret .Values.existingSecret }}
 {{- required "memoryGateway.enabled needs memoryGateway.tokenSecret or existingSecret" $secret }}
 {{- end }}
 
 {{- define "fabrikant.memoryGatewayTokenKey" -}}
 {{- $gw := (.Values.memoryGateway) | default dict }}
-{{- default "FABRIKANT_MEMORY_GATEWAY_TOKEN" (coalesce $gw.tokenKey $gw.tokenSecretKey $gw.secretKey) }}
+{{- default "FABRIKANT_MEMORY_GATEWAY_TOKEN" $gw.tokenKey }}
 {{- end }}

@@ -76,6 +76,46 @@ def test_proxy_address_and_resolution(monkeypatch):
     assert K8sSettings(namespace="ns", isolation="off").with_proxy_ip().proxy_url == ""
 
 
+def test_memory_gateway_url_is_validated_resolved_and_keeps_its_path(monkeypatch):
+    from fabrikant.k8s.settings import MEMORY_GATEWAY_URL_VAR, resolve_url
+
+    with pytest.raises(SettingsError, match=MEMORY_GATEWAY_URL_VAR):
+        K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "not-a-url"})
+    settings = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "http://gateway.steps.svc:8767"})
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.1.2.3", port))])
+    resolved = settings.with_proxy_ip()
+    assert resolved.memory_gateway_url == "http://10.1.2.3:8767"
+    assert resolved.proxy_url == settings.proxy_url
+    assert (
+        resolve_url(
+            "http://gateway.steps.svc:8767/mcp",
+            var=MEMORY_GATEWAY_URL_VAR,
+            memory_gateway=True,
+        )
+        == "http://10.1.2.3:8767/mcp"
+    )
+
+    def unresolvable(*a, **kw):
+        raise OSError("no such host")
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    with pytest.raises(SettingsError, match=r"gateway\.steps\.svc.*no such host"):
+        settings.with_proxy_ip()
+
+
+def test_memory_gateway_ip_is_exempted_from_the_pod_proxy(monkeypatch):
+    settings = K8sSettings.from_env({**ISOLATED, "FABRIKANT_MEMORY_GATEWAY_URL": "http://gateway.steps.svc:8767"})
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.9.8.7", port))])
+    resolved = settings.with_proxy_ip()
+    env = manifests.container_env(resolved)
+    assert env["HTTP_PROXY"] == "http://10.0.0.5:8888"
+    assert env["NO_PROXY"] == f"{sandbox.NO_PROXY_HOSTS},10.9.8.7"
+    assert env["no_proxy"] == env["NO_PROXY"]
+    pod = manifests.execution_pod(resolved, REQ)
+    pod_env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+    assert pod_env["NO_PROXY"] == env["NO_PROXY"] and pod_env["no_proxy"] == env["no_proxy"]
+
+
 # ── manifest ──
 def test_isolated_pod_starts_with_the_gate():
     pod = manifests.execution_pod(K8sSettings.from_env(ISOLATED), REQ)

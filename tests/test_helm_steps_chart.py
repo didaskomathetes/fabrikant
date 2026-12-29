@@ -497,7 +497,7 @@ def test_memory_gateway_deploys_next_to_the_proxy_with_a_secret_reference(needs_
     assert service["ports"] == [{"name": "mcp", "port": 8767, "targetPort": "mcp"}]
 
 
-def test_memory_gateway_policies_only_sandbox_to_gateway_and_gateway_to_server(needs_helm):
+def test_memory_gateway_policies_admit_sandbox_and_engine_and_reach_server_with_dns(needs_helm):
     policies = _by_name(_render(*MEM), "NetworkPolicy")
     to_proxy = policies["steps-fabrikant-steps-to-proxy"]["spec"]["egress"]
     assert len(to_proxy) == 2
@@ -516,6 +516,10 @@ def test_memory_gateway_policies_only_sandbox_to_gateway_and_gateway_to_server(n
         "fabrikant.dev/installation": "inst",
         "fabrikant.dev/component": "memory-gateway",
     }
+    server_peer = {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "fabrikant"}},
+        "podSelector": {"matchLabels": {"app.kubernetes.io/name": "fabrikant"}},
+    }
     assert gateway["ingress"] == [
         {
             "from": [
@@ -523,22 +527,106 @@ def test_memory_gateway_policies_only_sandbox_to_gateway_and_gateway_to_server(n
                     "podSelector": {
                         "matchLabels": {"fabrikant.dev/installation": "inst", "fabrikant.dev/component": "sandbox"}
                     }
-                }
+                },
+                server_peer,
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "fabrikant"}},
+                    "podSelector": {"matchLabels": {"app.kubernetes.io/component": "dispatcher"}},
+                },
+                {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "fabrikant"}},
+                    "podSelector": {
+                        "matchLabels": {
+                            "fabrikant.dev/installation": "inst",
+                            "fabrikant.dev/component": "run-orchestrator",
+                        }
+                    },
+                },
             ],
             "ports": [{"protocol": "TCP", "port": 8767}],
         }
     ]
     assert gateway["egress"] == [
+        {"to": [server_peer], "ports": [{"protocol": "TCP", "port": 8321}]},
         {
             "to": [
                 {
-                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "fabrikant"}},
-                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "fabrikant"}},
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
                 }
             ],
-            "ports": [{"protocol": "TCP", "port": 8321}],
+            "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}],
+        },
+    ]
+
+
+def test_memory_gateway_dns_egress_follows_network_policy_dns(needs_helm):
+    gateway = _by_name(_render(*MEM, "--set", "networkPolicy.dns.podSelector.coredns=yes"), "NetworkPolicy")[
+        "steps-fabrikant-steps-memory-gateway"
+    ]["spec"]
+    assert gateway["egress"][1]["to"] == [
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"coredns": "yes", "k8s-app": "kube-dns"}},
         }
     ]
+
+
+def test_memory_gateway_ignores_undocumented_aliases(needs_helm):
+    """Only the documented keys (`serverUrl`, `tokenSecret`, `tokenKey`) are read: aliases neither
+    substitute nor override them."""
+    base = "memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token"
+    for alias in ("url", "serverURL", "fabrikantUrl", "fabrikantURL"):
+        result = subprocess.run(
+            [
+                "helm",
+                "template",
+                "steps",
+                str(CHART),
+                "--namespace",
+                "steps",
+                "--set",
+                "installation=inst",
+                "--set",
+                f"{base},memoryGateway.{alias}=http://alias:1",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0 and "memoryGateway.serverUrl" in result.stderr
+    base = "memoryGateway.enabled=true,memoryGateway.serverUrl=http://fabrikant.fabrikant.svc:8321"
+    for alias in ("tokenSecretName", "existingSecret", "secretName", "tokenSecretRef"):
+        result = subprocess.run(
+            [
+                "helm",
+                "template",
+                "steps",
+                str(CHART),
+                "--namespace",
+                "steps",
+                "--set",
+                "installation=inst",
+                "--set",
+                f"{base},memoryGateway.{alias}=alias-token",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0 and "memoryGateway.tokenSecret" in result.stderr
+    for alias in ("tokenSecretKey", "secretKey"):
+        objects = _render(
+            "--set",
+            f"{base},memoryGateway.tokenSecret=gw-token,memoryGateway.{alias}=alias-key",
+        )
+        container = _by_name(objects, "Deployment")["steps-fabrikant-steps-memory-gateway"]["spec"]["template"]["spec"][
+            "containers"
+        ][0]
+        env = {e["name"]: e.get("value", e.get("valueFrom")) for e in container["env"]}
+        assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+            "secretKeyRef": {"name": "gw-token", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+        }
 
 
 def test_memory_gateway_requires_server_url_and_token_secret(needs_helm):

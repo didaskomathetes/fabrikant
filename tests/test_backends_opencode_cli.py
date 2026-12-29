@@ -164,6 +164,47 @@ def test_config_registers_the_memory_gateway_only_during_a_memory_session(conn, 
         assert session_id and "mcp" not in json.loads(cfg.content())
 
 
+def test_config_uses_the_runtime_resolved_memory_gateway_url(conn, monkeypatch):
+    """On Kubernetes execution pods have no DNS: the config carries the resolved gateway address."""
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+    seen: list[str] = []
+
+    class _Resolver:
+        def sandbox_url(self, url):
+            seen.append(url)
+            return "http://10.1.2.3:8765/mcp"
+
+    monkeypatch.setattr(opencode_cli, "runtime_for", lambda isolated: _Resolver())
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    with gateway.session("r1", store=_MemoryStore()):  # type: ignore[arg-type]
+        data = json.loads(cfg.content())
+    assert seen == ["http://gateway.internal:8765/mcp"]
+    assert data["mcp"]["fabrikant-memory"]["url"] == "http://10.1.2.3:8765/mcp"
+    assert "gateway-secret-value" not in json.dumps(data)
+
+
+def test_config_reports_an_unresolvable_memory_gateway(conn, monkeypatch):
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+
+    class _Unresolvable:
+        def sandbox_url(self, url):
+            raise sandbox.SandboxError("the memory gateway host gateway.internal does not resolve here")
+
+    monkeypatch.setattr(opencode_cli, "runtime_for", lambda isolated: _Unresolvable())
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    with (
+        gateway.session("r1", store=_MemoryStore()),  # type: ignore[arg-type]
+        pytest.raises(sandbox.SandboxError, match="does not resolve"),
+    ):
+        cfg.content()
+
+
 def test_builtin_config_also_registers_the_memory_gateway(conn, monkeypatch):
     builtin = _conn(name="opencode", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
     monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: builtin if name == "opencode" else None)

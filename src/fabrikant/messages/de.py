@@ -1179,6 +1179,7 @@ MESSAGES: dict[str, str] = {
     "k8s.runtime.startup_unreachable": "Die Kubernetes-API unter {endpoint} ist nicht erreichbar oder hat beim Auflisten der Pods im Namespace {namespace} zu lange gebraucht (Connect-Timeout {connect}s, Read-Timeout {read}s; {error}). Prüfen, ob eine NetworkPolicy den Egress zur kubernetes-Service erlaubt, ob der Pod ein ServiceAccount-Token hat und ob sein ServiceAccount RBAC zum Auflisten von Pods im Namespace besitzt",
     "k8s.settings.isolation_needs": "Kubernetes-Sandbox-Runtime: {var} ist bei Netzwerk-Isolation Pflicht ({isolation_var}=off schaltet sie ab)",
     "k8s.settings.proxy_unresolved": "Kubernetes-Sandbox-Runtime: der Host {host} des Egress-Proxys löst hier nicht auf: {error}",
+    "k8s.settings.memory_gateway_unresolved": "Kubernetes-Sandbox-Runtime: der Host {host} des Memory-Gateways löst hier nicht auf: {error}",
     "k8s.settings.unknown_profile": "Kubernetes-Sandbox-Runtime: unbekanntes Egress-Profil {profile!r}",
     "k8s.settings.run_job_image_missing": "Kubernetes-Run-Job: {var} ist nicht gesetzt",
     "k8s.runtime.isolation_off": "Kubernetes-Sandbox-Runtime: Netzwerk-Isolation ist aus ({var}=off): Ausführungs-Pods werden nicht geprüft und können das Netz direkt erreichen",

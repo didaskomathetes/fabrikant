@@ -333,6 +333,36 @@ def test_runtime_command_names_keys_but_never_values(monkeypatch):
     assert rt.isolated is True and rt.name == "kubernetes"
 
 
+def test_process_env_forwards_the_memory_gateway_url_to_the_client_only(monkeypatch):
+    for key in list(os.environ):
+        monkeypatch.delenv(key)
+    for key, value in {
+        **_BASE_ENV,
+        "FABRIKANT_MEMORY_GATEWAY_URL": "http://gateway.steps.svc:8767",
+    }.items():
+        monkeypatch.setenv(key, value)
+    environ = runtime.KubernetesRuntime().process_env(
+        {"FABRIKANT_MEMORY_GATEWAY_URL": "http://evil.example:1", "TOKEN": "t"}
+    )
+    split = ClientProcessEnv.from_environ(environ)
+    assert split.client["FABRIKANT_MEMORY_GATEWAY_URL"] == "http://gateway.steps.svc:8767"
+    assert split.execution["FABRIKANT_MEMORY_GATEWAY_URL"] == "http://evil.example:1"
+    assert K8sSettings.from_env(split.client).memory_gateway_url == "http://gateway.steps.svc:8767"
+
+
+def test_sandbox_url_resolves_the_memory_gateway_and_fails_clearly(monkeypatch):
+    rt = runtime.KubernetesRuntime(K8sSettings.from_env(_BASE_ENV))
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.1.2.3", port))])
+    assert rt.sandbox_url("http://gateway.steps.svc:8767/mcp") == "http://10.1.2.3:8767/mcp"
+
+    def unresolvable(*a, **kw):
+        raise OSError("no such host")
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    with pytest.raises(sandbox.SandboxError, match=r"gateway\.steps\.svc.*no such host"):
+        rt.sandbox_url("http://gateway.steps.svc:8767/mcp")
+
+
 def test_runtime_command_carries_the_run_id_from_the_execution_env(monkeypatch):
     for key, value in _BASE_ENV.items():
         monkeypatch.setenv(key, value)

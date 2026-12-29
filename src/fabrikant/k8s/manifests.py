@@ -25,6 +25,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from .. import sandbox
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
@@ -202,10 +203,15 @@ def container_env(settings: K8sSettings, profile: str = "") -> dict[str, str]:
     the one of the execution's egress profile."""
     env = dict(sandbox.SANDBOX_ENV_OVERRIDES)
     if proxy_url := settings.profile_proxy(profile):
+        no_proxy = sandbox.NO_PROXY_HOSTS
+        if settings.memory_gateway_url:
+            gateway_host = urlsplit(settings.memory_gateway_url).hostname
+            if gateway_host and gateway_host not in no_proxy.split(","):
+                no_proxy = f"{no_proxy},{gateway_host}"
         for name, value in (
             ("HTTP_PROXY", proxy_url),
             ("HTTPS_PROXY", proxy_url),
-            ("NO_PROXY", sandbox.NO_PROXY_HOSTS),
+            ("NO_PROXY", no_proxy),
         ):
             env[name] = value
             env[name.lower()] = value

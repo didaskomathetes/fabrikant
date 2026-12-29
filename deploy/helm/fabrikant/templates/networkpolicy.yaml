@@ -123,6 +123,19 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
+    {{- if (.Values.memoryGateway).enabled }}
+    # The memory gateway (step namespace): session registration and reads go through it.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "sandbox.kubernetes.namespace is required when memoryGateway.enabled" .Values.sandbox.kubernetes.namespace | quote }}
+          podSelector:
+            matchLabels:
+              fabrikant.dev/installation: {{ .Values.sandbox.kubernetes.installation | quote }}
+              fabrikant.dev/component: memory-gateway
+      ports:
+        - {protocol: TCP, port: {{ .Values.memoryGateway.port }}}
+    {{- end }}
     {{- with $vpc }}
     # The VPC, e.g. API server ENIs on 443.
     - to:
