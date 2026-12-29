@@ -195,14 +195,15 @@ def _review_diff(
     if err := _pr()._check_cold_critic(model, ctx, "pr_review"):
         return None, err
     max_findings = max(1, int(step.get("max_findings", _pr().DEFAULT_MAX_FINDINGS)))
+    template = _pr()._review_base_template(step, ctx, emit)
     prompt = (
-        _pr()._review_base_template(step, ctx, emit).replace("{target}", _pr()._cap(diff))
+        _pr()._substitute(template, {**_pr().prompt_values(ctx), "target": _pr()._cap(diff)})
         + _pr()._SCOPE_TEMPLATE.format(max_findings=max_findings)
         + (_pr()._PREVIOUS_TEMPLATE.format(findings=_pr()._format_findings(previous)) if previous else "")
         + _pr()._requirements(ctx)
         + _pr().render_extra_context(ctx, step, emit)
     )
-    prompt = _pr().with_human_decision(prompt, ctx)
+    prompt = _pr().with_human_decision(_pr().with_run_note(prompt, ctx, template), ctx)
     backend = _pr()._resolve_backend(step)
     review_step = _pr()._reviewer_step(step, backend)  # read-only by default
     res: dict = {}

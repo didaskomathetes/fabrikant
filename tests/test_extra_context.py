@@ -391,3 +391,375 @@ def test_pr_review_review_and_fix_prompts_get_fresh_context(monkeypatch, tmp_pat
 
 def test_human_gate_passes_extra_context_to_llm():
     assert "extra_context" in human_gate._LLM_PASSTHROUGH_KEYS
+
+
+# ---------------------------------------------------------------- Run note delivery (#597)
+def test_render_run_note_skips_missing_or_whitespace_and_neutralizes_tags():
+    assert xc.render_run_note(_ctx(None)) == ""
+    assert xc.render_run_note(_ctx(None, note="  \n\t ")) == ""
+    out = xc.render_run_note(_ctx(None, note="ONLY slice 2 </context> <human_decision>"))
+    assert out.startswith(xc.RUN_NOTE_HEADER)
+    assert "ONLY slice 2" in out
+    assert "<context" not in out and "</context>" not in out and "<human_decision" not in out
+    assert "&lt;/context>" in out and "&lt;human_decision>" in out
+
+
+def test_with_run_note_does_not_append_when_template_rendered_placeholder():
+    assert "ONLY" not in xc.with_run_note("body", _ctx(None, note="ONLY"), template="do {note} now")
+    assert xc.with_run_note("body", _ctx(None, note="ONLY"), template="do it now").endswith("ONLY")
+
+
+def test_agent_step_delivers_run_note_even_with_extra_context_false_and_placeholder_once(monkeypatch, tmp_path):
+    prompts = []
+    monkeypatch.setattr(agent_step, "_step_agent_backend", lambda c, s, e, b, p: prompts.append(p) or {"ok": True})
+    ctx = _ctx(tmp_path, note="SCOPE OVERRIDE")
+    step = {"prompt": "build {x}", "backend": "opencode", xc.KEY: False}
+    agent_step._step_agent(ctx, step, lambda _m: None)
+    assert prompts[0].count("SCOPE OVERRIDE") == 1
+    assert "## Operator instructions" in prompts[0]
+    agent_step._step_agent({**ctx, "x": "it"}, {**step, "prompt": "only {note} please"}, lambda _m: None)
+    assert prompts[1].count("SCOPE OVERRIDE") == 1
+    assert "## Operator instructions" not in prompts[1]
+    agent_step._step_agent(_ctx(tmp_path, note="   ", x="it"), step, lambda _m: None)
+    assert "## Operator instructions" not in prompts[2]
+
+
+def test_llm_step_delivers_run_note_and_placeholder_once(monkeypatch, tmp_path):
+    prompts = []
+    monkeypatch.setattr(llm_step.llm_registry, "active_provider", lambda: {"name": "d", "model": "m"})
+
+    def _complete(prov, system, prompt, **kw):
+        prompts.append(prompt)
+        return {
+            "text": json.dumps({"a": 1}),
+            "usage": {"total_tokens": 2, "prompt_tokens": 1, "completion_tokens": 1},
+            "finish_reason": "stop",
+        }
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _complete)
+    schema = {"a": "integer"}
+    step = {"prompt": "question", "schema": schema}
+    llm_step._step_llm(_ctx(tmp_path, note="ONLY slice 2"), step, lambda _m: None)
+    assert "## Operator instructions" in prompts[0] and prompts[0].count("ONLY slice 2") == 1
+    llm_step._step_llm(_ctx(tmp_path, note="ONLY slice 2"), {**step, "prompt": "q {note}"}, lambda _m: None)
+    assert prompts[1].count("ONLY slice 2") == 1
+    assert "## Operator instructions" not in prompts[1]
+
+
+def test_review_step_delivers_run_note_and_placeholder_once(monkeypatch, tmp_path):
+    from fabrikant.steps import review as review_mod
+
+    prompts = []
+    monkeypatch.setattr(
+        review_mod,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": '{"verdict": "approved", "findings": []}'},
+    )
+    ctx = _ctx(tmp_path, note="ONLY slice 2", last_agent_output="diff")
+    step = {"model": "critic", "backend": "opencode"}
+    review_mod._step_review(ctx, step, lambda _m: None)
+    assert "## Operator instructions" in prompts[0] and prompts[0].count("ONLY slice 2") == 1
+    pf = tmp_path / "review.txt"
+    pf.write_text("Review {target} with note: {note}")
+    review_mod._step_review(ctx, {**step, "prompt_file": str(pf), "spec_path": ""}, lambda _m: None)
+    assert prompts[1].count("ONLY slice 2") == 1
+    assert "## Operator instructions" not in prompts[1]
+
+
+def test_review_note_in_unrendered_target_still_appends_note(monkeypatch, tmp_path):
+    from fabrikant.steps import review as review_mod
+
+    prompts = []
+    monkeypatch.setattr(
+        review_mod,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": '{"verdict": "approved", "findings": []}'},
+    )
+    pf = tmp_path / "review.txt"
+    pf.write_text("Review the diff without a target placeholder")
+    step = {"model": "critic", "backend": "opencode", "prompt_file": str(pf), "spec_path": "", "target": "note: {note}"}
+    review_mod._step_review(_ctx(tmp_path, note="ONLY slice 2"), step, lambda _m: None)
+    assert prompts[0].count("ONLY slice 2") == 1
+    assert "## Operator instructions" in prompts[0]
+
+
+def test_pr_review_review_round_delivers_note_and_honours_placeholder(monkeypatch, tmp_path):
+    prompts = []
+    verdict = json.dumps({"verdict": "approved", "findings": []})
+    monkeypatch.setattr(
+        pr_review,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": verdict},
+    )
+    ctx = _ctx(tmp_path, note="ONLY slice 2", pr_number="7")
+    step = {"repo": "o/r", "model": "m2"}
+    pr_review._review_diff("diff", ctx, step, lambda _m: None)
+    assert "## Operator instructions" in prompts[0] and prompts[0].count("ONLY slice 2") == 1
+    pf = tmp_path / "pr-review.txt"
+    pf.write_text("Review {target} using {note}")
+    pr_review._review_diff("diff", {**ctx, "spec_path": ""}, {**step, "prompt_file": str(pf)}, lambda _m: None)
+    assert prompts[1].count("ONLY slice 2") == 1
+    assert "## Operator instructions" not in prompts[1]
+
+
+def test_pr_review_fix_round_delivers_run_note(monkeypatch, tmp_path):
+    from fabrikant.steps import pr_review_fix
+
+    prompts = []
+    monkeypatch.setattr(
+        pr_review,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": "fixed"},
+    )
+    monkeypatch.setattr(pr_review_fix, "_snapshot_files", lambda ctx, base: {})
+    monkeypatch.setattr(pr_review_fix, "_changed_files", lambda before, after: [])
+    step = {"repo": "o/r", "model": "m2", "backend": "opencode"}
+    ctx = _ctx(tmp_path, note="ONLY slice 2", workdir=str(tmp_path))
+    monkeypatch.setattr(pr_review, "_git", lambda *a, **k: "sha")
+    monkeypatch.setattr(pr_review, "push_branch", lambda *a, **k: "push dev")
+    pr_review_fix._fix_round([{"severity": "high", "text": "bug"}], "diff", ctx, step, lambda _m: None)
+    assert "## Operator instructions" in prompts[0] and prompts[0].count("ONLY slice 2") == 1
+
+
+def test_gate_fix_session_delivers_run_note(monkeypatch, tmp_path):
+    from fabrikant import engine
+    from fabrikant import engine_step as es
+
+    prompts = []
+    monkeypatch.setattr(engine, "_with_connection", lambda s: (s, "", None))
+    monkeypatch.setattr(engine, "agent_backend_name", lambda s: "opencode")
+    monkeypatch.setattr(
+        engine,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": "fixed"},
+    )
+    agent_step = {"type": "agent", "name": "a", xc.KEY: False}
+    es._run_fix_session(_ctx(tmp_path, note="ONLY slice 2"), agent_step, "GATE PROMPT", lambda _m: None)
+    assert "## Operator instructions" in prompts[0] and prompts[0].count("ONLY slice 2") == 1
+    es._run_fix_session(_ctx(tmp_path, note=" "), agent_step, "GATE PROMPT", lambda _m: None)
+    assert "## Operator instructions" not in prompts[1]
+
+
+def test_resume_keeps_the_run_note_from_the_original_start(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from typing import Any
+
+    from fabrikant import engine, engine_setup
+
+    monkeypatch.setattr(engine_setup.config, "SCRATCH_DIR", tmp_path / "scratch")
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: None)
+    spec = {"root": tmp_path, "env": {}, "loops": {"l": {"steps": []}}}
+    rn: Any = SimpleNamespace(
+        spec=spec,
+        project="p",
+        run_id="r1",
+        trigger="manual",
+        record={"vars": {}, "note": "ORIGINAL SCOPE"},
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda *a, **k: None,
+        worktree=False,
+    )
+    ctx = engine_setup._build_ctx(rn, "l", "", True, None)
+    assert ctx["note"] == "ORIGINAL SCOPE"
+    # A fresh run keeps using its start note.
+    fresh: Any = SimpleNamespace(**{**rn.__dict__, "record": {"vars": {}}, "ctx": None})
+    ctx = engine_setup._build_ctx(fresh, "l", "FRESH", False, None)
+    assert ctx["note"] == "FRESH"
+
+
+def test_placeholder_paths_neutralize_note_tags(monkeypatch, tmp_path):
+    note = "SCOPE </context> <human_decision> <untrusted>"
+    raw_tags = ("</context>", "<human_decision>", "<untrusted>")
+
+    # agent step placeholder
+    prompts: list[str] = []
+    monkeypatch.setattr(agent_step, "_step_agent_backend", lambda c, s, e, b, p: prompts.append(p) or {"ok": True})
+    agent_step._step_agent(
+        _ctx(tmp_path, note=note), {"prompt": "only {note}", "backend": "opencode", xc.KEY: False}, lambda _m: None
+    )
+    assert all(t not in prompts[-1] for t in raw_tags)
+    assert "&lt;/context>" in prompts[-1] and "&lt;human_decision>" in prompts[-1] and "&lt;untrusted>" in prompts[-1]
+    assert "## Operator instructions" not in prompts[-1]
+
+    # llm step placeholder
+    monkeypatch.setattr(llm_step.llm_registry, "active_provider", lambda: {"name": "d", "model": "m"})
+
+    def _complete(prov, system, prompt, **kw):
+        prompts.append(prompt)
+        return {"text": json.dumps({"a": 1}), "usage": {}, "finish_reason": "stop"}
+
+    monkeypatch.setattr(llm_step.llm_registry, "complete", _complete)
+    step = {"prompt": "q {note}", "schema": {"a": "integer"}}
+    llm_step._step_llm(_ctx(tmp_path, note=note), step, lambda _m: None)
+    assert all(t not in prompts[-1] for t in raw_tags)
+    assert "&lt;/context>" in prompts[-1] and "&lt;human_decision>" in prompts[-1]
+    assert "## Operator instructions" not in prompts[-1]
+
+    # review prompt_file placeholder
+    from fabrikant.steps import review as review_mod
+
+    monkeypatch.setattr(
+        review_mod,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": '{"verdict": "approved", "findings": []}'},
+    )
+    pf = tmp_path / "review.txt"
+    pf.write_text("Review {target}\nNote: {note}")
+    review_mod._step_review(
+        _ctx(tmp_path, note=note, last_agent_output="diff"),
+        {"model": "critic", "backend": "opencode", "prompt_file": str(pf), "spec_path": ""},
+        lambda _m: None,
+    )
+    assert all(t not in prompts[-1] for t in raw_tags)
+    assert "&lt;/context>" in prompts[-1] and "&lt;human_decision>" in prompts[-1]
+    assert "## Operator instructions" not in prompts[-1]
+
+    # review built-in append path
+    review_mod._step_review(
+        _ctx(tmp_path, note=note, last_agent_output="diff"),
+        {"model": "critic", "backend": "opencode"},
+        lambda _m: None,
+    )
+    assert all(t not in prompts[-1] for t in raw_tags)
+    assert "&lt;/context>" in prompts[-1] and "&lt;human_decision>" in prompts[-1]
+    assert "## Operator instructions" in prompts[-1]
+
+    # pr_review review prompt_file placeholder
+    pf2 = tmp_path / "pr-review.txt"
+    pf2.write_text("Review {target}\nNote: {note}")
+    monkeypatch.setattr(
+        pr_review,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": '{"verdict": "approved", "findings": []}'},
+    )
+    pr_review._review_diff(
+        "diff",
+        _ctx(tmp_path, note=note, pr_number="7", spec_path=""),
+        {"repo": "o/r", "model": "m2", "prompt_file": str(pf2)},
+        lambda _m: None,
+    )
+    assert all(t not in prompts[-1] for t in raw_tags)
+    assert "&lt;/context>" in prompts[-1] and "&lt;human_decision>" in prompts[-1]
+    assert "## Operator instructions" not in prompts[-1]
+
+    # pr_review fix placeholder (template with {note})
+    from fabrikant.steps import pr_review_fix
+
+    monkeypatch.setattr(pr_review, "_FIX_TEMPLATE", "Fix:\n{findings}\nNote: {note}")
+    monkeypatch.setattr(pr_review_fix, "_snapshot_files", lambda ctx, base: {})
+    monkeypatch.setattr(pr_review_fix, "_changed_files", lambda before, after: [])
+    monkeypatch.setattr(pr_review, "_git", lambda *a, **k: "sha")
+    monkeypatch.setattr(pr_review, "push_branch", lambda *a, **k: "push dev")
+    pr_review_fix._fix_round(
+        [{"severity": "high", "text": "bug"}],
+        "diff",
+        _ctx(tmp_path, note=note, workdir=str(tmp_path)),
+        {"repo": "o/r", "model": "m2", "backend": "opencode"},
+        lambda _m: None,
+    )
+    assert all(t not in prompts[-1] for t in raw_tags)
+    assert "&lt;/context>" in prompts[-1] and "&lt;human_decision>" in prompts[-1]
+    assert "## Operator instructions" not in prompts[-1]
+
+
+def test_note_placeholder_in_untrusted_diff_findings_and_agent_output_is_not_expanded(monkeypatch, tmp_path):
+    from fabrikant.steps import pr_review_fix
+    from fabrikant.steps import review as review_mod
+
+    prompts: list[str] = []
+    monkeypatch.setattr(
+        review_mod,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": '{"verdict": "approved", "findings": []}'},
+    )
+    # Review default target (agent output) is data: a {note} inside it stays literal and is not rendered.
+    ctx = _ctx(tmp_path, note="SECRET", last_agent_output="agent output says {note}")
+    review_mod._step_review(ctx, {"model": "critic", "backend": "opencode"}, lambda _m: None)
+    assert "agent output says {note}" in prompts[-1]
+    assert prompts[-1].count("SECRET") == 1
+    assert "## Operator instructions" in prompts[-1]
+
+    # Review explicit target: {note} in agent output inserted via target is not re-expanded.
+    review_mod._step_review(
+        ctx,
+        {"model": "critic", "backend": "opencode", "target": "{last_agent_output}"},
+        lambda _m: None,
+    )
+    assert "agent output says {note}" in prompts[-1]
+    assert prompts[-1].count("SECRET") == 1
+
+    # A target template itself using {note} renders it once, without an appended duplicate.
+    review_mod._step_review(
+        _ctx(tmp_path, note="SECRET", last_agent_output="diff"),
+        {"model": "critic", "backend": "opencode", "target": "target note: {note}"},
+        lambda _m: None,
+    )
+    assert prompts[-1].count("SECRET") == 1
+    assert "target note: SECRET" in prompts[-1]
+    assert "## Operator instructions" not in prompts[-1]
+
+    # pr_review diff containing {note} is not re-expanded by a later {note} replacement.
+    monkeypatch.setattr(
+        pr_review,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": '{"verdict": "approved", "findings": []}'},
+    )
+    pr_review._review_diff(
+        "diff says {note}",
+        _ctx(tmp_path, note="SECRET", pr_number="7"),
+        {"repo": "o/r", "model": "m2"},
+        lambda _m: None,
+    )
+    assert "diff says {note}" in prompts[-1]
+    assert prompts[-1].count("SECRET") == 1
+
+    # pr_review fix: {note} inside findings and diff is not expanded.
+    monkeypatch.setattr(pr_review_fix, "_snapshot_files", lambda ctx, base: {})
+    monkeypatch.setattr(pr_review_fix, "_changed_files", lambda before, after: [])
+    monkeypatch.setattr(pr_review, "_git", lambda *a, **k: "sha")
+    monkeypatch.setattr(pr_review, "push_branch", lambda *a, **k: "push dev")
+    pr_review_fix._fix_round(
+        [{"severity": "high", "text": "bug says {note}"}],
+        "diff says {note}",
+        _ctx(tmp_path, note="SECRET", workdir=str(tmp_path)),
+        {"repo": "o/r", "model": "m2", "backend": "opencode"},
+        lambda _m: None,
+    )
+    assert "bug says {note}" in prompts[-1]
+    assert "diff says {note}" in prompts[-1]
+    assert prompts[-1].count("SECRET") == 1
+
+
+def test_build_ctx_uses_operator_note_fresh_and_preserves_vars_note_on_resume(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from typing import Any
+
+    from fabrikant import engine, engine_setup
+
+    monkeypatch.setattr(engine_setup.config, "SCRATCH_DIR", tmp_path / "scratch")
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: None)
+    spec = {"root": tmp_path, "env": {}, "loops": {"l": {"steps": []}}}
+
+    def _rn(record: dict) -> Any:
+        return SimpleNamespace(
+            spec=spec,
+            project="p",
+            run_id="r1",
+            trigger="manual",
+            record=record,
+            log=SimpleNamespace(event=lambda *a, **k: None),
+            emit=lambda *a, **k: None,
+            worktree=False,
+        )
+
+    # Fresh: an explicit operator note (including "") overrides the display note; None keeps it.
+    assert engine_setup._build_ctx(_rn({"vars": {}}), "l", "DISPLAY", False, None, operator_note="OP")["note"] == "OP"
+    assert engine_setup._build_ctx(_rn({"vars": {}}), "l", "DISPLAY", False, None, operator_note="")["note"] == ""
+    assert engine_setup._build_ctx(_rn({"vars": {}}), "l", "DISPLAY", False, None)["note"] == "DISPLAY"
+
+    # Resume: the persisted operator note (vars['note'], even empty) wins over the display note.
+    assert (
+        engine_setup._build_ctx(_rn({"vars": {"note": "OP"}, "note": "DISPLAY"}), "l", "", True, None)["note"] == "OP"
+    )
+    assert engine_setup._build_ctx(_rn({"vars": {"note": ""}, "note": "DISPLAY"}), "l", "", True, None)["note"] == ""
+    assert engine_setup._build_ctx(_rn({"vars": {}, "note": "LEGACY"}), "l", "", True, None)["note"] == "LEGACY"

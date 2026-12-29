@@ -77,6 +77,7 @@ def test_defaults_and_optional_fields_omitted_in_input():
         (lambda d: d.update(initial_vars=[]), "invalid field 'initial_vars'"),
         (lambda d: d.update(retry_of=1), "invalid field 'retry_of'"),
         (lambda d: d.update(actor=1), "invalid field 'actor'"),
+        (lambda d: d.update(operator_note=1), "invalid field 'operator_note'"),
         (lambda d: d.update(dispatch_id=1), "invalid field 'dispatch_id'"),
         (lambda d: d.update(record_claimed=1), "invalid field 'record_claimed'"),
         (lambda d: d.update(claim_held=1), "invalid field 'claim_held'"),
@@ -119,6 +120,7 @@ def test_rejects_non_dict_initial_vars_at_construction():
         ({"note": 1}, "invalid field 'note'"),
         ({"chain_key": 1}, "invalid field 'chain_key'"),
         ({"actor": 1}, "invalid field 'actor'"),
+        ({"operator_note": 1}, "invalid field 'operator_note'"),
         ({"resume_id": 1}, "invalid field 'resume_id'"),
         ({"dispatch_id": 1}, "invalid field 'dispatch_id'"),
         ({"record_claimed": 1}, "invalid field 'record_claimed'"),
@@ -154,6 +156,30 @@ def test_record_claimed_round_trips_and_is_omitted_when_false():
     assert RunRequest.from_json(request.to_json()).record_claimed is True
     assert "record_claimed" not in _request().to_dict()
     assert RunRequest.from_json(_request().to_json()).record_claimed is False
+
+
+def test_operator_note_round_trips_and_is_omitted_when_none():
+    assert "operator_note" not in _request().to_dict()
+    for value in ("", "operator text"):
+        request = _request(operator_note=value)
+        assert request.to_dict()["operator_note"] == value
+        parsed = RunRequest.from_json(request.to_json())
+        assert parsed == request
+        assert parsed.operator_note == value
+
+
+def test_queued_vars_encode_decode_transports_distinct_operator_note():
+    from fabrikant.runrequest import QUEUED_OPERATOR_NOTE_KEY, decode_queued_vars, encode_queued_vars
+
+    assert encode_queued_vars({"a": "1"}, note="display", operator_note=None) == {"a": "1"}
+    assert encode_queued_vars({"a": "1"}, note="display", operator_note="display") == {"a": "1"}
+    encoded = encode_queued_vars({"a": "1"}, note="display", operator_note="")
+    assert encoded == {"a": "1", QUEUED_OPERATOR_NOTE_KEY: ""}
+    assert decode_queued_vars(encoded) == ({"a": "1"}, "")
+    encoded = encode_queued_vars({QUEUED_OPERATOR_NOTE_KEY: "stale", "a": "1"}, note="display", operator_note="user")
+    assert decode_queued_vars(encoded) == ({"a": "1"}, "user")
+    assert decode_queued_vars(None) == ({}, None)
+    assert decode_queued_vars("not a dict") == ({}, None)
 
 
 def test_claim_held_and_nested_under_round_trip_and_are_omitted_when_default():

@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
+  rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
+  `{note}` itself; `extra_context: false` does not suppress it (#597).
+
 - CI check for dead code paths and Markdown links in accepted, non-superseded ADRs (`scripts/check-adr-links.py`,
   run as an ADR invariant in `tests/test_adr_index.py`); existing dead references on main are listed in
   `scripts/check-adr-links-baseline.txt`, so only new ones fail (#490).

@@ -22,7 +22,7 @@ from .gitops import LeaseHeldError
 from .i18n import t
 from .launcher.port import RunHandle, RunLauncher
 from .runmodel import RunStatus
-from .runrequest import RunRequest
+from .runrequest import RunRequest, decode_queued_vars
 from .runs import RunClaim
 from .runs import lease as run_lease
 from .runstore import STORE, BaseRunStore, PreconditionError, RunStoreError
@@ -88,9 +88,7 @@ class Dispatcher:
         self, record: dict[str, Any], claim: RunClaim, lease_token: str = "", *, resume: bool = False
     ) -> RunRequest:
         """Serializable run request built from a claimed queued record (or an approved resume)."""
-        variables = record.get("queued_vars") or record.get("vars") or {}
-        if not isinstance(variables, dict):
-            variables = {}
+        variables, operator_note = decode_queued_vars(record.get("queued_vars") or record.get("vars"))
         attempt = record.get("attempt")
         run_id = str(record.get("id") or "")
         return RunRequest(
@@ -103,6 +101,7 @@ class Dispatcher:
             retry_of=str(record.get("retry_of") or ""),
             replay_of=str(record.get("replay_of") or ""),
             note=str(record.get("note") or ""),
+            operator_note=operator_note,
             actor=record.get("started_by") or None,
             resume_id=run_id if resume else None,
             chain_key=str(record.get("trigger_key") or ""),
@@ -238,9 +237,8 @@ class Dispatcher:
                     retry_attempts.abort_queued_attempt(record, blocked)
                 self._fail_blocked_record(record, blocked, trigger_origin=trigger_origin)
             return False
-        variables = record.get("queued_vars") or record.get("vars") or None
-        if not isinstance(variables, dict):
-            variables = None
+        claim_vars, _ = decode_queued_vars(record.get("queued_vars") or record.get("vars"))
+        variables = claim_vars or None
         claim = runs.claim_run(project, loop, variables, exclude_run_id=run_id if resume else None)
         if claim is None:
             return False
