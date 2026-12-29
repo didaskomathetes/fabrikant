@@ -18,6 +18,12 @@ from fabrikant.observability import Level
 from fabrikant.specschema import unknown_keys
 
 
+@pytest.fixture(autouse=True)
+def _egress_proxy_running(monkeypatch):
+    """Step tests mock the sandbox runtime; the egress preflight is covered in test_egress_ensure.py."""
+    monkeypatch.setattr("fabrikant.egress.ensure_running", lambda *a, **k: "running")
+
+
 def _write_lines(path, *entries):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as f:

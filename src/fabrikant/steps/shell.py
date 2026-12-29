@@ -68,13 +68,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import cancellation, config, hosting, pushpolicy, sandbox, step_artifacts
+from .. import cancellation, config, egress, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..envvars import RUN_ID_ENV
 from ..excerpt import cap_output, failure_reason
 from ..execution.port import ExecutionRequest
-from ..execution.registry import runtime_for
+from ..execution.registry import configured_runtime, runtime_for
 from ..execution.runner import run as run_execution
 from ..failures import classify_exit_code, failed, is_signal_exit, parse_kind
 from ..gitops import (
@@ -512,6 +512,13 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
         return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="placeholder-env-clash")
     workdir = step_workdir(ctx, step)
     sandboxed = _use_sandbox(step, emit)
+    if sandboxed and configured_runtime() in egress.LOCAL_RUNTIMES:
+        try:
+            egress.ensure_running(egress.AGENT_PROFILE)
+        except egress.EgressProxyError as e:
+            msg = t("steps.shell.sandbox_failed", error=e)
+            emit(f"  ERROR: {msg}")
+            return failed(msg, FailureKind.ENVIRONMENT, exit_code=1, output="", reason="egress-proxy")
     role = str(step.get("github_identity") or "").strip()
     # Worktree-first only in the sandbox and only without a token: otherwise the trusted spec-directory
     # helper must run, not a same-named script the PR under test ships (it would get the token).

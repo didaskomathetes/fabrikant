@@ -17,13 +17,14 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any
 
-from .. import cancellation, hosting, metrics, pushpolicy, sandbox
+from .. import cancellation, egress, hosting, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
 from ..connections import InvalidConnection
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
+from ..execution.registry import configured_runtime
 from ..failures import (
     ConfigError,
     failed,
@@ -1008,6 +1009,12 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
     if (config_failure := _validate_agent_backend_config(backend_name, endpoint, model)) is not None:
         return config_failure
+    if sandbox.sandbox_enabled() and configured_runtime() in egress.LOCAL_RUNTIMES:
+        try:
+            egress.ensure_running(egress.AGENT_PROFILE)
+        except egress.EgressProxyError as e:
+            emit(f"  ERROR: {e}")
+            return failed(str(e), FailureKind.ENVIRONMENT)
     try:
         be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
     except InvalidConnection as e:

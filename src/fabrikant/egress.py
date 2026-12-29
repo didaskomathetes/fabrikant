@@ -27,6 +27,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from . import config, metrics
@@ -124,6 +125,8 @@ DEFAULT_IMAGE = "vimagick/tinyproxy@sha256:72b441b95ee1e641af948f68f09492f9f795e
 DOCKER_TIMEOUT = 60  # s, per docker call
 READY_TIMEOUT = 15.0  # s, how long `start` waits for the proxy port
 READY_POLL_INTERVAL = 0.25  # s
+#: Local sandbox runtimes whose egress proxy lives on the host (:func:`ensure_running`).
+LOCAL_RUNTIMES = ("docker", "podman")
 
 # Real Tinyproxy log format (1.11): the source IP is in the "Connect" line, the domain in the
 # "refused" line; both are linked via the file descriptor of the "Request" line.
@@ -251,13 +254,7 @@ class EgressConfig:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, profile: ProxyProfile = AGENT_PROFILE) -> EgressConfig:
         env = os.environ if env is None else env
-        raw_port = env.get(profile.port_var, "") or str(profile.port)
-        try:
-            port = int(raw_port)
-        except ValueError:
-            raise RuntimeError(t("egress.must_be_a_number_currently", v1=profile.port_var, raw_port=raw_port)) from None
-        if not 1 <= port <= 65535:
-            raise RuntimeError(t("egress.outside_1_65535_currently", v1=profile.port_var, port=port))
+        port = _configured_port(env, profile)
         sandbox_subnet = env.get(profile.sandbox_subnet_var, "") or profile.sandbox_subnet
         cfg = cls(
             port=port,
@@ -315,6 +312,18 @@ def chat_mcp_host(env: Mapping[str, str] | None = None) -> str:
     """Host of `FABRIKANT_CHAT_MCP_URL` ("" when unset): the chat proxy lets its containers reach it."""
     env = os.environ if env is None else env
     return (urlsplit(env.get(CHAT_MCP_URL_VAR, "").strip()).hostname or "").lower()
+
+
+def _configured_port(env: Mapping[str, str], profile: ProxyProfile) -> int:
+    """Validated host port of ``profile``'s proxy from ``env`` (cheap: no allowlist/file loading)."""
+    raw_port = env.get(profile.port_var, "") or str(profile.port)
+    try:
+        port = int(raw_port)
+    except ValueError:
+        raise RuntimeError(t("egress.must_be_a_number_currently", v1=profile.port_var, raw_port=raw_port)) from None
+    if not 1 <= port <= 65535:
+        raise RuntimeError(t("egress.outside_1_65535_currently", v1=profile.port_var, port=port))
+    return port
 
 
 def _validated_subnet(var: str, value: str) -> str:
@@ -816,6 +825,85 @@ def stop(profile: ProxyProfile = AGENT_PROFILE) -> None:
 def is_running(profile: ProxyProfile = AGENT_PROFILE) -> bool:
     r = _docker("inspect", "-f", "{{.State.Running}}", profile.container)
     return r.returncode == 0 and r.stdout.strip() == "true"
+
+
+class EgressProxyError(RuntimeError):
+    """The local egress proxy is down and could not be ensured (step failure class ``environment``)."""
+
+
+@dataclass(frozen=True)
+class ProxyState:
+    """Cheap local health snapshot of one egress proxy: container state and published port."""
+
+    profile: str
+    container: str
+    port: int
+    running: bool
+    port_open: bool
+    error: str = ""
+
+    @property
+    def healthy(self) -> bool:
+        return self.running and self.port_open and not self.error
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "profile": self.profile,
+            "container": self.container,
+            "port": self.port,
+            "running": self.running,
+            "port_open": self.port_open,
+            "ok": self.healthy,
+            "error": self.error,
+        }
+
+
+def proxy_state(profile: ProxyProfile = AGENT_PROFILE, env: Mapping[str, str] | None = None) -> ProxyState:
+    """Cheap check: is ``profile``'s proxy container running and does its loopback port answer?"""
+    env = os.environ if env is None else env
+    try:
+        port = _configured_port(env, profile)
+    except RuntimeError as e:
+        return ProxyState(profile.name, profile.container, 0, False, False, str(e))
+    error = ""
+    try:
+        running = is_running(profile)
+    except RuntimeError as e:
+        running, error = False, str(e)
+    port_open = False if error else _port_open(port)
+    return ProxyState(profile.name, profile.container, port, running, port_open, error)
+
+
+def proxy_states(env: Mapping[str, str] | None = None) -> dict[str, ProxyState]:
+    """Local proxy states by profile: the agent proxy and, when configured, the chat proxy."""
+    profiles = [AGENT_PROFILE] + ([CHAT_PROFILE] if chat_proxy_wanted(env) else [])
+    return {profile.name: proxy_state(profile, env) for profile in profiles}
+
+
+def health(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Health payload of the local egress proxies (``/api/health``): ``ok`` only when all answer."""
+    states = proxy_states(env)
+    ok = all(state.healthy for state in states.values())
+    return {"ok": ok, "degraded": not ok, "proxies": {name: state.to_dict() for name, state in states.items()}}
+
+
+def ensure_running(profile: ProxyProfile = AGENT_PROFILE, env: Mapping[str, str] | None = None) -> str:
+    """Make sure ``profile``'s proxy is running and answers; never recreate a running one.
+
+    Returns ``"running"`` when the proxy is healthy, ``"started"`` after one start attempt. Otherwise
+    raises :class:`EgressProxyError` with a clear cause (the step fails ``environment``)."""
+    state = proxy_state(profile, env)
+    if state.healthy:
+        return "running"
+    if state.running:
+        raise EgressProxyError(
+            t("egress.proxy_not_answering", v1=profile.container, v2=state.port, v3=state.error or "port closed")
+        )
+    try:
+        start(EgressConfig.from_env(env=env, profile=profile))
+    except (RuntimeError, OSError) as e:
+        raise EgressProxyError(t("egress.proxy_not_running", v1=profile.container, v2=e)) from e
+    return "started"
 
 
 def _filter_patterns(text: str) -> set[str]:
