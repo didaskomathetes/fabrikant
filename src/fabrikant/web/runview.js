@@ -214,10 +214,24 @@ function parseEventData(data) {
 // Fold the flat, chronological event list into ordered render blocks. Steps are
 // sequential, so agent events attach to the currently open step; run_start /
 // run_end / approval / warning become standalone timeline entries.
+const TRACE_TERMINAL_RUN_STATUSES = new Set(["pass", "fail", "error", "rejected", "canceled"]);
+
+function settleRunningTraceSteps(blocks, status) {
+  for (const b of blocks) if (b.type === "step" && b.status === "running") b.status = status;
+}
+
 function buildTraceBlocks(events) {
   const blocks = [];
   let cur = null; // currently open step block
   const openStep = (name, type) => {
+    // Agent events can precede the step's own record (extra records are logged at step end):
+    // reuse the running block of that name instead of opening a duplicate.
+    const existing = blocks.find((b) => b.type === "step" && b.name === name && b.status === "running");
+    if (existing) {
+      if (!existing.stepType && type) existing.stepType = type;
+      cur = existing;
+      return existing;
+    }
     cur = { type: "step", name, stepType: type || "", status: "running", durationS: null, usage: null, events: [] };
     blocks.push(cur);
     return cur;
@@ -231,19 +245,22 @@ function buildTraceBlocks(events) {
     } else if (kind === "step_start") {
       openStep(ev.step_name, ev.step_type);
     } else if (kind === "step_done") {
-      const b = cur && cur.name === ev.step_name ? cur : openStep(ev.step_name, ev.step_type);
+      const b = openStep(ev.step_name, ev.step_type);
       b.status = ev.status || "pass";
       b.durationS = d.duration_s ?? null;
       b.usage = d.usage ?? null;
     } else if (kind === "prompt" || kind === "tool_call" || kind === "message") {
-      if (!cur || cur.name !== ev.step_name) openStep(ev.step_name, ev.step_type || "agent");
-      cur.events.push({ role: kind, ts: ev.ts, text: d.text ?? "", tool: d.tool ?? null });
+      const fallback = !ev.step_name || ev.step_name === "agent";
+      const b = fallback && cur && cur.status === "running" ? cur : openStep(ev.step_name || "agent", ev.step_type || "agent");
+      b.events.push({ role: kind, ts: ev.ts, text: d.text ?? "", tool: d.tool ?? null });
     } else if (kind === "approval") {
+      settleRunningTraceSteps(blocks, "waiting");
       blocks.push({ type: "approval", ts: ev.ts, data: d });
       cur = null;
     } else if (kind === "warning") {
       blocks.push({ type: "warning", ts: ev.ts, data: d });
     } else if (kind === "run_end") {
+      settleRunningTraceSteps(blocks, ev.status || "fail");
       blocks.push({ type: "run_end", status: ev.status, ts: ev.ts });
       cur = null;
     }
@@ -342,7 +359,8 @@ function traceArtifacts(artifacts) {
 let pendingTraceStep = null;
 
 function focusTraceStep(name) {
-  const step = [...document.querySelectorAll("#runlog .trace-step")].find((el) => el.dataset.step === name);
+  // Duplicate step names (resumed steps): the last block has the final result.
+  const step = [...document.querySelectorAll("#runlog .trace-step")].filter((el) => el.dataset.step === name).at(-1);
   if (!step) return;
   step.open = true;
   step.scrollIntoView({ block: "start" });
@@ -370,6 +388,8 @@ async function loadTrace(box) {
   }
   if (runTab !== "trace" || !runPanelRec || runPanelRec.id !== id) return; // Tab/Run changed
   const blocks = buildTraceBlocks(data.events || []);
+  // A dead process has no run_end: settle still-running steps from the record's terminal status.
+  if (TRACE_TERMINAL_RUN_STATUSES.has(runPanelRec.status)) settleRunningTraceSteps(blocks, runPanelRec.status);
   const artifacts = data.artifacts || [];
   if (!blocks.length && !artifacts.length) {
     list.innerHTML = `<div style="color:var(--dim)">${esc(t("run.noTrace"))}</div>`;

@@ -380,6 +380,8 @@ def _fix_round(
         fix_step = _pr()._fix_step(ctx, step)
     except connections.InvalidConnection as e:
         return _pr().failed(str(e), _pr().FailureKind.ENVIRONMENT)
+    if extra_name is not None:
+        fix_step = {**fix_step, "name": extra_name}
     base = ctx["workdir"]
     before = _snapshot_files(ctx, base)
     head_before = _pr()._git(ctx, base, "rev-parse", "HEAD")

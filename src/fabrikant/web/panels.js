@@ -772,6 +772,9 @@ $("#graphctx").addEventListener("click", onGraphCtxClick);
 $("#schedpanel").addEventListener("click", onSchedClick);
 $("#inbox").addEventListener("click", onInboxClick);
 $("#runlog").addEventListener("click", (e) => {
+  if (e.target.closest(".rsoutput")) return; // let output text be clicked/selected
+  const selection = window.getSelection();
+  if (selection && !selection.isCollapsed) return;
   const el = e.target.closest("[data-trace-step]");
   if (el) openTraceStep(el.dataset.traceStep);
 });
