@@ -746,7 +746,7 @@ class Cluster:
         worker = threading.Thread(target=read, name="fabrikant-cgroup-diagnostics", daemon=True)
         worker.start()
         worker.join(DIAGNOSTICS_TIMEOUT_S)
-        return result if result and not worker.is_alive() else []
+        return list(result)
 
     def _read_memory_events(self, name: str) -> str:
         """Read the container's cgroup v2 ``memory.events`` over a bounded exec; raises on any failure."""

@@ -1237,6 +1237,20 @@ def test_pod_diagnostics_without_positive_oom_kill_leaves_status_unchanged(strea
     assert text == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
 
 
+def test_pod_diagnostics_keeps_oom_kill_when_usage_read_hangs(monkeypatch):
+    """A slow usage sample never costs the already-read oom_kill evidence."""
+    kube = _diag_cluster(_FakeExec(b"oom_kill 2\n"))
+    release = threading.Event()
+    kube.pod_cgroup = lambda name: release.wait(1.0) and {}  # type: ignore[method-assign]
+    monkeypatch.setattr(cluster, "DIAGNOSTICS_TIMEOUT_S", 0.05)
+    started = time.monotonic()
+    text = kube.pod_diagnostics("p")
+    elapsed = time.monotonic() - started
+    release.set()
+    assert elapsed < 1.0
+    assert "oom_kill=2: the kernel killed 2 processes in this container for memory" in text
+
+
 def test_pod_diagnostics_survives_failed_or_hanging_oom_read(monkeypatch):
     failed = _diag_cluster(exec_error=cluster.ClusterError("no such container")).pod_diagnostics("p")
     assert failed == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
