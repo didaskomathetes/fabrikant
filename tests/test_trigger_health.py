@@ -1,6 +1,7 @@
 """Trigger health: rejected credentials degrade the project, alert once, recover on success."""
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -162,8 +163,10 @@ def test_401_degrades_once_and_logs_trigger_repo_status(monkeypatch, logs):
     assert "on_issue" in out and "o/r" in out and "401" in out
 
     # The second failed poll is still in the same outage: no duplicate state.
+    # `updated_at` moves on with each failure (whole seconds), the rest stays.
     _check(monkeypatch, provider)
-    assert trigger_health.entries("p") == degraded
+    again = trigger_health.entries("p")
+    assert [replace(o, updated_at="") for o in again] == [replace(outage, updated_at="")]
 
 
 def test_pr_trigger_degrades_and_recovers(monkeypatch):
