@@ -1054,8 +1054,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar(
         "FABRIKANT_K8S_POD_METRICS",
         _X,
-        "Kubernetes runtime: sample step-pod CPU/memory from `pods.metrics.k8s.io` (needs the steps chart's "
-        "`metrics.enabled=true` grant); off preserves the existing behaviour",
+        "Kubernetes runtime: add CPU/memory samples of step pods from `pods.metrics.k8s.io` (needs the "
+        "steps chart's `metrics.enabled=true` grant); cgroup `cpu.stat`/`memory.peak` sampling runs either way",
         "`false`",
     ),
     EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),

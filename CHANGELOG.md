@@ -64,7 +64,7 @@ All notable changes to fabrikant are documented here. The format follows
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
 - The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
-- Kubernetes sandbox failure diagnostics now also report a positive cgroup v2 `memory.events` `oom_kill` count, read over a bounded, best-effort exec before the pod is deleted; this covers an OOM kill of only the agent CLI while the container's hold loop keeps running (#513).
+- Kubernetes sandbox sessions now sample their cgroup v2 `cpu.stat` and `memory.peak` over bounded, best-effort execs while they run (storing exact CPU seconds and peak memory with the step's resources), and failure diagnostics also report a positive `memory.events` `oom_kill` count and the sampled cgroup usage before the pod is deleted; this covers an OOM kill of only the agent CLI while the container's hold loop keeps running (#513).
 
 ### Breaking changes
 

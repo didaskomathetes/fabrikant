@@ -51,6 +51,19 @@ def test_sampler_aggregates_peak_and_average():
     )
 
 
+def test_sampler_uses_cumulative_cpu_and_peak_memory():
+    now = [0.0]
+    source = FakeSource(
+        ResourceSample(cpu_seconds=1.0, memory_peak_bytes=100),
+        ResourceSample(cpu_seconds=3.0, memory_peak_bytes=300),
+    )
+    sampler = ResourceSampler(source, "pod", interval=10.0, clock=lambda: now[0])
+    sampler.sample()
+    now[0] = 2.0
+    sampler.sample()
+    assert sampler.result() == StepResources(cpu_seconds=3.0, cpu_peak_cores=1.0, memory_peak_bytes=300)
+
+
 def test_startup_and_outages_are_not_counted_as_cpu_time():
     now = [0.0]
     sampler = ResourceSampler(
@@ -117,6 +130,44 @@ def test_quantities():
     assert step_resources.parse_memory_bytes("bad") is None
 
 
+def test_memory_peak_parsing():
+    assert step_resources.parse_memory_peak("1048576\n") == 1048576
+    for text in (None, "", "  ", "-1", "1.5", "100\n200", "x"):
+        assert step_resources.parse_memory_peak(text) is None
+
+
+class CgroupReader:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def pod_cgroup(self, name):
+        return self.payload
+
+
+def test_cgroup_source_reads_cpu_and_memory_peak():
+    reader = CgroupReader({"cpu.stat": "usage_usec 2500000\n", "memory.peak": "1048576\n"})
+    assert step_resources.CgroupMetricsSource(reader).sample("pod") == ResourceSample(
+        cpu_seconds=2.5, memory_peak_bytes=1048576
+    )
+    for payload in ({}, {"cpu.stat": "bad"}, {"memory.peak": "bad"}, None):
+        assert step_resources.CgroupMetricsSource(CgroupReader(payload)).sample("pod") is None
+
+
+def test_composite_source_merges_and_ignores_broken_sources():
+    class CgroupReaderOnly:
+        def pod_cgroup(self, name):
+            return {"cpu.stat": "usage_usec 2000000\n", "memory.peak": "4096\n"}
+
+    metrics = _source({"containers": [{"name": "sandbox", "usage": {"cpu": "250m", "memory": "1Mi"}}]})
+    source = step_resources.CompositeMetricsSource(
+        BrokenSource(), step_resources.CgroupMetricsSource(CgroupReaderOnly()), metrics
+    )
+    assert source.sample("pod") == ResourceSample(
+        cpu_cores=0.25, memory_bytes=1024**2, cpu_seconds=2.0, memory_peak_bytes=4096
+    )
+    assert step_resources.CompositeMetricsSource(BrokenSource()).sample("pod") is None
+
+
 # ---------------------------------------------------------------- merge and stored form
 def test_merge_adds_cpu_keeps_peaks_and_weights_the_average():
     left = StepResources(1.0, 2.0, 100.0, 10, 1)
@@ -159,14 +210,40 @@ def test_runtime_adds_the_session_to_the_step_after_deleting_the_pod(monkeypatch
     assert usage.total().memory_peak_bytes == 5
 
 
-def test_nothing_is_sampled_without_the_setting_or_outside_a_step(monkeypatch):
+def test_sampler_starts_without_pod_metrics_setting_and_not_outside_a_step(monkeypatch):
+    class _CgroupCluster:
+        def pod_cgroup(self, name):
+            return {}
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _CgroupCluster())
     rt, _ = _runtime(monkeypatch)
     with collect_usage("build"):
         rt.start(_request())
-    assert not rt._samplers
+    assert rt._samplers["sess"].sampler is not None
+    rt._samplers["sess"].sampler.signal_stop()
     rt, _ = _runtime(monkeypatch, FakeSource(None))
     rt.start(_request())
     assert not rt._samplers
+
+
+def test_runtime_samples_cgroup_usage_for_an_agent_session_by_default(monkeypatch):
+    class _CgroupCluster:
+        def pod_cgroup(self, name):
+            assert name == runtime.pod_name("sess")
+            return {"cpu.stat": "usage_usec 2500000\n", "memory.peak": "1048576\n"}
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _CgroupCluster())
+    rt, calls = _runtime(monkeypatch)
+    with collect_usage("build") as usage:
+        rt.start(_request())
+    sampler = rt._samplers["sess"].sampler
+    sampler.sample()
+    stop = sampler.stop
+    monkeypatch.setattr(ResourceSampler, "stop", lambda self: calls.append("collect") or stop())
+    rt.stop("sess")
+    assert calls == ["delete", "collect"]
+    assert usage.total().cpu_seconds == 2.5
+    assert usage.total().memory_peak_bytes == 1048576
 
 
 def test_sampling_problems_never_fail_an_execution(monkeypatch, caplog):

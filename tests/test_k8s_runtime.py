@@ -1177,6 +1177,51 @@ def test_pod_diagnostics_names_positive_oom_kill():
     assert stream.closed
 
 
+def test_pod_diagnostics_reports_sampled_cgroup_usage():
+    """The short peak before a CLI-only OOM kill is kept by memory.peak and reported before deletion."""
+    kube = _diag_cluster(_FakeExec(b"oom_kill 1\n"))
+    kube.pod_cgroup = lambda name: {  # type: ignore[method-assign]
+        "cpu.stat": "usage_usec 2500000\n",
+        "memory.peak": "536870912\n",
+    }
+    text = kube.pod_diagnostics("p")
+    assert "cgroup usage: cpu_seconds=2.5 memory_peak_bytes=536870912" in text
+
+
+def test_pod_cgroup_reads_cpu_and_memory_peak_with_bounded_exec():
+    calls: list[tuple[list[str], float]] = []
+
+    def fake_exec(name, container, command, *, timeout, stdin=False):
+        calls.append((command, timeout))
+        if command[-1].endswith("/cpu.stat"):
+            return _FakeExec(b"usage_usec 1500000\n")
+        return _FakeExec(b"1048576\n")
+
+    kube = _bound(NS())
+    kube._exec_private = fake_exec  # type: ignore[method-assign]
+    assert kube.pod_cgroup("p") == {
+        "cpu.stat": "usage_usec 1500000\n",
+        "memory.peak": "1048576\n",
+    }
+    assert calls == [
+        (["cat", "/sys/fs/cgroup/cpu.stat"], cluster._CGROUP_READ_TIMEOUT_S),
+        (["cat", "/sys/fs/cgroup/memory.peak"], cluster._CGROUP_READ_TIMEOUT_S),
+    ]
+
+
+def test_pod_cgroup_omits_failed_files_without_raising():
+    kube = _bound(NS())
+
+    def failed(*args, **kw):
+        raise cluster.ClusterError("exec lost")
+
+    kube._exec_private = failed  # type: ignore[method-assign]
+    assert kube.pod_cgroup("p") == {}
+
+    kube._exec_private = lambda *args, **kw: _FakeExec(b"2048\n", code=1 if "cpu.stat" in args[2][-1] else 0)  # type: ignore[method-assign]
+    assert kube.pod_cgroup("p") == {"memory.peak": "2048\n"}
+
+
 @pytest.mark.parametrize(
     "stream",
     [
