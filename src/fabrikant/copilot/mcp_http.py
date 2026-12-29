@@ -103,11 +103,18 @@ def endpoint_url() -> str:
 def cli_unavailable_reason(*, with_tools: bool) -> str:
     """Why a CLI provider cannot answer in the chat ("" if it can): the chat runs a CLI only in the sandbox, on a
     runtime with the chat egress profile (ADR 0078, "Chat copilot", 4); with tools also with the endpoint's own
-    listener and its URL configured."""
+    listener and its URL configured. On Docker the chat egress profile is deployed only when the chat proxy is
+    wanted (``FABRIKANT_CHAT_MCP_URL`` is set), so without it the chat network never exists."""
     if not sandbox.sandbox_enabled():
         return t("copilot.cli_needs_sandbox", var=sandbox.ENABLE_VAR)
     if (runtime := execution_registry.configured_runtime()) not in CHAT_RUNTIMES:
         return t("copilot.cli_runtime_unsupported", runtime=runtime)
+    if runtime == execution_registry.DEFAULT_RUNTIME and not egress.chat_proxy_wanted():
+        return t(
+            "copilot.cli_needs_chat_egress",
+            listen_var=LISTEN_VAR,
+            url_var=egress.CHAT_MCP_URL_VAR,
+        )
     if with_tools and not listen_address():
         return t("copilot.cli_needs_listener", var=LISTEN_VAR)
     if with_tools and not endpoint_url():

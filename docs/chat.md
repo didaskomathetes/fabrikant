@@ -115,6 +115,10 @@ old `apply <project>` command and the yaml proposals in answers are gone.
 In the chat a CLI provider always runs in the sandbox (ADR 0054), in an empty throwaway repository that is removed
 afterwards — with or without tools. Without the sandbox it is refused with a message, never run on the host. It
 needs `FABRIKANT_SANDBOX=1` and a runtime with a chat egress profile; for tools also the MCP listener.
+On Docker `fabrikant egress start` creates the chat network and proxy only when `FABRIKANT_CHAT_MCP_URL` is set
+(which needs authentication), so without that profile a CLI provider is refused with a message naming the setup:
+sign in (`FABRIKANT_AUTH=local` or `oidc`), set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
+`fabrikant egress start`.
 
 **The MCP listener.** `FABRIKANT_CHAT_MCP_LISTEN=host:port` starts a listener of its own that serves only
 `POST /api/chat/mcp` and accepts only chat tokens; `FABRIKANT_CHAT_MCP_URL` is its URL as the chat containers reach

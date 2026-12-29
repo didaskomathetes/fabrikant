@@ -28,6 +28,7 @@ from fabrikant import auth, chat, llm, llm_cli, sandbox
 from fabrikant.copilot import fncall, mcp_http, tools
 from fabrikant.copilot import scope as copilot_scope
 from fabrikant.decisions import service as decisions
+from fabrikant.execution import registry as execution_registry
 from fabrikant.secrets import MASKED_VALUE
 
 SECRET = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
@@ -510,8 +511,29 @@ def test_cli_provider_with_tools_needs_the_listener_and_its_url(cli_provider, pr
     assert missing in chat._chat("hi", tool_user=OPERATOR)
 
 
+def test_cli_provider_without_a_login_names_the_chat_egress_fix(cli_provider, project, monkeypatch):
+    """Without the MCP URL Docker never creates the chat network; the reply names the fix, not the runtime error."""
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setattr(llm_cli, "complete", lambda *a, **k: pytest.fail("must not run"))
+
+    reply = chat._chat("hi")
+    assert "FABRIKANT_AUTH" in reply
+    assert mcp_http.LISTEN_VAR in reply and "FABRIKANT_CHAT_MCP_URL" in reply
+    assert "fabrikant egress start" in reply
+
+    # A tool request without the URL is refused with the same fix, not only "URL not set".
+    assert chat._chat("hi", tool_user=OPERATOR).count("fabrikant egress start") == 1
+
+
+def test_cli_provider_chat_egress_check_is_docker_only(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(execution_registry.RUNTIME_VAR, execution_registry.KUBERNETES_RUNTIME)
+    assert mcp_http.cli_unavailable_reason(with_tools=False) == ""
+
+
 def test_cli_provider_without_a_login_runs_sandboxed_without_tools(cli_provider, project, monkeypatch):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", "http://host.docker.internal:8766")
     seen = {}
 
     def stand_in(cli, model, system, user, timeout, cancel_event=None, **kw):
@@ -534,6 +556,7 @@ def test_opencode_chat_degrades_to_no_tools_for_a_logged_in_user(project, monkey
     monkeypatch.setenv("FABRIKANT_LLM_OC_MODEL", "m")
     llm.reset_cache()
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", "http://host.docker.internal:8766")
     seen = {}
     minted = []
     monkeypatch.setattr(copilot_scope, "mint", lambda *a, **k: minted.append(a) or "t")
@@ -577,6 +600,7 @@ def test_cli_provider_reaches_the_tools_with_its_users_token(cli_provider, proje
 
 def test_one_user_cannot_churn_chat_sandboxes(cli_provider, project, monkeypatch):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv("FABRIKANT_CHAT_MCP_URL", "http://host.docker.internal:8766")
     monkeypatch.setattr(chat, "CLI_CHATS_PER_USER", 1)
     inner = []
 
