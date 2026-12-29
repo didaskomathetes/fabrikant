@@ -104,8 +104,9 @@ All notable changes to fabrikant are documented here. The format follows
     `retry:` block of the loop or project replaces the default, and loops with a cron trigger get none
     ([docs/templates.md](docs/templates.md#default-retry-policy), #68).
   - `auth_mode` for a `claude_code` secret (`api_key` or `subscription`), on a connection or next to a step's
-    `password`: without it the secret stays unused and the server's Claude login applies, as before. From 0.6.0 a
-    secret without it is an error (#878).
+    `password`: without it the secret stays unused and the server's Claude login applies, as before. A step whose
+    `password` has no mode uses its connection's secret instead, if that has one. From 0.6.0 a secret without a mode
+    is an error (#878).
 
 ### Fixed
 

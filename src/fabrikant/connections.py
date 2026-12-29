@@ -99,7 +99,8 @@ def validate_claude_auth(secret: str, auth_mode: Any, *, subject: str, required:
     password) and names the ``auth_mode`` setting, never the secret or a submitted mode value.
 
     ``required=False``: a secret without a mode gives ``None`` and a logged warning. The caller must then not use
-    the secret; the step runs on the server's Claude login, as before the mode existed (an error from 0.6.0)."""
+    the secret: a step password falls back to the connection's secret if that has a mode; otherwise the step runs on
+    the server's Claude login, as before the mode existed (an error from 0.6.0)."""
     try:
         mode = parse_auth_mode(auth_mode)
     except InvalidConnection:
