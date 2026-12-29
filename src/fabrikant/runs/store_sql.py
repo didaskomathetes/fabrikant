@@ -1105,25 +1105,72 @@ class SqlRunStore(BaseRunStore):
             conn.execute(delete(branch_artifacts).where(where))
 
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
-    def runlog_append(self, project: str, run_id: str, data: bytes, *, chunk_bytes: int, max_bytes: int) -> int:
+    @staticmethod
+    def _runlog_payload(seed: bytes | None, data: bytes, created: bool, max_bytes: int) -> bytes:
+        """Bytes to append: the capped seed plus ``data`` only on the head-creating append."""
+        if not created or not seed:
+            return data
+        return seed[:max_bytes] + data
+
+    @staticmethod
+    def _runlog_coalesce_tail(conn: Connection, run_id: str, seq: int, chunk_bytes: int, payload: bytes) -> int:
+        """Merge the payload's prefix into the tail chunk while it has room; returns bytes taken."""
+        tail = (
+            conn.execute(
+                select(run_log_chunks.c.data)
+                .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+                .with_for_update()
+            )
+            .scalars()
+            .first()
+        )
+        if tail is None:
+            return 0
+        tail_data = bytes(tail)
+        room = chunk_bytes - len(tail_data)
+        if room <= 0:
+            return 0
+        take = min(room, len(payload))
+        conn.execute(
+            update(run_log_chunks)
+            .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+            .values(data=tail_data + payload[:take])
+        )
+        return take
+
+    def runlog_append(
+        self,
+        project: str,
+        run_id: str,
+        data: bytes,
+        *,
+        chunk_bytes: int,
+        max_bytes: int,
+        seed: bytes | None = None,
+    ) -> int:
         """Append ``data`` to the run's log, serialised on its head row; returns the new total byte size.
 
         One transaction: ``INSERT … ON CONFLICT DO NOTHING`` creates the head (two concurrent first
         appends cannot both insert — the loser waits, then locks the winner's row below), then
         ``SELECT … FOR UPDATE`` serialises every append. The size cap is checked under that lock, so
-        concurrent appends cannot both pass it. Appends coalesce into the tail chunk while it is below
-        ``chunk_bytes`` — a log line does not become a row — and each new chunk stores its byte
-        ``start_offset``. A head stored under another project is the caller's error
-        (:class:`RunStoreError`); beyond the cap nothing lands (:class:`RunLogTooLargeError`)."""
+        concurrent appends cannot both pass it. ``seed`` (legacy file bytes, truncated to ``max_bytes``)
+        is written before ``data`` only by the append that actually created the head, so concurrent
+        first appends import it exactly once; an existing head never seeds. Appends coalesce into the
+        tail chunk while it is below ``chunk_bytes`` — a log line does not become a row — and each new
+        chunk stores its byte ``start_offset``. A head stored under another project is the caller's
+        error (:class:`RunStoreError`); beyond the cap nothing lands (:class:`RunLogTooLargeError`)."""
         if chunk_bytes <= 0:
             raise RunStoreError(f"chunk_bytes must be positive, not {chunk_bytes}")
         with self.write_tx() as conn:
             dialect_insert = postgresql_insert if conn.dialect.name == "postgresql" else sqlite_insert
-            conn.execute(
+            # RETURNING instead of ``rowcount``: psycopg reports -1 for an INSERT ... ON CONFLICT.
+            inserted = conn.execute(
                 dialect_insert(run_log_heads)
                 .values(run_id=run_id, project=project, next_seq=0, size=0)
                 .on_conflict_do_nothing()
+                .returning(run_log_heads.c.run_id)
             )
+            created = inserted.first() is not None
             head = (
                 conn.execute(select(run_log_heads).where(run_log_heads.c.run_id == run_id).with_for_update())
                 .mappings()
@@ -1134,40 +1181,20 @@ class SqlRunStore(BaseRunStore):
             if head["project"] != project:
                 raise RunStoreError(f"run {run_id} logged under project {head['project']!r}, not {project!r}")
             seq, size = int(head["next_seq"]), int(head["size"])
-            if size + len(data) > max_bytes:
-                raise RunLogTooLargeError(size + len(data), max_bytes)
-            if not data:
+            payload = self._runlog_payload(seed, data, created, max_bytes)
+            if size + len(payload) > max_bytes:
+                raise RunLogTooLargeError(size + len(payload), max_bytes)
+            if not payload:
                 return size
-            pos = 0
-            if seq > 0:  # coalesce into the tail chunk under the head lock
-                tail = (
-                    conn.execute(
-                        select(run_log_chunks.c.data)
-                        .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
-                        .with_for_update()
-                    )
-                    .scalars()
-                    .first()
-                )
-                if tail is not None:
-                    tail_data = bytes(tail)
-                    room = chunk_bytes - len(tail_data)
-                    if room > 0:
-                        take = min(room, len(data))
-                        conn.execute(
-                            update(run_log_chunks)
-                            .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
-                            .values(data=tail_data + data[:take])
-                        )
-                        pos = take
+            pos = self._runlog_coalesce_tail(conn, run_id, seq, chunk_bytes, payload) if seq > 0 else 0
             rows = []
-            while pos < len(data):
-                piece = data[pos : pos + chunk_bytes]
+            while pos < len(payload):
+                piece = payload[pos : pos + chunk_bytes]
                 rows.append({"run_id": run_id, "seq": seq + len(rows), "start_offset": size + pos, "data": piece})
                 pos += len(piece)
             if rows:
                 conn.execute(insert(run_log_chunks), rows)
-            size += len(data)
+            size += len(payload)
             conn.execute(
                 update(run_log_heads)
                 .where(run_log_heads.c.run_id == run_id)

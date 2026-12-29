@@ -860,13 +860,16 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_RUN_LOG_STORE",
         _R,
         "Store of the run logs (ADR 0083): `file` (files next to the run store) or `database` (chunks in the run "
-        "store); an installation setting, never a spec's",
+        "store); an installation setting, never a spec's. With `database`, a run without a database log falls "
+        "back to its legacy file at the `file` store location (where the file is reachable), and its first "
+        "append seeds the database from that file once (#533)",
         "`database` on Kubernetes, else `file`",
     ),
     EnvVar(
         "FABRIKANT_RUN_LOG_DIR",
         _R,
-        "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts)",
+        "Root of the `file` run log store (on Kubernetes: a ReadWriteMany volume every run job mounts); also the "
+        "legacy-file fallback location under the `database` store",
         "the runs directory",
     ),
     EnvVar(

@@ -8,6 +8,8 @@ streaming and ``get_run_log`` read through the port, so they are exercised again
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from helpers import put_run
 
@@ -249,3 +251,149 @@ def test_stream_reconnect_offset_through_the_port(log):
     joined = "".join(events)
     assert '"text": "c\\n"' in joined
     assert '"text": "a' not in joined
+
+
+# ---------------------------------------------------------------- legacy file fallback and seeding
+def test_database_store_falls_back_to_legacy_file(runs_dir, monkeypatch):
+    legacy = runlog.FileRunLogStore()
+    legacy.append_text(PROJECT, RID, "legacy one\nlegacy two\n")
+    monkeypatch.setenv(runlog.STORE_ENV, "database")
+    store = runlog.configured_store()
+    assert store.exists(PROJECT, RID)
+    assert store.exists(None, RID)
+    assert not store.exists("other", RID)
+    assert store.read_text(PROJECT, RID) == "legacy one\nlegacy two\n"
+    assert store.read_text(None, RID) == "legacy one\nlegacy two\n"
+    assert store.read_from(PROJECT, RID, offset=7, limit=4) == b"one\n"
+    assert store.read_text(PROJECT, "missing") is None
+    assert not store.exists(PROJECT, "missing")
+
+
+def test_database_store_fallback_honours_the_log_dir(tmp_path, monkeypatch):
+    root = tmp_path / "logs"
+    legacy = runlog.FileRunLogStore(root)
+    legacy.append_text(PROJECT, RID, "in dir\n")
+    monkeypatch.setenv(runlog.DIR_ENV, str(root))
+    monkeypatch.setenv(runlog.STORE_ENV, "database")
+    assert runlog.configured_store().read_text(PROJECT, RID) == "in dir\n"
+
+
+def test_unreadable_legacy_file_refuses_to_seed_and_keeps_the_head_absent(runs_dir, monkeypatch):
+    from fabrikant.runstore import sql_store
+
+    path = runs_dir / PROJECT / f"{RID}.log"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"legacy\n")
+
+    def fail_open(self: Path, *args: object, **kwargs: object) -> object:
+        raise OSError("I/O error")
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    store = runlog.DatabaseRunLogStore()
+    with pytest.raises(runlog.RunLogError, match="unreadable"):
+        store.append(PROJECT, RID, b"new\n")
+    assert not sql_store().runlog_exists(None, RID)
+
+
+def test_first_append_seeds_legacy_file_once(runs_dir):
+    legacy = runlog.FileRunLogStore()
+    legacy.append_text(PROJECT, RID, "old\n")
+    store = runlog.DatabaseRunLogStore()
+    assert store.append(PROJECT, RID, b"new\n") == len(b"old\nnew\n")
+    assert store.read_text(PROJECT, RID) == "old\nnew\n"
+    store.append(PROJECT, RID, b"more\n")
+    assert store.read_text(PROJECT, RID) == "old\nnew\nmore\n"
+    # Once the database log exists the file is ignored, even if it changes.
+    legacy.append_text(PROJECT, RID, "stray\n")
+    store.append(PROJECT, RID, b"end\n")
+    assert store.read_text(PROJECT, RID) == "old\nnew\nmore\nend\n"
+
+
+def test_existing_database_log_is_never_seeded_from_a_file(runs_dir):
+    store = runlog.DatabaseRunLogStore(legacy=runlog.FileRunLogStore(runs_dir / "none"))
+    store.append_text(PROJECT, RID, "db\n")
+    runlog.FileRunLogStore().append_text(PROJECT, RID, "file\n")
+    store.append_text(PROJECT, RID, "more\n")
+    assert store.read_text(PROJECT, RID) == "db\nmore\n"
+
+
+def test_concurrent_first_appends_seed_the_legacy_file_exactly_once(runs_dir):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    runlog.FileRunLogStore().append_text(PROJECT, RID, "legacy\n")
+    barrier = Barrier(2)
+    payloads = [b"first\n", b"other\n"]  # equal length so both sizes are deterministic
+
+    def append(data: bytes) -> int:
+        barrier.wait()
+        return runlog.DatabaseRunLogStore().append(PROJECT, RID, data)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        sizes = list(pool.map(append, payloads))
+    total = len(b"legacy\nfirst\nother\n")
+    assert sorted(sizes) == [total - len(b"other\n"), total]
+    text = runlog.DatabaseRunLogStore().read_text(PROJECT, RID)
+    assert text is not None
+    assert text.count("legacy\n") == 1
+    assert text.count("first\n") == 1
+    assert text.count("other\n") == 1
+    assert text.startswith("legacy\n")
+    assert text == "legacy\nfirst\nother\n" or text == "legacy\nother\nfirst\n"
+
+
+def test_seeding_an_over_cap_legacy_file_keeps_leading_bytes(runs_dir, monkeypatch):
+    from fabrikant.runstore import sql_store
+
+    monkeypatch.setattr(runlog, "MAX_BYTES", 10)
+    path = runs_dir / PROJECT / f"{RID}.log"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"0123456789ABCDEF")
+    store = runlog.DatabaseRunLogStore()
+    with pytest.raises(runlog.RunLogTooLarge):
+        store.append(PROJECT, RID, b"x\n")
+    # The capped seed was committed on its own; only the new data was rejected.
+    assert sql_store().runlog_exists(None, RID)
+    path.unlink()  # the database log is authoritative now, not the legacy fallback
+    assert store.read_from(PROJECT, RID) == b"0123456789"
+    with pytest.raises(runlog.RunLogTooLarge):
+        store.append(PROJECT, RID, b"y")
+    assert store.read_from(PROJECT, RID) == b"0123456789"
+
+
+def test_seed_plus_append_beyond_cap_rejects_only_the_append(runs_dir, monkeypatch):
+    from fabrikant.runstore import sql_store
+
+    monkeypatch.setattr(runlog, "MAX_BYTES", 5)
+    runlog.FileRunLogStore().append_text(PROJECT, RID, "abc")
+    store = runlog.DatabaseRunLogStore()
+    with pytest.raises(runlog.RunLogTooLarge):
+        store.append(PROJECT, RID, b"def")
+    assert sql_store().runlog_exists(None, RID)  # the seed committed before the rejected append
+    assert store.read_text(PROJECT, RID) == "abc"
+    assert store.append(PROJECT, RID, b"de") == 5
+    assert store.read_text(PROJECT, RID) == "abcde"
+
+
+def test_stream_resumes_from_offset_through_the_legacy_fallback(runs_dir, monkeypatch):
+    put_run(PROJECT, {"id": RID, "project": PROJECT, "loop": "l", "status": "pass"})
+    runlog.FileRunLogStore().append_text(PROJECT, RID, "a\nb\nc\n")
+    monkeypatch.setenv(runlog.STORE_ENV, "database")
+    events = list(stream.iter_run_events(RID, PROJECT, offset=4, sleep=lambda s: None))
+    joined = "".join(events)
+    assert '"text": "c\\n"' in joined
+    assert '"text": "a' not in joined
+
+
+def test_file_store_ignores_the_database(runs_dir, monkeypatch):
+    from fabrikant.runstore import sql_store
+
+    db_log = runlog.DatabaseRunLogStore(legacy=runlog.FileRunLogStore(runs_dir / "none"))
+    db_log.append_text(PROJECT, RID, "db\n")
+    monkeypatch.setenv(runlog.STORE_ENV, "file")
+    store = runlog.configured_store()
+    store.append_text(PROJECT, RID, "file\n")
+    assert store.read_text(PROJECT, RID) == "file\n"
+    assert (runs_dir / PROJECT / f"{RID}.log").read_text(encoding="utf-8") == "file\n"
+    assert db_log.read_text(PROJECT, RID) == "db\n"
+    assert sql_store().runlog_exists(None, RID)
