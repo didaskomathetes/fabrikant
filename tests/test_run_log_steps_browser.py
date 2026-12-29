@@ -82,3 +82,94 @@ def test_step_bar_tracks_running_step_and_filters(page, fabrikant_home):
     assert page.locator(".logseg:visible", has_text="hello-two").count() == 0
     page.locator(".logchip", has_text="all").click()
     assert page.locator(".logseg:visible", has_text="hello-two").count() == 1
+
+
+def test_step_bar_shows_planned_chain_pending_repeated_and_running(page):
+    """#259: with the run's planned chain the step bar shows future steps as pending, collapses repeated
+    steps into one chip with their round, pulses the running chip and filters all of a group's segments."""
+    page.evaluate("() => openRunPanel('uitest / two', 'running')")
+    page.evaluate(
+        """() => {
+            runPanelRec = {
+                id: 'r-chain', project: 'uitest', loop: 'two', status: 'running',
+                chain: [
+                    {name: 'first step', type: 'shell', repeat: false},
+                    {name: 'review', type: 'pr_review', repeat: true},
+                    {name: 'gate', type: 'shell', repeat: true},
+                    {name: 'later', type: 'shell', repeat: false},
+                ],
+                steps: [
+                    {name: 'first step', type: 'shell', status: 'pass'},
+                    {name: 'review', type: 'pr_review', status: 'pass', extra_records: [
+                        {name: 'review · fix 1', type: 'agent', status: 'pass'},
+                        {name: 'review · round 2', type: 'agent', status: 'pass'},
+                    ]},
+                ],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+        }"""
+    )
+    page.evaluate(
+        "(t) => v.append(t)",
+        "[00:00:00] run start\n"
+        "[00:00:01] ▶ first step [shell]\n"
+        "[00:00:02] ✔ first step (1s) ok\n"
+        "[00:00:03] ▶ review [pr_review]\n"
+        "[00:00:04] ✔ review (1s) ok\n"
+        "[00:00:05] ▶ review · fix 1 [agent]\n"
+        "[00:00:06] ✔ review · fix 1 (1s) fixed\n"
+        "[00:00:07] ▶ review · round 2 [agent]\n"
+        "[00:00:08] ✔ review · round 2 (1s) ok\n"
+        "[00:00:09] ▶ gate [shell]\n",
+    )
+    # Raw log segments (names/states) are unchanged by the chain-aware rendering.
+    segs = page.evaluate("() => v.segs.filter((s) => !s.prelude).map((s) => [s.name, s.state])")
+    assert segs == [
+        ["first step", "pass"],
+        ["review", "pass"],
+        ["review · fix 1", "pass"],
+        ["review · round 2", "pass"],
+        ["gate", "running"],
+    ]
+    chips = page.evaluate(
+        """() => [...document.querySelectorAll('.logchip:not([data-seg="all"])')].map((el) => ({
+            name: [...el.childNodes]
+                .filter((n) => n.nodeType === Node.TEXT_NODE)
+                .map((n) => n.textContent)
+                .join('')
+                .trim(),
+            cls: el.className,
+            seg: el.dataset.seg || '',
+            segs: el.dataset.segs || '',
+            tag: el.tagName,
+            round: el.querySelector('.chainround')?.textContent || '',
+            icon: el.querySelector('.rsicon').textContent,
+        })).filter((c) => c.icon !== '')"""
+    )
+    by_name = {c["name"]: c for c in chips}
+    assert [c["name"] for c in chips] == ["first step", "review", "gate", "later"]
+    assert "pass" in by_name["first step"]["cls"].split()
+    assert by_name["first step"]["seg"] == "1"
+    assert "pass" in by_name["review"]["cls"].split()
+    assert by_name["review"]["segs"] == "2,3,4"
+    assert by_name["review"]["round"] == "round 2"
+    assert "running" in by_name["gate"]["cls"].split()
+    assert by_name["gate"]["seg"] == "5"
+    assert by_name["gate"]["round"] == "round 1"
+    assert page.eval_on_selector(".logchip.running", "el => getComputedStyle(el).animationName") != "none"
+    assert "pending" in by_name["later"]["cls"].split()
+    assert by_name["later"]["icon"] == "○"
+    assert by_name["later"]["tag"] == "SPAN" and by_name["later"]["seg"] == "" and by_name["later"]["segs"] == ""
+    assert "review · fix 1" not in by_name
+    assert "review · round 2" not in by_name
+
+    # A collapsed repeated-step chip filters all of its segments; "all" resets.
+    page.locator(".logchip", has_text="review").click()
+    assert page.evaluate("() => v.filter") == [2, 3, 4]
+    assert page.locator(".logseg:visible").count() == 3
+    assert "active" in page.locator(".logchip", has_text="review").get_attribute("class")
+    page.locator(".logchip.pending").click()
+    assert page.evaluate("() => v.filter") == [2, 3, 4]
+    page.locator(".logchip", has_text="all").click()
+    assert page.evaluate("() => v.filter") is None
+    assert page.locator(".logseg:visible").count() == 6

@@ -12,6 +12,28 @@ const LOG_STEP_START = /^\[[\d:]{8}\] ▶ (.+) \[([^\[\]]+)\]$/;
 const LOG_STEP_END = /^\[[\d:]{8}\] ([✔✖]) /;
 const LOG_RUN_END = /^\[[\d:]{8}\] ■ /;
 
+function logChipIcon(state) {
+  if (state === "running") return "▶";
+  if (state === "pass") return "✔";
+  if (state === "skipped") return "–";
+  if (state === "waiting") return "⏸";
+  if (state === "pending") return "○";
+  if (state === "canceled") return "⊘";
+  return "✖";
+}
+
+function logGroupRound(item, segs, recordRound) {
+  let n = recordRound || 0;
+  for (const seg of segs) {
+    if (seg.name === item.name) n = Math.max(n, 1);
+    else {
+      const suffix = splitChainExtraName(seg.name);
+      if (suffix && suffix.base === item.name) n = Math.max(n, suffix.n);
+    }
+  }
+  return n;
+}
+
 class RunLogView {
   constructor(box) {
     box.innerHTML = '<div class="logsteps"></div><div class="logbody"></div>';
@@ -19,12 +41,14 @@ class RunLogView {
     this.body = box.lastChild;
     this.segs = [];
     this.partial = "";
-    this.filter = null; // null = all segments
+    this.filter = null; // null = all segments; number or list of segment indices = filtered
     this.bar.addEventListener("click", (ev) => {
       const trace = ev.target.closest("[data-trace-step]");
       if (trace) { openTraceStep(trace.dataset.traceStep); return; }
-      const chip = ev.target.closest("[data-seg]");
-      if (chip) this.setFilter(chip.dataset.seg === "all" ? null : Number(chip.dataset.seg));
+      const chip = ev.target.closest("[data-seg],[data-segs]");
+      if (!chip) return;
+      if (chip.dataset.segs !== undefined) this.setFilter(chip.dataset.segs.split(","));
+      else this.setFilter(chip.dataset.seg === "all" ? null : Number(chip.dataset.seg));
     });
     this.addSegment(t("run.logPrelude"), "", "pass", true);
   }
@@ -74,21 +98,139 @@ class RunLogView {
     this.render();
   }
   setFilter(idx) {
-    this.filter = idx;
+    if (idx === null || idx === undefined || idx === "all" || idx === "") {
+      this.filter = null;
+    } else if (Array.isArray(idx)) {
+      const nums = [...new Set(idx.map(Number).filter((n) => Number.isInteger(n) && n >= 0))];
+      this.filter = nums.length === 0 ? null : nums.length === 1 ? nums[0] : nums;
+    } else if (typeof idx === "string" && idx.includes(",")) {
+      this.setFilter(idx.split(",").map(Number));
+      return;
+    } else {
+      const n = Number(idx);
+      this.filter = Number.isInteger(n) && n >= 0 ? n : null;
+    }
     this.render();
+  }
+  isFiltered(i) {
+    if (this.filter === null) return true;
+    return Array.isArray(this.filter) ? this.filter.includes(i) : this.filter === i;
+  }
+  isFilterActive(i) { return this.filter !== null && this.isFiltered(i); }
+  segMatchesChain(seg, item) {
+    if (seg.name === item.name) return true;
+    const suffix = splitChainExtraName(seg.name);
+    return item.repeat && !!suffix && suffix.base === item.name;
+  }
+  groupState(segs) {
+    for (let i = segs.length - 1; i >= 0; i -= 1) {
+      if (segs[i].state === "running") return "running";
+    }
+    return segs.length ? segs[segs.length - 1].state || "pending" : "pending";
+  }
+  segChip(s, i) {
+    const state = s.state || "pending";
+    return {
+      name: s.name,
+      type: s.type,
+      state,
+      segs: [i],
+      icon: s.prelude ? "" : logChipIcon(state),
+      prelude: !!s.prelude,
+      traceName: s.prelude ? "" : s.name,
+      round: 0,
+    };
+  }
+  // Chips in chain order (when the run record carries the planned chain): future steps as pending,
+  // repeated steps collapsed to one chip with their current round; extra/unmatched segments stay visible.
+  chipPlan() {
+    const chain = Array.isArray(runPanelRec?.chain) ? runPanelRec.chain : [];
+    const chips = [];
+    const preludeIdx = this.segs.findIndex((s) => s.prelude && !s.empty);
+    if (preludeIdx >= 0) {
+      const s = this.segs[preludeIdx];
+      chips.push({
+        name: s.name, type: s.type, state: s.state, segs: [preludeIdx], icon: "",
+        prelude: true, traceName: "", round: 0,
+      });
+    }
+    if (!chain.length) {
+      this.segs.forEach((s, i) => {
+        if ((s.prelude && s.empty) || i === preludeIdx) return;
+        chips.push(this.segChip(s, i));
+      });
+      return chips;
+    }
+    const used = new Set();
+    if (preludeIdx >= 0) used.add(preludeIdx);
+    for (const entry of resolveRunChain(runPanelRec)) {
+      const item = entry.item;
+      const idxs = [];
+      if (item.repeat) {
+        this.segs.forEach((s, i) => {
+          if (!used.has(i) && !s.prelude && this.segMatchesChain(s, item)) {
+            idxs.push(i);
+            used.add(i);
+          }
+        });
+      } else {
+        const i = this.segs.findIndex((s, idx) => !used.has(idx) && !s.prelude && s.name === item.name);
+        if (i >= 0) {
+          idxs.push(i);
+          used.add(i);
+        }
+      }
+      if (!idxs.length) {
+        chips.push({
+          name: item.name, type: item.type, state: entry.state, segs: [], icon: logChipIcon(entry.state),
+          prelude: false, traceName: entry.traceName, round: item.repeat ? entry.round : 0,
+        });
+        continue;
+      }
+      const segs = idxs.map((i) => this.segs[i]);
+      const state = this.groupState(segs);
+      const latest = segs[segs.length - 1];
+      chips.push({
+        name: item.name,
+        type: item.type,
+        state,
+        segs: idxs,
+        icon: logChipIcon(state),
+        prelude: false,
+        traceName: latest ? latest.name : entry.traceName,
+        round: item.repeat ? logGroupRound(item, segs, entry.round) : 0,
+      });
+    }
+    this.segs.forEach((s, i) => {
+      if (used.has(i) || s.prelude) return;
+      chips.push(this.segChip(s, i));
+    });
+    return chips;
   }
   render() {
     const chips = [`<button class="logchip ${this.filter === null ? "active" : ""}" data-seg="all">${esc(t("run.logAll"))}</button>`];
-    this.segs.forEach((s, i) => {
-      if (s.prelude && s.empty) return;
-      const icon = s.state === "running" ? "▶" : s.state === "pass" ? "✔" : "✖";
-      const trace = s.prelude ? "" : `<button class="logchiptrace" data-trace-step="${esc(s.name)}" title="${esc(t("run.tab.trace"))}">↗</button>`;
-      chips.push(`<span class="logchipwrap"><button class="logchip ${esc(s.state)} ${this.filter === i ? "active" : ""}" data-seg="${i}" title="${esc(s.type)}">` +
-        `<span class="rsicon">${s.prelude ? "" : icon}</span>${esc(s.name)}</button>${trace}</span>`);
-    });
+    for (const chip of this.chipPlan()) {
+      const active = chip.segs.some((i) => this.isFilterActive(i));
+      const attrs = chip.segs.length === 1
+        ? ` data-seg="${chip.segs[0]}"`
+        : chip.segs.length > 1 ? ` data-segs="${chip.segs.join(",")}"` : "";
+      const round = chip.round
+        ? `<span class="chainround">${esc(t("run.trace.round", { n: chip.round }))}</span>`
+        : "";
+      const title = chip.type ? ` title="${esc(chip.type)}"` : "";
+      const trace = chip.traceName
+        ? `<button class="logchiptrace" data-trace-step="${esc(chip.traceName)}" title="${esc(t("run.tab.trace"))}">↗</button>`
+        : "";
+      const cls = `logchip ${esc(chip.state)}${active ? " active" : ""}`;
+      const body = `<span class="rsicon">${chip.icon}</span>${esc(chip.name)}${round}`;
+      const main = chip.segs.length
+        ? `<button class="${cls}"${attrs}${title}>${body}</button>`
+        : `<span class="${cls}"${title}>${body}</span>`;
+      chips.push(`<span class="logchipwrap">${main}${trace}</span>`);
+    }
     this.bar.innerHTML = chips.join("");
     this.segs.forEach((s, i) => {
-      s.pre.classList.toggle("hidden", this.filter !== null && this.filter !== i);
+      s.pre.classList.toggle("hidden", !this.isFiltered(i));
     });
     followRunLog();
   }
@@ -155,7 +297,11 @@ async function pollRunLog(pre, project) {
       const keep = pre.view.filter;
       pre.view.reset();
       pre.view.append(text || t("run.logEmpty") + "\n");
-      if (keep !== null && keep < pre.view.segs.length) pre.view.setFilter(keep);
+      if (keep !== null && keep !== undefined) {
+        const idxs = Array.isArray(keep) ? keep : [keep];
+        const valid = idxs.filter((i) => Number.isInteger(i) && i >= 0 && i < pre.view.segs.length);
+        if (valid.length) pre.view.setFilter(Array.isArray(keep) ? valid : valid[0]);
+      }
     }
   } catch (e) { /* next attempt */ }
   const st = $("#runstatus").dataset.status;

@@ -230,6 +230,81 @@ function formatRunCost(cost) {
 }
 
 const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶" };
+const CHAIN_EXTRA_RE = /^(.*?) · (?:round|fix|retry|check) (\d+)$/;
+
+// A repeated step's extra record name ("review · round 2", "gate · retry 1"): base name and iteration.
+function splitChainExtraName(name) {
+  const m = CHAIN_EXTRA_RE.exec(typeof name === "string" ? name : "");
+  return m ? { base: m[1], n: Number(m[2]) } : null;
+}
+
+// Effective status like steprecords.effective_status: a same-type extra record (gate retry) decides the
+// outcome, except a canceled base record; a fix-session extra never turns a failed gate green.
+function chainEffectiveState(base, extras) {
+  if (!base) return "pending";
+  if (base.status === "canceled") return "canceled";
+  let state = base.status || "pending";
+  for (const extra of extras) {
+    if (extra && extra.type === base.type && extra.status) state = extra.status;
+  }
+  return state;
+}
+
+// Chain entries joined with the run's recorded executions: base record, extras, effective state, round
+// number (for repeatable steps, 1 after the base record and the highest suffix seen so far).
+function resolveRunChain(rec) {
+  const chain = Array.isArray(rec?.chain) ? rec.chain : [];
+  if (!chain.length) return [];
+  const steps = Array.isArray(rec?.steps) ? rec.steps : [];
+  const used = new Set();
+  const out = [];
+  for (const raw of chain) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = { name: String(raw.name || ""), type: String(raw.type || "?"), repeat: !!raw.repeat };
+    let idx = steps.findIndex((s, i) => !used.has(i) && s && s.name === item.name && s.type === item.type);
+    if (idx < 0) idx = steps.findIndex((s, i) => !used.has(i) && s && s.name === item.name);
+    const base = idx >= 0 ? steps[idx] : null;
+    if (idx >= 0) used.add(idx);
+    const extras = base && Array.isArray(base.extra_records)
+      ? base.extra_records.filter((x) => x && typeof x === "object")
+      : [];
+    const records = base ? [base, ...extras] : [];
+    let round = 0;
+    if (item.repeat && base) {
+      round = 1;
+      for (const r of records) {
+        const suffix = splitChainExtraName(r.name);
+        if (suffix && suffix.base === item.name) round = Math.max(round, suffix.n);
+      }
+    }
+    const latest = records.length ? records[records.length - 1] : null;
+    out.push({
+      item,
+      base,
+      extras,
+      state: chainEffectiveState(base, extras),
+      round,
+      traceName: latest && latest.name ? latest.name : base ? item.name : "",
+    });
+  }
+  return out;
+}
+
+function formatRunChain(rec) {
+  const entries = resolveRunChain(rec);
+  if (!entries.length) return "";
+  const rows = entries.map(({ item, state, round, traceName }) => {
+    const icon = state === "pending" ? "○" : STEP_ICONS[state] || "✖";
+    const roundBadge = item.repeat && round ? `<span class="chainround">${esc(t("run.trace.round", { n: round }))}</span>` : "";
+    const trace = traceName ? ` data-trace-step="${esc(traceName)}" title="${esc(t("run.tab.trace"))}"` : "";
+    return `<div class="chainstep ${esc(state)}${item.repeat ? " repeat" : ""}"${trace}>
+      <span class="rsicon">${icon}</span>
+      <span class="rsname">${esc(item.name)}</span>
+      <span class="rstype">[${esc(item.type)}]</span>${roundBadge}
+    </div>`;
+  });
+  return `<div class="runchain">${rows.join("")}</div>`;
+}
 
 function formatRun(rec) {
   if (!rec) return t("run.noRecord");
@@ -263,6 +338,7 @@ function formatRun(rec) {
     // else its run gate.
     out += `<div class="appr-inbox"><a href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
+  out += formatRunChain(rec);
   // A step's extra visible records (ADR 0097: a gate's "· fix N" / "· retry N") follow it as rows of their own.
   for (const s of (rec.steps || []).flatMap((st) => [st, ...(st.extra_records || [])])) {
     out += `<div class="runstep ${esc(s.status)}" data-trace-step="${esc(s.name)}" title="${esc(t("run.tab.trace"))}">

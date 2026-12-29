@@ -492,6 +492,107 @@ def test_run_modal_tabs_log_and_transcript(page):
     page.wait_for_function("document.querySelector('#runlog .runrawlog') === null")
 
 
+def test_run_overview_shows_planned_chain_from_snapshot(page, fabrikant_home):
+    """#259: the overview shows the full planned chain from the run's spec snapshot, not the current spec;
+    pending, repeated (collapsed with round), pulsing running, pass/fail and skipped states are visible."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    run_id = "20260104T000000Z-uitest-chain"
+    spec = {
+        "name": "uitest",
+        "loops": {
+            "lint": {
+                "steps": [
+                    {"name": "prepare", "type": "git"},
+                    {"name": "review", "type": "pr_review", "max_rounds": 3},
+                    {"name": "gate", "type": "shell", "fix_round": {"max": 2}},
+                    {"name": "deploy", "type": "shell"},
+                    {"name": "skipped step", "type": "shell"},
+                    {"name": "active", "type": "agent"},
+                    {"name": "later", "type": "shell"},
+                ]
+            }
+        },
+    }
+    put_run(
+        "uitest",
+        {
+            "id": run_id,
+            "project": "uitest",
+            "loop": "lint",
+            "status": "running",
+            "trigger": "manual",
+            "started": "2026-01-04T00:00:00Z",
+            "steps": [
+                {"name": "prepare", "type": "git", "status": "pass", "summary": "ok"},
+                {
+                    "name": "review",
+                    "type": "pr_review",
+                    "status": "pass",
+                    "summary": "ok",
+                    "extra_records": [
+                        {"name": "review · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "review · round 2", "type": "agent", "status": "pass"},
+                        {"name": "review · fix 2", "type": "agent", "status": "pass"},
+                        {"name": "review · round 3", "type": "agent", "status": "pass"},
+                    ],
+                },
+                {
+                    "name": "gate",
+                    "type": "shell",
+                    "status": "fail",
+                    "summary": "red",
+                    "extra_records": [
+                        {"name": "gate · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "gate · retry 1", "type": "shell", "status": "pass", "summary": "green"},
+                    ],
+                },
+                {"name": "deploy", "type": "shell", "status": "fail", "summary": "boom"},
+                {"name": "skipped step", "type": "shell", "status": "skipped", "summary": "not needed"},
+                {"name": "active", "type": "agent", "status": "running"},
+            ],
+        },
+    )
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .runchain .chainstep")
+    steps = page.evaluate(
+        """() => [...document.querySelectorAll('#runlog .runchain .chainstep')].map((el) => ({
+            name: el.querySelector('.rsname').textContent,
+            cls: el.className,
+            icon: el.querySelector('.rsicon').textContent,
+            round: el.querySelector('.chainround')?.textContent || '',
+            trace: el.dataset.traceStep || '',
+        }))"""
+    )
+    # Snapshot order (the current project spec's lint loop has only a "check" step).
+    assert [s["name"] for s in steps] == [
+        "prepare",
+        "review",
+        "gate",
+        "deploy",
+        "skipped step",
+        "active",
+        "later",
+    ]
+    by_name = {s["name"]: s for s in steps}
+    assert "pass" in by_name["prepare"]["cls"].split()
+    assert {"pass", "repeat"} <= set(by_name["review"]["cls"].split())
+    assert by_name["review"]["round"] == "Runde 3"
+    assert {"pass", "repeat"} <= set(by_name["gate"]["cls"].split())  # passing retry decides the gate
+    assert by_name["gate"]["round"] == "Runde 1"
+    assert "fail" in by_name["deploy"]["cls"].split()
+    assert "skipped" in by_name["skipped step"]["cls"].split() and by_name["skipped step"]["icon"] == "–"
+    assert "running" in by_name["active"]["cls"].split()
+    assert "pending" in by_name["later"]["cls"].split() and by_name["later"]["icon"] == "○"
+    assert by_name["later"]["trace"] == ""
+    assert page.eval_on_selector("#runlog .chainstep.running", "el => getComputedStyle(el).animationName") != "none"
+
+
 def test_run_modal_trace_tab(page, fabrikant_home):
     """#128: trace tab shows the chronological step timeline from the session log:
     step header (status, duration, usage), agent events as drill-down, artifact list."""

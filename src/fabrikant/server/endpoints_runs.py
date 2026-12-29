@@ -38,9 +38,10 @@ from ..engine import start_priority_run
 from ..i18n import t
 from ..i18n import t as _t
 from ..observability import mask_run_state
+from ..run_chain import chain_from_snapshot
 from ..runmeta import run_meta
 from ..runs import get_run, get_run_log, is_queued_resume, load_records, parse_runs, queued_resumes
-from ..runstore import PreconditionError
+from ..runstore import STORE, PreconditionError, RunStoreError
 from ..specs import load_project, run_var_conflict
 from . import payloads as server_payloads
 from .handler_base import HandlerBase
@@ -154,6 +155,12 @@ class RunEndpointsMixin(HandlerBase):
             if is_queued_resume(r):
                 line = queued_resumes(load_records(project), {project: spec or {}})
                 r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
+            try:
+                snapshot = STORE.get_spec_snapshot(str(r.get("id") or rid))
+            except (RunStoreError, OSError):
+                snapshot = None
+            if chain := chain_from_snapshot(snapshot, str(r.get("loop") or "")):
+                r = {**r, "chain": chain}
             r = mask_run_state(r)
         self._json(r, 200 if r else 404)
 
