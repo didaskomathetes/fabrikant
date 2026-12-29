@@ -86,6 +86,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Agent sandbox image: claude-code 2.1.353, codex 0.179.0 and copilot 1.0.129. codex now skips a repository's
+  `.codex/config.toml` and its MCP servers, because no folder is trusted in the container.
 - Five defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
   chooses either behaviour now:
   - `pr_merge`: when a commit marks a breaking change and the pull request text does not, `breaking_mismatch: ask`
