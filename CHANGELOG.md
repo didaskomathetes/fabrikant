@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Trusted kill-switch signal sources share a dedicated sample pipeline (`emit_kill_switch_sample`,
+  `KILL_SWITCH_PIPELINE`, `register_kill_switch_source`) consumed by the orchestrator switch, kept
+  separate from the alert tail and event counters so sample traffic cannot feed the error rate it
+  measures; samples are aggregated per interval and every trusted source must sample in each one (#609).
 - The `issue` step's `create` action accepts an optional `dedup_key` (substituted, empty/whitespace = off): an open issue in the same repository carrying that hidden key and written by the step's own login gets one comment with this run's title and body instead of a duplicate, and the emit variables name the existing issue; lookup/comment failures or an unknown own login fail the step without creating anything, and a truncated lookup creates the issue with a warning (#82).
 - Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
   rounds, `llm` and gate-fix sessions) unless the template places `{note}` itself; `extra_context: false` does not
