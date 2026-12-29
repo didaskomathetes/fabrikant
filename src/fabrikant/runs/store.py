@@ -79,6 +79,7 @@ from .model import (
     Run,
     RunStatus,
     Step,
+    StepResources,
     StepStatus,
     TimeoutReason,
     Usage,
@@ -300,6 +301,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         summary=effective_summary(d),
         output=_text(d.get("output")),
         usage=_total_usage(_parse_usage(d.get("usage")), extras),
+        resources=StepResources.from_dict(d.get("resources")),
         review=_parse_review(d.get("review")),
         verify=tuple(
             VerifyCheck(_text(c.get("name")), bool(c.get("ok")), _text(c.get("output")))
