@@ -153,7 +153,7 @@ def test_validate_accepts_a_configured_image_name(monkeypatch, tmp_path, sandbox
 def test_validate_ignores_sandbox_without_image(monkeypatch, tmp_path):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.delenv("FABRIKANT_SANDBOX_IMAGE_GODOT", raising=False)
-    spec = _spec_with_sandbox({"memory": "2g"}, tmp_path)
+    spec = _spec_with_sandbox({"memory": "8g"}, tmp_path)
     specs._validate_spec(spec)
     assert specs.identity_warnings(spec) == []
 
@@ -209,35 +209,30 @@ def test_validate_refuses_a_request_above_the_specs_own_limit(tmp_path, block, r
         ({"memory_request": "2g", "memory": "1Gi"}, {"memory_request"}),
     ],
 )
-def test_validate_memory_request_parses_decimal_si_separately(monkeypatch, tmp_path, block, refused):
-    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "128Mi")
+def test_validate_memory_request_parses_decimal_si_separately(tmp_path, block, refused):
     _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
 
 
 @pytest.mark.parametrize(
     ("block", "refused"),
     [
-        # A resource override without a request reserves the override itself, so low limits are
-        # accepted; an explicit request still has to fit below the limit.
-        ({"cpus": "50m"}, set()),
-        ({"memory": "64Mi"}, set()),
-        ({"cpus": "50m", "cpu_request": "100m"}, {"cpu_request"}),
-        ({"memory": "64Mi", "memory_request": "128Mi"}, {"memory_request"}),
+        # On Kubernetes an omitted request falls back to the manifest default (100m/128Mi),
+        # so a limit lowered below it is refused even with no request set.
+        ({"cpus": "50m"}, {"cpu_request"}),
+        ({"memory": "64Mi"}, {"memory_request"}),
         ({"cpus": "100m"}, set()),
         ({"memory": "128Mi"}, set()),
     ],
 )
-def test_validate_refuses_a_request_above_the_limit_on_kubernetes(monkeypatch, tmp_path, block, refused):
+def test_validate_refuses_a_limit_below_the_default_request_on_kubernetes(monkeypatch, tmp_path, block, refused):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
-    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "64Mi")
     _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
 
 
 def test_validate_ignores_the_default_request_off_kubernetes(monkeypatch, tmp_path):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
-    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "32Mi")
     _assert_refused(_spec_with_sandbox({"cpus": "50m", "memory": "64Mi"}, tmp_path), set())
 
 
@@ -266,127 +261,41 @@ def _assert_refused(spec: dict, keys: set[str]) -> None:
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("memory", v) for v in ("lots", "-1g", "2 Gi", "1.5g", "4g!")]
-    + [("cpus", v) for v in ("two", "-1", "2 cores", "0.5m", "2g")],
+    [("memory", v) for v in ("lots", "-1g", "4g!", "4 cores")] + [("cpus", v) for v in ("two", "-1", "2 cores", "2g")],
 )
-def test_schema_rejects_malformed_limits(key, value):
+def test_malformed_limits_are_refused(key, value):
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
-
-
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [("memory", v) for v in ("", "8g", "512m", "2Gi", "1073741824")] + [("cpus", v) for v in ("", "2", "0.5", "500m")],
-)
-def test_schema_accepts_valid_limits(key, value):
-    jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
-
-
-@pytest.mark.parametrize(
-    ("key", "value"),
-    [("memory", "lots"), ("memory", "1.5g"), ("cpus", "two"), ("cpus", "0.5m")],
-)
-def test_from_spec_rejects_malformed_limits(key, value):
     with pytest.raises(ValueError, match=key):
         sandbox.SandboxOverrides.from_spec({"sandbox": {key: value}})
 
 
-def test_from_spec_accepts_valid_limits():
-    ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"memory": "8g", "cpus": "0.5"}})
-    assert (ov.memory, ov.cpus) == ("8g", "0.5")
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("memory", v) for v in ("", "8g", "512m", "2Gi", "1.5g", "1.5Gi", "2 GiB", "1e9", "1073741824", "1024b")]
+    + [("cpus", v) for v in ("", "2", "0.5", ".5", "0.3333", "500m")],
+)
+def test_limits_a_runtime_accepts_stay_valid(key, value):
+    jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
+    assert getattr(sandbox.SandboxOverrides.from_spec({"sandbox": {key: value}}), key) == value
 
 
-def test_from_spec_rejects_memory_below_work_size_at_validate_and_apply(monkeypatch, tmp_path):
-    with pytest.raises(ValueError, match="1g"):
-        specs._validate_spec(_spec_with_sandbox({"memory": "1g"}, tmp_path))
-    with pytest.raises(ValueError, match="1g"):
-        sandbox.SandboxOverrides(memory="1g").apply(sandbox.SandboxConfig(memory="4g", work_size="2g"))
-    # A smaller deployment work_size allows it; equal is enough.
-    sandbox.SandboxOverrides(memory="1g").apply(sandbox.SandboxConfig(memory="4g", work_size="1g"))
-    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "512m")
-    specs._validate_spec(_spec_with_sandbox({"memory": "1g"}, tmp_path))
+@pytest.mark.parametrize(
+    ("memory", "work_size", "warned"),
+    [("1g", "2g", True), ("1.5g", "2g", True), ("2g", "2g", False), ("1g", "512m", False), ("1g", "bad", False)],
+)
+def test_memory_below_the_work_tmpfs_is_a_warning(monkeypatch, tmp_path, memory, work_size, warned):
+    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", work_size)
+    spec = _spec_with_sandbox({"memory": memory}, tmp_path)
+    specs._validate_spec(spec)
+    assert [f"'{memory}'" in w and "/work" in w for w in specs.identity_warnings(spec)] == [True] * warned
+    with spec_context(spec):
+        assert sandbox.SandboxConfig.for_run().memory == memory
 
 
-def test_memory_size_parser_handles_binary_and_decimal_units():
-    from decimal import Decimal
-
-    from fabrikant.sandbox_config import _memory_size_bytes
-
-    assert _memory_size_bytes("1024") == Decimal(1024)
-    assert _memory_size_bytes("2g") == Decimal(2 * 1024**3)
-    assert _memory_size_bytes("2Gi") == Decimal(2 * 1024**3)
-    assert _memory_size_bytes("500M") == Decimal(500 * 1000**2)
-    assert _memory_size_bytes("2GB") == Decimal(2 * 1024**3)
-    assert _memory_size_bytes("bad") is None
-
-
-def test_apply_ignores_malformed_work_size_for_the_memory_check():
-    # Deployment work_size is operator config; a malformed value skips the comparison rather than crashing.
-    out = sandbox.SandboxOverrides(memory="1g").apply(sandbox.SandboxConfig(memory="4g", work_size="bad"))
-    assert out.memory == "1g"
-
-
-def test_apply_defaults_requests_to_overridden_limits_only():
-    base = sandbox.SandboxConfig(memory="4g", cpus="2")
-    out = sandbox.SandboxOverrides(memory="8g", cpus="4").apply(base)
-    assert (out.memory_request, out.cpu_request) == ("8g", "4")
-    # An explicit request keeps winning; an untouched field keeps the manifest default.
-    explicit = sandbox.SandboxOverrides(memory="8g", memory_request="2Gi").apply(base)
-    assert (explicit.memory_request, explicit.cpu_request) == ("2Gi", "")
-    untouched = sandbox.SandboxOverrides().apply(base)
-    assert (untouched.memory_request, untouched.cpu_request) == ("", "")
-
-
-def test_apply_does_not_reject_deployment_memory_below_work_size():
-    out = sandbox.SandboxOverrides().apply(sandbox.SandboxConfig(memory="1g", work_size="2g"))
-    assert out.memory == "1g"
-
-
-def test_validate_rejects_overrides_above_machine_capacity(monkeypatch, tmp_path):
-    from decimal import Decimal
-
-    from fabrikant.capacity import MachineCapacity
-
-    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-    monkeypatch.setattr(
-        "fabrikant.specs.validation.runtime_machine_capacity",
-        lambda: MachineCapacity(memory_bytes=Decimal(2 * 1024**3), cpus=Decimal(2)),
-    )
-    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "128Mi")
-    with pytest.raises(ValueError, match="sandbox.memory '4g'"):
-        specs._validate_spec(_spec_with_sandbox({"memory": "4g"}, tmp_path))
-    with pytest.raises(ValueError, match="sandbox.cpus '4'"):
-        specs._validate_spec(_spec_with_sandbox({"cpus": "4"}, tmp_path))
-    specs._validate_spec(_spec_with_sandbox({"memory": "2g", "cpus": "2"}, tmp_path))
-
-
-def test_validate_skips_machine_capacity_when_unknown(monkeypatch, tmp_path):
-    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
-    monkeypatch.setattr("fabrikant.specs.validation.runtime_machine_capacity", lambda: None)
-    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "128Mi")
-    specs._validate_spec(_spec_with_sandbox({"memory": "9999g", "cpus": "999"}, tmp_path))
-
-
-def test_validate_skips_machine_capacity_with_sandbox_off(monkeypatch, tmp_path):
-    from decimal import Decimal
-
-    from fabrikant.capacity import MachineCapacity
-
-    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
-    monkeypatch.setattr(
-        "fabrikant.specs.validation.runtime_machine_capacity",
-        lambda: MachineCapacity(memory_bytes=Decimal(1), cpus=Decimal(0)),
-    )
-    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "128Mi")
-    specs._validate_spec(_spec_with_sandbox({"memory": "9999g", "cpus": "999"}, tmp_path))
-
-
-def test_validate_does_not_query_machine_capacity_without_resource_overrides(monkeypatch, tmp_path):
-    def fail() -> None:
-        raise AssertionError("unexpected capacity query")
-
-    monkeypatch.setattr("fabrikant.specs.validation.runtime_machine_capacity", fail)
-    specs._validate_spec(_spec_with_sandbox({"image": "x"}, tmp_path))
+def test_a_limit_override_leaves_the_requests_alone():
+    out = sandbox.SandboxOverrides(memory="8g", cpus="4").apply(sandbox.SandboxConfig(memory="4g", cpus="2"))
+    assert (out.memory_request, out.cpu_request) == ("", "")
 
 
 def test_exchange_start_applies_bound_spec_to_docker_command_and_normalizes_cpus(monkeypatch, tmp_path):

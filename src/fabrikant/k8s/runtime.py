@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .. import capacity, config, egress
+from .. import config, egress
 from ..envvars import RUN_ID_ENV
 from ..execution import exchange
 from ..gitops import token_source
@@ -119,13 +119,6 @@ class KubernetesRuntime:
         if session is not None:
             session.sampler.signal_stop()
         return session
-
-    def machine_capacity(self) -> capacity.MachineCapacity | None:
-        """Largest node allocatable memory/CPU; None when the API is unreachable or nodes are not listable."""
-        try:
-            return runtime_api(self.settings).node_capacity()
-        except Exception:  # noqa: BLE001 - validation skips a capacity it is not allowed/able to read
-            return None
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
         if request.egress not in ("", EGRESS_AGENT, EGRESS_CHAT):

@@ -283,42 +283,11 @@ def test_exchange_start_sends_override_image_and_limits_to_the_pod_request(monke
         )
     req = PodRequest.from_json(execution.argv[-1])
     assert (req.image, req.memory, req.cpus) == ("registry.local/godot@sha256:abc", "8g", "500m")
-    assert (req.memory_request, req.cpu_request) == ("8g", "500m")
     resources = manifests.execution_pod(SETTINGS, req)["spec"]["containers"][0]["resources"]
     assert resources == {
-        "requests": {"cpu": "500m", "memory": "8Gi"},
+        "requests": {"cpu": "100m", "memory": "128Mi"},
         "limits": {"cpu": "500m", "memory": "8Gi"},
     }
-
-
-def test_cluster_node_capacity_uses_largest_allocatable_node():
-    nodes = [
-        NS(status=NS(allocatable={"cpu": "2", "memory": "4Gi"})),
-        NS(status=NS(allocatable={"cpu": "1500m", "memory": "8Gi"})),
-    ]
-    api = NS(list_node=lambda **kw: NS(items=nodes))
-    finding = cluster.Cluster(cast(Any, api), "steps").node_capacity()
-    assert finding is not None
-    assert str(finding.cpus) == "2" and finding.memory_bytes == 8 * 1024**3
-    # Forbidden/empty lists skip the check instead of failing validation.
-    api_forbidden = NS(list_node=lambda **kw: (_ for _ in ()).throw(ApiException(status=403, reason="Forbidden")))
-    with pytest.raises(cluster.ClusterError):
-        cluster.Cluster(cast(Any, api_forbidden), "steps").node_capacity()
-
-
-def test_runtime_machine_capacity_skips_when_nodes_cannot_be_listed(monkeypatch):
-    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
-    monkeypatch.setattr(
-        runtime,
-        "runtime_api",
-        lambda settings: cluster.Cluster(
-            cast(Any, NS(list_node=lambda **kw: (_ for _ in ()).throw(ApiException(status=403, reason="Forbidden")))),
-            "ns",
-        ),
-    )
-    from fabrikant.execution.registry import runtime_machine_capacity
-
-    assert runtime_machine_capacity() is None
 
 
 def test_execution_pod_labels_the_run_when_known():

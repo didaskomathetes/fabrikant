@@ -29,7 +29,6 @@ import shlex
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from decimal import Decimal
 from types import ModuleType
 from typing import Any
 
@@ -201,23 +200,11 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
 
 _TRUTHY = ("1", "true", "yes", "on")
 
-# Resource limit formats accepted by the schema (Docker/Kubernetes quantities).
-_MEMORY_LIMIT_RE = re.compile(r"^[0-9]+(?:[kmgtKMGT][bB]?|[KMGT]i)?$")
-_CPU_LIMIT_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]{1,3})?|[0-9]+m)$")
-_MEMORY_SIZE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])([ib])?)?", re.IGNORECASE)
-
-
-def _memory_size_bytes(size: str) -> Decimal | None:
-    """Parse a memory quantity to bytes (binary for ``*i`` and lowercase bare suffixes); None if malformed."""
-    m = _MEMORY_SIZE_RE.fullmatch(size)
-    if not m:
-        return None
-    value, suffix, marker = Decimal(m[1]), m[2], m[3]
-    if suffix is None:
-        return value
-    power = " kmgt".index(suffix.lower())
-    base = 1000 if marker is None and suffix.isupper() else 1024
-    return value * base**power
+# Resource limit formats, as in the schema: whatever Docker or Kubernetes accepts, so only values no runtime can use fail.
+_MEMORY_LIMIT_RE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][0-9]+| ?(?:[kKmMgGtTpPeE](?:[iI]?[bB]?)|[bB]))?", re.ASCII
+)
+_CPU_LIMIT_RE = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)m?", re.ASCII)
 
 
 class SandboxError(RuntimeError):
@@ -563,22 +550,13 @@ class SandboxOverrides:
                 raise ValueError(
                     t(_s()._IMAGE_NAME_NOT_CONFIGURED, name=self.image, env_var=_s().image_name_env_var(self.image))
                 )
-        memory = self.memory or cfg.memory
-        if self.memory:
-            limit_bytes, work_bytes = _memory_size_bytes(self.memory), _memory_size_bytes(cfg.work_size)
-            if limit_bytes is not None and work_bytes is not None and limit_bytes < work_bytes:
-                raise ValueError(
-                    t("sandbox.memory_below_work_size", memory=self.memory, work_size=cfg.work_size),
-                )
         return replace(
             cfg,
             image=image or cfg.image,
-            memory=memory,
+            memory=self.memory or cfg.memory,
             cpus=self.cpus or cfg.cpus,
-            # A resource override without an explicit request reserves the override on Kubernetes (#414);
-            # the default requests (100m/128Mi) stay for fields the spec does not override.
-            cpu_request=self.cpu_request or self.cpus or cfg.cpu_request,
-            memory_request=self.memory_request or self.memory or cfg.memory_request,
+            cpu_request=self.cpu_request or cfg.cpu_request,
+            memory_request=self.memory_request or cfg.memory_request,
         )
 
 

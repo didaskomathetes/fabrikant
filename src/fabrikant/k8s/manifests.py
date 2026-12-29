@@ -129,7 +129,7 @@ code=$?
 {KILL_LEFTOVERS}
 exit $code
 """
-_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kKmMgGtT])([bB])?$")
+_DOCKER_SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)([kKmMgGtT])([bB])?$")
 
 
 def quantity(docker_size: str) -> str:

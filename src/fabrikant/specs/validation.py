@@ -36,8 +36,7 @@ from .. import (
 from ..backends import agent_backend_name, known_backends
 from ..backends._oneshot import csv_arg
 from ..backends.registry import BACKEND_ENV_VAR
-from ..capacity import format_cpus, format_memory
-from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_machine_capacity
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
 from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
@@ -437,7 +436,8 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     known model as the last ``agent`` step before it (:func:`_review_model_warnings`); on GitLab, an unbalanced
     pair of role tokens (one set, the other falling back to the general token) and a sandboxed step opting into a
     static GitLab token (:func:`_gitlab_identity_warnings`); settings left unset although their
-    default changed or will change (:mod:`fabrikant.specs.changing_defaults`). Warnings only, never validation errors.
+    default changed or will change (:mod:`fabrikant.specs.changing_defaults`); a ``sandbox.memory`` below the size
+    of the ``/work`` tmpfs (:func:`_sandbox_memory_warnings`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -467,6 +467,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         + _review_model_warnings(spec)
         + _gitlab_identity_warnings(spec)
         + changing_default_warnings(spec)
+        + _sandbox_memory_warnings(spec)
     )
 
 
@@ -963,12 +964,22 @@ def _cpu_cores(cpus: str) -> Decimal | None:
     return Decimal(m[1]) / (1000 if m[2] else 1) if m else None
 
 
+def _sandbox_memory_warnings(spec: dict) -> list[str]:
+    """A memory limit below the ``/work`` tmpfs size: it works until the work tree outgrows the limit."""
+    memory = sandbox.SandboxOverrides.from_spec(spec).memory
+    work_size = sandbox.SandboxConfig.from_env().work_size
+    limit_bytes, work_bytes = _memory_bytes(memory), _memory_bytes(work_size)
+    if limit_bytes is None or work_bytes is None or limit_bytes >= work_bytes:
+        return []
+    return [_t("specs.sandbox_memory_below_work_size", memory=memory, work_size=work_size)]
+
+
 def _validate_sandbox_requests(spec: dict) -> list[str]:
     """A Kubernetes request above its limit: the API server refuses such a pod.
 
     The limit is the spec's own, else the deployment's when this process runs its steps on Kubernetes.
-    An overridden limit without an explicit request is also the request; fields without an override
-    keep the manifest defaults. Values in a format the parsers do not know are left to the schema
+    On Kubernetes an omitted request still gets the manifest default, so a limit lowered below that
+    default is refused too. Values in a format the parsers do not know are left to the schema
     (requests) and the runtime (limits)."""
     overrides = sandbox.SandboxOverrides.from_spec(spec)
     memory, cpus = overrides.memory, overrides.cpus
@@ -976,18 +987,12 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
     if on_kubernetes:
         deployment = sandbox.SandboxConfig.from_env()
         memory, cpus = memory or deployment.memory, cpus or deployment.cpus
-    # A resource override without an explicit request reserves the override itself (#414); the
-    # manifest default stays only for fields the spec does not override.
-    default_requests = {
-        "cpu_request": overrides.cpus or sandbox.RESOURCE_REQUESTS["cpu"],
-        "memory_request": overrides.memory or sandbox.RESOURCE_REQUESTS["memory"],
-    }
     errs = []
     for key, request, limit_key, limit, parse in (
         ("cpu_request", overrides.cpu_request, "cpus", cpus, _cpu_cores),
         ("memory_request", overrides.memory_request, "memory", memory, _memory_bytes),
     ):
-        effective = request or (default_requests[key] if on_kubernetes else "")
+        effective = request or (sandbox.RESOURCE_REQUESTS[key.split("_")[0]] if on_kubernetes else "")
         wanted, allowed = parse(effective), parse(limit)
         if wanted is not None and allowed is not None and wanted > allowed:
             errs.append(
@@ -999,37 +1004,6 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
                     limit=limit,
                 )
             )
-    if overrides.memory:
-        work_size = sandbox.SandboxConfig.from_env().work_size
-        limit_bytes, work_bytes = _memory_bytes(overrides.memory), _memory_bytes(work_size)
-        if limit_bytes is not None and work_bytes is not None and limit_bytes < work_bytes:
-            errs.append(
-                _t("specs.sandbox_memory_below_work_size", memory=overrides.memory, work_size=work_size),
-            )
-    capacity = (
-        runtime_machine_capacity() if sandbox.sandbox_enabled() and (overrides.memory or overrides.cpus) else None
-    )
-    if capacity is not None:
-        if overrides.memory and capacity.memory_bytes is not None:
-            limit_bytes = _memory_bytes(overrides.memory)
-            if limit_bytes is not None and limit_bytes > capacity.memory_bytes:
-                errs.append(
-                    _t(
-                        "specs.sandbox_memory_exceeds_machine",
-                        memory=overrides.memory,
-                        available=format_memory(capacity.memory_bytes),
-                    )
-                )
-        if overrides.cpus and capacity.cpus is not None:
-            limit_cpus = _cpu_cores(overrides.cpus)
-            if limit_cpus is not None and limit_cpus > capacity.cpus:
-                errs.append(
-                    _t(
-                        "specs.sandbox_cpus_exceeds_machine",
-                        cpus=overrides.cpus,
-                        available=format_cpus(capacity.cpus),
-                    )
-                )
     return errs
 
 
