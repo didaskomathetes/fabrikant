@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -38,7 +39,8 @@ def _isolated_path(tmp_path: Path) -> Path:
     sysbin = tmp_path / "sysbin"
     sysbin.mkdir(exist_ok=True)
     for name in _BASE_COMMANDS:
-        found = shutil.which(name)
+        # Not the python3 on PATH: a version manager's shim (pyenv) needs more than the base commands.
+        found = os.path.realpath(sys.executable) if name == "python3" else shutil.which(name)
         assert found, f"{name} is required to run lint.sh"
         (sysbin / name).symlink_to(found)
     return sysbin
