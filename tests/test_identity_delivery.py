@@ -47,6 +47,12 @@ ROLE_TOKENS = {
 
 
 @pytest.fixture(autouse=True)
+def _egress_proxy_running(monkeypatch):
+    """Step tests mock the sandbox runtime; the egress preflight is covered in test_egress_ensure.py."""
+    monkeypatch.setattr("fabrikant.egress.ensure_running", lambda *a, **k: "running")
+
+
+@pytest.fixture(autouse=True)
 def _controlled_token_env(monkeypatch):
     """Every token set to a distinct value; no inherited token file, provider, expiry or wrapper."""
     for name, value in TOKENS.items():

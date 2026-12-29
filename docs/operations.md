@@ -112,6 +112,24 @@ Kubernetes naming `egressProxy.privateHosts` (Helm chart fabrikant-steps, with t
 outside Kubernetes or for the chat proxy naming no chart value. A bare `ERR_PROXY_TUNNEL` or another status gets a
 neutral hint pointing at the proxy log, which shows whether the filter refused the host or the connection failed.
 
+### Egress proxy after a host or VM restart
+
+On local Docker/Podman installations with the sandbox enabled the egress proxies live outside the server process
+(`--restart unless-stopped` does not bring a container back if it was stopped, and a VM restart or a manually
+stopped container can leave the proxy down). The server now ensures the agent proxy — and the chat proxy when
+`FABRIKANT_CHAT_MCP_URL` is set — at startup, and every sandboxed step (agent, shell, CLI-backed `llm` and relay
+verify) ensures the relevant proxy before running. A stopped proxy is started once; a running proxy is checked and
+never recreated. If the proxy is running but does not answer, or cannot be started, the sandboxed step fails as
+`environment` with a message naming the proxy before any agent or command runs. `fabrikant egress start` remains the
+explicit way to replace the proxy (for example after changing its allowlist or configuration), and
+`fabrikant egress status` still reports the running proxy's state. Kubernetes installations are unaffected: their
+egress proxy is managed by the step chart, and with the sandbox off no local proxy is checked. Installations that
+configure their own sandbox network (`FABRIKANT_SANDBOX_NETWORK` / `FABRIKANT_CHAT_SANDBOX_NETWORK`) or proxy URL
+(`FABRIKANT_EGRESS_PROXY_URL` / `FABRIKANT_CHAT_EGRESS_PROXY_URL`) do not use fabrikant's proxy: it is neither
+ensured nor reported in health. `/api/health` exposes the local proxy state in `egress` and reports
+`status: "degraded"` while the sandbox is enabled and a configured local proxy is not answering; liveness (`ok`)
+stays `true`.
+
 ### Proxy connection cap
 
 `egressProxy.maxClients` (Kubernetes, default 50) / `FABRIKANT_EGRESS_MAX_CLIENTS` (Docker) sets tinyproxy's
