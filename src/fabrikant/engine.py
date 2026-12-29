@@ -712,7 +712,8 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
     # A resumed run keeps the failures of the gate: false steps it ran before the pause (they are not run again).
-    any_failed = resuming and _has_failed_steps(record["steps"][:start_i])
+    # Use all recorded steps: the paused step's current index can differ from its recorded one when a step was removed.
+    any_failed = resuming and _has_failed_steps(record["steps"])
     for i, step in enumerate(loop["steps"], 1):
         if i <= start_i:
             continue

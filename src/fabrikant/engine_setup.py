@@ -222,6 +222,8 @@ def _resume_record(spec: dict, loop: dict, start: RunStart) -> tuple[dict, int, 
     start_i = _eng()._resume_point(record["steps"])
     if record.get("waiting_step") == step_run.TIER_STEP:
         start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
+    else:
+        start_i = _anchor_resume_index(loop, record, start_i, start.loop_name)
     return record, start_i, expected_status
 
 
@@ -303,6 +305,35 @@ def _resume_point(steps: list[dict]) -> int:
         if s.get("status") == StepStatus.WAITING:
             return i
     return next((i for i, s in enumerate(steps) if effective_status(s) != StepStatus.PASS), 0)
+
+
+def _paused_step_name(record: dict, fallback_i: int) -> str:
+    """Name of the step a paused record waited at, or ``""`` for a record written before it recorded one."""
+    name = record.get("waiting_step")
+    if name:
+        return str(name)
+    steps = record.get("steps") or []
+    if 0 <= fallback_i < len(steps) and steps[fallback_i].get("status") == StepStatus.WAITING:
+        return str(steps[fallback_i].get("name") or "")
+    return ""
+
+
+def _anchor_resume_index(loop: dict, record: dict, fallback_i: int, loop_name: str) -> int:
+    """Zero-based index of the paused step in the loop's current steps, matched by name.
+
+    A legacy record (no spec snapshot) resumes against the current spec: an index could skip later
+    steps after an earlier step was removed (issue #67). A missing or ambiguous name fails clearly
+    instead of guessing. Records without a paused-step name keep the old index fallback."""
+    name = _paused_step_name(record, fallback_i)
+    if not name:
+        return fallback_i
+    steps = loop.get("steps") or []
+    matches = [i for i, step in enumerate(steps) if step.get("name", f"step-{i + 1}") == name]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise SetupError(_t("engine.resume_step_removed", step=name, loop=loop_name))
+    raise SetupError(_t("engine.resume_step_ambiguous", step=name, loop=loop_name))
 
 
 class _PauseTransitionPending(Exception):
