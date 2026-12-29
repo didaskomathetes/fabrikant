@@ -9,6 +9,10 @@ All notable changes to fabrikant are documented here. The format follows
 ### Added
 
 - `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
+- The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
+  `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).
+  A too-large request names its size, the limit and the setting; a message over its own limit is refused with its
+  own text (#345).
 - Opt-in CPU/memory usage of step pods on Kubernetes (preview, #681): `metrics.enabled` in the `fabrikant-steps` chart
   adds a Role/RoleBinding (`get`/`list` on `pods.metrics.k8s.io`), `FABRIKANT_K8S_POD_METRICS=true` turns the sampling
   on; both are off by default. Peak and average values are stored next to `step_usage` (a missing sample stays unknown,
