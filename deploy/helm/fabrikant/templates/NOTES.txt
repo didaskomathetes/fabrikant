@@ -30,6 +30,10 @@ the run Job account — bind it in the step namespace below.
 Agents and sandboxed shell steps run in pods in namespace {{ .Values.sandbox.kubernetes.namespace }}. Install the step
 namespace chart there and bind the account that creates the pods in the run Jobs ({{ ternary (printf "the run Job account %s" (include "fabrikant.runJobServiceAccountName" .)) "this server" (default false (.Values.dispatcher).enabled) }}):
   --set 'executor.serviceAccounts[0].name={{ ternary (include "fabrikant.runJobServiceAccountName" .) (include "fabrikant.serviceAccountName" .) (default false (.Values.dispatcher).enabled) }}' --set 'executor.serviceAccounts[0].namespace={{ .Release.Namespace }}'
+{{- if and (.Values.dispatcher).enabled (.Values.chatMcp).enabled }}
+The server still creates the chat copilot's pods: bind its account there too:
+  --set 'executor.serviceAccounts[1].name={{ include "fabrikant.serviceAccountName" . }}' --set 'executor.serviceAccounts[1].namespace={{ .Release.Namespace }}'
+{{- end }}
 {{- if (.Values.dispatcher).enabled }}
 Other shell steps still run inside the dispatcher pod; the checks still run inside the server pod.
 {{- else }}

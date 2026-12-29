@@ -302,7 +302,10 @@ With `dispatcher.enabled` the chart deploys the standalone dispatcher (`fabrikan
 Deployment of its own that claims queued run records from the store and starts them. The server then only
 enqueues runs (`FABRIKANT_EXECUTION=dispatcher`) and mounts no Kubernetes API token. The Kubernetes sandbox
 runtime settings (`sandbox.kubernetes.*`) go to the dispatcher instead, so the runs it executes stay
-sandboxed. The dispatcher has its own ServiceAccount (`dispatcher.serviceAccount.*`), **no Service and no
+sandboxed. Exception: with `chatMcp.enabled` the server still creates the chat copilot's pods, so it keeps these
+settings and the token; bind **both** accounts, the run Job's and the server's, with the fabrikant-steps chart's
+`executor.serviceAccounts`. A restarting server then removes only its own leftover chat pods, never the pods of
+running runs. The dispatcher has its own ServiceAccount (`dispatcher.serviceAccount.*`), **no Service and no
 container ports**, and a NetworkPolicy that denies all ingress — nothing connects to it. Its RBAC (#653) is a
 namespace Role in the run namespace — create, get, watch and delete the run Jobs, read pods, nothing else:
 no ClusterRole and no Secrets (the run Job pods carry the database URL as a pod `secretKeyRef`). With the

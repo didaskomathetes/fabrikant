@@ -457,6 +457,24 @@ def test_dispatcher_gets_the_sandbox_runtime_settings(needs_helm):
     assert server_pod["automountServiceAccountToken"] is False  # the server still mounts no token
 
 
+def test_server_keeps_the_sandbox_settings_for_the_chat_in_dispatcher_mode(needs_helm):
+    """The chat copilot's pods (ADR 0078) are created by the server, whoever executes the runs."""
+    objects = _render_all("--set", "dispatcher.enabled=true,chatMcp.enabled=true," + K8S)
+    pod, _, env = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
+    assert env["FABRIKANT_EXECUTION"] == "dispatcher"
+    assert env["FABRIKANT_SANDBOX"] == "1" and env["FABRIKANT_SANDBOX_RUNTIME"] == "kubernetes"
+    assert env["FABRIKANT_K8S_CHAT_PROXY_URL"] == "http://steps-fabrikant-steps-chat-egress-proxy.steps.svc:8888"
+    assert pod["automountServiceAccountToken"] is True
+    # Only the dispatcher starts run Jobs.
+    assert "FABRIKANT_LAUNCHER" not in env and not any(name.startswith("FABRIKANT_K8S_RUN_JOB_") for name in env)
+
+
+def test_chat_without_the_kubernetes_runtime_gives_the_server_no_token(needs_helm):
+    objects = _render_all("--set", "dispatcher.enabled=true,chatMcp.enabled=true,sandbox.kubernetes.namespace=steps")
+    pod, _, env = _server({"Deployment": _of_kind(objects, "Deployment")["fabrikant"]})
+    assert "FABRIKANT_SANDBOX_RUNTIME" not in env and pod["automountServiceAccountToken"] is False
+
+
 def test_server_and_dispatcher_do_not_select_each_other(needs_helm):
     objects = _render_all("--set", "dispatcher.enabled=true")
     deployments = _of_kind(objects, "Deployment")

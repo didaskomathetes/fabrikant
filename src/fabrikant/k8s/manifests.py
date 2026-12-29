@@ -171,9 +171,10 @@ def labels(
     return out
 
 
-def selector(settings: K8sSettings, session_id: str | None = None) -> str:
-    """Label selector of the installation's execution pods of every profile (of one session with ``session_id``)."""
-    parts = [f"{LABEL_INSTALLATION}={settings.installation}", f"{LABEL_COMPONENT} in ({','.join(COMPONENTS)})"]
+def selector(settings: K8sSettings, session_id: str | None = None, *, components: tuple[str, ...] = COMPONENTS) -> str:
+    """Label selector of the installation's execution pods of ``components`` (default: every profile), of one
+    session with ``session_id``."""
+    parts = [f"{LABEL_INSTALLATION}={settings.installation}", f"{LABEL_COMPONENT} in ({','.join(components)})"]
     if session_id is not None:
         parts.append(f"{LABEL_SESSION}={session_label(session_id)}")
     return ",".join(parts)

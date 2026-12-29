@@ -120,6 +120,12 @@ FABRIKANT_K8S_CHAT_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-c
 {{- end }}
 {{- end }}
 
+{{/* "true" when the server creates execution pods and so needs the sandbox settings and the Kubernetes API token:
+it executes the runs itself, or (dispatcher mode, ADR 0102) it still starts the chat copilot's pods. */}}
+{{- define "fabrikant.serverCreatesPods" -}}
+{{- if and .Values.sandbox.kubernetes.enabled (or (not (.Values.dispatcher).enabled) (.Values.chatMcp).enabled) }}true{{ end }}
+{{- end }}
+
 {{- define "fabrikant.chatMcpPort" -}}
 {{- default 8766 ((.Values.chatMcp).port) -}}
 {{- end }}

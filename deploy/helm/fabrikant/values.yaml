@@ -110,8 +110,9 @@ sandbox:
 
 # Dispatcher (ADR 0102, #165.5): the separate `fabrikant dispatch` process that claims queued run records from
 # the store and starts them. With the dispatcher on, the server only enqueues runs (FABRIKANT_EXECUTION=dispatcher)
-# and mounts no Kubernetes API token. The dispatcher has its own ServiceAccount, no Service and no container
-# ports, and a NetworkPolicy that denies all ingress. Its RBAC (#653) is a namespace Role of its own in the
+# and mounts no Kubernetes API token, except with `chatMcp.enabled`: the chat copilot's pods are created by the
+# server, so its account stays bound in the step namespace. The dispatcher has its own ServiceAccount, no Service
+# and no container ports, and a NetworkPolicy that denies all ingress. Its RBAC (#653) is a namespace Role of its own in the
 # run namespace: create/get/watch/delete the run Jobs and read pods — no ClusterRole, no Secrets. With the
 # Kubernetes sandbox runtime the dispatcher starts the runs as run Jobs (FABRIKANT_LAUNCHER=k8s-job); the run
 # Jobs run the chart's image (override with `env.FABRIKANT_K8S_RUN_JOB_IMAGE`) and are created in the release

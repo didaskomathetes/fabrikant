@@ -75,6 +75,13 @@ All notable changes to fabrikant are documented here. The format follows
   rejected; once a database log exists it is authoritative and the file is no longer consulted. This supersedes
   the 0.4.0 warning that existing file logs are not migrated or shown (#533).
 
+### Fixed
+
+- Helm chart: the chat copilot works in dispatcher mode. With `dispatcher.enabled` and `chatMcp.enabled` the server
+  keeps the sandbox settings and the Kubernetes API token it needs for the chat pods; bind its account next to the
+  run Job's in the fabrikant-steps chart (`executor.serviceAccounts`). A server that starts in dispatcher mode
+  removes only leftover chat pods, never the step pods of runs that are still going.
+
 ### Breaking changes
 
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM

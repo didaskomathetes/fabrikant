@@ -234,10 +234,14 @@ class KubernetesRuntime:
 
     def sweep(self) -> int:
         """Remove orphaned pods; skipped when :meth:`diagnose` found the API unreachable (it would only wait for the
-        same timeouts again and hold up the server start)."""
+        same timeouts again and hold up the server start).
+
+        In dispatcher mode (ADR 0102) the server owns only the chat pods: the step pods belong to runs that go on
+        in their run Jobs while the server restarts, so they are left alone."""
         if self._unreachable_at_start:
             return 0
-        return self._delete(manifests.selector(self.settings))
+        components = (manifests.CHAT_COMPONENT,) if config.execution_is_dispatcher() else manifests.COMPONENTS
+        return self._delete(manifests.selector(self.settings, components=components))
 
     def diagnose(self) -> str | None:
         """Can this process reach the cluster and see pods in the namespace? Warns when isolation is off.

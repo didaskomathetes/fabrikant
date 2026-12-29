@@ -597,6 +597,16 @@ def test_stop_deletes_only_the_session_pods(monkeypatch):
     assert manifests.LABEL_SESSION not in calls[1][1]
 
 
+def test_sweep_in_dispatcher_mode_spares_the_pods_of_running_runs(monkeypatch):
+    """ADR 0102: runs go on in their run Jobs while the server restarts; only the server's chat pods are orphans."""
+    calls = []
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(delete_pods=lambda sel: calls.append(sel) or 1))
+    monkeypatch.setenv("FABRIKANT_EXECUTION", "dispatcher")
+    assert runtime.KubernetesRuntime(SETTINGS).sweep() == 1
+    assert calls == [manifests.selector(SETTINGS, components=(manifests.CHAT_COMPONENT,))]
+    assert calls[0].endswith(f"{manifests.LABEL_COMPONENT} in ({manifests.CHAT_COMPONENT})")
+
+
 # ── client decisions ──
 def _pod(phase="Pending", init=(), containers=(), reason=None):
     return NS(
