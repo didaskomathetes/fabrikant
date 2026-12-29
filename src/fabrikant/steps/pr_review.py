@@ -155,6 +155,7 @@ from .pr_review_fix import (
     _resume_pending_fix,
     _run_fix_checks,
     _run_fix_checks_and_escalate,
+    _settle_fix_round,
     _snapshot_files,
     _take_pending_fix,
 )
@@ -299,6 +300,7 @@ __all__ = [
     "_record_review",
     "_replace_extra",
     "_review_record_summary",
+    "_settle_fix_round",
     "_snapshot_files",
     "_FIX_TEMPLATE",
     "_HEAD_SYNC_INTERVAL_S",
