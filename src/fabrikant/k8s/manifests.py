@@ -136,10 +136,15 @@ def quantity(docker_size: str) -> str:
 
     Only Docker forms are rewritten: lowercase bare suffixes (``4g``) and any form with a byte
     suffix (``2GB``, ``500MB``) are binary. An uppercase bare suffix (``500M``, ``2G``) is
-    Kubernetes decimal SI and passes through, matching ``_memory_bytes``' decimal parsing."""
+    Kubernetes decimal SI and passes through, matching ``_memory_bytes``' decimal parsing —
+    except bare ``K``, which Kubernetes does not accept (decimal kilo is lowercase ``k``),
+    so it is lowered to ``k``."""
     m = _DOCKER_SIZE_RE.match(docker_size.strip())
-    if m and (m[3] or m[2].islower()):
-        return f"{m[1]}{m[2].upper()}i"
+    if m:
+        if m[3] or m[2].islower():
+            return f"{m[1]}{m[2].upper()}i"
+        if m[2] == "K":
+            return f"{m[1]}k"
     return docker_size.strip()
 
 

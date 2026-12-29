@@ -18,12 +18,12 @@ Amendment 2026-12-09: per-project `sandbox:` overrides — the image is chosen b
 resource caps per project within deployment bounds.
 Addition 2026-12-11 to that amendment: a per-step `image:` on shell and agent steps (agent images are
 backend-specific); precedence step `image:` > `sandbox.image` > `FABRIKANT_SANDBOX_IMAGE`.
-Addition 2026-12-28 to the same amendment: `sandbox.cpu_request` and `sandbox.memory_request` set the Kubernetes requests
-of the project's sandbox pods; the limits are unchanged.
 Amendment 2026-12-16: the result check accepts descent from caller-named anchors as well as from the base commit (#581); see the amendment below.
 Amendment 2026-12-20: merges in the result are preserved as `MERGE_HEAD` for the next host commit (#832); see the amendment below.
 Clarified 2026-12-24: after an agent timeout the sandbox still hands over its result, and the container is stopped before
 the host reads it, as after a normal end (ADR 0082, #1077).
+Addition 2026-12-28 to the same amendment: `sandbox.cpu_request` and `sandbox.memory_request` set the Kubernetes requests
+of the project's sandbox pods; the limits are unchanged.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
