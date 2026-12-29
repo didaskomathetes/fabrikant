@@ -26,6 +26,7 @@ from ..connections import InvalidConnection
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..failures import (
     ConfigError,
+    Failure,
     failed,
     is_context_exhausted,
     is_github_auth_failure,
@@ -86,6 +87,18 @@ _ERROR_BACKOFF_STEP_S = 5
 
 
 _ERROR_BACKOFF_MAX_S = 30
+
+
+# Backoff between attempts (grows linearly with the attempt number).
+_RETRY_BACKOFF_STEP_S = 5
+
+
+def _retry_backoff_s(attempt: int, max_retries: int, deadline: float) -> int | None:
+    """Backoff seconds when another attempt after `attempt` still fits before `deadline`, else None."""
+    if attempt >= max_retries:
+        return None
+    wait_s = _RETRY_BACKOFF_STEP_S * (attempt + 1)
+    return wait_s if time.time() + wait_s < deadline else None
 
 
 def _emit_agent_retry(
@@ -315,9 +328,9 @@ def _handle_failed_agent_session(
     attempt: int,
     max_retries: int,
     wait,
+    deadline: float,
     restart_on_lost_sandbox: bool = False,
     cancel_requested: Callable[[], bool] | None = None,
-    deadline: float = 0.0,
 ) -> tuple[dict | None, dict]:
     """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result.
 
@@ -340,11 +353,10 @@ def _handle_failed_agent_session(
         acts_on_github=acts_on_github,
         restart_on_lost_sandbox=restart_on_lost_sandbox,
     )
+    state.failure = failure
     reason = _restart_reason(last, failure)
-    if reason and not exhausted and attempt < max_retries:
-        if deadline and time.time() >= deadline:
-            # The step deadline is used up: do not wait for or start another attempt; the caller reports timeout.
-            return None, carry
+    wait_s = _retry_backoff_s(attempt, max_retries, deadline) if reason and not exhausted else None
+    if wait_s is not None:
         if stale:
             be.cancel(sid, workdir)
             last = _refresh_stale_partial(last, be, sid)
@@ -352,7 +364,6 @@ def _handle_failed_agent_session(
         # leave its partial output in the run log — `_session_failed` never runs on this path.
         _emit_failure_evidence(emit, last)
         _emit_liveness(emit, last)
-        wait_s = 5 * (attempt + 1)
         _emit_agent_retry(
             emit, backend_name, auth_evidence or text, wait_s, attempt, max_retries, prose=reason == "prose"
         )
@@ -363,10 +374,7 @@ def _handle_failed_agent_session(
                 be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter, last
             )
             raise
-        if deadline and time.time() >= deadline:
-            return None, carry  # the timeout result carries this attempt's usage itself
-        new_carry = _agent_usage(last, backend_name, model, carry, billing)
-        return None, new_carry
+        return None, carry
     canceled = False
     if stale:
         canceled = _salvage_or_cancel(be, sid, workdir, emit, cancel_requested=cancel_requested)
@@ -406,8 +414,8 @@ def _finish_done_agent_session(
     attempt: int,
     max_retries: int,
     wait,
+    deadline: float,
     sandbox_enabled: bool = False,
-    deadline: float = 0.0,
 ) -> tuple[dict | None, dict]:
     """Finish a `done` session: log/usage, then fail (or retry with a fresh token) when GitHub auth was blocked.
 
@@ -415,7 +423,6 @@ def _finish_done_agent_session(
     credential on purpose and the engine pushes later, so the following steps judge the result (#1082)."""
     final_txt = str(last.get("text") or "").strip()
     _log_final_text(emit, lg, sname, final_txt, messages)
-    usage = _agent_usage(last, backend_name, model, carry, billing)
     auth_evidence = _github_auth_evidence(last, messages)
     if auth_evidence or _github_auth_blocked(final_txt):
         output_text = auth_evidence or _redact(final_txt)
@@ -433,15 +440,12 @@ def _finish_done_agent_session(
             # A clean session exit is not a pass when GitHub rejected the token and the deliverable
             # (push/reply) never landed (#534).
             emit(f"  agent final reported a GitHub authentication failure (session {sid})")
-            if identity_role and attempt < max_retries:
-                if deadline and time.time() >= deadline:
-                    return None, carry
-                wait_s = 5 * (attempt + 1)
+            wait_s = _retry_backoff_s(attempt, max_retries, deadline) if identity_role else None
+            if wait_s is not None:
                 _emit_agent_retry(emit, backend_name, output_text, wait_s, attempt, max_retries)
                 wait(wait_s)
-                if deadline and time.time() >= deadline:
-                    return None, carry
-                return None, usage
+                return None, carry
+            usage = _agent_usage(last, backend_name, model, carry, billing)
             _record_cost(lg, sname, usage, last)
             kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
             return failed(
@@ -450,6 +454,7 @@ def _finish_done_agent_session(
                 usage=usage,
                 output=_cap(output_text),
             ), carry
+    usage = _agent_usage(last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, last)
     return {
         "ok": True,
@@ -601,6 +606,7 @@ class _AgentPollState:
     ttft_recorded: bool = False
     last_err: str = ""
     err_streak: int = 0
+    failure: Failure | None = None  # class of a failed session, computed once in _handle_failed_agent_session
 
 
 def _poll_agent_session(
@@ -713,7 +719,7 @@ def _agent_timeout_result(
     if state.last.get("status") == "failed":
         # The deadline ran out before a retry of an already failed session: keep that failure's class
         # (and retry_after), the timeout only says why no further attempt was started.
-        kind = _session_failure(state.last)
+        kind = state.failure.kind if state.failure is not None else _session_failure(state.last).kind
     else:
         kind = _agent_timeout_kind(be, evidence, progress, t0, stale_after)
     result_extra: dict = {"usage": usage}
@@ -758,14 +764,13 @@ class _AgentRun:
     workdir: str
     timeout: int
     max_retries: int
+    deadline: float  # wall-clock deadline of the whole step, shared by every attempt
     sid: str | None = None  # latest session, aborted when an exception ends the step
     carry: dict = field(default_factory=dict)  # consumption of discarded attempts
     restart_on_lost_sandbox: bool = False  # opt-in: restart a lost-midway sandbox with a GitHub identity (#1016)
     prior_session_started: bool = False  # a previous attempt may already have acted on GitHub (#1016)
     sandbox: bool = False  # the session runs in the sandbox (no GitHub credential without an identity)
-    # Wall-clock deadline of the whole step, shared by every attempt (0 = unset, per-attempt deadline).
-    deadline: float = 0.0
-    # Fastest attempt still available for the timeout result when no retry may start any more.
+    # Latest attempt, used to report its own result when the step deadline expired before a retry starts.
     last_attempt: _AgentAttempt | None = None
 
     @property
@@ -790,7 +795,7 @@ class _AgentRun:
         """Cancel-aware wait (ADR 0098): raises RunCanceled when the run is cancelled meanwhile.
 
         Never waits past the step deadline, so retry backoff and poll intervals do not overrun it."""
-        if self.deadline and delay > 0:
+        if delay > 0:
             delay = min(delay, max(0.0, self.deadline - time.time()))
         project, run_id = self.ctx.get("project"), self.ctx.get("run_id")
         cancellation.wait(
@@ -902,8 +907,6 @@ def _poll_attempt(run: _AgentRun, attempt: _AgentAttempt) -> bool:
 
 def _await_attempt(run: _AgentRun, attempt: _AgentAttempt) -> bool:
     """Poll until the session is done or failed; False when the step deadline passes first."""
-    if not run.deadline:
-        run.deadline = attempt.started + run.timeout
     poll_interval = _POLL_INTERVAL_MIN_S
     while time.time() < run.deadline:
         if run.cancel_requested():
@@ -915,7 +918,11 @@ def _await_attempt(run: _AgentRun, attempt: _AgentAttempt) -> bool:
             return True
         _wait_in_attempt(run, attempt, poll_interval)
         poll_interval = min(_POLL_INTERVAL_MAX_S, poll_interval * 2)
-    return False
+    # After the last wait, poll once more: a session that finished at the deadline is not a timeout.
+    if run.cancel_requested():
+        _flush_canceled_attempt(run, attempt)
+        raise cancellation.RunCanceled()
+    return _poll_attempt(run, attempt) and attempt.state.last["status"] in ("done", "failed")
 
 
 def _attempt_timeout(run: _AgentRun, attempt: _AgentAttempt) -> dict:
@@ -1001,7 +1008,16 @@ def _attempt_done(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
 
 def _deadline_expired(run: _AgentRun) -> bool:
     """Whether the whole step's deadline is used up."""
-    return bool(run.deadline) and time.time() >= run.deadline
+    return time.time() >= run.deadline
+
+
+def _previous_attempt_result(run: _AgentRun) -> dict:
+    """The previous attempt's own result when the deadline expired before its retry session started."""
+    attempt = run.last_attempt
+    assert attempt is not None
+    result = _attempt_failed(run, attempt) if attempt.state.last["status"] == "failed" else _attempt_done(run, attempt)
+    assert result is not None
+    return result
 
 
 def _run_agent_attempt(run: _AgentRun, number: int, started: float | None = None) -> dict | None:
@@ -1009,21 +1025,22 @@ def _run_agent_attempt(run: _AgentRun, number: int, started: float | None = None
     if number > 0 and run.cancelable:
         run.wait(0)  # never start a retry session after a cancel request
     if number > 0 and _deadline_expired(run) and run.last_attempt is not None:
-        return _attempt_timeout(run, run.last_attempt)  # never start a retry after the deadline
+        return _previous_attempt_result(run)  # never start a retry after the deadline
     # Before every session (the first one included): a retry re-reads the token, an expiring one stops.
-    failure = _identity_attempt_failure(run.be, run.identity_role, number, run.timeout, run.emit)
+    # A retry only has the remaining seconds of the step deadline left.
+    identity_timeout = run.timeout if number == 0 else max(0, int(run.deadline - time.time()))
+    failure = _identity_attempt_failure(run.be, run.identity_role, number, identity_timeout, run.emit)
     if failure is not None:
         return failure
+    if number > 0 and run.last_attempt is not None:
+        # A retry session actually starts: carry the previous attempt's usage into it.
+        prev = run.last_attempt.state.last
+        run.carry = _agent_usage(prev, run.backend_name, run.model, run.carry, run.billing)
     attempt = _start_agent_attempt(run, number, started=started)
     run.last_attempt = attempt
     if not _await_attempt(run, attempt):
         return _attempt_timeout(run, attempt)
-    carry_before = run.carry
-    result = _attempt_failed(run, attempt) if attempt.state.last["status"] == "failed" else _attempt_done(run, attempt)
-    if result is None and _deadline_expired(run):
-        run.carry = carry_before  # the timeout result accounts for this attempt itself
-        return _attempt_timeout(run, attempt)  # no new session once the step deadline is used up
-    return result
+    return _attempt_failed(run, attempt) if attempt.state.last["status"] == "failed" else _attempt_done(run, attempt)
 
 
 def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: str) -> dict:
@@ -1044,8 +1061,9 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
     - **One deadline for the whole step** (`run.deadline`): retries and their backoff share the
       first attempt's `timeout`; once it is used up no new session starts and the timeout result
       is returned. After the deadline the backend stops/salvages the timed-out session within its
-      own bounded cleanup grace (`_oneshot.SALVAGE_TIMEOUT_S` + stop/discard timeout), which is
-      the only part of the step that can run past `timeout`.
+      own bounded cleanup grace (`_oneshot.SALVAGE_TIMEOUT_S` + stop/discard timeout); the host
+      result check/apply (`finish_host`) is not time-limited and is the other part that can run
+      past `timeout`.
     """
     stale_after = _resolve_agent_stale_after(step)
     endpoint = (step.get("endpoint") or os.environ.get("FABRIKANT_AGENT_ENDPOINT", "")).strip()
@@ -1068,6 +1086,8 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         # diagnose() names the cause (wrong port, 401/password, CLI not
         # in PATH) — instead of just reporting "unhealthy".
         return failed(be.diagnose() or f"{backend_name} unhealthy: {endpoint}", be.unhealthy_kind())
+    timeout = int(step.get("timeout", 1800))
+    start = time.time()
     run = _AgentRun(
         be=be,
         backend_name=backend_name,
@@ -1081,7 +1101,8 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         identity_role=identity_role,
         stale_after=stale_after,
         workdir=step_workdir(ctx, step),
-        timeout=int(step.get("timeout", 1800)),
+        timeout=timeout,
+        deadline=start + timeout,
         # Transient backend errors (e.g. copilot: model call dies without final
         # answer → API outage) are restarted instead of killing the run.
         # `step.retries` = number of RESTARTS after the first attempt (default 2
@@ -1090,9 +1111,6 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         restart_on_lost_sandbox=bool(step.get(sandbox.RESTART_ON_LOST_SANDBOX_KEY, False)),
         sandbox=sandbox.sandbox_enabled(),
     )
-    # One deadline for the whole step: retries and their backoff share it with the first attempt.
-    start = time.time()
-    run.deadline = start + run.timeout
     try:
         for number in range(run.max_retries + 1):
             if (result := _run_agent_attempt(run, number, started=start if number == 0 else None)) is not None:

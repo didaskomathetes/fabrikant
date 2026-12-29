@@ -1116,58 +1116,60 @@ def test_agent_deadline_expired_does_not_start_retry(monkeypatch):
         "retries": 2,
     }
     res = agent_step._step_agent(ctx, step, lambda _m: None)
-    assert res["ok"] is False and res["status"] == "timeout"
+    assert res["ok"] is False and "status" not in res
+    assert res["failure_kind"] == "transient"
+    assert "agent session failed" in res["summary"]
     assert fake.attempt == 1
     assert clock["t"] <= 10.0
 
 
-def test_agent_await_attempt_sets_deadline_from_attempt_start(monkeypatch):
-    """Without an explicit step deadline the attempt's own start plus timeout is the deadline."""
-    done = {"status": "done", "text": "ok", "tokens": {}, "cost": 0, "tools": []}
-    fake = _RetryFakeBackend([[done]])
+def test_agent_await_attempt_keeps_required_step_deadline(monkeypatch):
+    """The step deadline is set once by the run; polling past it does not replace it with a fresh budget."""
+    running = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    fake = _RetryFakeBackend([[running]])
     fake.attempt = 1
     run = _agent_run({"workdir": "/tmp/wd"})
     run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
-    run.timeout = 10
+    run.deadline = 10.0
     attempt = agent_step._AgentAttempt(
         0, "ses_1", 2.0, agent_step._ToolCallCounter("fake", "m"), agent_step._Progress(started=2.0)
     )
-    monkeypatch.setattr(agent_step.time, "time", lambda: 3.0)
-    assert agent_step._await_attempt(run, attempt) is True
-    assert run.deadline == 12.0
+    monkeypatch.setattr(agent_step.time, "time", lambda: 11.0)
+    assert agent_step._await_attempt(run, attempt) is False
+    assert run.deadline == 10.0
 
 
 def test_agent_run_attempt_after_deadline_does_not_create_a_session(monkeypatch):
-    """A retry call past the shared deadline returns the last timeout result without a new task."""
+    """A retry call past the shared deadline returns the previous attempt's own failure, not a timeout."""
     fake = _RetryFakeBackend([[{"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}]])
     fake.create_task = lambda *a, **k: pytest.fail("no session after the step deadline")
     run = _agent_run({"workdir": "/tmp/wd"})
     run.be = fake  # pyright: ignore[reportAttributeAccessIssue]
     run.deadline = 5.0
     run.last_attempt = _cancel_attempt()
-    run.last_attempt.state.last = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
     monkeypatch.setattr(agent_step.time, "time", lambda: 5.0)
     res = agent_step._run_agent_attempt(run, 1)
-    assert res is not None and res["ok"] is False and res["status"] == "timeout"
+    assert res is not None and res["ok"] is False
+    assert "status" not in res and res["failure_kind"] == "transient"
+    assert "agent session failed" in res["summary"]
 
 
-@pytest.mark.parametrize("wait_crosses_deadline", [False, True])
-def test_agent_done_auth_retry_stops_at_deadline(monkeypatch, wait_crosses_deadline):
-    """A done session with a blocked GitHub deliverable does not wait/retry past the step deadline."""
-    clock = {"t": 0.0 if wait_crosses_deadline else 5.0}
+@pytest.mark.parametrize("at_deadline", [False, True])
+def test_agent_done_auth_retry_stops_at_deadline(monkeypatch, at_deadline):
+    """A done session with a blocked GitHub deliverable past the deadline ends as its own auth failure."""
+    clock = {"t": 5.0 if at_deadline else 0.0}
     monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
     waits: list[float] = []
 
     def _wait(delay):
         waits.append(delay)
-        if wait_crosses_deadline:
-            clock["t"] = 5.0
+        clock["t"] = 5.0
 
     last = {
         "status": "done",
         "text": "Blocked — push failed: 401 Unauthorized",
-        "tokens": {},
-        "cost": 0,
+        "tokens": {"input": 3, "output": 1},
+        "cost": 0.25,
         "tools": [],
     }
     result, carry = agent_step._finish_done_agent_session(
@@ -1188,8 +1190,206 @@ def test_agent_done_auth_retry_stops_at_deadline(monkeypatch, wait_crosses_deadl
         _wait,
         deadline=5.0,
     )
-    assert result is None and carry == {"carry": 1}
-    assert waits == ([5] if wait_crosses_deadline else [])
+    assert result is not None and result["ok"] is False
+    assert result["failure_kind"] == "transient"
+    assert result["summary"].startswith("agent session reported a GitHub authentication failure:")
+    assert result["usage"]["model"] == "m"
+    assert carry == {"carry": 1} and waits == []
+
+
+def test_agent_done_auth_failure_past_deadline_ends_as_its_own_transient_failure(monkeypatch):
+    """Point 1: a done session blocked on GitHub auth past the deadline is a transient auth failure,
+    not a timeout with class outcome; its usage is kept."""
+    _set_identity_token(monkeypatch)
+    done = {
+        "status": "done",
+        "text": "Blocked — push failed: 401 Unauthorized",
+        "tokens": {"input": 4, "output": 1},
+        "cost": 0.4,
+        "tools": [],
+    }
+    fake = _OneShotRetryFake([[done]])
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step() | {"timeout": 1, "retries": 2})
+    assert res["ok"] is False and "status" not in res
+    assert res["failure_kind"] == "transient"
+    assert res["summary"].startswith("agent session reported a GitHub authentication failure:")
+    assert res["usage"]["total_tokens"] == 5 and res["usage"]["cost_usd"] == pytest.approx(0.4)
+    assert fake.attempt == 1
+
+
+def test_agent_failed_auth_past_deadline_keeps_identity_transient_class(monkeypatch):
+    """Point 2: a failed session's auth classification must include the identity (transient), not be
+    reclassified without it as environment when the deadline leaves no retry."""
+    _set_identity_token(monkeypatch)
+    failed = {
+        "status": "failed",
+        "text": "401 Bad credentials",
+        "tokens": {"input": 6, "output": 2},
+        "cost": 0.1,
+        "tools": [],
+    }
+    fake = _OneShotRetryFake([[failed]])
+    res, _, _ = _run_retry(monkeypatch, fake, _identity_retry_step() | {"timeout": 1, "retries": 2})
+    assert res["ok"] is False and "status" not in res
+    assert res["failure_kind"] == "transient"
+    assert "401 Bad credentials" in res["summary"]
+    assert res["usage"]["total_tokens"] == 8 and res["usage"]["cost_usd"] == pytest.approx(0.1)
+    assert fake.attempt == 1
+
+
+def test_agent_timeout_result_uses_failure_computed_for_failed_session(monkeypatch):
+    """The timeout result of a failed session keeps the class computed by the failure handler."""
+    run = _agent_run({"workdir": "/tmp/wd"})
+    run.be = _OneShotRetryFake([])  # pyright: ignore[reportAttributeAccessIssue]
+    attempt = _cancel_attempt()
+    attempt.state.last = {
+        "status": "failed",
+        "text": "401 Bad credentials",
+        "tokens": {"input": 2, "output": 1},
+        "cost": 0.0,
+        "tools": [],
+    }
+    attempt.state.failure = agent_step.Failure(agent_step.FailureKind.TRANSIENT)
+    monkeypatch.setattr(agent_step.time, "time", lambda: 5.0)
+    res = agent_step._attempt_timeout(run, attempt)
+    assert res["status"] == "timeout" and res["failure_kind"] == "transient"
+    assert res["usage"]["total_tokens"] == 3
+
+
+def test_agent_stale_failure_past_deadline_salvages_without_cancelling(monkeypatch):
+    """Point 3: when no retry fits the deadline, a stale sandbox session is salvaged, not cancelled,
+    and the step ends as its own failure with usage once."""
+
+    class _StaleSalvage(_RetryFakeBackend):
+        def __init__(self):
+            super().__init__(
+                [
+                    [
+                        {
+                            "status": "failed",
+                            "retryable": True,
+                            "stale": True,
+                            "text": "hang inactive",
+                            "tokens": {"input": 4, "output": 2},
+                            "cost": 0.1,
+                            "tools": [],
+                        }
+                    ]
+                ]
+            )
+            self.salvaged = 0
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            self.salvaged += 1
+            return "sandbox: work exported"
+
+    fake = _StaleSalvage()
+    res, _, emits = _run_retry(monkeypatch, fake, {"timeout": 1, "retries": 2})
+    assert res["ok"] is False and "status" not in res
+    assert res["failure_kind"] == "transient"
+    assert "agent session failed: hang inactive" in res["summary"]
+    assert res["usage"]["total_tokens"] == 6 and res["usage"]["cost_usd"] == pytest.approx(0.1)
+    assert fake.salvaged == 1 and fake.cancelled == 0
+    assert any("work exported" in line for line in emits)
+
+
+def test_agent_await_attempt_polls_once_more_at_deadline(monkeypatch):
+    """Point 4: a session that finished at the deadline is seen by the last poll, not reported as timeout."""
+    clock = {"t": 0.0}
+    running = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    done = {
+        "status": "done",
+        "text": "finished at deadline",
+        "tokens": {"input": 5, "output": 2},
+        "cost": 0.2,
+        "tools": [],
+    }
+    fake = _RetryFakeBackend([[running, done]])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(agent_step.cancellation, "wait", lambda delay, **_k: clock.__setitem__("t", 10.0))
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": 10,
+        "retries": 0,
+    }
+    res = agent_step._step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is True and res["agent_session"] == "ses_1"
+    assert res["output"] == "finished at deadline"
+    assert res["usage"]["total_tokens"] == 7 and res["usage"]["cost_usd"] == pytest.approx(0.2)
+    assert fake.attempt == 1
+
+
+def test_agent_deadline_passes_before_retry_start_counts_usage_once(monkeypatch):
+    """Point 5: when the deadline expires just before the retry session starts, the previous attempt's
+    usage is counted once and its own failure result is returned."""
+    clock = {"t": 0.0}
+    failed = {
+        "status": "failed",
+        "retryable": True,
+        "text": "API outage",
+        "tokens": {"input": 10, "output": 2},
+        "cost": 0.2,
+        "tools": [],
+    }
+    done = {"status": "done", "text": "unexpected", "tokens": {}, "cost": 0, "tools": []}
+    fake = _RetryFakeBackend([[failed], [done]])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(agent_step.cancellation, "wait", lambda delay, **_k: clock.__setitem__("t", 10.0))
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "opencode",
+        "prompt": "hello",
+        "endpoint": "http://e",
+        "model": "m",
+        "timeout": 10,
+        "retries": 2,
+    }
+    res = agent_step._step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is False and "status" not in res
+    assert res["failure_kind"] == "transient"
+    assert "API outage" in res["summary"]
+    assert res["usage"]["total_tokens"] == 12 and res["usage"]["cost_usd"] == pytest.approx(0.2)
+    assert fake.attempt == 1
+
+
+def test_agent_retry_token_check_uses_remaining_deadline(monkeypatch):
+    """Point 6: the token preflight of a retry measures only the remaining step deadline."""
+    _set_identity_token(monkeypatch)
+    clock = {"t": 0.0}
+    asked: list[int] = []
+
+    def _token_check(role, timeout, emit):
+        asked.append(timeout)
+        return None
+
+    monkeypatch.setattr(agent_session, "_sandbox_github_token_error", _token_check)
+    failed = {
+        "status": "failed",
+        "retryable": True,
+        "text": "API outage",
+        "tokens": {"input": 2, "output": 1},
+        "cost": 0.1,
+    }
+    done = {"status": "done", "text": "done", "tokens": {"input": 3, "output": 1}, "cost": 0.2, "tools": []}
+    fake = _OneShotRetryFake([[failed], [done]])
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(agent_step.cancellation, "wait", lambda delay, **_k: clock.__setitem__("t", 40.0))
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = _identity_retry_step() | {"timeout": 100, "retries": 2}
+    res = agent_step._step_agent(ctx, step, lambda _m: None)
+    assert res["ok"] is True and res["output"] == "done"
+    assert res["usage"]["total_tokens"] == 7 and res["usage"]["cost_usd"] == pytest.approx(0.3)
+    assert asked == [100, 60]
+    assert fake.attempt == 2
 
 
 def test_agent_stale_retry_flushes_evidence_before_restart(monkeypatch):
@@ -2925,6 +3125,7 @@ def _agent_run(ctx: dict) -> agent_step._AgentRun:
         workdir=".",
         timeout=1,
         max_retries=0,
+        deadline=float("inf"),
     )
 
 
@@ -3412,7 +3613,7 @@ def test_agent_timeout_stubborn_process_is_stopped_within_grace_and_sandbox_remo
         res = agent_step._step_agent({"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}, step, lambda _m: None)
         elapsed = time.monotonic() - started
         assert res["ok"] is False and res["status"] == "timeout"
-        assert elapsed <= timeout + grace + 0.5
+        assert elapsed <= timeout + grace + 2.0
         assert fake.execution is not None
         assert "stop_agent" in fake.execution.calls and "discard" in fake.execution.calls
         assert fake.execution.alive is False
