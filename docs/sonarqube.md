@@ -184,6 +184,8 @@ plugin) of the current workdir (PR head): the scan uploads under the main projec
 the plugin scopes the analysis to the PR's changes — no separate project per PR. A `coverage.xml` stamped for the
 current worktree tree (`SONAR_COVERAGE_TREE`, or a stamp file via `SONAR_COVERAGE_STAMP`) is reused in any scan
 mode; a stale or absent stamp runs the tests (a producer step writes the stamp with `SONAR_COVERAGE_STAMP=<file> bash scripts/sonar-scan.sh --tree-hash`).
+With the default test commands and Playwright Chromium installed, the browser tests still run on a reuse: the stamped
+report covers Python only.
 Standalone PR scans without a stamp still reuse a `coverage.xml` newer than the HEAD commit. Instead of the gate, `scripts/sonar-pr-report.py`
 — resolved from the trusted fabrikant mount next to `sonar-scan.sh` (the running version, never the PR checkout; ADR 0107) —
 writes a deterministic Markdown report to stdout: the PR analysis's quality gate (passed, failed with its

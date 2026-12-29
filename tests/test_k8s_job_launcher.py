@@ -719,9 +719,11 @@ def test_cancel_waits_for_just_started_record_and_handles_delete_error(monkeypat
     # Warm the store first: on PostgreSQL the first access creates the schema and migrates it.
     assert STORE.get_record(run_id, project) is None
     delete_attempted = threading.Event()
+    cleanup_threads: list[threading.Thread] = []
 
     class _FailingDeleteCluster(FakeCluster):
         def delete_job(self, name):
+            cleanup_threads.append(threading.current_thread())
             delete_attempted.set()
             raise cluster.ClusterUnavailable("delete failed")
 
@@ -757,10 +759,10 @@ def test_cancel_waits_for_just_started_record_and_handles_delete_error(monkeypat
     assert (STORE.get_record(run_id, project) or {}).get("cancel_requested_at")
     # The cleanup thread fails to delete; the Job stays active until it ends.
     assert delete_attempted.wait(10)
-    for thread in threading.enumerate():
-        if thread.name == f"fabrikant-k8s-cancel-{run_id}":
-            thread.join(10)
-            assert not thread.is_alive()
+    (cleanup,) = cleanup_threads
+    assert cleanup.name == f"fabrikant-k8s-cancel-{run_id}"
+    cleanup.join(10)
+    assert not cleanup.is_alive()
     assert not fake.deleted
 
 

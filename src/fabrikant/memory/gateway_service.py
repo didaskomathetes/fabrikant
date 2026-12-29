@@ -61,7 +61,7 @@ from .run_reads import TOOLS
 log = logging.getLogger("fabrikant.memory")
 
 #: Path of the MCP endpoint on the gateway service.
-PATH = "/mcp"
+PATH = gateway.SERVICE_MCP_PATH
 #: ``WWW-Authenticate`` realm of a refused MCP request.
 REALM = "fabrikant-memory-gateway"
 #: Base URL of the fabrikant server the gateway forwards to (falls back to ``FABRIKANT_URL``).

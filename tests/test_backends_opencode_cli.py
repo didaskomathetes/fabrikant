@@ -15,12 +15,14 @@ from fabrikant.backends.opencode_cli import (
     OPENCODE_BUILTIN_HOST,
     OpenCodeCliBackend,
     OpenCodeConfig,
+    memory_mcp_config,
     parse_events,
     permission_rules,
 )
 from fabrikant.backends.registry import create_backend
 from fabrikant.billing import Billing
 from fabrikant.execution import registry as runtime_registry
+from fabrikant.memory import gateway
 
 ENDPOINT = "https://llm.example/v1/chat/completions"
 
@@ -121,6 +123,90 @@ def test_config_from_connection(conn):
         and data["share"] == "disabled"
     )
     assert OpenCodeConfig.from_connection("lan").model == "qwen"  # connection's model as default
+
+
+class _MemoryStore:
+    def mint_token(self, run_id: str) -> str:
+        return "fbk_run_secret_value"
+
+    def revoke_token(self, token: str) -> None:
+        pass
+
+    def purge_tokens(self) -> int:
+        return 0
+
+
+def test_config_registers_the_memory_gateway_only_during_a_memory_session(conn, monkeypatch):
+    """Reading allowed: the config carries the gateway as a remote MCP server with the opaque session id only —
+    never the gateway credential or the run token. Without a session (not allowed) there is no MCP entry."""
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765/")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+
+    cfg = OpenCodeConfig.from_connection("lan/qwen")
+    assert "mcp" not in json.loads(cfg.content())
+    with gateway.session("r1", store=_MemoryStore()) as session_id:  # type: ignore[arg-type]
+        raw = cfg.content()
+        data = json.loads(raw)
+        assert data["mcp"] == {
+            "fabrikant-memory": {
+                "type": "remote",
+                "url": "http://gateway.internal:8765/mcp",
+                "headers": {gateway.SESSION_HEADER: session_id},
+            }
+        }
+        assert session_id.startswith(gateway.SESSION_PREFIX)
+        assert "gateway-secret-value" not in raw and "fbk_run_secret_value" not in raw
+    assert "mcp" not in json.loads(cfg.content())
+
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "")
+    with gateway.session("r1", store=_MemoryStore()) as session_id:  # type: ignore[arg-type]
+        assert session_id and "mcp" not in json.loads(cfg.content())
+
+
+def test_builtin_config_also_registers_the_memory_gateway(conn, monkeypatch):
+    builtin = _conn(name="opencode", driver="opencode", endpoint="", model="deepseek-v4.1-flash-free")
+    monkeypatch.setattr(connections, "get_connection", lambda name, kind, **_: builtin if name == "opencode" else None)
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+
+    cfg = OpenCodeConfig.from_connection("opencode")
+    with gateway.session("r1", store=_MemoryStore()) as session_id:  # type: ignore[arg-type]
+        data = json.loads(cfg.content())
+        assert data["mcp"]["fabrikant-memory"]["url"] == "http://gateway.internal:8765/mcp"
+        assert data["mcp"]["fabrikant-memory"]["headers"] == {gateway.SESSION_HEADER: session_id}
+        assert "gateway-secret-value" not in cfg.content() and "fbk_run_secret_value" not in cfg.content()
+    assert "mcp" not in json.loads(cfg.content())
+
+
+@pytest.mark.parametrize("case", ["registered", "no_url", "registration_fails", "forbidden"])
+def test_prompt_names_the_read_tools_only_with_a_registered_gateway(conn, monkeypatch, case):
+    """The prompt and the config agree: the tools are named exactly when the MCP entry is written."""
+    sent: list[str] = []
+    monkeypatch.setattr(OneShotCliBackend, "send_prompt", lambda self, sid, prompt, directory: sent.append(prompt))
+
+    def _register(*_a, **_k):
+        if case == "registration_fails":
+            raise OSError("gateway down")
+
+    monkeypatch.setattr(gateway, "register_session", _register)
+    monkeypatch.setattr(gateway, "revoke_session", lambda *a, **k: None)
+    monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "" if case == "no_url" else "http://gateway.internal:8765")
+    loop = {"access": {"memory-read": "forbidden"}} if case == "forbidden" else {}
+
+    backend = OpenCodeCliBackend("", "lan/qwen")
+    with gateway.loop_policy(loop), gateway.session("r1", store=_MemoryStore()):  # type: ignore[arg-type]
+        backend.send_prompt("s", "Build it.", ".")
+        registered = bool(memory_mcp_config())
+    backend.send_prompt("s", "Build it.", ".")
+
+    assert registered is (case == "registered")
+    assert ("`memory_list`" in sent[0]) is registered and sent[0].startswith("Build it.")
+    assert sent[1] == "Build it."
 
 
 def test_config_carries_secret_only_in_content(conn):

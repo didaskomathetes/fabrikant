@@ -27,12 +27,25 @@ def test_overrides_from_spec_missing_or_invalid_yields_defaults():
 def test_overrides_from_spec_reads_only_known_fields():
     ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"image": "godot", "extra": "ignored"}})
     assert (ov.image, ov.memory, ov.cpus) == ("godot", "", "")
+    assert (ov.cpu_request, ov.memory_request) == ("", "")
+
+
+def test_overrides_from_spec_reads_requests():
+    ov = sandbox.SandboxOverrides.from_spec({"sandbox": {"cpu_request": "2", "memory_request": "2Gi"}})
+    assert (ov.cpu_request, ov.memory_request) == ("2", "2Gi")
 
 
 def test_overrides_apply_keeps_unset_fields():
     base = sandbox.SandboxConfig(image="base", memory="4g", cpus="2")
     out = sandbox.SandboxOverrides(image="", memory="", cpus="4").apply(base)
     assert (out.image, out.memory, out.cpus) == ("base", "4g", "4")
+
+
+def test_overrides_apply_requests():
+    base = sandbox.SandboxConfig(image="base", memory="4g", cpus="2")
+    out = sandbox.SandboxOverrides(cpu_request="2", memory_request="2Gi").apply(base)
+    assert (out.cpu_request, out.memory_request) == ("2", "2Gi")
+    assert (out.memory, out.cpus) == ("4g", "2")
 
 
 def test_apply_resolves_the_image_name_against_the_deployment_config():
@@ -73,7 +86,7 @@ def test_schema_exposes_the_sandbox_block():
     assert _SCHEMA["properties"]["sandbox"] == {"$ref": "#/$defs/sandbox"}
     block = _SCHEMA["$defs"]["sandbox"]
     assert block["additionalProperties"] is False
-    assert set(block["properties"]) == {"image", "memory", "cpus"}
+    assert set(block["properties"]) == {"image", "memory", "cpus", "cpu_request", "memory_request"}
     assert all(value["type"] == "string" for value in block["properties"].values())
 
 
@@ -143,3 +156,104 @@ def test_validate_ignores_sandbox_without_image(monkeypatch, tmp_path):
     spec = _spec_with_sandbox({"memory": "8g"}, tmp_path)
     specs._validate_spec(spec)
     assert specs.identity_warnings(spec) == []
+
+
+_REQUEST_KEYS = {"cpu_request", "memory_request"}
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("cpu_request", v) for v in ("", "2", "0.5", "500m")]
+    + [("memory_request", v) for v in ("", "2g", "2GB", "512Mi", "1073741824")],
+)
+def test_schema_accepts_request_quantities(key, value):
+    jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("cpu_request", v) for v in (2, "two", "2 cores", "-1", "0.5m", "2g")]
+    + [("memory_request", v) for v in (2, "lots", "2 Gi", "-1g", "1.5g", "500m5")],
+)
+def test_validate_rejects_malformed_requests(tmp_path, key, value):
+    with pytest.raises(ValueError, match=key):
+        specs._validate_spec(_spec_with_sandbox({key: value}, tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("block", "refused"),
+    [
+        ({"cpu_request": "2", "cpus": "2"}, set()),
+        ({"cpu_request": "2000m", "cpus": "2"}, set()),
+        ({"cpu_request": "2001m", "cpus": "2"}, {"cpu_request"}),
+        ({"cpu_request": "1", "cpus": "0.5"}, {"cpu_request"}),
+        ({"memory_request": "4Gi", "memory": "4g"}, set()),
+        ({"memory_request": "5g", "memory": "4096m"}, {"memory_request"}),
+        ({"memory_request": "8Gi", "cpu_request": "8", "memory": "4g", "cpus": "4"}, _REQUEST_KEYS),
+        ({"memory_request": "8Gi", "cpu_request": "8"}, set()),  # no limit known without the deployment
+    ],
+)
+def test_validate_refuses_a_request_above_the_specs_own_limit(tmp_path, block, refused):
+    _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
+
+
+@pytest.mark.parametrize(
+    ("block", "refused"),
+    [
+        # Decimal SI (uppercase bare suffix, 1000-based) vs binary limit: 500M = 500,000,000 B
+        # fits a 477Mi limit (500,170,752 B) and exceeds a 400Mi limit.
+        ({"memory_request": "500M", "memory": "477Mi"}, set()),
+        ({"memory_request": "500M", "memory": "400Mi"}, {"memory_request"}),
+        # Docker-style lowercase bare suffix stays binary: 2g == 2Gi.
+        ({"memory_request": "2g", "memory": "2Gi"}, set()),
+        ({"memory_request": "2g", "memory": "1Gi"}, {"memory_request"}),
+    ],
+)
+def test_validate_memory_request_parses_decimal_si_separately(tmp_path, block, refused):
+    _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
+
+
+@pytest.mark.parametrize(
+    ("block", "refused"),
+    [
+        # On Kubernetes an omitted request falls back to the manifest default (100m/128Mi),
+        # so a limit lowered below it is refused even with no request set.
+        ({"cpus": "50m"}, {"cpu_request"}),
+        ({"memory": "64Mi"}, {"memory_request"}),
+        ({"cpus": "100m"}, set()),
+        ({"memory": "128Mi"}, set()),
+    ],
+)
+def test_validate_refuses_a_limit_below_the_default_request_on_kubernetes(monkeypatch, tmp_path, block, refused):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    _assert_refused(_spec_with_sandbox(block, tmp_path), refused)
+
+
+def test_validate_ignores_the_default_request_off_kubernetes(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    _assert_refused(_spec_with_sandbox({"cpus": "50m", "memory": "64Mi"}, tmp_path), set())
+
+
+@pytest.mark.parametrize(("runtime", "refused"), [("kubernetes", _REQUEST_KEYS), ("docker", set())])
+def test_validate_compares_requests_with_the_deployment_limit_on_kubernetes_only(
+    monkeypatch, tmp_path, runtime, refused
+):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", runtime)
+    spec = _spec_with_sandbox({"memory_request": "5g", "cpu_request": "3"}, tmp_path)
+    _assert_refused(spec, refused)  # default limits: 4g, 2 CPUs
+    monkeypatch.setenv("FABRIKANT_SANDBOX_MEMORY", "8g")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_CPUS", "4")
+    _assert_refused(spec, set())
+
+
+def _assert_refused(spec: dict, keys: set[str]) -> None:
+    """Validation refuses exactly the requests ``keys`` for being above their limit."""
+    if not keys:
+        specs._validate_spec(spec)
+        return
+    with pytest.raises(ValueError) as exc:
+        specs._validate_spec(spec)
+    assert {key for key in _REQUEST_KEYS if f"sandbox.{key} '" in str(exc.value)} == keys

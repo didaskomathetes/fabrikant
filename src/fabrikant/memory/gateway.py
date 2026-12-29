@@ -128,8 +128,19 @@ def _redact(text: str, *secrets_to_hide: str) -> str:
     return text
 
 
-def _service_url() -> str:
+#: Path of the MCP endpoint on the gateway service.
+SERVICE_MCP_PATH = "/mcp"
+
+
+def service_url() -> str:
+    """Base URL of the gateway service as the engine reaches it ("" when unset)."""
     return os.environ.get(SERVICE_URL_VAR, "").strip().rstrip("/")
+
+
+def mcp_url() -> str:
+    """MCP endpoint URL of the configured gateway service ("" when no service URL is set)."""
+    base = service_url()
+    return f"{base}{SERVICE_MCP_PATH}" if base else ""
 
 
 def _registry_request(url: str, method: str, body: dict[str, Any] | None = None) -> None:
@@ -177,7 +188,7 @@ def session(run_id: str, store: RunMemoryStore | None = None) -> Iterator[str]:
         return
     session_id = SESSION_PREFIX + secrets.token_urlsafe(_SESSION_BYTES)
     nonce = secrets.token_hex(_NONCE_BYTES)
-    gateway_url = _service_url()
+    gateway_url = service_url()
     registered = False
     if gateway_url:
         try:

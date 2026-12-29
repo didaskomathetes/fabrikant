@@ -93,6 +93,18 @@ def _requests_file(workdir: Path, data: object) -> Path:
 # --------------------------------------------------------------------------- a. proposals
 
 
+def test_the_proposal_note_never_names_the_read_tools(monkeypatch):
+    """The step does not know whether the session gets the tools; the backend that registers them adds their names."""
+    from fabrikant.memory.run_reads import TOOLS
+
+    monkeypatch.setenv(gateway.TOKEN_VAR, CREDENTIAL)
+    monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
+    note = run_proposals.prompt_note()
+    assert "## Project memory proposals (fabrikant)" in note
+    assert all(name not in note for name in TOOLS)
+    assert all(f"`{name}`" in run_proposals.read_tools_note() for name in TOOLS)
+
+
 def test_a_proposal_round_trips_without_empty_fields():
     raw = {"op": "update", "memory_id": "mem_x", "base_version": 2, "base_hash": "h", "memory": {"body": "b"}}
     assert run_proposals.Proposal.parse(raw).to_dict() == raw
@@ -472,6 +484,7 @@ def test_the_agent_step_proposes_and_gets_a_session_token(project, tmp_path, fak
     fake_session["write"] = [{"op": "create", "memory": CONTENT, "reason": "learned"}]
     _agent(tmp_path)
     assert "## Project memory proposals (fabrikant)" in fake_session["prompt"]
+    assert "`memory_list`" not in fake_session["prompt"]
     assert fake_session["token"].startswith("fbk_run_")
     assert run_memory_store().token_run(fake_session["token"]) is None  # revoked with the session
     assert [p.step for p in run_memory_store().proposals([RUN])] == ["build"]
