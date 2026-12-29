@@ -58,9 +58,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_validate)
 
     p = sub.add_parser("project", help=t("cli.help.project"))
-    p.add_argument("action", choices=("add",))
-    p.add_argument("path", help=t("cli.help.project_path"))
-    p.add_argument("--paused", action="store_true", help=t("cli.help.project_paused"))
+    proj_sub = p.add_subparsers(dest="action", required=True)
+    pa = proj_sub.add_parser("add", help=t("cli.help.project_add"))
+    pa.add_argument("path", help=t("cli.help.project_path"))
+    pa.add_argument("--paused", action="store_true", help=t("cli.help.project_paused"))
+    pr = proj_sub.add_parser("remove", help=t("cli.help.project_remove"))
+    pr.add_argument("path", help=t("cli.help.project_path"))
     p.set_defaults(func=cmd_project)
 
     p = sub.add_parser("template", help=t("cli.help.template"))

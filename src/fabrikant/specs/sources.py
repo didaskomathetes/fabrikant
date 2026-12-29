@@ -94,6 +94,23 @@ def register_target(path: str | Path, *, paused: bool = False, actor: str = "unk
     return spec
 
 
+def unregister_target(path: str | Path) -> Path:
+    """Remove a target repo from the registration registry (deregistration only).
+
+    Matches the resolved path alone, so it works after the repository or its spec file
+    was deleted. Other registrations keep their order. Raises ``ValueError`` naming the
+    path if it is not registered; the registry is written atomically and left intact on
+    write failure.
+    """
+    root = Path(path).expanduser().resolve()
+    known = [str(p) for p in registered_targets()]
+    remaining = [entry for entry in known if entry != str(root)]
+    if len(remaining) == len(known):
+        raise ValueError(t("spec_sources.not_registered", path=root))
+    _write_registry(remaining)
+    return root
+
+
 def search_dirs() -> list[Path]:
     """All source folders in priority order (without duplicates, also non-existent ones)."""
     env = os.environ.get(config.PROJECTS_PATH_ENV, "")

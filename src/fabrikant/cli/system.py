@@ -168,7 +168,15 @@ def _warn_connection_refs(name: str, spec: dict) -> None:
 
 
 def cmd_project(args):
-    """project add <repo-path> [--paused] — register a target repo with `.fabrikant/fabrikant.yaml` (ADR 0047)."""
+    """project add|remove <repo-path> — register or deregister a target repo (ADR 0047)."""
+    if args.action == "remove":
+        try:
+            root = spec_sources.unregister_target(args.path)
+        except (ValueError, OSError) as e:
+            print(t(MSG_CLI_ERROR, error=e))
+            sys.exit(1)
+        print(t("cli.unregistered", path=root))
+        return
     try:
         spec = spec_sources.register_target(args.path, paused=args.paused, actor=_cli_actor())
     except ValueError as e:
