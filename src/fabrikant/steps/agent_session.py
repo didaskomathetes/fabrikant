@@ -690,6 +690,18 @@ def _agent_timeout_result(
     prior_transient: bool = False,
 ) -> dict:
     """Result of a session that timed out while polling."""
+    # Classify before stopping the session: the takeover may write to the pipe (e.g. pod
+    # diagnostics on Kubernetes) and its duration must not count as silence. The post-salvage
+    # snapshot below is kept for tails and diagnostics only.
+    live = be.partial_output(sid) if isinstance(be, _oneshot()) else {}
+    if not isinstance(live, dict):
+        live = {}
+    # Classification per ADR 0035 decision 2, with byte-level evidence for
+    # one-shot backends (ADR 0081, #466): a session that printed nothing or
+    # nothing within the staleness window hung (`transient`), one still
+    # printing at the timeout was working (`outcome`); without evidence the
+    # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
+    kind = _agent_timeout_kind(be, {**state.last, **live}, progress, t0, stale_after, prior_transient=prior_transient)
     # Timeout (while condition false) — no retry: restarting a hanging
     # session would only double the wait time.
     canceled = _flush_agent_timeout_transcript(
@@ -732,12 +744,6 @@ def _agent_timeout_result(
     if tools:
         extra += f" · Tools: {', '.join(tools[:8])}"
     extra += _emit_liveness(emit, evidence, at_timeout=True)
-    # Classification per ADR 0035 decision 2, now with byte-level evidence for
-    # one-shot backends (ADR 0081, #466): a session that printed nothing or
-    # nothing within the staleness window hung (`transient`), one still
-    # printing at the timeout was working (`outcome`); without evidence the
-    # one-shot timeout stays `unknown` (no guess, ADR 0035 decision 4).
-    kind = _agent_timeout_kind(be, evidence, progress, t0, stale_after, prior_transient=prior_transient)
     result_extra: dict = {"usage": usage}
     # The record carries the triage evidence too (#466): partial tail plus
     # liveness counts and pod diagnostics, not only the run log.

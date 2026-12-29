@@ -2844,6 +2844,124 @@ def test_agent_one_shot_hung_retry_with_early_progress_stays_transient(monkeypat
     assert clock["t"] <= 100.0
 
 
+def test_agent_one_shot_hung_retry_ignores_bytes_written_by_salvage(monkeypatch):
+    """A one-shot retry that hung after early progress is classified from the live snapshot before
+    the stop/salvage: bytes the takeover writes to the pipe (e.g. Kubernetes pod diagnostics)
+    do not turn it into `outcome` (#384)."""
+    clock = {"t": 0.0}
+    stale = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    running = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    salvaged = {"value": False}
+
+    class _OneShotHungSalvage(_OneShotRetryFake):
+        def __init__(self):
+            super().__init__([[stale], [running]])
+
+        def poll(self, sid, workdir):
+            if self.attempt == 1:
+                clock["t"] = 20.0
+            return super().poll(sid, workdir)
+
+        def partial_output(self, sid):
+            if self.attempt == 1:
+                return {}
+            if salvaged["value"]:
+                return {
+                    "stdout_tail": "startup line",
+                    "stderr_tail": "pod diagnostics",
+                    "idle_s": 2.0,
+                    "output_bytes": 200,
+                }
+            return {"stdout_tail": "startup line", "stderr_tail": "", "idle_s": 75.0, "output_bytes": 13}
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            salvaged["value"] = True
+            return None
+
+    fake = _OneShotHungSalvage()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(agent_step.cancellation, "wait", lambda delay, **_k: clock.__setitem__("t", clock["t"] + delay))
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hello",
+        "model": "m",
+        "timeout": 100,
+        "retries": 2,
+    }
+    res = agent_step._step_agent(ctx, step, lambda _m: None)
+    assert salvaged["value"] is True
+    assert res["ok"] is False and res["status"] == "timeout"
+    assert fake.attempt == 2 and res["failure_kind"] == "transient"
+
+
+def test_agent_one_shot_healthy_retry_ignores_salvage_duration(monkeypatch):
+    """Salvage time after the deadline is not silence: a retry still printing right up to the
+    deadline stays `outcome`, even when the takeover runs longer than the recent-progress window
+    (#384)."""
+    clock = {"t": 0.0}
+    stale = {
+        "status": "failed",
+        "retryable": True,
+        "stale": True,
+        "text": "hang inactive",
+        "tokens": {},
+        "cost": 0,
+        "tools": [],
+    }
+    running = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
+    salvaged = {"value": False}
+
+    class _OneShotWorkingSalvage(_OneShotRetryFake):
+        def __init__(self):
+            super().__init__([[stale], [running]])
+
+        def poll(self, sid, workdir):
+            if self.attempt == 1:
+                clock["t"] = 20.0
+            return super().poll(sid, workdir)
+
+        def partial_output(self, sid):
+            if self.attempt == 1:
+                return {}
+            if salvaged["value"]:
+                return {"stdout_tail": "still working", "stderr_tail": "", "idle_s": 60.0, "output_bytes": 1200}
+            return {"stdout_tail": "still working", "stderr_tail": "", "idle_s": 0.5, "output_bytes": 1000}
+
+        def salvage_timeout(self, sid, workdir, cancel_requested=None):
+            salvaged["value"] = True
+            clock["t"] += 60.0
+            return None
+
+    fake = _OneShotWorkingSalvage()
+    monkeypatch.setattr(agent_step, "create_backend", lambda *a, **k: fake)
+    monkeypatch.setattr(agent_step.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(agent_step.cancellation, "wait", lambda delay, **_k: clock.__setitem__("t", clock["t"] + delay))
+    ctx = {"project": "p", "run_id": "r1", "workdir": "/tmp/wd"}
+    step = {
+        "name": "agent",
+        "backend": "claude_code",
+        "prompt": "hello",
+        "model": "m",
+        "timeout": 100,
+        "retries": 2,
+    }
+    res = agent_step._step_agent(ctx, step, lambda _m: None)
+    assert salvaged["value"] is True
+    assert res["ok"] is False and res["status"] == "timeout"
+    assert fake.attempt == 2 and res["failure_kind"] == "outcome"
+
+
 def test_agent_timeout_reports_usage(monkeypatch):
     """A timeout also consumed tokens/costs — they land in the step result."""
     running = {"status": "running", "text": "x", "tokens": {"input": 100, "output": 20}, "cost": 0.5, "tools": []}
