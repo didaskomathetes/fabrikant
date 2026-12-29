@@ -387,6 +387,35 @@ def test_run_eval_uses_eval_trigger_and_compares(projects_dir, runs_dir, monkeyp
     assert baseline["id"] == "orig-1"
 
 
+def test_run_eval_refuses_sandbox_image_change_as_environment_mismatch(projects_dir, runs_dir, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:old")
+    _write_spec_with_sandbox(projects_dir)
+    orig = _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        steps=_STEPS[:1],
+        sandbox={
+            "enabled": True,
+            "runtime": "docker",
+            "image": "node@sha256:old",
+            "step_images": ["node@sha256:old"],
+        },
+        sandbox_image="node@sha256:old",
+    )
+    golden.save_golden("p", "l", golden.capture_golden("p", "l", "orig-1", record=orig))
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:new")
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: pytest.fail("must not run on image mismatch"))
+    with pytest.raises(golden.GoldenError) as e:
+        golden.run_eval("p", "l")
+    assert "node@sha256:old" in str(e.value) and "node@sha256:new" in str(e.value)
+
+
 def test_run_eval_detects_regression(projects_dir, runs_dir, monkeypatch):
     _write_spec(projects_dir, "p")
     orig = _write_run(runs_dir, "p", "orig-1", status="pass", loop="l", steps=_STEPS)

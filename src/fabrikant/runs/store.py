@@ -395,6 +395,7 @@ def parse_run(rec: Mapping[str, Any], project: str | None = None) -> Run:
         trigger=_text(rec.get("trigger")),
         note=_text(rec.get("note")),
         spec_hash=_text(rec.get("spec_hash")),
+        sandbox_image=_text(rec.get("sandbox_image")),
         steps=steps,
         approval=_parse_approval(rec.get("approval"), status, rec),
         waiting_step=_text(rec.get("waiting_step")),
