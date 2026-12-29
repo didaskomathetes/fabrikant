@@ -783,6 +783,7 @@ MESSAGES: dict[str, str] = {
     "specs.max_parallel_must_be_int": "max_parallel must be int >= 1 (is {mp!r})",
     "specs.sandbox_image_name_not_configured": "sandbox.image '{name}': the deployment does not configure this image name — set {env_var} to its reference",
     "specs.sandbox_image_name_unconfigured_warning": "sandbox.image '{name}': not configured in this environment ({env_var} is not set) — a spec error once the sandbox is on",
+    "specs.sandbox_request_over_limit": "sandbox.{key} '{request}' is above the limit sandbox.{limit_key} '{limit}': Kubernetes refuses such a pod — lower the request or raise the limit",
     "specs.result_branches_only_for_agent": "{where}: result_branches applies only to agent steps",
     "specs.restart_on_lost_sandbox_only_for_agent": "{where}: restart_on_lost_sandbox applies only to agent steps",
     "specs.restart_on_lost_sandbox_must_be_bool": "{where}: restart_on_lost_sandbox must be a boolean (true/false)",
