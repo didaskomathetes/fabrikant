@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
+  `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).
+  A too-large request names its size, the limit and the setting; a message over its own limit is refused with its
+  own text (#345).
 - Bundled `self-improve` loop template preview (#684): deterministic host export of recent runs, running
   runs, aggregates, KPIs, Prometheus lines, active memories, project metadata and earlier suggestions;
   a sandboxed analysis agent with no code-host token that writes falsifiable suggestions (and memory

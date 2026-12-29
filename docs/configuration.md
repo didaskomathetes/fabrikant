@@ -50,6 +50,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
 | `FABRIKANT_COOKIE_NAME` | `fabrikant_session` | Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`); with secure cookies the default becomes `__Host-fabrikant_session` in 0.6.0 |
 | `FABRIKANT_COOKIE_SECURE` | — | `1` marks the session cookie `Secure` (behind TLS) |
+| `FABRIKANT_GIT_PUSH_MAX_CHARS` | `200000` | Character cap of a `git_push` decision request's patch and message together (positive whole number; larger values mean larger stored requests and a larger diff to approve) |
 | `FABRIKANT_OIDC_ISSUER` | — | OIDC issuer URL (required for `oidc`) |
 | `FABRIKANT_OIDC_CLIENT_ID` | — | OIDC client ID (required for `oidc`) |
 | `FABRIKANT_OIDC_CLIENT_SECRET` (secret) | — | OIDC client secret (required for `oidc`) |

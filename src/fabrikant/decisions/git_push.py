@@ -7,7 +7,8 @@ Subject (immutable, the thing itself — what is shown is what is pushed)::
 ``base_sha`` is the push boundary: the remote branch head, or for a new branch the remote commit the pending commits
 start from. Either way it must be published on the remote (reachable from one of its branch heads) and, for a
 request made from a push, an ancestor of the run's head. The patch is ``git diff`` text from ``base_sha`` to the
-run's head: stored and shown whole. Refused, never cut or masked: over :data:`PATCH_MAX_CHARS`, a binary change
+run's head: stored and shown whole. Refused, never cut or masked: over ``FABRIKANT_GIT_PUSH_MAX_CHARS`` (patch and
+message together, default 200,000 characters), a binary change
 (also one that only ``.gitattributes`` makes non-textual), a rename or copy header, a secret-shaped value in an added
 line or the message (a removed secret may be removed: that is the fix), or a patch that does not apply on
 ``base_sha``. Refused by the push policy every push service asks (:func:`check_policy`, at creation and again before
@@ -39,7 +40,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .. import gitops, pushpolicy, pushtarget
+from .. import config, gitops, pushpolicy, pushtarget
 from ..failures import GitError
 from ..gitops.auth import origin_url
 from ..i18n import t
@@ -52,8 +53,7 @@ from .staleness import cached
 
 KIND = "git_push"
 MERGED_MAX = 8  # published commits a request's change may have been merged with (an octopus beyond is refused)
-PATCH_MAX_CHARS = 200_000  # whole patch and message: larger requests are refused, never shown cut
-MESSAGE_MAX_CHARS = 10_000
+MESSAGE_MAX_CHARS = 10_000  # separate cap of the message; patch and message together are capped by the server setting
 FILE_VIEW_MAX_BYTES = 2_000_000  # the expanded file view (not part of the request, so not under its cap)
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 SPECIAL_MODES = frozenset({"120000", "160000"})  # symlink, submodule (gitlink)
@@ -461,9 +461,19 @@ class GitPush(Kind):
         unknown = sorted(set(subject) - {"branch", "base_sha", "message", "patch", "new_branch", "merged"})
         if unknown:
             raise RequestInvalid(t("git_push.unknown_fields", fields=", ".join(unknown)))
+        if len(message) > MESSAGE_MAX_CHARS:
+            raise RequestInvalid(t("git_push.message_too_large", size=len(message), limit=MESSAGE_MAX_CHARS))
+        max_chars = config.configured_git_push_max_chars()
         size = len(patch) + len(message)
-        if size > PATCH_MAX_CHARS or len(message) > MESSAGE_MAX_CHARS:
-            raise RequestInvalid(t("git_push.too_large", size=size, limit=PATCH_MAX_CHARS))
+        if size > max_chars:
+            raise RequestInvalid(
+                t(
+                    "git_push.too_large",
+                    size=size,
+                    limit=max_chars,
+                    env=config.GIT_PUSH_MAX_CHARS_ENV,
+                )
+            )
         files = split_patch(patch)
         if not files:
             raise RequestInvalid(t("git_push.empty_patch"))
