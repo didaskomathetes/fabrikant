@@ -269,8 +269,7 @@ function formatRun(rec) {
 
 function timeoutReasonBadge(s) {
   if (!s || s.status !== "timeout" || !s.timeout_reason) return "";
-  const key = `run.timeoutReason.${s.timeout_reason}`;
-  const label = tOr(key, s.timeout_reason);
+  const label = tOr(`run.timeoutReason.${s.timeout_reason}`, s.timeout_reason);
   const running = (s.progress && (s.progress.running_nodeids || s.progress.running_tests)) || [];
   const title = running.length ? ` title="${esc(running.join(", "))}"` : "";
   return `<span class="badge timeout-reason"${title}>${esc(label)}</span>`;
