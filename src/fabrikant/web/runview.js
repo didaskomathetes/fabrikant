@@ -4,6 +4,7 @@
 var runPanelRec;
 var runStream;
 var runLogPoll;
+var runLogView;
 // ---- Step-aware log view ----
 // The engine writes per step `[HH:MM:SS] ▶ <name> [<type>]` and at the end `✔|✖ <name> …`.
 // From that, segment live: step bar (running step highlighted) + click = only
@@ -240,7 +241,11 @@ class RunLogView {
         : `<span class="${cls}"${title}>${body}</span>`;
       chips.push(`<span class="logchipwrap">${main}${trace}</span>`);
     }
-    this.bar.innerHTML = chips.join("");
+    const html = chips.join("");
+    if (html !== this.barHtml) { // unchanged on most polls: keep the elements (focus, a click in progress)
+      this.barHtml = html;
+      this.bar.innerHTML = html;
+    }
     this.segs.forEach((s, i) => {
       s.pre.classList.toggle("hidden", !this.isFiltered(i));
     });
@@ -252,6 +257,7 @@ class RunLogView {
 // a persistent connection error fall back to polling the complete log.
 function startRunLog(box) {
   const view = new RunLogView(box);
+  runLogView = view;
   const pre = { dataset: {}, view }; // marker object for ended/fallback state
   const project = encodeURIComponent(runPanelRec.project || "");
   if (typeof EventSource === "undefined") { void pollRunLog(pre, project); return; }
@@ -279,7 +285,8 @@ function startRunLog(box) {
     pre.dataset.ended = "1";
     view.flush();
     // Reload the record so overview/status show the terminal state.
-    api(`/api/run/${encodeURIComponent(runPanelRec.id)}?project=${project}`).then((rec) => { runPanelRec = rec; }).catch(() => {});
+    api(`/api/run/${encodeURIComponent(runPanelRec.id)}?project=${project}`)
+      .then((rec) => { if (runPanelRec && runPanelRec.id === rec.id) setRunRecord(rec); }).catch(() => {});
   });
   es.onerror = () => {
     streamErrors += 1;
@@ -595,22 +602,30 @@ function renderRunActions(status) {
   applyDecisionBusy();
 }
 
+// Ends the polling of the run shown so far and returns the generation of the next one.
+function nextRunPoll() {
+  clearTimeout(state.runTimer);
+  state.runPollGen += 1;
+  return state.runPollGen;
+}
+
 function openRun(id, project) {
+  const gen = nextRunPoll();
   const qs = project ? `?project=${encodeURIComponent(project)}` : "";
   void api(`/api/run/${encodeURIComponent(id)}${qs}`)
     .then((rec) => {
+      if (gen !== state.runPollGen) return; // closed or another run opened meanwhile
       openRunPanel(`${rec.project} / ${rec.loop} · ${id}`, rec.status);
       setRunRecord(rec);
-      clearTimeout(state.runTimer);
       if (rec.status === "running" || rec.status === "queued") {
-        state.runTimer = setTimeout(() => void pollRunById(rec.project, rec.id), 1500);
+        state.runTimer = setTimeout(() => void pollRunById(rec.project, rec.id, gen), 1500);
       }
     })
     .catch(() => setHealth(false));
 }
 
 function closeRun() {
-  clearTimeout(state.runTimer);
+  nextRunPoll();
   runPanelRec = null;
   stopRunStream();
   $("#runpanel").classList.add("hidden");

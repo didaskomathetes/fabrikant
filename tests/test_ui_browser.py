@@ -750,6 +750,101 @@ def test_opened_running_run_polls_and_updates_the_overview_chain(page, fabrikant
     ]
 
 
+def _put_chain_run(run_id, steps, status="running"):
+    """A stored run of a loop with the planned steps ``first``, ``second`` and ``third``."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    names = ("first", "second", "third")
+    spec = {"name": "uitest", "loops": {"lint": {"steps": [{"name": n, "type": "shell"} for n in names]}}}
+    record = {
+        "id": run_id,
+        "project": "uitest",
+        "loop": "lint",
+        "status": status,
+        "trigger": "manual",
+        "started": "2026-01-07T00:00:00Z",
+        "steps": steps,
+    }
+    put_run("uitest", record)
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+
+
+def test_step_bar_of_a_live_run_shows_steps_skipped_at_its_end(page, fabrikant_home):
+    """Skipped steps have no log line: the step bar takes them from the record once the run has ended."""
+    run_id = "20260107T000000Z-uitest-live-skipped"
+    _put_chain_run(run_id, [{"name": "first", "type": "shell", "status": "running"}])
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runlog .logchip.pending:has-text('third')")
+
+    rec = stored_run(run_id, "uitest")
+    rec["status"] = "pass"
+    rec["steps"] = [
+        {"name": "first", "type": "shell", "status": "pass"},
+        {"name": "second", "type": "shell", "status": "skipped"},
+        {"name": "third", "type": "shell", "status": "skipped"},
+    ]
+    put_run("uitest", rec)
+    page.wait_for_selector("#runlog .logchip.skipped:has-text('third')", timeout=6000)
+    assert page.locator("#runlog .logchip.skipped").count() == 2
+    assert page.locator("#runlog .logchip.pending").count() == 0
+
+
+def test_polling_keeps_the_scroll_position_of_the_overview(page, fabrikant_home):
+    run_id = "20260108T000000Z-uitest-scroll"
+    output = "line\n" * 400
+    _put_chain_run(run_id, [{"name": "first", "type": "shell", "status": "running", "output": output}])
+    _select_project(page)
+    _open_run(page, run_id)
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .chainstep.running")
+    page.add_style_tag(content="#runlog .rsoutput { max-height: none !important; }")
+    assert page.eval_on_selector("#runlog", "el => el.scrollHeight > el.clientHeight + 200")
+    page.eval_on_selector("#runlog", "el => { el.scrollTop = 40; }")
+
+    rec = stored_run(run_id, "uitest")
+    rec["steps"][0]["status"] = "pass"
+    rec["steps"].append({"name": "second", "type": "shell", "status": "running"})
+    put_run("uitest", rec)
+    page.wait_for_selector("#runlog .chainstep.running:has-text('second')", timeout=6000)
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 40
+
+
+@pytest.mark.parametrize("action", ["close", "open_other"])
+def test_a_late_poll_answer_does_not_bring_back_its_run(page, fabrikant_home, action):
+    """The answer of a poll that was on its way when the panel was closed or another run opened is dropped."""
+    polled, other = "20260109T000000Z-uitest-polled", "20260109T000001Z-uitest-other"
+    _put_chain_run(polled, [{"name": "first", "type": "shell", "status": "running"}])
+    _put_chain_run(other, [{"name": "first", "type": "shell", "status": "pass"}], status="pass")
+    _select_project(page)
+    _open_run(page, polled)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.evaluate(
+        """(id) => {
+            const real = window.api;
+            const gate = new Promise((resolve) => { window.releasePoll = resolve; });
+            window.api = async (path, ...rest) => {
+                if (path.includes(id)) await gate;
+                return real(path, ...rest);
+            };
+            window.latePoll = pollRunById('uitest', id);
+        }""",
+        polled,
+    )
+    if action == "close":
+        page.evaluate("() => closeRun()")
+    else:
+        page.evaluate("(id) => openRun(id, 'uitest')", other)
+        page.wait_for_function("(id) => runPanelRec && runPanelRec.id === id", arg=other)
+    page.evaluate("async () => { window.releasePoll(); await window.latePoll; }")
+    if action == "close":
+        assert "hidden" in page.get_attribute("#runpanel", "class").split()
+    else:
+        assert page.evaluate("() => runPanelRec.id") == other
+        assert other in page.inner_text("#runtitle")
+
+
 def test_run_modal_trace_tab(page, fabrikant_home):
     """#128: trace tab shows the chronological step timeline from the session log:
     step header (status, duration, usage), agent events as drill-down, artifact list."""

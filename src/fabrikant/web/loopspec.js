@@ -376,7 +376,12 @@ function setRunRecord(rec) {
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
-  else if (runTab === "overview") $("#runlog").innerHTML = formatRun(runPanelRec);
+  else if (runTab === "overview") {
+    const box = $("#runlog");
+    const top = box.scrollTop; // live polling must not move the reader
+    box.innerHTML = formatRun(runPanelRec);
+    box.scrollTop = top;
+  } else if (runTab === "log" && runLogView) runLogView.render(); // chips without a log line (skipped) follow the record
 }
 
 let runTab = "overview";
@@ -384,10 +389,12 @@ let runTab = "overview";
 // (Sonar javascript:S2703); a second `let`/`const` across scripts would be a SyntaxError.
 var runStream = null; // EventSource of the log tab
 var runLogPoll = null; // polling fallback (timer id)
+var runLogView = null; // step bar and segments of the open log tab
 
 function stopRunStream() {
   if (runStream) runStream.close();
   runStream = null;
+  runLogView = null;
   clearTimeout(runLogPoll);
   runLogPoll = null;
 }
