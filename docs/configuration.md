@@ -152,6 +152,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_RUN_JOB_CA` | — | Kubernetes run job: JSON `{secret, key}` Secret mounted into the orchestrator pod as the database CA certificate |
 | `FABRIKANT_K8S_RUN_JOB_VOLUME` | — | Kubernetes run job: JSON `{claim, mountPath}` PersistentVolumeClaim mounted into the orchestrator pod |
 | `FABRIKANT_K8S_RUN_JOB_AFFINITY` | — | Kubernetes run job: JSON label map of the server pod the orchestrator pod must share a node with (required pod affinity; empty: no affinity) |
+| `FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES` | — | Kubernetes run job: JSON list of extra Kubernetes volume specs of the orchestrator pod (references only, e.g. a Secret with a GitHub App key) |
+| `FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS` | — | Kubernetes run job: JSON list of extra volumeMount specs of the orchestrator container; each mount name must be one of FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES or a reserved pod volume present in the run Job (data, db-ca) |
 | `FABRIKANT_SANDBOX_IMAGE` | `fabrikant/agent-sandbox:latest` | Image of the agent containers |
 | `FABRIKANT_SANDBOX_IMAGE_<NAME>` | — | Reference for an image name of a spec's `sandbox.image` or a shell/agent step's `image` (step wins; `godot` → `FABRIKANT_SANDBOX_IMAGE_GODOT`); specs name images, the deployment maps names to references, ideally digest-pinned (ADR 0054 amendment 2026-12-09) |
 | `FABRIKANT_SANDBOX_MEMORY` | `4g` | Memory limit per container |

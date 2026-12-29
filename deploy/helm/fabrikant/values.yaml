@@ -21,7 +21,7 @@ fullnameOverride: ""
 
 auth:
   # FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode.
-  # `oidc` needs an image with the `oidc` extra and the FABRIKANT_OIDC_* variables.
+  # `oidc` needs the FABRIKANT_OIDC_* variables; the published image supports both `local` and `oidc`.
   mode: local
   # FABRIKANT_COOKIE_SECURE=1: the browser sends the session cookie over HTTPS only.
   cookieSecure: true
@@ -230,6 +230,13 @@ networkPolicy:
 
 # Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`.
 env: {}
+
+# Extra volumes of the server, dispatcher and run Job pods (Kubernetes volume specs, e.g. a Secret holding a
+# GitHub App private key or a `.env` file). Mount them with `extraVolumeMounts`. Empty: no extra volumes.
+extraVolumes: []
+# Extra volumeMounts of the server and dispatcher containers and run Job pods (e.g. `{name, mountPath,
+# readOnly: true}`). The same mounts are passed to the run Job pods when the dispatcher is enabled.
+extraVolumeMounts: []
 
 # Port the server listens on inside the pod (FABRIKANT_PORT).
 containerPort: 8321

@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The `fabrikant` Helm chart mounts extra key and env files into the server and dispatcher pods (and passes
+  them to the run Job pods) with `extraVolumes` and `extraVolumeMounts` (#358); both default to empty, so the
+  rendered manifests are unchanged, and the chart README documents mounting a GitHub App private key and a
+  project `github_env_file`.
 - Hosting port: `Issue.author` carries the login of the issue writer on GitHub and GitLab, and
   `Provider.authenticated_login` reports the provider's own login also for a GitHub App installation token when
   the token came from the role's configured App (otherwise unknown); unknown logins never compare equal
@@ -43,6 +47,7 @@ All notable changes to fabrikant are documented here. The format follows
   `FABRIKANT_MEMORY_GATEWAY_URL`. The credential is excluded from agent processes, sandbox environments and session
   files. The manual cluster check is documented in `docs/memory.md`.
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
+- The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
 
 ### Breaking changes
@@ -164,6 +169,7 @@ All notable changes to fabrikant are documented here. The format follows
   `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably
   with `FABRIKANT_AUTH=none`) and no chat network of your own is set (`FABRIKANT_CHAT_SANDBOX_NETWORK`), instead of
   failing in the sandbox with `network not found` (#440).
+- `fabrikant egress start` now explains how to use an existing egress or sandbox network whose subnet differs: the error names the network's subnet, the expected subnet and the profile's `FABRIKANT_*_SUBNET` variable with the value to set, while still offering `docker network rm` as the alternative (and warning that another instance may be using the network); a wrong `internal` flag or a network without a subnet never suggests the variable.
 - Resuming a paused run whose record predates spec snapshots matches the paused step by name in the current spec instead of skipping by index: removing an earlier step no longer skips the paused step and later steps, and an unnamed paused step in a changed spec, or a removed or duplicated paused step, fails with a conflict message naming the step and loop (#67).
 - `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
   applies or recovers them. Without a global token the stale check failed with "could not read Username" and an

@@ -51,7 +51,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `imagePullSecrets` | list | `[]` | — | Secrets (`- name: ...`) for pulling the image from a private registry. |
 | `nameOverride` | string | `""` | — | Replaces the chart name in resource names. |
 | `fullnameOverride` | string | `""` | — | Replaces the full resource name prefix (default: release name and chart name). |
-| `auth.mode` | string | `"local"` | one of `"local"`, `"oidc"` | FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode. `oidc` needs an image with the `oidc` extra and the FABRIKANT_OIDC_* variables. |
+| `auth.mode` | string | `"local"` | one of `"local"`, `"oidc"` | FABRIKANT_AUTH. The server refuses to listen for other pods without a login mode. `oidc` needs the FABRIKANT_OIDC_* variables; the published image supports both `local` and `oidc`. |
 | `auth.cookieSecure` | boolean | `true` | type `"boolean"` | FABRIKANT_COOKIE_SECURE=1: the browser sends the session cookie over HTTPS only. |
 | `existingSecret` | string | `""` | type `"string"` | Name of a Secret in the release namespace; each key becomes an environment variable of the server (FABRIKANT_TOKEN, FABRIKANT_SECRET_KEY, GITHUB_TOKEN, ...). FABRIKANT_DB_URL comes from `postgresql` or `database` below and wins over a key of the same name here. |
 | `postgresql.enabled` | boolean | `true` | type `"boolean"` | Deploy the bundled PostgreSQL; `false` needs `database.existingSecret`. |
@@ -109,6 +109,8 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `networkPolicy.dns.podSelector.k8s-app` | string | `"kube-dns"` | — | Where the server resolves names (the cluster DNS). |
 | `networkPolicy.blockedCidrs` | list | `["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4"]` | type `"array"`; items `{"minLength": 1, "type": "string"}` | Internet egress (0.0.0.0/0) is allowed on `allowedPorts` except these ranges: RFC 1918, loopback, link-local (cloud metadata), CGNAT, benchmarking, multicast and reserved. |
 | `env` | object | `{}` | type `"object"`; additionalProperties `{"type": "string"}` | Further non-secret environment variables, e.g. FABRIKANT_WORKERS: "2". They win over `existingSecret`. |
+| `extraVolumes` | list | `[]` | type `"array"`; items `{"properties": {"name": {"minLength": 1, "not": {"enum": ["data", "tmp", "db-ca"]}, "type": "string"}}, "required": ["name"], "type": "object"}` | Extra volumes of the server, dispatcher and run Job pods (Kubernetes volume specs, e.g. a Secret holding a GitHub App private key or a `.env` file). Mount them with `extraVolumeMounts`. Empty: no extra volumes. |
+| `extraVolumeMounts` | list | `[]` | type `"array"`; items `{"properties": {"mountPath": {"minLength": 1, "not": {"pattern": "(^\|/)\\.\\.(/\|$)"}, "pattern": "^/.+", "type": "string"}, "name": {"minLength": 1, "not": {"const": "tmp"}, "type": "string"}}, "required": ["name", "mountPath"], "type": "object"}` | Extra volumeMounts of the server and dispatcher containers and run Job pods (e.g. `{name, mountPath, readOnly: true}`). The same mounts are passed to the run Job pods when the dispatcher is enabled. |
 | `containerPort` | integer | `8321` | type `"integer"`; min `1024`; max `65535` | Port the server listens on inside the pod (FABRIKANT_PORT). |
 | `service.type` | string | `"ClusterIP"` | — | Kubernetes Service type. |
 | `service.port` | integer | `8321` | — | Port of the Service. |
