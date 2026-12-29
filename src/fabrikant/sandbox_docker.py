@@ -30,6 +30,7 @@ import contextlib
 import os
 import subprocess
 from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
@@ -67,6 +68,13 @@ def _runtime() -> SandboxRuntime:
     from .execution.registry import create_runtime  # local: the registry's adapters import this module
 
     return create_runtime()
+
+
+def _docker_cpus(cpus: str) -> str:
+    """Docker ``--cpus`` value: ``500m`` is Kubernetes syntax and rejected by Docker, so convert it to cores."""
+    if cpus.endswith("m"):
+        return str(Decimal(cpus[:-1]) / Decimal(1000))
+    return cpus
 
 
 def render_docker_cmd(
@@ -120,7 +128,7 @@ def render_docker_cmd(
         "--pull",
         "never",  # the image is a deployment artifact; no silent pulling at runtime
         "--cpus",
-        cfg.cpus,
+        _docker_cpus(cfg.cpus),
         "--pids-limit",
         str(cfg.pids_limit),
         "--read-only",

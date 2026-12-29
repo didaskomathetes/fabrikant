@@ -19,7 +19,7 @@ import threading
 from collections.abc import Mapping
 from pathlib import Path
 
-from .. import sandbox, token_refresh
+from .. import capacity, sandbox, token_refresh
 from ..atomicfile import write_atomic
 from ..gitops import token_source
 from ..i18n import t
@@ -70,6 +70,10 @@ class DockerRuntime:
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
         return exchange.start(self, request)
+
+    def machine_capacity(self) -> capacity.MachineCapacity:
+        """Docker host totals for resource-override validation (#414)."""
+        return capacity.host_capacity()
 
     def command(
         self,

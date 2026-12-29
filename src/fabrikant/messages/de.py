@@ -811,6 +811,8 @@ MESSAGES: dict[str, str] = {
     "specs.sandbox_image_name_unconfigured_warning": "sandbox.image '{name}': in dieser Umgebung nicht konfiguriert ({env_var} fehlt) — mit eingeschalteter Sandbox ist das ein Spec-Fehler",
     "specs.sandbox_request_over_limit": "sandbox.{key} '{request}' liegt über dem Limit sandbox.{limit_key} '{limit}': Kubernetes lehnt einen solchen Pod ab — Anforderung senken oder Limit erhöhen",
     "specs.sandbox_memory_below_work_size": "sandbox.memory '{memory}' liegt unter der /work-tmpfs-Größe '{work_size}': der Worktree zählt gegen das Speicherlimit — memory erhöhen oder FABRIKANT_SANDBOX_WORK_SIZE senken",
+    "specs.sandbox_memory_exceeds_machine": "sandbox.memory '{memory}' liegt über dem verfügbaren Arbeitsspeicher der Maschine ({available}): memory senken, damit es auf Host oder Node passt",
+    "specs.sandbox_cpus_exceeds_machine": "sandbox.cpus '{cpus}' liegt über den verfügbaren CPUs der Maschine ({available}): cpus senken, damit es auf Host oder Node passt",
     "specs.result_branches_only_for_agent": "{where}: result_branches gilt nur für agent-Steps",
     "specs.restart_on_lost_sandbox_only_for_agent": "{where}: restart_on_lost_sandbox gilt nur für agent-Steps",
     "specs.restart_on_lost_sandbox_must_be_bool": "{where}: restart_on_lost_sandbox muss ein Boolean sein (true/false)",

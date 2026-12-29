@@ -1,0 +1,18 @@
+{{- if .Values.limitRange.enabled }}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ include "steps.fullname" . }}-limits
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      max:
+        {{- with .Values.limitRange.max.cpu }}
+        cpu: {{ . | quote }}
+        {{- end }}
+        {{- with .Values.limitRange.max.memory }}
+        memory: {{ . | quote }}
+        {{- end }}
+{{- end }}

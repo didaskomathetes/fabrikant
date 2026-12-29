@@ -36,7 +36,8 @@ from .. import (
 from ..backends import agent_backend_name, known_backends
 from ..backends._oneshot import csv_arg
 from ..backends.registry import BACKEND_ENV_VAR
-from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime
+from ..capacity import format_cpus, format_memory
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime, runtime_machine_capacity
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
 from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
@@ -975,12 +976,18 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
     if on_kubernetes:
         deployment = sandbox.SandboxConfig.from_env()
         memory, cpus = memory or deployment.memory, cpus or deployment.cpus
+    # A resource override without an explicit request reserves the override itself (#414); the
+    # manifest default stays only for fields the spec does not override.
+    default_requests = {
+        "cpu_request": overrides.cpus or sandbox.RESOURCE_REQUESTS["cpu"],
+        "memory_request": overrides.memory or sandbox.RESOURCE_REQUESTS["memory"],
+    }
     errs = []
     for key, request, limit_key, limit, parse in (
         ("cpu_request", overrides.cpu_request, "cpus", cpus, _cpu_cores),
         ("memory_request", overrides.memory_request, "memory", memory, _memory_bytes),
     ):
-        effective = request or (sandbox.RESOURCE_REQUESTS[key.split("_")[0]] if on_kubernetes else "")
+        effective = request or (default_requests[key] if on_kubernetes else "")
         wanted, allowed = parse(effective), parse(limit)
         if wanted is not None and allowed is not None and wanted > allowed:
             errs.append(
@@ -999,6 +1006,28 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
             errs.append(
                 _t("specs.sandbox_memory_below_work_size", memory=overrides.memory, work_size=work_size),
             )
+    capacity = runtime_machine_capacity() if (overrides.memory or overrides.cpus) else None
+    if capacity is not None:
+        if overrides.memory and capacity.memory_bytes is not None:
+            limit_bytes = _memory_bytes(overrides.memory)
+            if limit_bytes is not None and limit_bytes > capacity.memory_bytes:
+                errs.append(
+                    _t(
+                        "specs.sandbox_memory_exceeds_machine",
+                        memory=overrides.memory,
+                        available=format_memory(capacity.memory_bytes),
+                    )
+                )
+        if overrides.cpus and capacity.cpus is not None:
+            limit_cpus = _cpu_cores(overrides.cpus)
+            if limit_cpus is not None and limit_cpus > capacity.cpus:
+                errs.append(
+                    _t(
+                        "specs.sandbox_cpus_exceeds_machine",
+                        cpus=overrides.cpus,
+                        available=format_cpus(capacity.cpus),
+                    )
+                )
     return errs
 
 

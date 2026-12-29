@@ -33,6 +33,7 @@ from urllib3.exceptions import MaxRetryError, NewConnectionError
 from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 from websocket import ABNF, WebSocket, WebSocketConnectionClosedException
 
+from .. import capacity
 from ..i18n import t
 from .manifests import CONTAINER
 from .settings import K8sSettings
@@ -512,6 +513,30 @@ class Cluster:
                     self.namespace, label_selector=label_selector, _request_timeout=API_TIMEOUT_S
                 ).items
             )
+
+    def node_capacity(self) -> capacity.MachineCapacity | None:
+        """Largest allocatable memory/CPU of any node; None when no node could be read.
+
+        Raises:
+            ClusterError: the API refused or failed the request (e.g. no permission to list nodes)."""
+        with self._mapped("list nodes"):
+            response = self._api.list_node(_request_timeout=API_TIMEOUT_S)
+        nodes = getattr(response, "items", None) or []
+        memory: Any = None
+        cpus: Any = None
+        for node in nodes:
+            allocatable = getattr(getattr(node, "status", None), "allocatable", None) or {}
+            if not isinstance(allocatable, dict):
+                allocatable = {key: getattr(allocatable, key, None) for key in ("memory", "cpu")}
+            node_memory = capacity.memory_bytes(allocatable.get("memory"))
+            node_cpu = capacity.cpu_cores(allocatable.get("cpu"))
+            if node_memory is not None and (memory is None or node_memory > memory):
+                memory = node_memory
+            if node_cpu is not None and (cpus is None or node_cpu > cpus):
+                cpus = node_cpu
+        if memory is None and cpus is None:
+            return None
+        return capacity.MachineCapacity(memory_bytes=memory, cpus=cpus)
 
     def delete_pods(self, label_selector: str) -> int:
         """Delete every pod matching ``label_selector`` immediately; returns how many there were."""

@@ -17,6 +17,8 @@ It installs:
   this namespace, and `get` on the egress allowlist ConfigMap (the server's endpoint-host check reads it), nothing
   else,
 - a `helm test` pod that checks from inside the namespace that blocked traffic is blocked,
+- with `limitRange.enabled`, an optional **LimitRange** capping container CPU/memory at `limitRange.max` in this
+  namespace (so per-project `sandbox:` overrides stay within a deployment ceiling; off by default),
 - with `memoryGateway.enabled`, the optional **memory gateway** (ADR 0095 preview) next to the proxy: a Deployment
   and Service for memory reads plus NetworkPolicies (sandbox pods may reach its port only; it reaches only the
   server and the cluster DNS). Its `FABRIKANT_MEMORY_GATEWAY_TOKEN` is a `secretKeyRef` (`memoryGateway.tokenSecret`),
@@ -104,7 +106,8 @@ Every value with type, default and description: [Helm values](../../../docs/helm
 
 - No admission policy yet: the executor Role may create any pod in this namespace. The `restricted` Pod Security
   Standard of the namespace forbids privileged pods, host namespaces and host paths; an image allowlist and a
-  required "no ServiceAccount token" are not enforced by the cluster (#140).
+  required "no ServiceAccount token" are not enforced by the cluster (#140). The optional `limitRange.enabled`
+  caps container CPU/memory in this namespace when enabled.
 - The proxy allows HTTP CONNECT to allowlisted domains on 443 (and 80 unless `egressProxy.httpsOnly: true`); what
   goes through it is not inspected.
 - Per-pod process limits come from the node (`podPidsLimit`), not from fabrikant.

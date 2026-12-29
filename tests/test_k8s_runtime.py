@@ -266,6 +266,61 @@ def test_spec_requests_reach_the_pod_through_the_client_request(monkeypatch, tmp
     }
 
 
+def test_exchange_start_sends_override_image_and_limits_to_the_pod_request(monkeypatch, tmp_path):
+    from fabrikant.execution import exchange
+    from fabrikant.execution.port import ExecutionRequest
+
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "registry.local/godot@sha256:abc")
+    ex = sandbox.Exchange(tmpdir=tmp_path, base="b", ref="refs/x", session_id="s")
+    monkeypatch.setattr(sandbox, "prepare_exchange", lambda *a, **k: ex)
+    spec = {"sandbox": {"image": "godot", "memory": "8g", "cpus": "500m"}}
+    with spec_context(spec):
+        execution = exchange.start(
+            runtime.KubernetesRuntime(settings=SETTINGS),
+            ExecutionRequest(session_id="s", cmd=("agent",), workdir=str(tmp_path)),
+        )
+    req = PodRequest.from_json(execution.argv[-1])
+    assert (req.image, req.memory, req.cpus) == ("registry.local/godot@sha256:abc", "8g", "500m")
+    assert (req.memory_request, req.cpu_request) == ("8g", "500m")
+    resources = manifests.execution_pod(SETTINGS, req)["spec"]["containers"][0]["resources"]
+    assert resources == {
+        "requests": {"cpu": "500m", "memory": "8Gi"},
+        "limits": {"cpu": "500m", "memory": "8Gi"},
+    }
+
+
+def test_cluster_node_capacity_uses_largest_allocatable_node():
+    nodes = [
+        NS(status=NS(allocatable={"cpu": "2", "memory": "4Gi"})),
+        NS(status=NS(allocatable={"cpu": "1500m", "memory": "8Gi"})),
+    ]
+    api = NS(list_node=lambda **kw: NS(items=nodes))
+    finding = cluster.Cluster(cast(Any, api), "steps").node_capacity()
+    assert finding is not None
+    assert str(finding.cpus) == "2" and finding.memory_bytes == 8 * 1024**3
+    # Forbidden/empty lists skip the check instead of failing validation.
+    api_forbidden = NS(list_node=lambda **kw: (_ for _ in ()).throw(ApiException(status=403, reason="Forbidden")))
+    with pytest.raises(cluster.ClusterError):
+        cluster.Cluster(cast(Any, api_forbidden), "steps").node_capacity()
+
+
+def test_runtime_machine_capacity_skips_when_nodes_cannot_be_listed(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    monkeypatch.setattr(
+        runtime,
+        "runtime_api",
+        lambda settings: cluster.Cluster(
+            cast(Any, NS(list_node=lambda **kw: (_ for _ in ()).throw(ApiException(status=403, reason="Forbidden")))),
+            "ns",
+        ),
+    )
+    from fabrikant.execution.registry import runtime_machine_capacity
+
+    assert runtime_machine_capacity() is None
+
+
 def test_execution_pod_labels_the_run_when_known():
     req = _req(run_id="r-run-label")
     pod = manifests.execution_pod(SETTINGS, req)

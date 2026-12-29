@@ -13,6 +13,7 @@ import os
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from ..capacity import MachineCapacity
 from ..i18n import t
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -84,6 +85,25 @@ def check_sandbox_switch(env: Mapping[str, str] | None = None) -> None:
         raise SandboxError(
             t("execution.registry.runtime_needs_sandbox", name=name, runtime_var=RUNTIME_VAR, sandbox_var=ENABLE_VAR)
         )
+
+
+def runtime_machine_capacity(name: str | None = None) -> MachineCapacity | None:
+    """Machine size reported by the configured runtime adapter, or None when unavailable/not allowed.
+
+    Used by spec validation to reject resource overrides above the machine they would run on; a
+    runtime without a capacity report (or whose cluster nodes cannot be listed) skips the check."""
+    try:
+        runtime = create_runtime(name)
+    except Exception:  # noqa: BLE001 - missing optional extra/settings must skip, not fail validation
+        return None
+    report = getattr(runtime, "machine_capacity", None)
+    if not callable(report):
+        return None
+    try:
+        result = report()
+    except Exception:  # noqa: BLE001 - capacity is a best-effort sanity check
+        return None
+    return result if isinstance(result, MachineCapacity) else None
 
 
 def _load(name: str, target: str) -> SandboxRuntime:
