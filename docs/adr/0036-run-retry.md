@@ -280,7 +280,8 @@ to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what 
 4. **Cron:** the template default does not apply to a loop with a cron trigger. The interval validation of decision 2
    could otherwise reject a spec that was valid before the upgrade. The policy belongs to the loop, not to a trigger, so
    the issue and PR triggers of such a loop get no default either; it needs a `retry` block of its own.
-5. **Who gets it:** every loop that references a bundled template with `use:`, including existing specs after the upgrade.
+5. **Who gets it:** every loop that references a bundled template with `use:`, including existing specs, from 0.6.0 on
+   or earlier with `template_retry: true` (see Rollout).
    A loop copied from a template and a user template that shadows a bundled name do not get it. Neither does a loop that
    adds or replaces steps (`insert:`, `steps:`): its own steps may not be safe to repeat.
 6. **Everything else stays opt-in.** A loop without a bundled template has no retry unless its spec sets one. #267 is no
@@ -292,13 +293,18 @@ to prevent. This ADR gave two reasons for the opt-in: a loop must tolerate what 
 Decision 7 of this ADR itself is unchanged: `reconcile` starts no second run for a trigger that already had one. Triggers that failed before
 the upgrade are not retried by themselves either; only `fabrikant retry-backfill`, started by hand, creates chains for them.
 
+**Rollout (2026-12-26).** In 0.5.0 the default policy applies only if the project sets
+`template_retry: true`. While the setting is missing, nothing is retried and a warning names the affected loops. In 0.6.0 the setting defaults to `true`.
+
 **Consequences.**
 
-- (+) Template loops recover from restarts and short outages without any setting.
-- (−) The behaviour of existing installations changes with the upgrade: template loops start up to `max` additional runs
-  per trigger, which costs model usage. Each run can itself restart its agent sessions (`retries` of the step), so one
-  trigger can cost several times a single run. The release notes must say so and name `retry: {max: 0}` as the way back.
-- (−) After the upgrade `fabrikant retry-backfill` covers template loops too: it creates chains for all their triggers
+- (+) Template loops recover from restarts and short outages: from 0.6.0 without any setting, in 0.5.0 with
+  `template_retry: true`.
+- (−) The behaviour of existing installations changes with 0.6.0, or earlier with `template_retry: true`: template loops
+  start up to `max` additional runs per trigger, which costs model usage. Each run can itself restart its agent
+  sessions (`retries` of the step), so one trigger can cost several times a single run. The release notes must say so
+  and name `template_retry: false` (project) and `retry: {max: 0}` (loop or project) as the ways back.
+- (−) From then on `fabrikant retry-backfill` covers template loops too: it creates chains for all their triggers
   whose runs have all failed, however old. The release notes must warn about it; running it is not part of the upgrade.
 - (−) An attempt starts the loop from its first step. A run that failed after opening its pull request runs the builder
   again on the same branch.

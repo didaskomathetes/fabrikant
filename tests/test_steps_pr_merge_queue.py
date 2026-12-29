@@ -793,10 +793,11 @@ def test_queue_fail_mismatch_is_an_outcome_and_enqueues_nothing(monkeypatch):
     assert any("breaking commits found" in line for line in emitted)
 
 
-def test_queue_pr_mode_enqueues_unchanged_and_logs_ignored_commits(monkeypatch):
+@pytest.mark.parametrize("setting", [{}, {"breaking_mismatch": "host"}, {"breaking_mismatch": "pr"}])
+def test_queue_host_and_pr_mode_enqueue_unchanged_and_log_ignored_commits(monkeypatch, setting):
     host = BreakingQueueHost(commits=[_breaking("1" * 12, "feat!: drop")])
     emitted: list[str] = []
-    res = _run(host, monkeypatch, {"queue": "always", "breaking_mismatch": "pr"}, emitted)
+    res = _run(host, monkeypatch, {"queue": "always", **setting}, emitted)
     assert res["ok"] is True and res["verdict"] == "queued"
     assert host.head == HEAD and host.title == "fix: x" and host.edits == []
     assert "1" * 12 in res["output"] and "feat!: drop" in res["output"]

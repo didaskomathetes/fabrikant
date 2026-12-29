@@ -271,6 +271,7 @@ HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"  # NOSONAR # loopback bind default
 #: The release that changes the defaults fabrikant announces with a warning today.
+#: The templates, the spec schema, `fabrikant.env.example` and the docs name it in their own text.
 NEXT_DEFAULTS_RELEASE = "0.6.0"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
 # Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
@@ -703,7 +704,7 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_COOKIE_NAME",
         _S,
         "Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`); "
-        "with secure cookies the default becomes `__Host-fabrikant_session` in 0.6.0",
+        f"with secure cookies the default becomes `__Host-fabrikant_session` in {NEXT_DEFAULTS_RELEASE}",
         "`fabrikant_session`",
     ),
     EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),

@@ -1,8 +1,8 @@
 """Explicit authentication mode for CLI agent connection secrets (ADR 0052 amendment 2026-12-24, #878).
 
 Adds ``connections.auth_mode`` (``api_key`` or ``subscription``; empty = unset). Existing rows stay
-empty: a claude_code connection with a secret then fails as ``environment`` until an admin sets its
-mode or removes the secret.
+empty: the secret of such a claude_code connection stays unused and a warning names the connection.
+From 0.6.0 its steps fail as ``environment`` until an admin sets the mode or removes the secret.
 
 Revision ID: 0029
 Revises: 0028

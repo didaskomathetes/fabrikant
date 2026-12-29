@@ -1220,10 +1220,14 @@ def test_connections_put_claude_code_secret_needs_a_matching_auth_mode(fabrikant
         "model": "sonnet",
         "secret": "sk-ant-oat01-token",
     }
-    status, resp, _ = _put_conn(fabrikant_url, "claude", base)
+    status, resp, _ = _put_conn(fabrikant_url, "claude", {**base, "auth_mode": ""})
     assert status == 400
     error = json.loads(resp)["error"]
     assert "claude" in error and "auth_mode" in error and "sk-ant-oat01-token" not in error
+    # A client that does not know the field can still save.
+    status, resp, _ = _put_conn(fabrikant_url, "claude", base)
+    saved = json.loads(resp)["connection"]
+    assert status == 200 and saved["auth_mode"] == "" and saved["secret_set"] is True
     status, resp, _ = _put_conn(fabrikant_url, "claude", {**base, "auth_mode": "api_key"})
     assert status == 400
     error = json.loads(resp)["error"]
@@ -1276,6 +1280,8 @@ def test_connections_update_keeping_stored_claude_secret_checks_the_submitted_au
     assert "sk-ant-api" in error and secret not in error
     update = {k: v for k, v in body.items() if k not in ("secret", "auth_mode")}
     status, resp, _ = _put_conn(fabrikant_url, "claude", update)
+    assert status == 200 and json.loads(resp)["connection"]["auth_mode"] == "subscription"
+    status, resp, _ = _put_conn(fabrikant_url, "claude", {**update, "auth_mode": ""})
     assert status == 400
     error = json.loads(resp)["error"]
     assert "auth_mode" in error and secret not in error

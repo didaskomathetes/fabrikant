@@ -512,9 +512,9 @@ ROUTES: tuple[Route, ...] = (
         _CONNECTION,
         _H._connection_put,
         "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it; "
-        "a missing `models` keeps the stored model list. A `claude_code` connection with a secret requires "
-        "`auth_mode` (`api_key` or `subscription`); an update keeping the stored secret must send it again, and "
-        "a driver change cannot keep a stored secret",
+        "a missing `models` keeps the stored model list. A `claude_code` connection uses its secret "
+        "only with `auth_mode` (`api_key` or `subscription`); a missing `auth_mode` keeps the stored one, an empty "
+        "one is refused together with a secret. A driver change cannot keep a stored secret",
         body='{"kind","secret"?,"clear_secret"?,"models"?,"auth_mode"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
