@@ -457,14 +457,25 @@ def allowlist_setting(profile: ProxyProfile = AGENT_PROFILE, *, kubernetes: bool
     return " or ".join(f"`{n}`" for n in names), t("egress.apply_egress_start")
 
 
-# Error texts of the sandboxed CLIs when the proxy refused a connection (Node/undici reports
-# ``ERR_PROXY_TUNNEL: 403 Filtered``; Tinyproxy itself logs "Proxying refused").
-_PROXY_REFUSAL_RE = re.compile(r"ERR_PROXY_TUNNEL|403\s++Filtered|Proxying refused", re.IGNORECASE)
+# Error texts of the sandboxed CLIs: the proxy's filter refuses a connection with
+# ``403 Filtered`` (Node/undici wraps it as ``ERR_PROXY_TUNNEL: 403 Filtered``; Tinyproxy itself logs
+# "Proxying refused"). ``ERR_PROXY_TUNNEL`` alone covers every failed tunnel — a filter refusal as well as
+# the proxy failing to reach a host its filter let through (e.g. ``500 Unable to connect``).
+_PROXY_REFUSAL_RE = re.compile(r"403\s++Filtered|Proxying refused", re.IGNORECASE)
+_PROXY_TUNNEL_RE = re.compile(r"ERR_PROXY_TUNNEL", re.IGNORECASE)
+# A recognised non-403 tunnel status (e.g. ``500 Unable to connect``): the filter let the host through and the
+# proxy failed to reach it. A bare ``ERR_PROXY_TUNNEL`` or another 4xx status does not prove that.
+_PROXY_TUNNEL_LET_THROUGH_RE = re.compile(r"ERR_PROXY_TUNNEL[^\n]*?\b5\d\d\b", re.IGNORECASE)
 
 
 def mentions_proxy_refusal(text: str) -> bool:
-    """Whether an error text shows a connection the egress proxy refused by its filter."""
+    """Whether an error text shows a connection the egress proxy refused by its filter (not a tunnel failure)."""
     return bool(text) and _PROXY_REFUSAL_RE.search(text) is not None
+
+
+def mentions_proxy_tunnel_failure(text: str) -> bool:
+    """Whether an error text shows a failed proxy tunnel that was not refused by the filter."""
+    return bool(text) and not mentions_proxy_refusal(text) and _PROXY_TUNNEL_RE.search(text) is not None
 
 
 def proxy_refusal_hint(host: str = "", profile: ProxyProfile = AGENT_PROFILE, *, kubernetes: bool = False) -> str:
@@ -482,14 +493,46 @@ def proxy_refusal_hint(host: str = "", profile: ProxyProfile = AGENT_PROFILE, *,
     return t("egress.proxy_filtered", setting=setting, apply=apply)
 
 
+def proxy_tunnel_hint(
+    host: str = "",
+    profile: ProxyProfile = AGENT_PROFILE,
+    *,
+    kubernetes: bool = False,
+    filter_let_through: bool = True,
+) -> str:
+    """The hint a failed proxy tunnel needs.
+
+    With ``filter_let_through`` (e.g. ``500 Unable to connect``) the proxy accepted the host but could not
+    reach it — the host is down, its name does not resolve, or it has a private address. For a private
+    address on Kubernetes, only the agent proxy's chart value ``egressProxy.privateHosts`` applies (the chat
+    proxy has no such NetworkPolicy rule, so it gets the generic text); elsewhere no chart value is named.
+
+    Without it (a bare ``ERR_PROXY_TUNNEL`` or another status such as a 403 for a port outside the proxy's
+    allowed list) the cause is unknown: the error does not say whether the filter refused the host or the
+    connection failed, so the hint names no cause."""
+    host = host.strip().lower()
+    if not filter_let_through:
+        return t("egress.proxy_tunnel_unknown_host", host=host) if host else t("egress.proxy_tunnel_unknown")
+    text = t("egress.proxy_tunnel_host", host=host) if host else t("egress.proxy_tunnel")
+    private = (
+        t("egress.proxy_tunnel_private_kubernetes")
+        if kubernetes and profile is AGENT_PROFILE
+        else t("egress.proxy_tunnel_private")
+    )
+    return f"{text} {private}"
+
+
 def annotate_proxy_refusal(
     text: str, host: str = "", profile: ProxyProfile = AGENT_PROFILE, *, kubernetes: bool = False
 ) -> str:
-    """Error text that shows a proxy-refused connection → the text plus :func:`proxy_refusal_hint`.
-    Other texts pass through unchanged."""
-    if not mentions_proxy_refusal(text):
-        return text
-    return f"{text}\n{proxy_refusal_hint(host, profile, kubernetes=kubernetes)}"
+    """Error text that shows a proxy-refused connection → the text plus :func:`proxy_refusal_hint`; a failed
+    proxy tunnel → the text plus :func:`proxy_tunnel_hint`. Other texts pass through unchanged."""
+    if mentions_proxy_refusal(text):
+        return f"{text}\n{proxy_refusal_hint(host, profile, kubernetes=kubernetes)}"
+    if mentions_proxy_tunnel_failure(text):
+        let_through = _PROXY_TUNNEL_LET_THROUGH_RE.search(text) is not None
+        return f"{text}\n{proxy_tunnel_hint(host, profile, kubernetes=kubernetes, filter_let_through=let_through)}"
+    return text
 
 
 # ------------------------------------------------------------- proxy config

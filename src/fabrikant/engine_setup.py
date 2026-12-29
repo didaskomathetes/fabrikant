@@ -116,6 +116,9 @@ class _Run:
     checkpoint_source: checkpoint.Checkpoint | None = None  # the recovered checkpoint, until this run's replaces it
     agent_sessions: list[str] = field(default_factory=list)  # agent session ids across a pause (ADR 0075, #141)
     restored_checkpoints: dict[str, str] = field(default_factory=dict)  # checkpoint ctx vars restored on resume
+    # Record-slot offset on a legacy resume whose paused step was anchored at another loop index (#67):
+    # loop step k (0-based) reads/writes record["steps"][k + step_offset].
+    step_offset: int = 0
 
 
 def _persist(project: str, run_id: str, record: dict) -> None:
@@ -198,8 +201,13 @@ def _new_record(spec: dict, loop: dict, start: RunStart, run_id: str) -> dict:
     return record
 
 
-def _resume_record(spec: dict, loop: dict, start: RunStart) -> tuple[dict, int, RunStatus]:
-    """Load a ``needs_approval`` record for continuation; returns ``(record, start_i, expected_status)``."""
+def _resume_record(
+    spec: dict, loop: dict, start: RunStart, *, restored_snapshot: bool = False
+) -> tuple[dict, int, RunStatus]:
+    """Load a ``needs_approval`` record for continuation; returns ``(record, start_i, expected_status)``.
+
+    ``restored_snapshot``: the loop comes from the run's stored spec snapshot, so its step indices
+    still match the record and duplicate step names need no name anchor."""
     project_name = start.project_name
     resume_id = start.resume_id
     assert resume_id is not None  # nosec B101 # internal invariant, not input validation
@@ -222,6 +230,8 @@ def _resume_record(spec: dict, loop: dict, start: RunStart) -> tuple[dict, int, 
     start_i = _eng()._resume_point(record["steps"])
     if record.get("waiting_step") == step_run.TIER_STEP:
         start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
+    elif not restored_snapshot:
+        start_i = _anchor_resume_index(loop, record, start_i, start.loop_name, spec)
     return record, start_i, expected_status
 
 
@@ -256,6 +266,7 @@ def _init_record(
     run_dir,
     *,
     spec_snapshot: dict | None = None,
+    restored_snapshot: bool = False,
 ) -> tuple[dict, str, int]:
     """Load the record (resume) or create a new one; returns (record, run_id, start_i).
 
@@ -274,7 +285,7 @@ def _init_record(
     ``spec_snapshot`` (a fresh run's per-run snapshot, ADR 0075 stage 2) is written with the new
     record in the same store transaction, so the run never exists as ``running`` without it."""
     if start.resume_id:
-        record, start_i, expected_status = _resume_record(spec, loop, start)
+        record, start_i, expected_status = _resume_record(spec, loop, start, restored_snapshot=restored_snapshot)
         run_id = record["id"]
     else:
         run_id = start.run_id or config.new_run_id(start.loop_name)
@@ -303,6 +314,39 @@ def _resume_point(steps: list[dict]) -> int:
         if s.get("status") == StepStatus.WAITING:
             return i
     return next((i for i, s in enumerate(steps) if effective_status(s) != StepStatus.PASS), 0)
+
+
+def _paused_step_name(record: dict, fallback_i: int) -> str:
+    """Name of the step a paused record waited at, or ``""`` for a record written before it recorded one."""
+    name = record.get("waiting_step")
+    if name:
+        return str(name)
+    steps = record.get("steps") or []
+    if 0 <= fallback_i < len(steps) and steps[fallback_i].get("status") == StepStatus.WAITING:
+        return str(steps[fallback_i].get("name") or "")
+    return ""
+
+
+def _anchor_resume_index(loop: dict, record: dict, fallback_i: int, loop_name: str, spec: dict | None = None) -> int:
+    """Zero-based index of the paused step in the loop's current steps, matched by name.
+
+    A legacy record (no spec snapshot) resumes against the current spec: an index could skip later
+    steps after an earlier step was removed (issue #67). If the spec is unchanged the recorded index
+    stays valid. Otherwise only explicit step names are anchors: a positional ``step-N`` name would
+    match a different unnamed step after a removal. A missing or ambiguous name fails clearly instead
+    of guessing. Records without a paused-step name keep the old index fallback."""
+    if spec is not None and record.get("spec_hash") and record["spec_hash"] == _spec_hash(spec):
+        return fallback_i
+    name = _paused_step_name(record, fallback_i)
+    if not name:
+        return fallback_i
+    steps = loop.get("steps") or []
+    matches = [i for i, step in enumerate(steps) if step.get("name") == name]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise SetupError(_t("engine.resume_step_removed", step=name, loop=loop_name))
+    raise SetupError(_t("engine.resume_step_ambiguous", step=name, loop=loop_name))
 
 
 class _PauseTransitionPending(Exception):

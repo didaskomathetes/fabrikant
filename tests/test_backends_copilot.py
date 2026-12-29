@@ -771,8 +771,8 @@ def test_parse_partial_exposes_tools_and_deltas_while_running():
     assert CopilotBackend._extract_result(out) == ("", False)
 
 
-# ---------------------------------------------------------------- recorded-style 1.0.108 session.error events
-# Schema-shaped fixtures from `schemas/session-events.schema.json` of Copilot CLI 1.0.108
+# ---------------------------------------------------------------- recorded-style 1.0.129 session.error events
+# Schema-shaped fixtures from `schemas/session-events.schema.json` of Copilot CLI 1.0.129
 # (no verbatim session.error from the original run was captured).
 def _session_error_event(error_type=None, error_code=None, status_code=None, message="", **extra):
     data = {"message": message, **extra}

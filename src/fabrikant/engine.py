@@ -654,7 +654,12 @@ def _gate_before_step(rn: _Run, step: dict, i: int, resuming: bool, start_i: int
         if (reused := _reused_gate_approval(rn, approval, step_index=i, when=when)) is not None:
             _apply_reused_approval(rn, reused, approval)
         else:
-            _set_step_record(rn.record, i, {"name": sname, "type": step["type"], "status": "waiting"})
+            _set_step_record(
+                rn.record,
+                i,
+                {"name": sname, "type": step["type"], "status": "waiting"},
+                offset=getattr(rn, "step_offset", 0),
+            )
             return _pause_for_approval(rn, sname, approval, _approve_hint(rn, sname), step_index=i, when=when)
     grant = _grant_decision(rn, sname, resumed=resumed_step)
     if grant is not _Grant.GO:
@@ -688,7 +693,7 @@ def _execute_and_apply_outcome(rn: _Run, loop: dict, step: dict, i: int) -> tupl
     # the error is noted, the loop continues, the run ends as fail.
     if step.get("gate", True):
         record["status"] = _ABORT_STATUS[outcome]
-        rn.aborted_by = i - 1
+        rn.aborted_by = i - 1 + getattr(rn, "step_offset", 0)
         return "stop", False
     return "continue", True
 
@@ -712,7 +717,8 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
     """Process steps from start_i. Returns the paused record or None (status set)."""
     record = rn.record
     # A resumed run keeps the failures of the gate: false steps it ran before the pause (they are not run again).
-    any_failed = resuming and _has_failed_steps(record["steps"][:start_i])
+    # Use all recorded steps: the paused step's current index can differ from its recorded one when a step was removed.
+    any_failed = resuming and _has_failed_steps(record["steps"])
     for i, step in enumerate(loop["steps"], 1):
         if i <= start_i:
             continue
@@ -959,6 +965,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
             _scope_note(project_name, loop_name, loop, held_scope)
             + ([_t("engine.spec_snapshot_restored")] if restored_snapshot else []),
             snapshot=snapshot,
+            restored_snapshot=restored_snapshot,
         )
 
 
@@ -1148,16 +1155,19 @@ def _run_loop(
     notes: list[str],
     *,
     snapshot: dict | None = None,
+    restored_snapshot: bool = False,
 ) -> dict:
     """Body of :func:`run_loop` with an already resolved spec snapshot (``snapshot``: the per-run spec
     snapshot stored atomically with a fresh run's record by :func:`_init_record`,
-    :mod:`fabrikant.spec_snapshot`)."""
+    :mod:`fabrikant.spec_snapshot`; ``restored_snapshot``: the resume runs that stored snapshot)."""
     project_name = start.project_name
     loop_name = start.loop_name
     run_dir = runs_dir_for(project_name)
     if start.run_id and (existing := _existing_run_result(project_name, start.run_id)) is not None:
         return existing
-    record, run_id, start_i = _init_record(spec, loop, start, run_dir, spec_snapshot=snapshot)
+    record, run_id, start_i = _init_record(
+        spec, loop, start, run_dir, spec_snapshot=snapshot, restored_snapshot=restored_snapshot
+    )
     if not start.resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
 
@@ -1165,7 +1175,19 @@ def _run_loop(
     log, emit = _run_log(project_name, loop_name, start.trigger, run_id, record)
     # ctx is bound before the try (empty) so the final record write can
     # always persist the variables — even if the run fails before the ctx build.
-    rn = _Run(spec, project_name, start.trigger, run_id, run_dir, record, log, emit, worktree=with_worktree)
+    recorded_i = _resume_point(record["steps"]) if start.resume_id else start_i
+    rn = _Run(
+        spec,
+        project_name,
+        start.trigger,
+        run_id,
+        run_dir,
+        record,
+        log,
+        emit,
+        worktree=with_worktree,
+        step_offset=recorded_i - start_i if start.resume_id else 0,
+    )
     for line in notes:
         emit(line)
     paused = _execute_run(rn, spec, loop, start, start_i, record, log, emit)
