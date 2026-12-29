@@ -505,8 +505,8 @@ such permission: that only the workflow in the spec is started is enforced by fa
 installation limits which repositories it reaches.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
-replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell
-steps, agent `gh`) read `GITHUB_TOKEN`/`GITHUB_REVIEWER_TOKEN` only from this file; global `GITHUB_TOKEN` env
+replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts, the server's handling of
+`git_push` decision requests, and their subprocesses (shell steps, agent `gh`) read `GITHUB_TOKEN`/`GITHUB_REVIEWER_TOKEN` only from this file; global `GITHUB_TOKEN` env
 values don't apply there (shell steps get `GH_TOKEN`/`GITHUB_TOKEN` = the project's builder token; subprocesses
 recognize the override via `FABRIKANT_PROJECT_ENV_FILE`). Use it for a different app installation (other org) or
 a PAT as reviewer. Refresh via cron with an env override, e.g.

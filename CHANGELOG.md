@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Egress tunnel failures the proxy filter let through (e.g. `500 Unable to connect`) get their own hint naming the
+  possible causes (host down, name does not resolve, private address); for the agent proxy on Kubernetes a private
+  address points at `egressProxy.privateHosts` (with its CIDR and port), outside Kubernetes and for the chat proxy no
+  chart value is named (#1162). A bare `ERR_PROXY_TUNNEL` or another status gets a neutral hint pointing at the proxy
+  log; only `403 Filtered` / `Proxying refused` keep the allowlist hint.
+
 - `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
 - The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
   `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).
@@ -144,6 +150,10 @@ All notable changes to fabrikant are documented here. The format follows
 ### Fixed
 
 - Resuming a paused run whose record predates spec snapshots matches the paused step by name in the current spec instead of skipping by index: removing an earlier step no longer skips the paused step and later steps, and an unnamed paused step in a changed spec, or a removed or duplicated paused step, fails with a conflict message naming the step and loop (#67).
+- `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
+  applies or recovers them. Without a global token the stale check failed with "could not read Username" and an
+  approval was refused. For a project with its own token file, a global `GITHUB_TOKEN` no longer counts for these
+  requests, as in runs and trigger polls: the file must contain a valid `GITHUB_TOKEN` (#1047).
 - Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
   and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without

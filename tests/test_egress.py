@@ -785,6 +785,68 @@ def test_annotate_proxy_refusal_appends_the_hint_only_on_a_refusal():
     assert "llm.example" in annotated and egress.ALLOWLIST_VAR in annotated
 
 
+def test_mentions_proxy_tunnel_failure():
+    assert egress.mentions_proxy_tunnel_failure("ERR_PROXY_TUNNEL: 500 Unable to connect")
+    assert egress.mentions_proxy_tunnel_failure("ERR_PROXY_TUNNEL")
+    assert not egress.mentions_proxy_tunnel_failure("ERR_PROXY_TUNNEL: 403 Filtered")
+    assert not egress.mentions_proxy_tunnel_failure("API Error: 500")
+    assert not egress.mentions_proxy_tunnel_failure("")
+
+
+def test_proxy_tunnel_hint_names_causes_and_no_chart_value_outside_kubernetes():
+    hint = egress.proxy_tunnel_hint("llm.example")
+    assert "llm.example" in hint
+    assert egress.ALLOWLIST_VAR not in hint and "egressProxy" not in hint
+    assert egress.proxy_tunnel_hint() != hint
+    assert "privateHosts" not in hint
+
+
+def test_proxy_tunnel_hint_on_kubernetes_names_private_hosts_chart_value():
+    hint = egress.proxy_tunnel_hint("llm.example", kubernetes=True)
+    assert "egressProxy.privateHosts" in hint and "helm upgrade" in hint
+    assert "CIDR" in hint and "192.168.0.10/32" in hint
+    assert egress.ALLOWLIST_VAR not in hint
+
+
+def test_proxy_tunnel_hint_on_kubernetes_chat_profile_names_no_private_hosts_value():
+    hint = egress.proxy_tunnel_hint("llm.example", egress.CHAT_PROFILE, kubernetes=True)
+    assert "egressProxy.privateHosts" not in hint
+    assert "helm upgrade" not in hint
+    assert hint == egress.proxy_tunnel_hint("llm.example", egress.CHAT_PROFILE)
+
+
+def test_annotate_proxy_refusal_separates_tunnel_failure_from_refusal():
+    """Issue #1162: `500 Unable to connect` is a tunnel failure, not a filter refusal — the hint must not
+    blame the allowlist; `ERR_PROXY_TUNNEL` without a status must not claim the filter let the host through."""
+    failure = "ERR_PROXY_TUNNEL: Proxy refused to open a tunnel: 500 Unable to connect"
+    annotated = egress.annotate_proxy_refusal(failure, "llm.example")
+    assert annotated == f"{failure}\n{egress.proxy_tunnel_hint('llm.example')}"
+    assert egress.ALLOWLIST_VAR not in annotated and "403 Filtered" not in annotated
+    bare = egress.annotate_proxy_refusal("ERR_PROXY_TUNNEL", "llm.example")
+    assert bare == f"ERR_PROXY_TUNNEL\n{egress.proxy_tunnel_hint('llm.example', filter_let_through=False)}"
+    assert "The egress proxy refused" not in bare
+    assert "filter let the host through" not in bare
+    assert egress.t("egress.proxy_tunnel_unknown_host", host="llm.example") in bare
+
+
+def test_annotate_proxy_refusal_other_403_uses_neutral_tunnel_hint():
+    """A 403 other than `403 Filtered` (e.g. a port outside the rendered ConnectPort list) is a refusal, not
+    proof the filter let the host through."""
+    failure = "ERR_PROXY_TUNNEL: 403 Forbidden"
+    annotated = egress.annotate_proxy_refusal(failure, "llm.example")
+    assert annotated == f"{failure}\n{egress.proxy_tunnel_hint('llm.example', filter_let_through=False)}"
+    assert "filter let the host through" not in annotated
+    assert "403 Filtered" not in annotated
+
+
+def test_annotate_proxy_refusal_chat_on_kubernetes_names_no_private_hosts_value():
+    failure = "ERR_PROXY_TUNNEL: 500 Unable to connect"
+    annotated = egress.annotate_proxy_refusal(failure, "llm.example", egress.CHAT_PROFILE, kubernetes=True)
+    assert annotated == f"{failure}\n{egress.proxy_tunnel_hint('llm.example', egress.CHAT_PROFILE, kubernetes=True)}"
+    assert "egressProxy.privateHosts" not in annotated
+    assert egress.t("egress.proxy_tunnel_private") in annotated
+
+
 def test_parse_egress_counts_per_host():
     counts = egress.parse_egress_counts(_LOG)
     # Refused CONNECTs also emit a Request line: they count only as denied,
