@@ -295,6 +295,15 @@ def schema_entries(schema: dict) -> Contract:
     return out
 
 
+#: The positional ``project`` form predates its subcommands (#90): keep its names in the contract.
+_CLI_PROJECT_COMPAT = {
+    "cli/project": Entry(),
+    "cli/project/--paused": Entry(types=("switch",)),
+    "cli/project/<action>": Entry(required=True, values=("add", "remove")),
+    "cli/project/<path>": Entry(required=True),
+}
+
+
 def _cli_entries() -> Contract:
     import docgen  # pyright: ignore[reportMissingImports]  # sibling script
 
@@ -311,6 +320,8 @@ def _cli_entries() -> Contract:
             else:
                 needed = action.nargs not in ("?", "*")
                 out[f"cli/{command}/<{action.dest}>"] = Entry(required=needed, values=values)
+    for key, entry in _CLI_PROJECT_COMPAT.items():
+        out.setdefault(key, entry)
     return out
 
 

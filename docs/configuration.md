@@ -397,7 +397,7 @@ and both line numbers, so a repeated loop name cannot silently drop the earlier 
 
 1. `FABRIKANT_PROJECTS_PATH` — colon-separated like `PATH` (folders with `*.fabrikant.yaml` or a repo with `.fabrikant/fabrikant.yaml`)
 2. `FABRIKANT_DATA/projects` (without `FABRIKANT_DATA`: `<home>/projects`)
-3. Target repos with `.fabrikant/fabrikant.yaml`, registered via `fabrikant project add <repo-path>` (without `name:` the repo folder applies, without `root:` the repo)
+3. Target repos with `.fabrikant/fabrikant.yaml`, registered via `fabrikant project add <repo-path>` (without `name:` the repo folder applies, without `root:` the repo). `fabrikant project remove <repo-path>` deregisters the repository only: it does not delete the spec, the repository, local git exclude entries, or stored project data (runs, memories, pause state), and specs reachable through another source remain visible.
 4. The bundled examples in `projects/`
 
 **Paths:** a `scripts/...` path that names a helper shipped with the running fabrikant version resolves to the
