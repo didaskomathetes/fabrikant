@@ -214,3 +214,39 @@ def test_kill_switch_audit_is_bounded():
     for _ in range(live.KILL_SWITCH_AUDIT_SIZE + 3):
         default_ks.handle(_sample(False, source="agent"))
     assert len(default_ks.audit) == live.KILL_SWITCH_AUDIT_SIZE
+
+
+def test_orchestrator_routes_samples_through_the_shared_kill_switch_pipeline(monkeypatch):
+    sample_pipeline = EventPipeline()
+    process_events: list[Event] = []
+
+    class Spy:
+        def handle(self, event: Event) -> None:
+            process_events.append(event)
+
+    monkeypatch.setattr(live, "KILL_SWITCH_PIPELINE", sample_pipeline)
+    monkeypatch.setattr(live, "PROCESS_PIPELINE", EventPipeline([Spy()]))
+    tail = live.AlertTailSink()
+    shared_tail_errors = live.ALERT_TAIL.errors_seen
+    ks = live.OrchestratorKillSwitch(live.Consequence.PAUSE, tail=tail)
+    assert ks._pipeline is sample_pipeline
+    emitted = live.emit_kill_switch_sample(live.ERROR_RATE_SIGNAL, live.SCHEDULER_SOURCE, True)
+    assert emitted.kind == live.KILL_SWITCH_SAMPLE_KIND
+    ks.tick()
+    assert process_events == []  # sample traffic stays off the alert/metrics stream
+    assert tail.errors_seen == 0
+    assert live.ALERT_TAIL.errors_seen == shared_tail_errors
+
+
+def test_shared_sample_path_accepts_other_trusted_sources():
+    pipeline = EventPipeline()
+    ks = live.OrchestratorKillSwitch(live.Consequence.PAUSE, pipeline=pipeline, trusted_sources=("probe",))
+    emitted = live.emit_kill_switch_sample("cpu_load", "probe", False, 0.99, pipeline=pipeline)
+    assert emitted.kind == live.KILL_SWITCH_SAMPLE_KIND
+    assert emitted.attributes == {"signal": "cpu_load", "source": "probe", "healthy": False, "value": 0.99}
+    for _ in range(live.KILL_SWITCH_TRIP_TICKS - 2):
+        live.emit_kill_switch_sample("cpu_load", "probe", False, pipeline=pipeline)
+    assert not ks.blocked
+    live.emit_kill_switch_sample("cpu_load", "probe", False, pipeline=pipeline)
+    assert ks.blocked
+    assert "value" not in live.emit_kill_switch_sample("cpu_load", "probe", True, pipeline=pipeline).attributes

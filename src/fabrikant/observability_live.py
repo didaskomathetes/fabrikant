@@ -15,13 +15,12 @@ their own. :func:`live_sinks` returns the process-wide instances to register on 
 :data:`PROCESS_PIPELINE` feeds warning/error process-log records into the same sinks
 (:mod:`fabrikant.logsetup`). The control plane reads them at ``/api/observability/*``.
 
-The orchestrator kill-switch sample bus is deliberately **private**:
-:class:`OrchestratorKillSwitch` emits its ``killswitch.sample`` events into its own
-``EventPipeline([self.switch])`` rather than the shared run/process stream. Its samples are a
-control-plane input produced and consumed by the scheduler; routing them through the shared stream
-would let the sample events (and the kill-switch's own warning/error log lines) feed the alert tail
-and error counter that the switch samples, a feedback loop. Other trusted signal sources can later
-be added as producers on that pipeline; a shared path that keeps this loop out is tracked in #609.
+Kill-switch samples travel on a shared, dedicated pipeline (:data:`KILL_SWITCH_PIPELINE`) separate
+from the alert/metrics stream: :class:`OrchestratorKillSwitch` and other trusted signal sources emit
+``killswitch.sample`` events through :func:`emit_kill_switch_sample`, and every consuming switch is a
+sink of that pipeline. Keeping sample traffic off the run/process stream prevents the sample events
+from feeding the alert tail and error counter that the switch samples (a producer/consumer feedback
+loop).
 """
 
 from __future__ import annotations
@@ -332,6 +331,30 @@ STEP_PROGRESS_SERIES = StepProgressSink()
 #: Pipeline of the process-log bridge (stdlib warning/error records): store-free redaction, since a
 #: store may log while it opens or migrates (ADR 0091 decision 6).
 PROCESS_PIPELINE = EventPipeline([METRICS_SINK, ALERT_TAIL], redact=redact_cached)
+#: Shared kill-switch sample pipeline: trusted sources emit ``killswitch.sample`` events here and
+#: consuming :class:`KillSwitch` instances are its sinks. Deliberately separate from the run/process
+#: stream so sample traffic never reaches the alert tail or error counter (ADR 0091 decision 5).
+KILL_SWITCH_PIPELINE = EventPipeline(redact=redact_cached)
+
+
+def emit_kill_switch_sample(
+    signal: str,
+    source: str,
+    healthy: bool,
+    value: Any = None,
+    *,
+    pipeline: EventPipeline | None = None,
+) -> Event:
+    """Emit one trusted ``killswitch.sample`` event on the shared sample pipeline (or ``pipeline``).
+
+    ``value`` (an optional measurement, e.g. the error count) is carried as an attribute when given.
+    Returns the redacted event.
+    """
+    attributes: dict[str, Any] = {"signal": signal, "source": source, "healthy": healthy}
+    if value is not None:
+        attributes["value"] = value
+    target = KILL_SWITCH_PIPELINE if pipeline is None else pipeline
+    return target.emit(Event(kind=KILL_SWITCH_SAMPLE_KIND, attributes=attributes))
 
 
 class OrchestratorKillSwitch:
@@ -349,16 +372,20 @@ class OrchestratorKillSwitch:
         consequence: Consequence,
         tail: AlertTailSink = ALERT_TAIL,
         max_errors: int = KILL_SWITCH_MAX_ERRORS,
+        *,
+        pipeline: EventPipeline | None = None,
+        trusted_sources: Iterable[str] = (SCHEDULER_SOURCE,),
     ):
         policy = KillSwitchPolicy(
-            trusted_sources=frozenset({SCHEDULER_SOURCE}),
+            trusted_sources=frozenset({SCHEDULER_SOURCE, *trusted_sources}),
             trip_after=KILL_SWITCH_TRIP_TICKS,
             reset_after=KILL_SWITCH_REARM_TICKS,
             consequence=consequence,
         )
         self.switch = KillSwitch(policy, on_trip=self._on_trip)
-        # Private sample bus: keeps killswitch.sample events off the shared alert/error-rate stream (#609).
-        self._pipeline = EventPipeline([self.switch], redact=redact_cached)
+        # Shared sample path: dedicated to kill-switch samples, separate from the alert/metrics stream.
+        self._pipeline = KILL_SWITCH_PIPELINE if pipeline is None else pipeline
+        self._pipeline.add_sink(self.switch)
         self._tail = tail
         self._max_errors = max_errors
         self._last_errors = tail.errors_seen
@@ -377,8 +404,13 @@ class OrchestratorKillSwitch:
     def _sample(self) -> None:
         errors = self._tail.errors_seen
         delta, self._last_errors = errors - self._last_errors, errors
-        attributes = {"signal": ERROR_RATE_SIGNAL, "source": SCHEDULER_SOURCE, "healthy": delta <= self._max_errors}
-        self._pipeline.emit(Event(kind=KILL_SWITCH_SAMPLE_KIND, attributes={**attributes, "value": delta}))
+        emit_kill_switch_sample(
+            ERROR_RATE_SIGNAL,
+            SCHEDULER_SOURCE,
+            delta <= self._max_errors,
+            delta,
+            pipeline=self._pipeline,
+        )
 
     def tick(self) -> None:
         """Sample once and close the interval (a failing producer is a missing sample)."""
