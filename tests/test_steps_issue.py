@@ -1299,3 +1299,240 @@ def test_create_from_file_gitlab_partial_failure_then_retry_supported(monkeypatc
     assert sorted(fake.issues) == [10, 101, 102]
     assert fake.links == [(10, 101), (10, 102)]
     assert "Blocked by #101" in fake.issues[102]["description"]
+
+
+# ---------------------------------------------------------------- create dedup_key (#82)
+def _dedup_marker_for(key: str) -> str:
+    return issue._dedup_marker(key)
+
+
+def test_create_without_dedup_key_does_not_lookup_or_login(routed):
+    api = routed([("POST", "/issues", {"number": 50, "html_url": "u"})])
+    for key in (None, "", "   "):
+        step = {"action": "create", "repo": "o/r", "title": "t"}
+        if key is not None:
+            step["dedup_key"] = key
+        ctx: dict = {}
+        res = issue._step_issue(ctx, step)
+        assert res["ok"] is True
+    assert [c[0] for c in api.calls] == ["POST", "POST", "POST"]
+
+
+def test_create_with_dedup_key_marks_new_issue_with_encoded_key(routed):
+    api = routed([("GET", "/user", {"login": "alice"}), ("GET", "/issues?", []), ("POST", "/issues", {"number": 50})])
+    ctx = {"k": "a b --> <!-- c"}
+    step = {"action": "create", "repo": "o/r", "title": "t", "body": "b", "dedup_key": "{k}"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True and ctx["issue_number"] == "50"
+    body = [c[2]["body"] for c in api.calls if c[0] == "POST"][0]
+    marker = _dedup_marker_for("a b --> <!-- c")
+    assert body == f"b\n\n{marker}"
+    assert "-->" not in marker[:-3] and "a b" not in body
+    assert _dedup_marker_for("a b --> <!-- c") != _dedup_marker_for("a b --> <!-- c ")
+    assert marker not in _dedup_marker_for("a b")
+
+
+def test_create_with_dedup_key_comments_existing_issue_without_changes(routed):
+    key = "finding<42>"
+    marker = _dedup_marker_for(key)
+    old = _gh_issue(
+        9,
+        body=f"old\n\n{marker}",
+        html_url="https://gh/o/r/issues/9",
+        user={"login": "alice"},
+        labels=[{"name": "keep"}],
+    )
+    api = routed(
+        [
+            ("GET", "/user", {"login": "Alice"}),
+            ("GET", "/issues?", [old]),
+            ("POST", "/comments", {"id": 1}),
+            ("POST", "/issues", {"number": 99}),
+        ]
+    )
+    ctx = {"key": key}
+    step = {"action": "create", "repo": "o/r", "title": "new title", "body": "new body", "dedup_key": "{key}"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True and "9" in res["summary"]
+    assert ctx["issue_number"] == "9" and ctx["issue_url"] == "https://gh/o/r/issues/9"
+    assert "created_issues" not in ctx
+    comments = [c for c in api.calls if c[0] == "POST" and "/comments" in c[1]]
+    assert comments == [
+        ("POST", "https://api.github.com/repos/o/r/issues/9/comments", {"body": "new title\n\nnew body"})
+    ]
+    assert not [c for c in api.calls if c[0] == "POST" and c[1].endswith("/issues")]
+    assert "PATCH" not in [c[0] for c in api.calls]
+    list_call = next(c for c in api.calls if c[0] == "GET" and "/issues?" in c[1])
+    assert "state=open" in list_call[1] and "sort=updated" in list_call[1] and "direction=desc" in list_call[1]
+
+
+def test_create_with_dedup_key_emits_custom_variable_on_match(routed):
+    marker = _dedup_marker_for("k")
+    old = _gh_issue(9, body=marker, user={"login": "alice"})
+    routed(
+        [
+            ("GET", "/user", {"login": "alice"}),
+            ("GET", "/issues?", [old]),
+            ("POST", "/comments", {"id": 1}),
+        ]
+    )
+    ctx = {"issue_number": "7", "emit": "found"}
+    step = {"action": "create", "repo": "o/r", "title": "t", "emit": "found", "dedup_key": "k"}
+    res = issue._step_issue(ctx, step)
+    assert res["ok"] is True
+    assert ctx == {"issue_number": "7", "emit": "found", "found": "9"}
+    assert "issue_url" not in ctx
+
+
+def test_create_dedup_ignores_other_author_pr_closed_and_different_key(routed):
+    marker = _dedup_marker_for("k")
+    other_author = _gh_issue(1, body=marker, user={"login": "bob"})
+    pull_request = _gh_issue(2, body=marker, user={"login": "alice"}, pull_request={})
+    closed = _gh_issue(3, body=marker, user={"login": "alice"}, state="closed")
+    other_key = _gh_issue(4, body=_dedup_marker_for("other"), user={"login": "alice"})
+    api = routed(
+        [
+            ("GET", "/user", {"login": "alice"}),
+            ("GET", "/issues?", [other_author, pull_request, closed, other_key]),
+            ("POST", "/issues", {"number": 50}),
+        ]
+    )
+    ctx: dict = {}
+    res = issue._step_issue(ctx, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "k"})
+    assert res["ok"] is True and ctx["issue_number"] == "50"
+    assert len([c for c in api.calls if c[0] == "POST" and c[1].endswith("/issues")]) == 1
+    assert not [c for c in api.calls if "/comments" in c[1]]
+
+
+def test_create_dedup_comments_most_recently_updated_match(routed):
+    marker = _dedup_marker_for("k")
+    newer = _gh_issue(12, body=marker, user={"login": "alice"})
+    older = _gh_issue(11, body=marker, user={"login": "alice"})
+    api = routed(
+        [
+            ("GET", "/user", {"login": "alice"}),
+            ("GET", "/issues?", [newer, older]),
+            ("POST", "/comments", {"id": 1}),
+        ]
+    )
+    ctx: dict = {}
+    issue._step_issue(ctx, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "k"})
+    assert ctx["issue_number"] == "12"
+    assert [c for c in api.calls if "/comments" in c[1]][0][1].endswith("/issues/12/comments")
+
+
+@pytest.mark.parametrize("dedup_key", [None, "k"])
+def test_create_removes_quoted_dedup_markers_from_body(routed, dedup_key):
+    foreign = _dedup_marker_for("other")
+    nested = f"<!-- fabrikant-dedup:{foreign}x -->"
+    api = routed([("GET", "/user", {"login": "alice"}), ("GET", "/issues?", []), ("POST", "/issues", {"number": 50})])
+    step = {"action": "create", "repo": "o/r", "title": "t", "body": f"quoted {foreign} {nested} end"}
+    res = issue._step_issue({}, step | ({"dedup_key": dedup_key} if dedup_key else {}))
+    assert res["ok"] is True
+    body = next(c[2]["body"] for c in api.calls if c[0] == "POST")
+    assert foreign not in body and body.startswith("quoted ")
+    assert body.count("fabrikant-dedup:") == body.count(_dedup_marker_for("k")) == (1 if dedup_key else 0)
+
+
+def test_create_dedup_key_with_unresolved_placeholder_fails_without_a_request(routed):
+    api = routed([])
+    res = issue._step_issue({}, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "{finding_id}"})
+    assert res["ok"] is False and "finding_id" in res["summary"]
+    assert api.calls == []
+
+
+def test_create_dedup_unknown_login_fails_without_creating(routed):
+    api = routed([("GET", "/user", {"login": ""}), ("POST", "/issues", {"number": 50})])
+    res = issue._step_issue({}, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "k"})
+    assert res["ok"] is False and "dedup_key" in res["summary"]
+    assert res["failure_kind"] == "environment"
+    assert not [c for c in api.calls if c[0] == "POST"]
+
+
+def test_create_dedup_login_not_supported_fails(monkeypatch):
+    from fabrikant.hosting.base import HostingNotSupported
+
+    class _Provider:
+        def authenticated_login(self):
+            raise HostingNotSupported("x: authenticated_login")
+
+    result = issue._create({}, {"title": "t", "dedup_key": "k"}, "o/r", "", _Provider())  # type: ignore[arg-type]
+    assert result["ok"] is False
+
+
+def test_create_dedup_lookup_failure_fails_without_creating(routed):
+    api = routed([("GET", "/user", {"login": "alice"}), ("GET", "/issues?", 500), ("POST", "/issues", {"number": 50})])
+    res = issue._step_issue({}, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "k"})
+    assert res["ok"] is False and "HTTP 500" in res["summary"]
+    assert not [c for c in api.calls if c[0] == "POST"]
+
+
+def test_create_dedup_comment_failure_fails_without_creating(routed):
+    marker = _dedup_marker_for("k")
+    old = _gh_issue(9, body=marker, user={"login": "alice"})
+    api = routed(
+        [
+            ("GET", "/user", {"login": "alice"}),
+            ("GET", "/issues?", [old]),
+            ("POST", "/comments", 500),
+            ("POST", "/issues", {"number": 50}),
+        ]
+    )
+    res = issue._step_issue({}, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "k"})
+    assert res["ok"] is False and "HTTP 500" in res["summary"]
+    assert not [c for c in api.calls if c[0] == "POST" and c[1].endswith("/issues")]
+
+
+def test_create_dedup_truncated_lookup_creates_with_warning(routed, caplog, monkeypatch):
+    monkeypatch.setattr(issue, "_DEDUP_LOOKUP_MAX_PAGES", 1)
+    monkeypatch.setattr(issue, "_PER_PAGE", 2)
+    items = [_gh_issue(n, user={"login": "alice"}) for n in (1, 2)]
+    api = routed(
+        [
+            ("GET", "/user", {"login": "alice"}),
+            ("GET", "/issues?", items),
+            ("POST", "/issues", {"number": 50}),
+        ]
+    )
+    with caplog.at_level("WARNING", logger="fabrikant.issue"):
+        res = issue._step_issue({}, {"action": "create", "repo": "o/r", "title": "t", "dedup_key": "k"})
+    assert res["ok"] is True
+    assert len([c for c in api.calls if c[0] == "POST"]) == 1
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1 and "1" in warnings[0] and "(2" in warnings[0]
+
+
+def test_create_dedup_is_host_agnostic():
+    """The step only uses provider port calls, so GitLab/provider fakes behave the same."""
+    from fabrikant.hosting.base import Comment
+    from fabrikant.hosting.base import Issue as HostIssue
+
+    key = "gitlab key --> <!--"
+    marker = _dedup_marker_for(key)
+    seen = {"issue": HostIssue(number=5, title="old", body=marker, state="open", labels=["x"], url="u5", author="bob")}
+
+    class _Provider:
+        def __init__(self):
+            self.calls = []
+
+        def authenticated_login(self):
+            self.calls.append(("login",))
+            return "bob"
+
+        def list_issues(self, repo, **kwargs):
+            self.calls.append(("list", repo, kwargs))
+            return [seen["issue"]]
+
+        def create_comment(self, repo, number, body):
+            self.calls.append(("comment", repo, number, body))
+            return Comment(id=1, author="bob", body=body, created_at="", url="")
+
+        def create_issue(self, *args, **kwargs):
+            self.calls.append(("create", args, kwargs))
+
+    p = _Provider()
+    ctx: dict = {}
+    res = issue._create(ctx, {"title": "T", "body": "B", "dedup_key": key}, "group/proj", "", p)  # type: ignore[arg-type]
+    assert res["ok"] is True and ctx == {"issue_number": "5", "issue_url": "u5"}
+    assert ("comment", "group/proj", 5, "T\n\nB") in p.calls
+    assert not [c for c in p.calls if c[0] == "create"]
