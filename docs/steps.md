@@ -38,7 +38,7 @@ Every step type takes `type`, `name`, `gate`, `approval`, `approval_when`, `appr
 
 | Type | Required | Optional |
 |---|---|---|
-| `shell` | `cmd` | `failure_kind`, `fix_round`, `done_marker`, `report_log`, `progress_report`, `progress_log`, `test_progress`, `artifacts`, `inputs`, `helpers`, `timeout`, `env`, `github_identity`, `allow_agent_token`, `image`, `sandboxed`, `workdir` |
+| `shell` | `cmd` | `failure_kind`, `fix_round`, `done_marker`, `report_log`, `artifacts`, `inputs`, `helpers`, `timeout`, `env`, `github_identity`, `allow_agent_token`, `image`, `sandboxed`, `workdir` |
 | `git` | — | `branch`, `commit`, `fetch`, `push`, `track`, `detach`, `protected`, `base` |
 | `pr` | — | `repo`, `title`, `body`, `head`, `base`, `labels` |
 | `agent` | — | `extra_context`, `cmd`, `timeout`, `prompt`, `prompt_file`, `backend`, `model`, `endpoint`, `connection`, `variant`, `sandbox`, `username`, `password`, `auth_mode`, `tools`, `available_tools`, `allowed_tools`, `billing`, `github_identity`, `result_branches`, `restart_on_lost_sandbox`, `allow_agent_token`, `image`, `workdir`, `permissions`, `retries`, `memory`, `stale_after` |
@@ -115,10 +115,10 @@ loops:
   to the branch scope, resolving the branch in this order: the run's own bound push branch; the PR head
   branch already in the run context (`pr_head_ref` from an `on_pr` run, or `pr_head_branch`); the PR head
   branch read through the code-host provider from the repository and PR number supplied by the step or run
-  context. A branch-scope entry is validated like a run-scoped one (same payload decoding and exact tree-hash
-  match); a miss, tree mismatch, expired or invalid entry, unresolved branch or provider failure leaves that
-  input absent, logs the reason and never fails the step. A restored branch-scope input is staged for a
-  sandboxed step like a run-scoped one.
+  context, else from the project's `github` and the number in `pr_url`. A branch-scope entry is validated
+  like a run-scoped one (same payload decoding and exact tree-hash match); a miss, tree mismatch, expired or
+  invalid entry, unresolved branch or provider failure leaves that input absent, logs the reason and never
+  fails the step. A restored branch-scope input is staged for a sandboxed step like a run-scoped one.
 - **Consumers of the coverage artifact:** `sonar-scan.sh` reuses `coverage.xml` when the report is stamped
   for the current worktree tree via `SONAR_COVERAGE_TREE` (hash in the environment) or
   `SONAR_COVERAGE_STAMP` (path to a file holding the hash). `sonar-scan.sh --tree-hash` prints the hash and,
@@ -142,6 +142,19 @@ agent's CLI; credentials never live in an image (they reach the step through the
 
 The image only applies where the step runs isolated: a shell step needs `sandboxed: true`, an agent step a
 backend (a legacy `cmd` runs on the host).
+
+## Sandbox resources (`sandbox:`)
+
+A spec's `sandbox:` block sets the resources of all its isolated steps:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `memory`, `cpus` | `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS` | limits |
+| `memory_request`, `cpu_request` | `128Mi`, `100m` | Kubernetes requests: what the scheduler reserves on a node (the Docker runtime ignores them) |
+
+With the small default requests, a node that already runs several agents still looks almost empty to the scheduler.
+Requests close to the real use make it count them. A request must not exceed its limit; validation rejects that. A
+pod whose request fits on no node stays pending and fails after `FABRIKANT_K8S_STARTUP_TIMEOUT`.
 
 ## Agent results: base commit and `result_branches`
 

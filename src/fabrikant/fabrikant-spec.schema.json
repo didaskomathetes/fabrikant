@@ -270,6 +270,16 @@
         "cpus": {
           "type": "string",
           "description": "CPU limit for this project's executions (e.g. \"4\")."
+        },
+        "cpu_request": {
+          "type": "string",
+          "pattern": "^$|^([0-9]+([.][0-9]{1,3})?|[0-9]+m)$",
+          "description": "Kubernetes CPU request for this project's executions (e.g. \"2\" or \"500m\"), at most the CPU limit; empty falls back to the default request (100m). The Docker runtime ignores it."
+        },
+        "memory_request": {
+          "type": "string",
+          "pattern": "^$|^[0-9]+([kmgtKMGT][bB]?|[KMGT]i)?$",
+          "description": "Kubernetes memory request for this project's executions (e.g. \"2g\" or \"2Gi\"), at most the memory limit; empty falls back to the default request (128Mi). The Docker runtime ignores it."
         }
       }
     },
@@ -450,30 +460,6 @@
             { "type": "string", "minLength": 1 }
           ],
           "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report (issue #674; true uses the default `.fabrikant-session/progress.jsonl`). Write it with the bundled pytest plugin `pytest -p fabrikant.pytest_plugin --fabrikant-report-log=<path>` (`test_start`/`test_end` with `nodeid`), or with pytest's `--report-log` format (a passed `setup` report starts a test, `call` ends it; failed/skipped `setup` starts and ends it). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning, a pre-existing stale file is ignored until rewritten or appended to, and exceeding the size cap clears running nodeids and sets `report_truncated`. In an effective `sandboxed: true` step the report file lives inside the sandbox and is not read from the host worktree; a warning is logged."
-        },
-        "progress_report": {
-          "x-types": ["shell"],
-          "oneOf": [
-            { "type": "boolean" },
-            { "type": "string", "minLength": 1 }
-          ],
-          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report (alias of `report_log`, issue #674; true uses the default `.fabrikant-session/progress.jsonl`). Write it with the bundled pytest plugin `pytest -p fabrikant.pytest_plugin --fabrikant-report-log=<path>` (`test_start`/`test_end` with `nodeid`), or with pytest's `--report-log` format (a passed `setup` report starts a test, `call` ends it; failed/skipped `setup` starts and ends it). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning, a pre-existing stale file is ignored until rewritten or appended to, and exceeding the size cap clears running nodeids and sets `report_truncated`. In an effective `sandboxed: true` step the report file lives inside the sandbox and is not read from the host worktree; a warning is logged."
-        },
-        "progress_log": {
-          "x-types": ["shell"],
-          "oneOf": [
-            { "type": "boolean" },
-            { "type": "string", "minLength": 1 }
-          ],
-          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report (alias of `report_log`, issue #674; true uses the default `.fabrikant-session/progress.jsonl`). Write it with the bundled pytest plugin `pytest -p fabrikant.pytest_plugin --fabrikant-report-log=<path>` (`test_start`/`test_end` with `nodeid`), or with pytest's `--report-log` format (a passed `setup` report starts a test, `call` ends it; failed/skipped `setup` starts and ends it). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning, a pre-existing stale file is ignored until rewritten or appended to, and exceeding the size cap clears running nodeids and sets `report_truncated`. In an effective `sandboxed: true` step the report file lives inside the sandbox and is not read from the host worktree; a warning is logged."
-        },
-        "test_progress": {
-          "x-types": ["shell"],
-          "oneOf": [
-            { "type": "boolean" },
-            { "type": "string", "minLength": 1 }
-          ],
-          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report (alias of `report_log`, issue #674; true uses the default `.fabrikant-session/progress.jsonl`). Write it with the bundled pytest plugin `pytest -p fabrikant.pytest_plugin --fabrikant-report-log=<path>` (`test_start`/`test_end` with `nodeid`), or with pytest's `--report-log` format (a passed `setup` report starts a test, `call` ends it; failed/skipped `setup` starts and ends it). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning, a pre-existing stale file is ignored until rewritten or appended to, and exceeding the size cap clears running nodeids and sets `report_truncated`. In an effective `sandboxed: true` step the report file lives inside the sandbox and is not read from the host worktree; a warning is logged."
         },
         "artifacts": {
           "x-types": ["shell"],

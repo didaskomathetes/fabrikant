@@ -37,9 +37,8 @@ CURRENT_STEP_CTX = "_current_step_name"
 DEFAULT_INTERVAL_S = 0.0
 _PROC_TICKS = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
-#: Optional structured progress report keys of a shell step (issue #674). ``report_log`` is canonical;
-#: the other names are accepted aliases to keep older/newer specs portable.
-REPORT_LOG_KEYS = ("report_log", "progress_report", "progress_log", "test_progress")
+#: Key of a shell step's structured progress report (issue #674).
+REPORT_LOG_KEY = "report_log"
 #: Default report file (relative to the workdir) when a step sets ``report_log: true``.
 DEFAULT_REPORT_LOG_PATH = ".fabrikant-session/progress.jsonl"
 #: Maximum bytes read from an untrusted progress report (the rest is ignored with a warning).

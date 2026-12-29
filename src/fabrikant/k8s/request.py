@@ -40,6 +40,8 @@ class PodRequest:
     helper_paths: tuple[str, ...] = ()  # host directories or files, made available at the same path
     memory: str = ""
     cpus: str = ""
+    cpu_request: str = ""  # empty: the manifest's default request
+    memory_request: str = ""  # empty: the manifest's default request
     work_size: str = ""
     tmp_size: str = ""  # /tmp volume; empty: the sandbox default
     user: str = ""  # "uid:gid"; empty: the unprivileged default

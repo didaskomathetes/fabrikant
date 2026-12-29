@@ -85,6 +85,9 @@ All notable changes to fabrikant are documented here. The format follows
   access token in an env variable (`token_env`); see [triggers](docs/triggers.md) (#266).
 - `on_slack` reads a message's blocks and attachments as alert text, not only its `text`: integration bots that
   post with an empty `text` now start runs, and `pattern` matches e.g. an attachment title (#933).
+- `sandbox.cpu_request` and `sandbox.memory_request` in a project spec set the Kubernetes requests of its sandbox
+  pods (default as before: `100m` and `128Mi`), so the scheduler can account for their real use. Validation refuses a
+  request above its limit; the Docker runtime ignores them ([docs/steps.md](docs/steps.md#sandbox-resources-sandbox)).
 
 ### Changed
 

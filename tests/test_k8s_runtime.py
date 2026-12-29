@@ -40,6 +40,7 @@ from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
 from fabrikant.execution.port import EX_UNAVAILABLE, NOT_STARTED_FILE  # noqa: E402
+from fabrikant.hosting import spec_context  # noqa: E402
 from fabrikant.i18n import t  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
 from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
@@ -173,12 +174,22 @@ def test_request_round_trips_and_names_are_dns_safe():
 
 
 def test_quantity_and_ids():
-    assert [manifests.quantity(v) for v in ("4g", "512m", "2048k", "4Gi", "100")] == [
+    assert [
+        manifests.quantity(v)
+        for v in ("4g", "512m", "2048k", "4Gi", "100", "500M", "2G", "2GB", "500MB", "4KB", "4K", "4k")
+    ] == [
         "4Gi",
         "512Mi",
         "2048Ki",
         "4Gi",
         "100",
+        "500M",  # decimal SI passes through unchanged
+        "2G",
+        "2Gi",  # byte-suffixed forms are binary, whatever the case
+        "500Mi",
+        "4Ki",
+        "4k",  # bare K is lowered: Kubernetes has no uppercase-K decimal SI
+        "4Ki",  # lowercase bare k stays the Docker form
     ]
     assert manifests._ids("") == (10001, 10001)
     assert manifests._ids("1000:2000") == (1000, 2000)
@@ -219,6 +230,40 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
     assert env["HTTPS_PROXY"] == env["https_proxy"] == SETTINGS.proxy_url and env["HOME"] == "/home/agent"
     assert "TOKEN" not in json.dumps(pod)  # only keys travel in the request, and not even those in the pod
     assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)
+
+
+def test_execution_pod_requests_default_and_from_spec():
+    """Requests default to the manifest constant; a spec's cpu_request/memory_request wins."""
+    default = manifests.execution_pod(SETTINGS, _req())["spec"]["containers"][0]["resources"]
+    assert default["requests"] == {"cpu": "100m", "memory": "128Mi"}
+    custom = manifests.execution_pod(SETTINGS, _req(cpu_request="2", memory_request="2Gi"))["spec"]["containers"][0][
+        "resources"
+    ]
+    assert custom["requests"] == {"cpu": "2", "memory": "2Gi"}
+    assert custom["limits"] == {"memory": "4Gi", "cpu": "2"}  # limits untouched
+
+
+def test_spec_requests_reach_the_pod_through_the_client_request(monkeypatch, tmp_path):
+    """The whole path: bound run spec, sandbox config, client argv, pod manifest."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=tmp_path, base="b", ref="refs/x", session_id="s")
+
+    def resources(block: dict) -> dict:
+        with spec_context({"sandbox": block}):
+            cfg = sandbox.SandboxConfig.for_run()
+        argv = runtime.KubernetesRuntime().command(cfg, "s", ["agent"], ex, {})
+        pod = manifests.execution_pod(SETTINGS, PodRequest.from_json(argv[-1]))
+        return pod["spec"]["containers"][0]["resources"]
+
+    assert resources({}) == {
+        "requests": {"cpu": "100m", "memory": "128Mi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
+    assert resources({"cpu_request": "1500m", "memory_request": "3g"}) == {
+        "requests": {"cpu": "1500m", "memory": "3Gi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
 
 
 def test_execution_pod_labels_the_run_when_known():
@@ -2205,7 +2250,6 @@ def test_k8s_runtime_without_identity_ignores_step_env_override(tmp_path, monkey
 @pytest.mark.parametrize("host", ["github", "gitlab"])
 def test_k8s_identity_delivery_matches_host(tmp_path, monkeypatch, host):
     """A GitLab project's pod request has no GitHub token source and uploads no wrapper/token."""
-    from fabrikant.hosting import spec_context
     from fabrikant.steps import shell as shell_step
 
     tokens = {

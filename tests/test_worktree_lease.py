@@ -9,6 +9,7 @@ import time
 import types
 
 import pytest
+from helpers import wait_until
 
 from fabrikant import config, engine, filelock, gitops, procs
 from fabrikant.i18n import t
@@ -207,10 +208,11 @@ def test_heartbeat_survives_write_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(gitops, "write_lease", boom)
     lease._thread.start()
-    time.sleep(0.1)
-    assert len(calls) > 1
-    lease._stop.set()
-    lease._thread.join()
+    try:
+        assert wait_until(lambda: len(calls) > 1), "the heartbeat must go on after a write error"
+    finally:
+        lease._stop.set()
+        lease._thread.join()
 
 
 @pytest.fixture
