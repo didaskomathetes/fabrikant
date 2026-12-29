@@ -33,6 +33,7 @@
   "run.traceFailed": "Trace not loaded: {error}",
   "run.noTrace": "(no session log recorded)",
   "run.cost": "Cost",
+  "run.origin.sandboxImage": "sandbox image",
   "run.origin.startedBy": "started by",
   "run.origin.by": "by {who}",
   "run.origin.via": "{who} via {via}",

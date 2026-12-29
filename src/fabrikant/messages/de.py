@@ -1734,6 +1734,7 @@ MESSAGES: dict[str, str] = {
     "sandbox.environment_on_steps": "an (Runtime {runtime}, Image {image}; Steps: {steps})",
     "golden.sandbox_mismatch": "Umgebungs-Mismatch: Golden-Baseline lief mit Sandbox {baseline}, dieser Prozess hat Sandbox {current}",
     "golden.sandbox_unknown": "⚠ Golden {name!r}: Sandbox-Konfiguration der Baseline ist unbekannt — Umgebungsgleichheit nicht geprüft (--allow-unknown-environment)",
+    "golden.sandbox_image_changed": "Sandbox-Image geändert: Baseline {baseline} → Eval {current} (Umgebungsänderung, kein gleichwertiger Vergleich)",
     "golden.environment_unchecked": "⚠ Umgebung nicht geprüft — Sandbox-Konfiguration der Baseline ist unbekannt; der Vergleich wird nicht auf Umgebung geprüft",
     "golden.sandbox_unknown_refused": "Golden {name!r}: Sandbox-Konfiguration der Baseline ist unbekannt — Golden aus einem Run neu pinnen, der seine Sandbox-Konfiguration aufgezeichnet hat, oder --allow-unknown-environment übergeben, um es trotzdem auszuführen",
     "golden.vacuous_step": "Step {index} {name!r} Dauer: Baseline {baseline:.2f}s, Eval {actual:.2f}s (unter {ratio:g} der Baseline — leerer Pass)",

@@ -173,6 +173,7 @@ function fmtRunBy(startedBy) {
 function formatRunOrigin(rec) {
   const rows = [
     ["startedBy", fmtRunActor(rec.started_by)],
+    ["sandboxImage", rec.sandbox_image],
     ["note", rec.note],
     ["retryOf", rec.retry_of],
     ["replayOf", rec.replay_of],

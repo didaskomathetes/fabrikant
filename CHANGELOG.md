@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Every new run records the resolved sandbox image reference it started with in the run record (`sandbox_image`,
+  digest-pinned when the deployment mapping is; empty when the sandbox is off or for older runs), stores it in the
+  SQL run store (migration 0034), shows it in the run details and the API, and the golden eval reports a baseline
+  vs. eval image difference as a separate environment-change signal instead of a like-for-like comparison (#415).
 - The `fabrikant` Helm chart mounts extra key and env files into the server and dispatcher pods (and passes
   them to the run Job pods) with `extraVolumes` and `extraVolumeMounts` (#358); both default to empty, so the
   rendered manifests are unchanged, and the chart README documents mounting a GitHub App private key and a
