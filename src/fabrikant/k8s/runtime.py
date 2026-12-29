@@ -21,7 +21,15 @@ from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
 from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, STOP_AGENT_SCRIPT, SandboxError
-from ..step_resources import KubernetesPodMetricsSource, MetricsSource, ResourceSampler, StepUsage, current_usage
+from ..step_resources import (
+    CgroupMetricsSource,
+    CompositeMetricsSource,
+    KubernetesPodMetricsSource,
+    MetricsSource,
+    ResourceSampler,
+    StepUsage,
+    current_usage,
+)
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
@@ -91,9 +99,11 @@ class KubernetesRuntime:
     def _resource_source(self) -> MetricsSource | None:
         if self._metrics_source is not None:
             return self._metrics_source
+        kube = runtime_api(self.settings)
+        sources: list[MetricsSource] = [CgroupMetricsSource(kube)]
         if self.settings.pod_metrics:
-            return KubernetesPodMetricsSource(runtime_api(self.settings), manifests.CONTAINER)
-        return None
+            sources.append(KubernetesPodMetricsSource(kube, manifests.CONTAINER))
+        return CompositeMetricsSource(*sources)
 
     def _start_sampler(self, session_id: str) -> None:
         """Measure the session for the running step, when sampling is on; never fails the execution."""

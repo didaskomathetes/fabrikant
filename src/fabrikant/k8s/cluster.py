@@ -34,6 +34,8 @@ from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 from websocket import ABNF, WebSocket, WebSocketConnectionClosedException
 
 from ..i18n import t
+from ..step_progress import parse_cpu_stat
+from ..step_resources import parse_memory_peak
 from .manifests import CONTAINER
 from .settings import K8sSettings
 
@@ -49,7 +51,11 @@ DIAGNOSE_CONNECT_TIMEOUT_S = 5.0  # server start: fail before the startup probe 
 DIAGNOSE_READ_TIMEOUT_S = 5.0
 DIAGNOSTICS_TIMEOUT_S = 5  # best-effort status read during a failure's teardown, which it must not delay
 _CGROUP_MEMORY_EVENTS = "/sys/fs/cgroup/memory.events"  # cgroup v2 counters; oom_kill names a CLI-only OOM kill
+_CGROUP_CPU_STAT = "/sys/fs/cgroup/cpu.stat"  # cgroup v2 CPU counters; usage_usec is cumulative
+_CGROUP_MEMORY_PEAK = "/sys/fs/cgroup/memory.peak"  # cgroup v2 memory high-water mark
 _MEMORY_EVENTS_LIMIT = 4096  # bound of the cgroup memory.events file read
+_CGROUP_FILE_LIMIT = 4096  # bound of a cgroup usage file read
+_CGROUP_READ_TIMEOUT_S = 2.0  # one cgroup usage sample may not delay the execution
 SOCKET_TIMEOUT_S = 60  # one blocking websocket operation (connect, send, the rest of a started frame)
 _EXEC_CONNECT_TIMEOUT_S = threading.local()  # per-thread connect timeout for diagnostics execs
 _WS_CLASS_LOCK = threading.Lock()
@@ -418,6 +424,16 @@ def oom_kill_line(count: int | None) -> str:
     return f"oom_kill={count}: the kernel killed {count} processes in this container for memory"
 
 
+def cgroup_usage_line(cpu_seconds: float | None, memory_peak_bytes: int | None) -> str:
+    """Factual diagnostics line for the sampled cgroup usage; ``""`` when both values are unknown."""
+    parts = []
+    if cpu_seconds is not None:
+        parts.append(f"cpu_seconds={cpu_seconds:g}")
+    if memory_peak_bytes is not None:
+        parts.append(f"memory_peak_bytes={memory_peak_bytes}")
+    return f"cgroup usage: {' '.join(parts)}" if parts else ""
+
+
 def pod_status_summary(pod: Any) -> str:
     """Bounded status summary of a pod for the run log (ADR 0081): phase plus, per container,
     restart count and state/lastState — the terminated reason names an `OOMKilled` container,
@@ -545,6 +561,37 @@ class Cluster:
             return None
         return dict(data) if isinstance(data, dict) else None
 
+    def pod_cgroup(self, name: str) -> dict[str, str]:
+        """Best-effort bounded read of the sandbox container's cgroup v2 ``cpu.stat`` and ``memory.peak``.
+
+        Each file is read over its own bounded exec on a private ApiClient; a failed or missing file is
+        omitted so usage sampling degrades to unknown, never to an error of the step."""
+        files: dict[str, str] = {}
+        for key, path in (("cpu.stat", _CGROUP_CPU_STAT), ("memory.peak", _CGROUP_MEMORY_PEAK)):
+            if (text := self._read_cgroup_file(name, key, path)) is not None:
+                files[key] = text
+        return files
+
+    def _read_cgroup_file(self, name: str, key: str, path: str) -> str | None:
+        """Read one container cgroup file over a bounded exec; ``None`` on any failure."""
+        deadline = time.monotonic() + _CGROUP_READ_TIMEOUT_S
+        try:
+            resp = self._exec_private(name, CONTAINER, ["cat", path], timeout=_CGROUP_READ_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 - usage sampling is best effort
+            log.debug("no cgroup %s sample of pod %s", key, name, exc_info=True)
+            return None
+        try:
+            out = _Bounded(STDOUT_CHANNEL, _CGROUP_FILE_LIMIT, key)
+            _pump(resp, out, deadline)
+            if resp.exit_code() != 0:
+                return None
+            return out.data.decode(errors="replace")
+        except Exception:  # noqa: BLE001 - usage sampling is best effort
+            log.debug("no cgroup %s sample of pod %s", key, name, exc_info=True)
+            return None
+        finally:
+            resp.close()
+
     def read_configmap(self, name: str) -> dict[str, str]:
         """The data of ConfigMap ``name`` (empty when it has none).
 
@@ -660,37 +707,46 @@ class Cluster:
     def pod_diagnostics(self, name: str) -> str:
         """Status summary of a pod, captured before it is deleted (ADR 0081).
 
-        Also names the sandbox container's cgroup v2 ``oom_kill`` count when positive: an OOM
-        kill of only the CLI leaves the hold-loop container running, so the pod status shows
-        no ``OOMKilled``. Not the container log: the container's main process is the hold loop,
-        the CLI output arrives over the exec stream. Best effort by design: a failed read
-        degrades to an `… unavailable: …` line (or omits the cgroup line) instead of raising,
-        so diagnostics never fail or mask the step/failure they diagnose."""
+        Also names the sandbox container's cgroup v2 ``oom_kill`` count when positive and the sampled
+        cgroup usage (``cpu.stat``/``memory.peak``): an OOM kill of only the CLI leaves the hold-loop
+        container running, so the pod status shows no ``OOMKilled``. Not the container log: the
+        container's main process is the hold loop, the CLI output arrives over the exec stream. Best
+        effort by design: a failed read degrades to an ``… unavailable: …`` line (or omits the cgroup
+        lines) instead of raising, so diagnostics never fail or mask the step/failure they diagnose."""
         try:
             summary = pod_status_summary(self._read(name, DIAGNOSTICS_TIMEOUT_S))
         except Exception as e:  # noqa: BLE001 - best effort, see docstring
             summary = f"pod status unavailable: {e}"
         else:
-            if line := self._oom_kill_line(name):
-                summary = f"{summary}\n{line}"
+            if lines := self._cgroup_lines(name):
+                summary = "\n".join([summary, *lines])
         return f"{name}:\n{summary}"
 
-    def _oom_kill_line(self, name: str) -> str:
-        """Bounded best-effort cgroup ``oom_kill`` line of the sandbox container; ``""`` when unknown."""
+    def _cgroup_lines(self, name: str) -> list[str]:
+        """Bounded best-effort cgroup lines of the sandbox container (``oom_kill``, usage); empty when unknown."""
         result: list[str] = []
 
         def read() -> None:
             try:
-                line = oom_kill_line(_oom_kill_count(self._read_memory_events(name)))
+                if line := oom_kill_line(_oom_kill_count(self._read_memory_events(name))):
+                    result.append(line)
             except Exception:  # noqa: BLE001 - best effort: never delay or hide the original failure
-                return
-            if line:
-                result.append(line)
+                pass
+            try:
+                data = self.pod_cgroup(name)
+                line = cgroup_usage_line(
+                    parse_cpu_stat(data.get("cpu.stat")),
+                    parse_memory_peak(data.get("memory.peak")),
+                )
+                if line:
+                    result.append(line)
+            except Exception:  # noqa: BLE001 - best effort, see above
+                pass
 
-        worker = threading.Thread(target=read, name="fabrikant-oom-events", daemon=True)
+        worker = threading.Thread(target=read, name="fabrikant-cgroup-diagnostics", daemon=True)
         worker.start()
         worker.join(DIAGNOSTICS_TIMEOUT_S)
-        return result[0] if result and not worker.is_alive() else ""
+        return list(result)
 
     def _read_memory_events(self, name: str) -> str:
         """Read the container's cgroup v2 ``memory.events`` over a bounded exec; raises on any failure."""

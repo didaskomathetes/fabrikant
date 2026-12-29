@@ -1,8 +1,9 @@
-"""CPU and memory usage of the sandbox sessions of a step (issue #681).
+"""CPU and memory usage of the sandbox sessions of a step (issues #513, #681).
 
 The engine opens a :class:`StepUsage` around a step (:func:`collect_usage`); a runtime that can measure its sessions
 runs a :class:`ResourceSampler` per session and adds the result there. A missing or invalid sample is unknown
-(``None``), never zero.
+(``None``), never zero. Sources are the ``pods.metrics.k8s.io`` instant sample and the cgroup v2
+``cpu.stat``/``memory.peak`` cumulative sample.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
+from .step_progress import parse_cpu_stat
+
 _logger = logging.getLogger(__name__)
 
 #: Default sampling interval of a running sandbox session in seconds.
@@ -30,10 +33,16 @@ STOP_JOIN_S = 1.0
 
 @dataclass(frozen=True, slots=True)
 class ResourceSample:
-    """One instantaneous sample: CPU usage in cores and memory in bytes (either may be unknown)."""
+    """One sample: CPU cores/memory bytes (instantaneous) or cgroup cumulative CPU/peak memory.
+
+    Every field is optional: a missing value is unknown, never zero. A cgroup source reports the
+    cumulative CPU seconds of ``cpu.stat`` and the high-water mark of ``memory.peak`` instead of an
+    instantaneous reading."""
 
     cpu_cores: float | None = None
     memory_bytes: int | None = None
+    cpu_seconds: float | None = None
+    memory_peak_bytes: int | None = None
 
 
 def _measure(value: object) -> float | None:
@@ -51,7 +60,7 @@ def _known(*values: float | None) -> list[float]:
 class StepResources:
     """CPU/memory usage of one or more sandbox sessions; ``None`` means unknown, never zero."""
 
-    cpu_seconds: float | None = None  # estimated CPU time (samples x time)
+    cpu_seconds: float | None = None  # exact from a cumulative cgroup sample, else estimated (samples x time)
     cpu_peak_cores: float | None = None  # highest sampled CPU usage in cores
     memory_avg_bytes: float | None = None  # average memory in bytes
     memory_peak_bytes: int | None = None  # peak memory in bytes
@@ -164,6 +173,11 @@ class ResourceSampler:
         self._stop = threading.Event()
         self._last_at: float | None = None
         self._total = StepResources()
+        self._cumulative_cpu: float | None = None
+        self._cumulative_peak_cores: float | None = None
+        self._last_cumulative_cpu: float | None = None
+        self._last_cumulative_at: float | None = None
+        self._peak_memory: int | None = None
 
     def sample(self) -> ResourceSample | None:
         """Take one sample, fold it into the aggregates, and return it."""
@@ -176,25 +190,56 @@ class ResourceSampler:
         if value is None:
             return None
         cores, memory = _measure(value.cpu_cores), _measure(value.memory_bytes)
+        total_cpu, peak_memory = _measure(value.cpu_seconds), _measure(value.memory_peak_bytes)
         with self._lock:
-            # The first sample stands for one interval at most: when the pod really started is not known here.
-            gap = self._interval if self._last_at is None else min(max(0.0, now - self._last_at), MAX_SAMPLE_GAP_S)
-            self._last_at = now
-            self._total = self._total.merge(
-                StepResources(
-                    cpu_seconds=None if cores is None else cores * gap,
-                    cpu_peak_cores=cores,
-                    memory_avg_bytes=memory,
-                    memory_peak_bytes=None if memory is None else int(memory),
-                    memory_samples=None if memory is None else 1,
+            if cores is not None or memory is not None:
+                # The first sample stands for one interval at most: when the pod really started is not known here.
+                gap = self._interval if self._last_at is None else min(max(0.0, now - self._last_at), MAX_SAMPLE_GAP_S)
+                self._last_at = now
+                self._total = self._total.merge(
+                    StepResources(
+                        cpu_seconds=None if cores is None else cores * gap,
+                        cpu_peak_cores=cores,
+                        memory_avg_bytes=memory,
+                        memory_peak_bytes=None if memory is None else int(memory),
+                        memory_samples=None if memory is None else 1,
+                    )
                 )
-            )
+            if total_cpu is not None:
+                if (
+                    self._last_cumulative_cpu is not None
+                    and self._last_cumulative_at is not None
+                    and total_cpu >= self._last_cumulative_cpu
+                    and now > self._last_cumulative_at
+                ):
+                    rate = (total_cpu - self._last_cumulative_cpu) / (now - self._last_cumulative_at)
+                    self._cumulative_peak_cores = (
+                        rate if self._cumulative_peak_cores is None else max(self._cumulative_peak_cores, rate)
+                    )
+                self._last_cumulative_cpu = total_cpu
+                self._last_cumulative_at = now
+                self._cumulative_cpu = (
+                    total_cpu if self._cumulative_cpu is None else max(self._cumulative_cpu, total_cpu)
+                )
+            if peak_memory is not None:
+                peak = int(peak_memory)
+                self._peak_memory = peak if self._peak_memory is None else max(self._peak_memory, peak)
         return value
 
     def result(self) -> StepResources:
         """Aggregated usage of the session so far (unknown fields stay ``None``)."""
         with self._lock:
-            return self._total
+            total = self._total
+            cpu_seconds = self._cumulative_cpu if self._cumulative_cpu is not None else total.cpu_seconds
+            peaks = _known(total.cpu_peak_cores, self._cumulative_peak_cores)
+            memory_peaks = [v for v in (total.memory_peak_bytes, self._peak_memory) if v is not None]
+            return StepResources(
+                cpu_seconds=cpu_seconds,
+                cpu_peak_cores=max(peaks) if peaks else None,
+                memory_avg_bytes=total.memory_avg_bytes,
+                memory_peak_bytes=max(memory_peaks) if memory_peaks else None,
+                memory_samples=total.memory_samples,
+            )
 
     def start(self) -> None:
         """Start background sampling.
@@ -278,3 +323,68 @@ class KubernetesPodMetricsSource:
                 usage = container.get("usage") or {}
                 return ResourceSample(parse_cpu_cores(usage.get("cpu")), parse_memory_bytes(usage.get("memory")))
         return None
+
+
+def parse_memory_peak(text: str | None) -> int | None:
+    """Peak memory in bytes from a cgroup v2 ``memory.peak`` text, or ``None`` when absent/invalid."""
+    if not text:
+        return None
+    value = text.strip()
+    if not value or "\n" in value:
+        return None
+    try:
+        number = int(value)
+    except ValueError:
+        return None
+    return number if number >= 0 else None
+
+
+class PodCgroupReader(Protocol):
+    """What :class:`CgroupMetricsSource` needs of the cluster port."""
+
+    def pod_cgroup(self, name: str) -> Mapping[str, str] | None:
+        """Raw ``cpu.stat`` and ``memory.peak`` texts of pod ``name`` (unreadable ones omitted)."""
+        ...
+
+
+class CgroupMetricsSource:
+    """CPU seconds and peak memory of a pod from its cgroup v2 ``cpu.stat`` and ``memory.peak`` files.
+
+    ``cpu.stat``'s ``usage_usec`` is cumulative since the container started and ``memory.peak`` is its
+    high-water mark, so a short spike before an OOM kill is retained even when no sample lands inside it."""
+
+    def __init__(self, reader: PodCgroupReader) -> None:
+        self._reader = reader
+
+    def sample(self, pod_name: str) -> ResourceSample | None:
+        """One cgroup sample; ``None`` when neither file is available or valid."""
+        data = self._reader.pod_cgroup(pod_name) or {}
+        cpu = parse_cpu_stat(data.get("cpu.stat"))
+        peak = parse_memory_peak(data.get("memory.peak"))
+        if cpu is None and peak is None:
+            return None
+        return ResourceSample(cpu_seconds=cpu, memory_peak_bytes=peak)
+
+
+class CompositeMetricsSource:
+    """Merges the known fields of several sources of the same pod; a failing source is ignored."""
+
+    def __init__(self, *sources: MetricsSource) -> None:
+        self._sources = sources
+
+    def sample(self, pod_name: str) -> ResourceSample | None:
+        """One merged sample, or ``None`` when no source had a valid value."""
+        merged: dict[str, Any] = {}
+        for source in self._sources:
+            try:
+                sample = source.sample(pod_name)
+            except Exception:  # noqa: BLE001 - one source failing must not lose the other's sample
+                _logger.debug("pod resource source failed", exc_info=True)
+                continue
+            if sample is None:
+                continue
+            for key in ("cpu_cores", "memory_bytes", "cpu_seconds", "memory_peak_bytes"):
+                value = getattr(sample, key)
+                if value is not None and key not in merged:
+                    merged[key] = value
+        return ResourceSample(**merged) if merged else None
