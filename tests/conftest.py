@@ -38,6 +38,11 @@ AMBIENT_ENV_VARS = (
     "FABRIKANT_SANDBOX",
     "FABRIKANT_SANDBOX_RUNTIME",
     "FABRIKANT_REVIEWER_LOGIN",
+    "FABRIKANT_ENV_FILE",
+    "FABRIKANT_PROJECT_ENV_FILE",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_REVIEWER_TOKEN",
 )
 
 # serve_forever() checks the shutdown flag only every poll_interval seconds; the

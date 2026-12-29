@@ -511,6 +511,10 @@ values don't apply there (shell steps get `GH_TOKEN`/`GITHUB_TOKEN` = the projec
 recognize the override via `FABRIKANT_PROJECT_ENV_FILE`). Use it for a different app installation (other org) or
 a PAT as reviewer. Refresh via cron with an env override, e.g.
 `FABRIKANT_ENV_FILE=<path> BUILDER_INSTALLATION_ID=<id> scripts/gh-token-refresh.py`.
+With `github_env_file`, `Provider.authenticated_login` reports an unknown login (`""`) for an installation token
+(`ghs_…`) from that file, even if it renews the same configured App for another installation: the provider cannot
+prove which App minted it. Set `FABRIKANT_REVIEWER_LOGIN` (for example `<app-slug>[bot]`) for `escalation-check`
+there.
 
 **Signed commits:** `commit_via: api` in a spec (default `git`) doesn't push with `git push` but rebuilds the
 local commits through the Git Data API (`src/fabrikant/apicommit.py`). GitHub signs them itself for the builder

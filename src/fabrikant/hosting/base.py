@@ -112,9 +112,34 @@ class Issue:
     labels: list[str]
     url: str
     is_pr: bool = False
+    author: str = field(default="", kw_only=True)  # login of the writer; "": not reported (never trusted)
     milestone: int | None = field(default=None, kw_only=True)
     id: int | None = field(default=None, kw_only=True)
     raw: dict = field(default_factory=dict, repr=False)
+
+    def is_authored_by(self, login: str) -> bool:
+        """True only if the issue author and ``login`` are both known and name the same account."""
+        return same_login(self.author, login)
+
+
+def normalize_login(login: str) -> str:
+    """Comparable form of a login: case-insensitive, keeping the ``[bot]`` marker.
+
+    GitHub reports an App as ``app/<slug>`` in some payloads and ``<slug>[bot]`` in others; both normalize to
+    ``<slug>[bot]``. A user and an App bot with the same name stay different accounts (``alice`` ≠ ``alice[bot]``).
+    """
+    name = (login or "").strip().casefold()
+    is_bot = name.startswith("app/") or name.endswith("[bot]")
+    name = name.removeprefix("app/").removesuffix("[bot]").strip()
+    if not name:
+        return ""
+    return f"{name}[bot]" if is_bot else name
+
+
+def same_login(first: str, second: str) -> bool:
+    """Whether two logins are known and name the same account; unknown never equals unknown (or anything)."""
+    left, right = normalize_login(first), normalize_login(second)
+    return bool(left) and left == right
 
 
 def change_key(updated_at: str, head_sha: str) -> str:
@@ -506,7 +531,9 @@ class Provider(ABC):
         raise HostingNotSupported(f"{self.name}: commit_parents")
 
     def authenticated_login(self) -> str:
-        """Login of the account the credentials belong to. Default: not supported."""
+        """Login of the account the credentials belong to; ``""`` when it cannot be determined.
+
+        Default: not supported (a provider without credentials cannot tell)."""
         raise HostingNotSupported(f"{self.name}: authenticated_login")
 
     def default_branch(self, ref: str) -> str:
