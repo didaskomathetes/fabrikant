@@ -109,7 +109,7 @@ def test_replay_run_goes_through_run_request(spy, projects_dir, runs_dir):
 
 def test_run_loop_claims_self_and_marks_request_held(spy, projects_dir):
     _write_spec(projects_dir)
-    rec = engine.run_loop("p", "l")
+    rec = engine.run_loop("p", "l", claim=True)
     assert rec["status"] == "pass"
     request = _assert_serialized(spy)[0]
     assert request.held_scope == "p"
@@ -142,7 +142,7 @@ def test_nested_alert_route_marks_hotfix_request_and_bypasses_a_full_loop_limit(
     held = runs.claim_run("p", "hotfix", {"alert_fingerprint": "other"})
     assert held is not None
     try:
-        triage = engine.run_loop("p", "triage", initial_vars={"category": "bug"})
+        triage = engine.run_loop("p", "triage", initial_vars={"category": "bug"}, claim=True)
     finally:
         held.release()
     assert triage["status"] == "pass", triage

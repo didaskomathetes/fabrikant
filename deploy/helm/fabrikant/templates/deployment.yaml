@@ -20,6 +20,10 @@ sandbox runtime env belongs to the dispatcher (dispatcher.yaml), not to this tok
 {{- $_ := set $managed "PGSSLROOTCERT" (ternary "/etc/fabrikant/db-ca/ca.crt" "system" (not (empty .Values.database.tls.caSecret))) }}
 {{- end }}
 {{- $reserved := ternary (list "FABRIKANT_DB_URL") (list) (not (empty $dbSecret)) -}}
+{{- if (.Values.memoryGateway).enabled }}
+{{- $reserved = concat $reserved (list "FABRIKANT_MEMORY_GATEWAY_URL" "FABRIKANT_MEMORY_GATEWAY_TOKEN") }}
+{{- $_ := set $managed "FABRIKANT_MEMORY_GATEWAY_URL" (include "fabrikant.memoryGatewayUrl" .) }}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -119,6 +123,13 @@ spec:
             - name: FABRIKANT_DB_URL
               valueFrom:
                 secretKeyRef: {name: {{ . }}, key: {{ include "fabrikant.dbUrlKey" $ }}}
+            {{- end }}
+            {{- if (.Values.memoryGateway).enabled }}
+            - name: FABRIKANT_MEMORY_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "fabrikant.memoryGatewayTokenSecret" . }}
+                  key: {{ include "fabrikant.memoryGatewayTokenKey" . }}
             {{- end }}
             {{- range $name, $value := .Values.env }}
             {{- if or (hasKey $managed $name) (has $name $reserved) }}

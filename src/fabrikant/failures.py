@@ -20,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, Protocol
 
-from .runmodel import FAILED_STEP_STATUSES, FailureKind
+from .runs.model import FAILED_STEP_STATUSES, FailureKind
 
 # Shell exit codes that mean a broken environment: 126 = not executable, 127 = not found.
 ENVIRONMENT_EXIT_CODES = frozenset({126, 127})

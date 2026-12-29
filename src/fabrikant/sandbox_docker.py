@@ -219,6 +219,7 @@ def run_shell(
     timeout: float,
     helper_files: tuple[str, ...] = (),
     cancel=None,
+    progress=None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a shell step's command in an isolated execution (the configured sandbox runtime).
 
@@ -248,4 +249,6 @@ def run_shell(
         shell_step=True,
         extra_refs=_s().default_branch_refs(workdir),
     )
-    return run(runtime, request, timeout, stdin=subprocess.DEVNULL, cancel=cancel)
+    if progress is None:
+        return run(runtime, request, timeout, stdin=subprocess.DEVNULL, cancel=cancel)
+    return run(runtime, request, timeout, stdin=subprocess.DEVNULL, cancel=cancel, progress=progress)

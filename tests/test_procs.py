@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -100,3 +101,32 @@ def test_kill_group_tolerates_gone_process():
     proc = subprocess.Popen(["true"], start_new_session=True)
     proc.wait()
     procs.kill_group(proc)  # no error, although the group is gone
+
+
+def test_terminate_group_kills_sigterm_ignoring_child_after_leader_exits(tmp_path):
+    """The group leader exits on SIGTERM while its child ignores it: wait the grace period, then SIGKILL."""
+    beat = tmp_path / "beat"
+    child = f"trap '' TERM; while :; do echo x >> {shlex.quote(str(beat))}; sleep 0.05; done"
+    proc = subprocess.Popen(
+        ["sh", "-c", f"sh -c {shlex.quote(child)} & wait"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not beat.exists():
+            assert time.monotonic() < deadline, "child did not start"
+            time.sleep(0.01)
+        started = time.monotonic()
+        procs.terminate_group(proc, grace=0.3)
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.2  # the grace period was not cut short when the leader exited
+        size = beat.stat().st_size
+        time.sleep(0.2)
+        assert beat.stat().st_size == size  # the SIGTERM-ignoring child did not survive
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)

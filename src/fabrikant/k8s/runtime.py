@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .. import config, egress
@@ -20,15 +21,18 @@ from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
 from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, STOP_AGENT_SCRIPT, SandboxError
+from ..step_resources import KubernetesPodMetricsSource, MetricsSource, ResourceSampler, StepUsage, current_usage
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
     CHAT_PROXY_URL_VAR,
     ISOLATION_VAR,
+    MEMORY_GATEWAY_URL_VAR,
     ClientProcessEnv,
     K8sSettings,
     SettingsError,
     client_env,
+    resolve_memory_gateway_url,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -60,17 +64,61 @@ def runtime_api(settings: K8sSettings) -> cluster.Cluster:
         return _API_CACHE[settings]
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionSampler:
+    """A running sampler and the step its session belongs to."""
+
+    sampler: ResourceSampler
+    usage: StepUsage
+
+
 class KubernetesRuntime:
     """Executions as pods in ``FABRIKANT_K8S_NAMESPACE``."""
 
     name = "kubernetes"
     isolated = True
 
-    def __init__(self, settings: K8sSettings | None = None) -> None:
+    def __init__(self, settings: K8sSettings | None = None, metrics_source: MetricsSource | None = None) -> None:
         try:
             self.settings = settings or K8sSettings.from_env()
         except SettingsError as e:
             raise SandboxError(str(e)) from e
+        self._unreachable_at_start = False
+        self._metrics_source = metrics_source
+        self._samplers: dict[str, _SessionSampler] = {}
+        self._samplers_lock = threading.Lock()
+
+    def _resource_source(self) -> MetricsSource | None:
+        if self._metrics_source is not None:
+            return self._metrics_source
+        if self.settings.pod_metrics:
+            return KubernetesPodMetricsSource(runtime_api(self.settings), manifests.CONTAINER)
+        return None
+
+    def _start_sampler(self, session_id: str) -> None:
+        """Measure the session for the running step, when sampling is on; never fails the execution."""
+        usage = current_usage()
+        if usage is None:
+            return
+        try:
+            source = self._resource_source()
+            if source is None:
+                return
+            sampler = ResourceSampler(source, pod_name(session_id))
+            sampler.start()
+        except Exception as e:  # noqa: BLE001 - kubeconfig, API client or no thread left
+            log.warning(t("k8s.runtime.pod_metrics_unavailable", error=e))
+            return
+        with self._samplers_lock:
+            self._samplers[session_id] = _SessionSampler(sampler, usage)
+
+    def _take_sampler(self, session_id: str) -> _SessionSampler | None:
+        """The session's sampler, told to stop; its usage is collected once the pod is gone."""
+        with self._samplers_lock:
+            session = self._samplers.pop(session_id, None)
+        if session is not None:
+            session.sampler.signal_stop()
+        return session
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
         if request.egress not in ("", EGRESS_AGENT, EGRESS_CHAT):
@@ -78,7 +126,9 @@ class KubernetesRuntime:
         if request.egress == EGRESS_CHAT and self.settings.isolated and not self.settings.chat_proxy_url:
             # Chat pods have a NetworkPolicy and proxy of their own (ADR 0078 "Chat copilot"); never the steps' one.
             raise SandboxError(t("k8s.runtime.no_chat_proxy", var=CHAT_PROXY_URL_VAR))
-        return exchange.start(self, request)
+        execution = exchange.start(self, request)
+        self._start_sampler(request.session_id)
+        return execution
 
     def command(
         self,
@@ -101,9 +151,12 @@ class KubernetesRuntime:
             in_bundle=str(exchange.in_bundle),
             out_dir=str(exchange.out_dir),
             run_id=str(env.get(RUN_ID_ENV) or ""),
+            step_name=usage.step_name if (usage := current_usage()) else "",
             helper_paths=tuple(dict.fromkeys(str(h) for h in helpers)),
             memory=cfg.memory,
             cpus=cfg.cpus,
+            cpu_request=cfg.cpu_request,
+            memory_request=cfg.memory_request,
             work_size=cfg.work_size,
             tmp_size=cfg.tmp_size,
             user=cfg.user,
@@ -116,7 +169,36 @@ class KubernetesRuntime:
 
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
         """The server's cluster access and settings, plus ``env`` under its own prefix (never mixed)."""
-        return ClientProcessEnv(client=client_env(), execution=env).to_environ()
+        client = client_env()
+        if self.settings.memory_gateway_url:
+            client[MEMORY_GATEWAY_URL_VAR] = self.settings.memory_gateway_url
+        return ClientProcessEnv(client=client, execution=env).to_environ()
+
+    def sandbox_url(self, url: str) -> str:
+        """``url`` with its host resolved to an address here (pods have no DNS), preserving the path.
+
+        Raises:
+            SandboxError: the URL is invalid or its host does not resolve."""
+        try:
+            return resolve_memory_gateway_url(url)
+        except SettingsError as e:
+            raise SandboxError(str(e)) from e
+
+    def cpu_source(self, session_id: str):
+        """CPU source of a running pod: its cgroup ``cpu.stat`` (``None`` when unavailable)."""
+        from ..step_progress import CgroupCpuSource
+
+        def read() -> str | None:
+            import io
+
+            kube = runtime_api(self.settings)
+            pod = kube.pod(pod_name(session_id), manifests.CONTAINER)
+            out = io.BytesIO()
+            if pod.run(["cat", "/sys/fs/cgroup/cpu.stat"], {1: out}, 4096, timeout=2.0) != 0:
+                return None
+            return out.getvalue().decode(errors="replace")
+
+        return CgroupCpuSource(read)
 
     def stop_agent(self, session_id: str, timeout: float) -> None:
         """Signal the entrypoint in the pod to stop the agent and still export the result."""
@@ -140,23 +222,31 @@ class KubernetesRuntime:
         return kube.pod_diagnostics(pod_name(session_id))
 
     def stop(self, session_id: str) -> None:
+        session = self._take_sampler(session_id)
         selector = manifests.selector(self.settings, session_id)
         self._delete(selector)
         if STOP_RETRY_S:
             retry = threading.Timer(STOP_RETRY_S, self._delete, (selector,))
             retry.daemon = True
             retry.start()
+        if session is not None:
+            session.usage.add(session.sampler.stop())
 
     def sweep(self) -> int:
+        """Remove orphaned pods; skipped when :meth:`diagnose` found the API unreachable (it would only wait for the
+        same timeouts again and hold up the server start)."""
+        if self._unreachable_at_start:
+            return 0
         return self._delete(manifests.selector(self.settings))
 
     def diagnose(self) -> str | None:
         """Can this process reach the cluster and see pods in the namespace? Warns when isolation is off.
 
         Logs the endpoint and namespace before the first API request and uses the short startup
-        connect/read timeouts. Raises:
-            SandboxError: the API is unreachable or timed out at startup, so the server exits non-zero
-                with the cause in the process log instead of hanging until the startup probe kills it."""
+        connect/read timeouts. An unreachable API is a reported problem like any other with
+        ``FABRIKANT_K8S_API_REQUIRED=false``. Raises:
+            SandboxError: the API is required and unreachable or timed out at startup, so the server exits
+                non-zero with the cause in the process log."""
         if not self.settings.isolated:
             log.warning(t("k8s.runtime.isolation_off", var=ISOLATION_VAR))
         try:
@@ -174,16 +264,18 @@ class KubernetesRuntime:
             kube.can_list_pods()
         except Exception as e:  # noqa: BLE001 - kubeconfig, API and transport errors alike
             if cluster.is_unreachable(e):
-                raise SandboxError(
-                    t(
-                        "k8s.runtime.startup_unreachable",
-                        endpoint=endpoint,
-                        namespace=self.settings.namespace,
-                        error=e,
-                        connect=cluster.DIAGNOSE_CONNECT_TIMEOUT_S,
-                        read=cluster.DIAGNOSE_READ_TIMEOUT_S,
-                    )
-                ) from e
+                self._unreachable_at_start = True
+                problem = t(
+                    "k8s.runtime.startup_unreachable",
+                    endpoint=endpoint,
+                    namespace=self.settings.namespace,
+                    error=e,
+                    connect=cluster.DIAGNOSE_CONNECT_TIMEOUT_S,
+                    read=cluster.DIAGNOSE_READ_TIMEOUT_S,
+                )
+                if self.settings.api_required:
+                    raise SandboxError(problem) from e
+                return problem
             return t(
                 "k8s.runtime.unreachable",
                 endpoint=endpoint,

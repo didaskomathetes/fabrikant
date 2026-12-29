@@ -94,6 +94,15 @@ of the serve process. Any OpenAI-compatible endpoint works, e.g. a local llama.c
 hosted inference provider (`<provider>/<model>`). API keys belong in a file outside the repo (e.g.
 `~/.config/opencode/secrets/<provider>-token`), never in the spec.
 
+**Sandbox CLI and memory gateway:** with `FABRIKANT_SANDBOX=1`, the generated opencode config (`OPENCODE_CONFIG_CONTENT`)
+registers the memory gateway as the remote MCP server `fabrikant-memory` (`<FABRIKANT_MEMORY_GATEWAY_URL>/mcp`) while
+reading is allowed (`memory_gateway.session()` yields a session id). Only the opaque session id goes into the
+`X-Fabrikant-Memory-Session` header; the gateway credential and run token never enter the sandbox config. Without a
+configured gateway, with `memory: false` or `access: {memory-read: forbidden}` no MCP entry is written. The prompt
+names the read tools only in a session that has the entry. The sandbox uses the URL as it is configured, so it must be
+reachable from the sandbox too: a loopback address points at the container itself, and the gateway's host must be on
+the egress allowlist.
+
 ## claude_code
 
 One-shot subprocess: each task = one `claude -p` (Claude Code CLI, headless print mode). `send_prompt` starts the
@@ -144,11 +153,12 @@ stdout (`--output-format json`: `result`, `usage`, `total_cost_usd`, `subtype`, 
   - the connection states an explicit `auth_mode`; the kind is never derived from the secret's shape:
     `api_key` sends the secret as `ANTHROPIC_API_KEY` and requires the Anthropic API key prefix
     `sk-ant-api`; `subscription` sends it as `CLAUDE_CODE_OAUTH_TOKEN` (a `claude setup-token` OAuth token)
-    and refuses a secret with that API key prefix. A `claude_code` connection with a secret but without
-    `auth_mode` is refused when saved, and steps using such an existing connection fail as `environment`
-    before any session starts. A step's own `auth_mode` applies only to a `password` set on the step itself
-    (a blank password counts as unset); when the secret comes from the connection, the connection's
-    `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
+    and refuses a secret with that API key prefix. Without an `auth_mode` the secret is **not
+    used**: the step runs on the server's Claude auth and a warning names the connection or step. From 0.6.0 this
+    is an error (`environment`). The settings page already asks for the mode when a secret is saved. A step's own
+    `auth_mode` applies only to a `password` set on the step itself (without it the password is not used either and
+    the connection's secret applies, if that has a mode; a blank password counts as unset); when the secret comes
+    from the connection, the connection's `auth_mode` decides. A connection update that changes the driver while keeping the stored secret is
     refused — enter a new secret or clear the old one;
   - for such a step the server-wide routing stays out of the CLI's env even when `FABRIKANT_AGENT_ENV_EXTRA`
     lists it: the other auth variable, every `ANTHROPIC_*` variable (base URL, auth token, model overrides),
@@ -377,8 +387,9 @@ Can be enabled individually; see the ADRs.
   namespace) are removed at server start; a pod that no client claims ends by itself. At server start the
   runtime logs the API endpoint and namespace before its first API call, checks pod-list access with short
   connect/read timeouts (5 s), and exits non-zero naming the endpoint and likely causes (NetworkPolicy, missing
-  service account token, RBAC) when the API is unreachable instead of hanging silently until the startup probe
-  restarts the container. The execution environment
+  service account token, RBAC) when the API is unreachable. With `FABRIKANT_K8S_API_REQUIRED=false`
+  it logs that as a warning, skips removing orphaned pods and starts; steps that
+  need the sandbox then fail. The execution environment
   never mixes with the variables the server's client process reads (cluster access, `FABRIKANT_K8S_*`): a step's
   `env:` cannot change them. Use a namespace of its own that holds no Secrets; the
   server's account needs `create`, `get`, `list`, `watch` and `delete` on `pods`, `create` on `pods/exec` and

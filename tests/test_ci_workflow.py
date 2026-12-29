@@ -40,11 +40,19 @@ def test_release_publishes_only_after_the_whole_ci():
 
 
 def test_state_not_uploaded_as_artifact():
-    uploads = [s for s in _steps(_load()) if "upload-artifact" in s.get("uses", "")]
+    workflows = sorted(WORKFLOW.parent.glob("*.y*ml"))
+    uploads = [
+        step
+        for workflow in workflows
+        for step in _steps(yaml.safe_load(workflow.read_text()))
+        if "upload-artifact" in step.get("uses", "")
+    ]
+    assert uploads, "no workflow uploads an artifact any more: this guard checks nothing"
     for step in uploads:
-        path = str(step.get("with", {}).get("path", ""))
-        assert "state" not in path
-        assert path.strip() not in {".", "./", ""}
+        paths = str(step.get("with", {}).get("path", "")).split("\n")
+        for path in [p.strip() for p in paths if p.strip()] or [""]:
+            assert "state" not in path
+            assert path not in {".", "./", ""}
 
 
 def test_sonar_password_not_exposed_to_pr_code():

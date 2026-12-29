@@ -1,5 +1,5 @@
 # Loop template `hotfix` (ADR 0067): issue with a hotfix label → fast fix branch →
-# lint/test → PR on a release branch → one review round → human gate (always) → merge.
+# lint/test → PR on a release branch → one review round → human gate → merge.
 # Unlike `develop`: single review round, tight timeouts, `skip_blocked: false`
 # (a hotfix cuts ahead of dependency gates), and the base is a release branch.
 # Usage (ADR 0047):  hotfix: {use: hotfix, with: {repo: ..., prompt_file: ..., base: release/1.0, ...}}
@@ -26,10 +26,13 @@ params:
   commit_add: [":/"]  # repo root — workdir may be a subpath
   review_rounds: 1  # fix rounds after the reviewer requests changes
   escalate_on_fix_failure: false  # opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs
+  breaking_mismatch: host  # a commit marks a breaking change, the PR text does not: host = merge, the host writes the squash text; pr = merge with the PR text; ask = a person decides; commits = mark the merge; fail. `ask` becomes the default in 0.6.0
   fix_timeout: 900  # timeout per fix round, in seconds
   builder_timeout: 1800  # timeout of the builder agent step, in seconds
   poll: 30  # seconds between two polls of the trigger
-# Default retry policy (ADR 0036 amendment 2026-12-24): a loop or project `retry:` block replaces it.
+  gate_always: true  # a person approves every merge; false = only critical ones
+# Default retry policy (ADR 0036 amendment 2026-12-24), used only with `template_retry: true` in the project (default
+# from 0.6.0); a loop or project `retry:` block replaces it.
 default_retry:
   max: 3
   backoff: [5m, 30m, 2h]
@@ -37,7 +40,8 @@ default_retry:
   max_wait: 24h
 loop:
   description: "Hotfix: issue with label {issue_label} → fix branch → lint/test → PR on {base} → 1 review round → human gate → merge"
-  # Tier 1: the human_gate always asks before the merge; a tier-2 gate would add a redundant pause after it.
+  # Tier 1: with `gate_always: true` a person approves before every merge, so a tier-2 gate would only ask again after it.
+  # With `gate_always: false` set `tier: 2` on the loop, otherwise nobody approves a non-critical change.
   tier: 1
   triggers:
     - type: on_issue
@@ -114,11 +118,12 @@ loop:
       provider: "{gate_provider}"
       timeout: "{gate_timeout}"
       adr_paths: "{adr_paths}"
-      always: true  # a person approves every hotfix merge (ADR 0067)
+      always: "{gate_always}"  # default: a person approves every hotfix merge (ADR 0067)
     - name: merge
       type: pr_merge
       repo: "{repo}"
       method: squash
+      breaking_mismatch: "{breaking_mismatch}"
       # PR fell behind the base during review/gate → catch up before merge and wait for the host's required
       # checks on the updated head; conflict, red check or foreign push = red run.
       update_branch: true

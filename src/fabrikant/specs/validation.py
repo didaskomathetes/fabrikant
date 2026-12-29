@@ -10,9 +10,11 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -28,11 +30,13 @@ from .. import (
     sandbox,
     slack,
     step_artifacts,
+    step_progress,
     webhook,
 )
 from ..backends import agent_backend_name, known_backends
 from ..backends._oneshot import csv_arg
 from ..backends.registry import BACKEND_ENV_VAR
+from ..execution.registry import KUBERNETES_RUNTIME, configured_runtime
 from ..failures import SPEC_FAILURE_KINDS
 from ..fetch import profiles as access_profiles
 from ..gitops import GH_TOKEN_ENV, IDENTITY_ENV_VARS, SPEC_ENV_FILE_KEY
@@ -153,6 +157,29 @@ def _validate_done_marker(st: dict, where: str) -> list[str]:
         return [_t("specs.done_marker_only_applies_to", where=where, v2=st.get("type"))]
     if not isinstance(st["done_marker"], bool):
         return [_t("specs.done_marker_must_be_bool", where=where, value=st["done_marker"])]
+    return []
+
+
+def _validate_report_log(st: dict, where: str) -> list[str]:
+    """Structured shell-step progress report (``report_log``): shell only, boolean or path."""
+    key = step_progress.REPORT_LOG_KEY
+    if key not in st:
+        return []
+    if st.get("type") != "shell":
+        return [_t("specs.report_log_only_applies_to", where=where, key=key, v2=st.get("type"))]
+    value = st[key]
+    if not isinstance(value, bool) and not (isinstance(value, str) and value.strip()):
+        return [_t("specs.report_log_invalid", where=where, key=key, value=value)]
+    return []
+
+
+def _validate_stale_after(st: dict, where: str) -> list[str]:
+    """Shell-step idle rule (``stale_after``, issue #675): off other step types, finite number > 0 seconds."""
+    if st.get("type") != "shell" or "stale_after" not in st:
+        return []
+    value = st["stale_after"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        return [_t("steps.shell.stale_after_invalid", value=value)]
     return []
 
 
@@ -408,11 +435,13 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     (:func:`fabrikant.specs.fix_escalation.fix_escalation_warnings`); a ``review`` or ``pr_review`` with the same
     known model as the last ``agent`` step before it (:func:`_review_model_warnings`); on GitLab, an unbalanced
     pair of role tokens (one set, the other falling back to the general token) and a sandboxed step opting into a
-    static GitLab token (:func:`_gitlab_identity_warnings`). Warnings only, never validation errors.
+    static GitLab token (:func:`_gitlab_identity_warnings`); settings left unset although their
+    default changed or will change (:mod:`fabrikant.specs.changing_defaults`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
-    from .fix_escalation import fix_escalation_warnings  # local: that module needs this one
+    from .changing_defaults import changing_default_warnings  # local: these modules need this one
+    from .fix_escalation import fix_escalation_warnings
 
     found: list[str] = []
     for lname, ldef in (spec.get("loops") or {}).items():
@@ -436,6 +465,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         + fix_escalation_warnings(spec)
         + _review_model_warnings(spec)
         + _gitlab_identity_warnings(spec)
+        + changing_default_warnings(spec)
     )
 
 
@@ -851,6 +881,8 @@ def _validate_loop_step(spec: dict, lname: str, i: int, st: dict) -> list[str]:
         errs += _validate_failure_kind(st, where)
     if "done_marker" in st:
         errs += _validate_done_marker(st, where)
+    errs += _validate_report_log(st, where)
+    errs += _validate_stale_after(st, where)
     if "fix_round" in st:
         errs += _validate_fix_round(st, where)
     stype = st.get("type")
@@ -902,12 +934,74 @@ def _validate_spec_hosting(spec: dict) -> list[str]:
     return []
 
 
+_MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])([ib])?)?", re.IGNORECASE)
+_CPU_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(m?)")
+
+
+def _memory_bytes(size: str) -> Decimal | None:
+    """A memory quantity in bytes; None: another format.
+
+    Binary forms are 1024-based: ``*i`` suffixes (``4Gi``) and Docker-style lowercase bare suffixes
+    (``4g``, what :func:`fabrikant.k8s.manifests.quantity` rewrites to ``4Gi``). A bare uppercase
+    suffix (``500M``, ``2G``) is Kubernetes decimal SI, 1000-based — the two must not be conflated,
+    or a decimal request would be compared as if it were larger than it is."""
+    m = _MEMORY_RE.fullmatch(size)
+    if not m:
+        return None
+    value, suffix, marker = Decimal(m[1]), m[2], m[3]
+    if suffix is None:
+        return value
+    power = " kmgt".index(suffix.lower())
+    base = 1000 if marker is None and suffix.isupper() else 1024
+    return value * base**power
+
+
+def _cpu_cores(cpus: str) -> Decimal | None:
+    """A CPU quantity (``2``, ``0.5``, ``500m``) in cores; None: another format."""
+    m = _CPU_RE.fullmatch(cpus)
+    return Decimal(m[1]) / (1000 if m[2] else 1) if m else None
+
+
+def _validate_sandbox_requests(spec: dict) -> list[str]:
+    """A Kubernetes request above its limit: the API server refuses such a pod.
+
+    The limit is the spec's own, else the deployment's when this process runs its steps on Kubernetes.
+    On Kubernetes an omitted request still gets the manifest default, so a limit lowered below that
+    default is refused too. Values in a format the parsers do not know are left to the schema
+    (requests) and the runtime (limits)."""
+    overrides = sandbox.SandboxOverrides.from_spec(spec)
+    memory, cpus = overrides.memory, overrides.cpus
+    on_kubernetes = sandbox.sandbox_enabled() and configured_runtime() == KUBERNETES_RUNTIME
+    if on_kubernetes:
+        deployment = sandbox.SandboxConfig.from_env()
+        memory, cpus = memory or deployment.memory, cpus or deployment.cpus
+    errs = []
+    for key, request, limit_key, limit, parse in (
+        ("cpu_request", overrides.cpu_request, "cpus", cpus, _cpu_cores),
+        ("memory_request", overrides.memory_request, "memory", memory, _memory_bytes),
+    ):
+        effective = request or (sandbox.RESOURCE_REQUESTS[key.split("_")[0]] if on_kubernetes else "")
+        wanted, allowed = parse(effective), parse(limit)
+        if wanted is not None and allowed is not None and wanted > allowed:
+            errs.append(
+                _t(
+                    "specs.sandbox_request_over_limit",
+                    key=key,
+                    request=effective,
+                    limit_key=limit_key,
+                    limit=limit,
+                )
+            )
+    return errs
+
+
 def _validate_spec_scalars(spec: dict) -> list[str]:
-    """``max_parallel`` and the configured sandbox images (with the sandbox on)."""
+    """``max_parallel``, the sandbox requests and the configured sandbox images (with the sandbox on)."""
     errs = []
     mp = spec.get("max_parallel")
     if mp is not None and (isinstance(mp, bool) or not isinstance(mp, int) or mp < 1):
         errs.append(_t("specs.max_parallel_must_be_int", mp=mp))
+    errs += _validate_sandbox_requests(spec)
     # `sandbox.image` and a step's `image` name an operator-configured image (#163, ADR 0054 amendment): with
     # the sandbox on, an unconfigured name is a spec error; with it off the image is never used, so only a warning
     # (identity_warnings).

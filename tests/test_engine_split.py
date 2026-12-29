@@ -6,6 +6,9 @@ helpers through the engine module (so ``engine._merge_agent_state`` patches appl
 """
 
 from types import SimpleNamespace
+from typing import Any
+
+import pytest
 
 from fabrikant import engine, engine_checkpoint, engine_intent, engine_worker
 
@@ -184,3 +187,157 @@ def test_decision_waker_state_lives_on_engine(monkeypatch):
     monkeypatch.setattr(engine, "_decision_waker", replacement)
     engine_gates._wake_if_decided(rn, paused)  # type: ignore[arg-type]
     assert seen[-1] == ("replacement", req)
+
+
+def test_setup_and_step_helpers_reexported_identically():
+    from fabrikant import engine_setup, engine_step
+
+    setup_names = (
+        "RunStart",
+        "_Run",
+        "_PauseTransitionPending",
+        "_init_record",
+        "_resume_point",
+        "_wait_for_pause_transition",
+        "_build_ctx",
+        "_persist",
+        "_persist_vars",
+        "_scope_note",
+        "_load_resume_snapshot",
+        "_resolve_run_spec",
+        "_check_run_env",
+    )
+    step_names = (
+        "STEP_RESULT_FIELDS",
+        "STEP_SKIPPED",
+        "_ABORT_STATUS",
+        "_FAILED_STEP_STATUSES",
+        "_apply_extra_records",
+        "_apply_base_record",
+        "_stored_base_record",
+        "_step_event_result",
+        "_log_extra_record",
+        "_log_extra_records",
+        "_dispatch_step_with_extras",
+        "_set_step_record",
+        "_step_pass",
+        "_step_fail",
+        "_timeout_failure_result",
+        "_executed_cmd",
+        "_as_text",
+        "_step_canceled",
+        "_execute_step",
+        "_skip_remaining",
+        "_gate_fix_rounds",
+        "_run_fix_session",
+        "_copy_cancel_request_fields",
+        "_cancel_requested",
+        "_builtin_handlers",
+        "_with_connection",
+        "_dispatch_step",
+    )
+    for name in setup_names:
+        assert getattr(engine, name) is getattr(engine_setup, name)
+    for name in step_names:
+        assert getattr(engine, name) is getattr(engine_step, name)
+
+
+def test_setup_resume_snapshot_patch_on_engine_reaches_moved_code(monkeypatch):
+    from fabrikant import engine_setup
+
+    seen = []
+
+    def load(project, resume_id):
+        seen.append((project, resume_id))
+        return {"loops": {}}
+
+    monkeypatch.setattr(engine, "_load_resume_snapshot", load)
+    spec, snapshot, restored = engine_setup._resolve_run_spec("p", "l", "r1")
+    assert spec == {"loops": {}} and snapshot is None and restored is True
+    assert seen == [("p", "r1")]
+
+
+def test_cancel_check_patch_on_engine_reaches_moved_code(monkeypatch):
+    from types import SimpleNamespace
+
+    from fabrikant import engine_step
+
+    calls = []
+    monkeypatch.setattr(
+        engine_step.cancellation,
+        "current",
+        lambda _project, _run_id: SimpleNamespace(check=lambda force: True),
+    )
+    monkeypatch.setattr(
+        engine,
+        "_copy_cancel_request_fields",
+        lambda project, run_id, record: calls.append((project, run_id, record)),
+    )
+    rn = SimpleNamespace(project="p", run_id="r1", record={})
+    assert engine_step._cancel_requested(rn) is True
+    assert calls == [("p", "r1", {})]
+
+
+def test_caller_vars_filter_engine_only_keys():
+    from fabrikant import checkpoint, connections, engine_setup
+    from fabrikant.steps.pr_review import PENDING_FIX_CTX
+
+    engine_only = sorted(checkpoint.ENGINE_ONLY_VARS)[0]
+    assert engine_setup._caller_vars(
+        {
+            "decision_x": "forge",
+            engine_only: "abc",
+            PENDING_FIX_CTX: "fix",
+            connections.BUILDER_CONNECTION_VAR: "conn",
+            "issue_number": 42,
+        }
+    ) == {"issue_number": "42"}
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_spec_env_root_does_not_move_the_project_root(monkeypatch, tmp_path, resume):
+    from fabrikant import engine_setup
+
+    monkeypatch.setattr(engine_setup.config, "SCRATCH_DIR", tmp_path / "scratch")
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: None)
+    project_root = tmp_path / "project"
+    spec = {
+        "root": project_root,
+        "env": {"root": str(tmp_path / "elsewhere"), "OTHER": "1"},
+        "loops": {"l": {"steps": []}},
+    }
+    rn: Any = SimpleNamespace(
+        spec=spec,
+        project="p",
+        run_id="r1",
+        trigger="manual",
+        record={"vars": {"root": str(tmp_path / "stale")}},
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda *a, **k: None,
+        worktree=False,
+    )
+    ctx = engine_setup._build_ctx(rn, "l", "", resume, None)
+    assert ctx["root"] == str(project_root)  # the report and state steps check their paths against it
+    assert ctx["OTHER"] == "1"
+
+
+def test_step_error_traceback_reaches_the_failing_function(monkeypatch):
+    from fabrikant import engine_step
+
+    def failing_git_step(_ctx, _step):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(engine, "_step_git", failing_git_step)
+    lines = []
+    rn = SimpleNamespace(
+        spec={},
+        project="p",
+        run_id="r1",
+        ctx={},
+        record={"steps": []},
+        agent_sessions=[],
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda msg, *a: lines.append(msg),
+    )
+    assert engine_step._execute_step(rn, {"name": "ship", "type": "git"}, 1) == "error"
+    assert any("failing_git_step" in line and "Traceback" in line for line in lines)

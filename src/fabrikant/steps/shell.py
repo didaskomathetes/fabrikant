@@ -60,13 +60,15 @@ come back through the checked bundle exchange. Without `FABRIKANT_SANDBOX` the s
 
 from __future__ import annotations
 
+import logging
+import os
 import subprocess
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import cancellation, hosting, pushpolicy, sandbox, step_artifacts
+from .. import cancellation, config, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..envvars import RUN_ID_ENV
@@ -97,8 +99,18 @@ from ..runmodel import (
 )
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_helper_paths, resolve_script_references
+from ..step_progress import (
+    CURRENT_STEP_CTX,
+    DEFAULT_REPORT_LOG_PATH,
+    REPORT_LOG_KEY,
+    STEP_PROGRESS_KIND,
+    ReportLogSource,
+    StepProgressSampler,
+)
 
+_logger = logging.getLogger(__name__)
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
+STALE_AFTER_KEY = "stale_after"  # step key (seconds): end a silent, CPU-idle shell step (issue #675)
 _TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GITLAB_TOKEN_ENV)  # only the role token goes into the container
 _TAIL_LINES = 8  # output lines the summary is taken from
 
@@ -156,19 +168,87 @@ def _execute(
     sandboxed: bool,
     helpers: list[str],
     cancel=None,
+    progress=None,
 ):
     """Execute the command through the sandbox runtime port (ADR 0075): isolated through the ADR 0054 exchange
     (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors, timeouts and cancellation
     propagate."""
     session_id = f"shell-{uuid.uuid4().hex[:12]}"
     if sandboxed:
-        if cancel is None:
-            return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
-        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), cancel=cancel)
+        options = {}
+        if cancel is not None:
+            options["cancel"] = cancel
+        if progress is not None:
+            options["progress"] = progress
+        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), **options)
     request = ExecutionRequest(session_id=session_id, cmd=("sh", "-c", cmd), workdir=workdir, env=env, shell_step=True)
-    if cancel is None:
-        return run_execution(runtime_for(isolated=False), request, timeout)
-    return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
+    options = {}
+    if cancel is not None:
+        options["cancel"] = cancel
+    if progress is not None:
+        options["progress"] = progress
+    return run_execution(runtime_for(isolated=False), request, timeout, **options)
+
+
+def _report_log_source(step: dict, workdir: str) -> ReportLogSource | None:
+    """Structured test-progress source for an explicitly opted-in shell step (``report_log``)."""
+    raw = step.get(REPORT_LOG_KEY, False)
+    if raw is False:
+        return None
+    if raw is True:
+        raw = DEFAULT_REPORT_LOG_PATH
+    if not isinstance(raw, str) or not raw.strip():
+        _logger.warning("%s", t("steps.shell.report_log_invalid_path", key=REPORT_LOG_KEY, path=raw))
+        return None
+    raw = raw.strip()
+    if "\x00" in raw or "\\" in raw:
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=REPORT_LOG_KEY, path=raw))
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        # A bare file name lives in the session directory (issue #674); other relative paths are workdir-relative.
+        target = Path(workdir) / (Path(config.HARNESS_DIR) / target if len(target.parts) == 1 else target)
+    real_wd = os.path.realpath(workdir)
+    real_target = os.path.realpath(target)
+    if real_target == real_wd or os.path.commonpath((real_wd, real_target)) != real_wd:
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=REPORT_LOG_KEY, path=raw))
+        return None
+    return ReportLogSource(target)
+
+
+def _progress_sampler(ctx: dict, step: dict, emit, *, sandboxed: bool = False) -> StepProgressSampler | None:
+    """The step's progress sampler when configured and an observability event emitter is available.
+
+    A sandboxed step runs in a container whose file writes never reach the host worktree, so its
+    ``report_log`` is ignored with a warning instead of reading a stale file on the host."""
+    if sandboxed and step.get(REPORT_LOG_KEY, False) is not False:
+        emit(f"  ⚠ {t('steps.shell.report_log_sandbox_unsupported', key=REPORT_LOG_KEY)}")
+    stale_after = step.get(STALE_AFTER_KEY)
+    event_emit = getattr(emit, "event", None)
+    interval = config.configured_step_progress_interval()
+    if stale_after is not None:
+        stale_float = float(stale_after)
+        interval = min(interval, stale_float / 4) if interval > 0 else max(0.01, stale_float / 4)
+    if interval <= 0:
+        return None
+    step_name = str(ctx.get(CURRENT_STEP_CTX) or step.get("name") or "")
+
+    def emit_progress(attributes: dict) -> None:
+        if callable(event_emit):
+            event_emit(STEP_PROGRESS_KIND, attributes, step=step_name)
+
+    def warn_cpu_unknown() -> None:
+        emit(f"  ⚠ {t('steps.shell.stale_after_cpu_unavailable')}")
+
+    report_source = None if sandboxed else _report_log_source(step, step_workdir(ctx, step))
+    return StepProgressSampler(
+        emit_progress,
+        interval=interval,
+        report_source=report_source,
+        stale_after=float(stale_after) if stale_after is not None else None,
+        idle_cpu_threshold=config.configured_step_idle_cpu_threshold(),
+        on_cpu_unknown=warn_cpu_unknown if stale_after is not None else None,
+    )
 
 
 def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
@@ -285,7 +365,9 @@ class _ArtifactExchange:
         if (exchange.outputs or inputs) and not exchange.has_run:
             emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
         if inputs and exchange.has_run:
-            exchange.loaded = step_artifacts.load_inputs(exchange.project, exchange.run_id, workdir, inputs, emit)
+            exchange.loaded = step_artifacts.load_inputs(
+                exchange.project, exchange.run_id, workdir, inputs, emit, ctx=ctx, step=step
+            )
         return exchange
 
     @property
@@ -447,12 +529,19 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
     artifacts = _ArtifactExchange.load(ctx, step, workdir, sandboxed, emit)
     exec_cmd = artifacts.prepare(cmd, emit)
+    progress = _progress_sampler(ctx, step, emit, sandboxed=sandboxed)
+    if progress is not None:
+        progress.start()
     try:
-        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx))
+        exec_options = {} if progress is None else {"progress": progress}
+        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx), **exec_options)
         artifacts.collect()
     except sandbox.SandboxError as e:
         return _sandbox_failure(e, emit)
     finally:
+        if progress is not None:
+            progress.stop()
+            progress.finish()
         artifacts.cleanup()
     out = _ShellOutput.parse(p.stdout or "", p.stderr or "", done_marker=step.get("done_marker") is True)
     if out.created_issues:  # also when the step failed: the issues were created before the failure

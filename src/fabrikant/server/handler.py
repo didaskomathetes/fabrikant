@@ -512,9 +512,9 @@ ROUTES: tuple[Route, ...] = (
         _CONNECTION,
         _H._connection_put,
         "Create or change a connection; a missing `secret` keeps the stored one, `clear_secret` deletes it; "
-        "a missing `models` keeps the stored model list. A `claude_code` connection with a secret requires "
-        "`auth_mode` (`api_key` or `subscription`); an update keeping the stored secret must send it again, and "
-        "a driver change cannot keep a stored secret",
+        "a missing `models` keeps the stored model list. A `claude_code` connection uses its secret "
+        "only with `auth_mode` (`api_key` or `subscription`); a missing `auth_mode` keeps the stored one, an empty "
+        "one is refused together with a secret. A driver change cannot keep a stored secret",
         body='{"kind","secret"?,"clear_secret"?,"models"?,"auth_mode"?,...}',
     ),
     Route("DELETE", _CONNECTION, _H._delete_connection, "Delete a connection"),
@@ -604,7 +604,8 @@ ROUTES: tuple[Route, ...] = (
         "finished runs), `cost` (tokens, `cost_usd`, `unpriced_steps` as in `/api/kpis/costs`) and `rounds` "
         "(fix rounds from stored gate-fix and `pr_review` extra records, with `rounds_by_step`, "
         "`round_duration_s` and `round_duration_s_by_step`; round durations cover fix sessions in seconds, "
-        "gate re-run excluded). Rates are `null` without data",
+        "gate re-run excluded), `step_cpu_seconds` (count/total/avg/max) and `step_memory_peak_bytes` (count/avg/max, "
+        "no total: a sum of peaks means nothing) of sampled step pods. Rates are `null` without data",
         query="project=&from=&to=",
     ),
     Route(
@@ -721,7 +722,8 @@ def _check_sandbox_runtime() -> None:
 
     A runtime problem is normally a warning: it fails the sandboxed steps (class `environment`), not the
     server. An unreachable Kubernetes API at startup raises :class:`sandbox.SandboxError` (logged first),
-    so the process exits non-zero with the endpoint and causes in its log instead of hanging."""
+    so the process exits non-zero with the endpoint and causes in its log, unless
+    ``FABRIKANT_K8S_API_REQUIRED=false``."""
     try:
         runtime = create_runtime()
     except sandbox.SandboxError as e:
@@ -758,8 +760,8 @@ def _migrate_spec_proposals() -> None:
 def serve(port: int | None = None, host: str | None = None):
     """Start the server. A non-loopback bind without auth raises ``auth.AuthError`` (ADR 0030); a sandbox
     runtime chosen while the sandbox is off raises ``sandbox.SandboxError``; an unreachable Kubernetes API at
-    startup raises ``sandbox.SandboxError`` after logging the endpoint and causes; a checkpoint store run jobs
-    cannot reach raises ``runartifacts.ArtifactStoreError``."""
+    startup raises ``sandbox.SandboxError`` after logging the endpoint and causes if it is required; a
+    checkpoint store run jobs cannot reach raises ``runartifacts.ArtifactStoreError``."""
     configure_logging()  # the server keeps the INFO default unless FABRIKANT_LOG_LEVEL says otherwise
     secrets.refresh_source_snapshot()  # prime store-free process-log redaction before any startup log (ADR 0091)
     # Signal handlers as early as possible: even a SIGTERM/SIGHUP during setup
@@ -768,6 +770,9 @@ def serve(port: int | None = None, host: str | None = None):
     host = host or os.environ.get("FABRIKANT_HOST", "").strip() or config.DEFAULT_HOST
     port = config.serve_port(port)
     auth.check_bind(host)
+    auth.session_cookie_name()  # invalid FABRIKANT_COOKIE_NAME is refused at startup
+    if cookie_warning := auth.cookie_name_warning():
+        _logger.warning(cookie_warning)
     from ..copilot import mcp_http  # local: the copilot's tools import the MCP server, which imports chat
 
     mcp_http.check_config()  # no chat MCP endpoint without authentication (ADR 0064 "Profiles")

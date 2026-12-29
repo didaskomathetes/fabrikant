@@ -9,6 +9,7 @@ via `monkeypatch.setattr(fabrikant.config, "RUNS_DIR", …)`.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -21,6 +22,8 @@ from enum import StrEnum
 from pathlib import Path
 
 from .i18n import t
+
+_logger = logging.getLogger(__name__)
 
 # The canonical GitHub host (provider selection, git authentication).
 GITHUB_HOST = "github.com"
@@ -267,6 +270,9 @@ HARNESS_DIR = ".fabrikant-session"
 HARNESS_PRIVATE_DIR = ".fabrikant-harness"
 HARNESS_LOCAL_FILE = ".fabrikant-local"
 DEFAULT_HOST = "127.0.0.1"  # NOSONAR # loopback bind default
+#: The release that changes the defaults fabrikant announces with a warning today.
+#: The templates, the spec schema, `fabrikant.env.example` and the docs name it in their own text.
+NEXT_DEFAULTS_RELEASE = "0.6.0"
 MAX_STEP_OUTPUT = 200_000  # chars kept per step in run records
 # Agent conversation in the run log (through the run log port, ADR 0083): caps so that large
 # prompts/texts do not blow up the log (full text stays in the session).
@@ -303,6 +309,85 @@ LOG_LEVEL_ENV = "FABRIKANT_LOG_LEVEL"
 LOG_FORMAT_ENV = "FABRIKANT_LOG_FORMAT"
 # Orchestrator kill-switch (fabrikant.observability_live, ADR 0091 decision 5): `off`, `pause` or `stop`.
 KILL_SWITCH_ENV = "FABRIKANT_KILL_SWITCH"
+# Shell-step progress sampling (fabrikant.step_progress, #673): seconds between samples; 0 = disabled (default).
+STEP_PROGRESS_INTERVAL_ENV = "FABRIKANT_STEP_PROGRESS_INTERVAL"
+DEFAULT_STEP_PROGRESS_INTERVAL_S = 0.0
+# Shell-step idle timeout (fabrikant.step_progress, #675): CPU rate at or below this many CPU-seconds per
+# wall second counts as near idle; the SIGTERM grace period before the process group is killed.
+STEP_IDLE_CPU_THRESHOLD_ENV = "FABRIKANT_STEP_IDLE_CPU_THRESHOLD"
+DEFAULT_STEP_IDLE_CPU_THRESHOLD = 0.05
+STEP_IDLE_GRACE_ENV = "FABRIKANT_STEP_IDLE_GRACE"
+DEFAULT_STEP_IDLE_GRACE_S = 5.0
+# git_push decision requests (fabrikant.decisions.git_push): cap of patch and message together in characters.
+GIT_PUSH_MAX_CHARS_ENV = "FABRIKANT_GIT_PUSH_MAX_CHARS"
+DEFAULT_GIT_PUSH_MAX_CHARS = 200_000
+
+
+def _configured_nonnegative_float(env: str, default: float, *, environ: Mapping[str, str] | None = None) -> float:
+    """Parse an optional finite non-negative configuration float, warning and falling back on invalid values."""
+    raw = (os.environ if environ is None else environ).get(env, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _logger.warning("%s", t("config.number_invalid", env=env, value=raw))
+        return default
+    return value
+
+
+def configured_step_idle_cpu_threshold(environ: Mapping[str, str] | None = None) -> float:
+    """CPU rate (CPU-seconds per wall second) at or below which a shell step counts as near idle (#675)."""
+    return _configured_nonnegative_float(STEP_IDLE_CPU_THRESHOLD_ENV, DEFAULT_STEP_IDLE_CPU_THRESHOLD, environ=environ)
+
+
+def configured_step_idle_grace(environ: Mapping[str, str] | None = None) -> float:
+    """Seconds between SIGTERM and SIGKILL when a shell step is ended by its idle rule (#675)."""
+    return _configured_nonnegative_float(STEP_IDLE_GRACE_ENV, DEFAULT_STEP_IDLE_GRACE_S, environ=environ)
+
+
+def configured_step_progress_interval(environ: Mapping[str, str] | None = None) -> float:
+    """Sampling interval in seconds of shell-step progress (``FABRIKANT_STEP_PROGRESS_INTERVAL``).
+
+    Unset/empty or ``0`` disables sampling (the default, unchanged behaviour). An invalid value logs a
+    warning naming the setting and keeps sampling off instead of failing a run."""
+    raw = (os.environ if environ is None else environ).get(STEP_PROGRESS_INTERVAL_ENV, "").strip()
+    if not raw:
+        return DEFAULT_STEP_PROGRESS_INTERVAL_S
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _logger.warning("%s", t("config.step_progress_interval_invalid", env=STEP_PROGRESS_INTERVAL_ENV, value=raw))
+        return DEFAULT_STEP_PROGRESS_INTERVAL_S
+    return value
+
+
+def configured_git_push_max_chars(environ: Mapping[str, str] | None = None) -> int:
+    """Character cap of a ``git_push`` request's patch and message together (``FABRIKANT_GIT_PUSH_MAX_CHARS``).
+
+    Unset/empty → :data:`DEFAULT_GIT_PUSH_MAX_CHARS`. Anything but a positive whole number logs a warning
+    naming the setting and keeps the default cap instead of lifting or changing it."""
+    raw = (os.environ if environ is None else environ).get(GIT_PUSH_MAX_CHARS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_GIT_PUSH_MAX_CHARS
+    if re.fullmatch(r"[0-9]+", raw) and int(raw) > 0:
+        return int(raw)
+    _logger.warning(
+        "%s",
+        t(
+            "config.git_push_max_chars_invalid",
+            env=GIT_PUSH_MAX_CHARS_ENV,
+            value=raw,
+            default=DEFAULT_GIT_PUSH_MAX_CHARS,
+        ),
+    )
+    return DEFAULT_GIT_PUSH_MAX_CHARS
+
+
 STEP_TYPES = (
     "shell",
     "git",
@@ -634,6 +719,25 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "`off`",
     ),
     EnvVar(
+        "FABRIKANT_STEP_PROGRESS_INTERVAL",
+        _G,
+        "Seconds between shell-step progress samples (output activity bytes/age and CPU rate, issue #673); "
+        "`0` disables sampling",
+        "`0`",
+    ),
+    EnvVar(
+        "FABRIKANT_STEP_IDLE_CPU_THRESHOLD",
+        _G,
+        "CPU-seconds per wall second at or below which a shell step with `stale_after` counts as near idle (issue #675)",
+        "`0.05`",
+    ),
+    EnvVar(
+        "FABRIKANT_STEP_IDLE_GRACE",
+        _G,
+        "Seconds between SIGTERM and SIGKILL when a shell step's `stale_after` idle rule ends it (issue #675)",
+        "`5`",
+    ),
+    EnvVar(
         "FABRIKANT_TRIGGERS",
         _G,
         "Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are "
@@ -664,7 +768,21 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_AUTH", _S, "Login mode: `none`, `local` or `oidc`", "`none`"),
     EnvVar("FABRIKANT_TOKEN", _S, "Bearer token for the writing API routes", secret=True),
     EnvVar("FABRIKANT_SESSION_TTL", _S, "Lifetime of a login session in seconds (at least 60)", "`28800`"),
+    EnvVar(
+        "FABRIKANT_COOKIE_NAME",
+        _S,
+        "Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`); "
+        f"with secure cookies the default becomes `__Host-fabrikant_session` in {NEXT_DEFAULTS_RELEASE}",
+        "`fabrikant_session`",
+    ),
     EnvVar("FABRIKANT_COOKIE_SECURE", _S, "`1` marks the session cookie `Secure` (behind TLS)"),
+    EnvVar(
+        "FABRIKANT_GIT_PUSH_MAX_CHARS",
+        _S,
+        "Character cap of a `git_push` decision request's patch and message together (positive whole number; "
+        "larger values mean larger stored requests and a larger diff to approve)",
+        "`200000`",
+    ),
     EnvVar("FABRIKANT_OIDC_ISSUER", _S, "OIDC issuer URL (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_ID", _S, "OIDC client ID (required for `oidc`)"),
     EnvVar("FABRIKANT_OIDC_CLIENT_SECRET", _S, "OIDC client secret (required for `oidc`)", secret=True),
@@ -858,7 +976,8 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_MEMORY_GATEWAY_URL",
         _L,
         "Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token "
-        "(#632)",
+        "(#632) and registering it as the opencode session's remote MCP server (`<url>/mcp`, #670); the sandbox uses "
+        "the same URL, so it must be reachable from there too",
     ),
     EnvVar("FABRIKANT_SANDBOX", _X, "`1`, `true`, `yes` or `on`: agents and sandboxed steps run in containers", "off"),
     EnvVar(
@@ -925,6 +1044,20 @@ ENV_VARS: tuple[EnvVar, ...] = (
         internal=True,
     ),
     EnvVar("FABRIKANT_K8S_RUNTIME_CLASS", _X, "Kubernetes runtime: `runtimeClassName` of the pods", "none"),
+    EnvVar(
+        "FABRIKANT_K8S_API_REQUIRED",
+        _X,
+        "Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, "
+        "`false` = it logs a warning and starts",
+        "`true`",
+    ),
+    EnvVar(
+        "FABRIKANT_K8S_POD_METRICS",
+        _X,
+        "Kubernetes runtime: sample step-pod CPU/memory from `pods.metrics.k8s.io` (needs the steps chart's "
+        "`metrics.enabled=true` grant); off preserves the existing behaviour",
+        "`false`",
+    ),
     EnvVar("FABRIKANT_K8S_PULL_POLICY", _X, "Kubernetes runtime: image pull policy", "`IfNotPresent`"),
     EnvVar("FABRIKANT_K8S_RUN_JOB_IMAGE", _X, "Kubernetes run job: image of the orchestrator container"),
     EnvVar(

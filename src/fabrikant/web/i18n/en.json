@@ -12,6 +12,7 @@
   "login.password": "Password",
   "login.submit": "login",
   "login.error": "Invalid credentials",
+  "session.changedReload": "The session has changed — please reload the page.",
   "placeholder.selectProject": "Select a project",
   "run.close": "close (Esc)",
   "run.tab.overview": "Overview",
@@ -639,5 +640,7 @@
   "flow.externalTitle": "{item} from outside",
   "detail.viewMode": "View",
   "flow.allLoops": "all loops",
-  "flow.overview": "Back to the overview of all loops"
+  "flow.overview": "Back to the overview of all loops",
+  "run.timeoutReason.deadline": "deadline",
+  "run.timeoutReason.idle": "idle (stalled)"
 }

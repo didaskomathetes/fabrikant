@@ -7,6 +7,7 @@ lets pods run only where the step namespace's NetworkPolicies are in force.
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -74,6 +75,56 @@ def test_proxy_address_and_resolution(monkeypatch):
     with pytest.raises(SettingsError, match="no such host"):
         named.with_proxy_ip()
     assert K8sSettings(namespace="ns", isolation="off").with_proxy_ip().proxy_url == ""
+
+
+def test_memory_gateway_url_is_validated_resolved_and_keeps_its_path(monkeypatch, caplog):
+    from fabrikant.k8s.settings import MEMORY_GATEWAY_URL_VAR, resolve_memory_gateway_url
+
+    with caplog.at_level("WARNING"):
+        invalid = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "https://s3cr3t@gateway:9000"})
+    assert invalid.memory_gateway_url == ""
+    assert MEMORY_GATEWAY_URL_VAR in caplog.text and "s3cr3t" not in caplog.text
+    with pytest.raises(SettingsError, match=MEMORY_GATEWAY_URL_VAR) as excinfo:
+        resolve_memory_gateway_url("https://s3cr3t@gateway:9000")
+    assert "s3cr3t" not in str(excinfo.value)
+    assert resolve_memory_gateway_url("http://user:pw@10.1.2.3:8767/mcp") == "http://10.1.2.3:8767/mcp"
+
+    settings = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "http://gateway.steps.svc:8767"})
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.1.2.3", port))])
+    resolved = settings.with_proxy_ip()
+    assert resolved.memory_gateway_url == "http://10.1.2.3:8767"
+    assert resolved.proxy_url == settings.proxy_url
+    assert resolve_memory_gateway_url("http://gateway.steps.svc:8767/mcp") == "http://10.1.2.3:8767/mcp"
+
+    for error in (
+        OSError("no such host"),
+        socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"),
+        UnicodeError("label empty or too long"),
+    ):
+
+        def unresolvable(*a, _error=error, **kw):
+            raise _error
+
+        monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            failed = settings.with_proxy_ip()
+        assert failed.memory_gateway_url == ""
+        assert failed.proxy_url == settings.proxy_url
+        assert "gateway.steps.svc" in caplog.text and str(error) in caplog.text
+
+
+def test_memory_gateway_ip_is_exempted_from_the_pod_proxy(monkeypatch):
+    settings = K8sSettings.from_env({**ISOLATED, "FABRIKANT_MEMORY_GATEWAY_URL": "http://gateway.steps.svc:8767"})
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.9.8.7", port))])
+    resolved = settings.with_proxy_ip()
+    env = manifests.container_env(resolved)
+    assert env["HTTP_PROXY"] == "http://10.0.0.5:8888"
+    assert env["NO_PROXY"] == f"{sandbox.NO_PROXY_HOSTS},10.9.8.7"
+    assert env["no_proxy"] == env["NO_PROXY"]
+    pod = manifests.execution_pod(resolved, REQ)
+    pod_env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+    assert pod_env["NO_PROXY"] == env["NO_PROXY"] and pod_env["no_proxy"] == env["no_proxy"]
 
 
 # ── manifest ──
@@ -420,3 +471,32 @@ def test_unknown_profiles_fail_closed():
         PodRequest.from_json(_chat_request(profile="bogus").to_json())
     assert PodRequest.from_json(_chat_request().to_json()).profile == sandbox.EGRESS_CHAT
     assert settings.profile_proxy("") == settings.proxy_url
+
+
+def test_memory_gateway_token_never_reaches_the_sandbox(monkeypatch):
+    """The gateway credential stays server/gateway side: not in the pod, env file or agent env."""
+    from fabrikant import agentenv
+    from fabrikant.k8s import client
+
+    token = "gateway-secret-value"
+    monkeypatch.setenv("FABRIKANT_MEMORY_GATEWAY_TOKEN", token)
+    monkeypatch.setenv("FABRIKANT_AGENT_ENV_EXTRA", "FABRIKANT_MEMORY_GATEWAY_TOKEN")
+    settings = K8sSettings.from_env(ISOLATED)
+    req = PodRequest(
+        session_id="s",
+        image="img",
+        ref="r",
+        cmd=("true",),
+        env_keys=("FABRIKANT_MEMORY_GATEWAY_TOKEN", "TOKEN"),
+        in_bundle="/b",
+        out_dir="/o",
+    )
+    pod = manifests.execution_pod(settings, req)
+    assert token not in str(pod)
+    assert "FABRIKANT_MEMORY_GATEWAY_TOKEN" not in str(pod)
+    assert token.encode() not in client.env_file(
+        req.env_keys,
+        {"FABRIKANT_MEMORY_GATEWAY_TOKEN": token, "TOKEN": "ok"},
+        manifests.container_env(settings, req.profile),
+    )
+    assert "FABRIKANT_MEMORY_GATEWAY_TOKEN" not in agentenv.build_agent_env()

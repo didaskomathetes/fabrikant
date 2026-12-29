@@ -159,6 +159,10 @@
     "retry": {
       "$ref": "#/$defs/retry"
     },
+    "template_retry": {
+      "type": "boolean",
+      "description": "true = loops that use a bundled template retry failed runs with that template's default policy; false = they do not. A `retry:` block of the loop or project replaces the default either way. Unset = false with a warning; the default becomes true in 0.6.0."
+    },
     "vars": {
       "type": "object",
       "description": "Spec-level variables substituted as {name} in all strings (ADR 0047). Keys must be identifiers and must not shadow reserved runtime variables (project, root, issue_number, ...).",
@@ -270,6 +274,16 @@
         "cpus": {
           "type": "string",
           "description": "CPU limit for this project's executions (e.g. \"4\")."
+        },
+        "cpu_request": {
+          "type": "string",
+          "pattern": "^$|^([0-9]+([.][0-9]{1,3})?|[0-9]+m)$",
+          "description": "Kubernetes CPU request for this project's executions (e.g. \"2\" or \"500m\"), at most the CPU limit; empty falls back to the default request (100m). The Docker runtime ignores it."
+        },
+        "memory_request": {
+          "type": "string",
+          "pattern": "^$|^[0-9]+([kmgtKMGT][bB]?|[KMGT]i)?$",
+          "description": "Kubernetes memory request for this project's executions (e.g. \"2g\" or \"2Gi\"), at most the memory limit; empty falls back to the default request (128Mi). The Docker runtime ignores it."
         }
       }
     },
@@ -289,6 +303,7 @@
         "reviewer": { "$ref": "#/$defs/agent_role" },
         "max_session_minutes": { "$ref": "#/$defs/numeric", "description": "Session length cap from the brief (integer >= 1, default 35)." },
         "verify_timeout": { "$ref": "#/$defs/numeric", "description": "Verify timeout in seconds (integer >= 1, default 300)." },
+        "verify_host_tokens": { "type": "boolean", "description": "Without the sandbox: true = the verify command gets the host environment including the general hosting tokens, false = no GitHub/GitLab token and no token-file variable. Default false." },
         "audit_timeout": { "$ref": "#/$defs/numeric", "description": "Audit agent timeout in seconds (integer >= 1, default 1200)." },
         "audit": { "type": "boolean", "description": "Enable the audit loop (default true)." },
         "retry": { "$ref": "#/$defs/retry" },
@@ -442,6 +457,14 @@
           "type": "boolean",
           "description": "shell: true = a stdout line `::fabrikant-done::` (exit 0) ends the run successfully after this step (default false: the line stays ordinary output). Set it only on trusted gate steps."
         },
+        "report_log": {
+          "x-types": ["shell"],
+          "oneOf": [
+            { "type": "boolean" },
+            { "type": "string", "minLength": 1 }
+          ],
+          "description": "shell: opt-in path (relative to the step workdir, e.g. `.fabrikant-session/progress.jsonl`) of a JSON-lines structured test progress report (issue #674; true uses the default `.fabrikant-session/progress.jsonl`). Write it with the bundled pytest plugin `pytest -p fabrikant.pytest_plugin --fabrikant-report-log=<path>` (`test_start`/`test_end` with `nodeid`), or with pytest's `--report-log` format (a passed `setup` report starts a test, `call` ends it; failed/skipped `setup` starts and ends it). The engine reads only this structured file, never console text, and adds tests started/finished and running nodeids to `step.progress` events; malformed lines are ignored with a warning, a pre-existing stale file is ignored until rewritten or appended to, and exceeding the size cap clears running nodeids and sets `report_truncated`. In an effective `sandboxed: true` step the report file lives inside the sandbox and is not read from the host worktree; a warning is logged."
+        },
         "artifacts": {
           "x-types": ["shell"],
           "type": "array",
@@ -512,8 +535,8 @@
         "variant": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent: backend variant." },
         "sandbox": { "x-types": ["agent", "review", "pr_review"], "type": "string", "description": "agent with backend codex: `codex exec --sandbox` mode (default: FABRIKANT_CODEX_SANDBOX or workspace-write). pr_review: review rounds default to read-only." },
         "username": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth user (default: FABRIKANT_AGENT_USERNAME or opencode)." },
-        "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD); with backend claude_code: the CLI's own credential instead of the server's, requiring the step's own auth_mode (a blank value counts as unset; a connection's secret uses the connection's auth_mode instead). Prefer the env var or a connection over a secret in the spec." },
-        "auth_mode": { "x-types": ["agent", "review", "pr_review"], "type": "string", "enum": ["api_key", "subscription"], "description": "agent with backend claude_code: explicit authentication mode of the step's own password (`api_key` = Anthropic API key, sent as ANTHROPIC_API_KEY; `subscription` = claude setup-token OAuth token, sent as CLAUDE_CODE_OAUTH_TOKEN). Applies only to a password set on the step itself; when the secret comes from a connection, the connection's auth_mode decides, and a claude_code connection with a secret requires auth_mode on the connection. Never derived from the secret's shape." },
+        "password": { "x-types": ["agent", "review", "pr_review"], "oneOf": [{ "type": "string" }, { "type": "number" }], "description": "agent with backend opencode: server basic-auth password (default: FABRIKANT_AGENT_PASSWORD); with backend claude_code: the CLI's own credential instead of the server's, used only with the step's own auth_mode (without it the step runs with its connection's secret if that has a mode, otherwise with the server's login, and a warning is logged; a blank value counts as unset; a connection's secret uses the connection's auth_mode instead). Prefer the env var or a connection over a secret in the spec." },
+        "auth_mode": { "x-types": ["agent", "review", "pr_review"], "type": "string", "enum": ["api_key", "subscription"], "description": "agent with backend claude_code: explicit authentication mode of the step's own password (`api_key` = Anthropic API key, sent as ANTHROPIC_API_KEY; `subscription` = claude setup-token OAuth token, sent as CLAUDE_CODE_OAUTH_TOKEN). Applies only to a password set on the step itself; when the secret comes from a connection, the connection's auth_mode decides, and without one the connection's secret is not used. Never derived from the secret's shape." },
         "tools": {
           "x-types": ["agent", "review", "pr_review"],
           "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }],
@@ -571,7 +594,11 @@
         },
         "retries": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: number of session restarts after the first attempt (integer >= 0, default 2)." },
         "memory": { "x-types": ["agent"], "type": "boolean", "description": "agent: project memory exchange of the session (ADR 0095, default true): read through the memory gateway (unless the loop sets `access: {memory-read: forbidden}`) and propose changes in `.fabrikant-session/memory/requests.json`, scanned, shared with the run as unapproved notes and filed as `memory_change` requests after the run. `false` turns both off for this step." },
-        "stale_after": { "x-types": ["agent", "review", "pr_review"], "$ref": "#/$defs/numeric", "description": "agent: seconds without progress before the session counts as stale (>= 0, default 900)." },
+        "stale_after": {
+          "x-types": ["agent", "review", "pr_review", "shell"],
+          "$ref": "#/$defs/numeric",
+          "description": "agent/review/pr_review: seconds without progress before the session counts as stale (>= 0, default 900). shell: idle rule in seconds (issue #675, off by default): ends the step as `timeout` with `timeout_reason: idle` when its output has been silent and its CPU near idle (FABRIKANT_STEP_IDLE_CPU_THRESHOLD) for that window; SIGTERM with a grace period, then kill. A silent but busy step is never ended; unknown CPU never fires (the run log says so)."
+        },
         "text": { "x-types": ["report"], "type": "string", "description": "report: report text (template allowed); logged, or written with write:." },
         "write": { "x-types": ["report"], "type": "string", "description": "report: file path (inside the project root) to write the report to." },
         "url": { "x-types": ["http"], "type": "string", "description": "http: request URL (template allowed). Required." },
@@ -664,7 +691,7 @@
         "pr": { "x-types": ["pr_review", "pr_merge", "human_gate"], "type": "string", "description": "pr_review/pr_merge: PR number or owner/name#number." },
         "update_branch": { "x-types": ["pr_merge"], "type": "boolean", "description": "pr_merge: update the branch before merging." },
         "queue": { "x-types": ["pr_merge"], "type": "string", "enum": ["auto", "always", "never"], "default": "auto", "description": "pr_merge: merge queue handling. auto: merge directly, and enqueue once the host refuses a direct merge because the base requires a merge queue (remembered per repo and branch); always: detect the queue first and enqueue, fail without one; never: merge directly, a merge-queue refusal fails with a clear message." },
-        "breaking_mismatch": { "x-types": ["pr_merge"], "type": "string", "enum": ["ask", "pr", "commits", "fail"], "default": "ask", "description": "pr_merge: direct squash merges pass the PR's current title and body as the squash commit title and message (re-read at merge time); before enqueueing a PR into a merge queue the step runs the same check and decision, and with commits edits the PR title to add `!` (the queue cannot take a squash body or footers, which is logged; a failed title edit fails the step without enqueueing, and ask re-checks the re-read PR on resume); the step checks the branch commits for breaking markers (subject `type!:`/`type(scope)!:` or `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer running to the end of its paragraph) against the PR text (title `!` before the colon or a body footer). When both agree the PR text is merged unchanged (including a marked PR text with or without breaking commits). On disagreement (breaking commits, unmarked PR text): ask = open a decision request listing the breaking commits (short sha, subject, footer text) and the PR's current title and pause the run instead of merging; on resume the PR is re-read: if the human corrected the PR text it is merged unchanged, if the human approved as-is the PR text is merged unchanged without a marker and the approval note is recorded with the run (the same checked mismatch — same PR, head and breaking-commit set — is not asked again, a new breaking commit asks again), and rejecting the request ends the run without merging (default); pr = merge the PR text unchanged and log the ignored breaking commits; commits = add `!` to a Conventional Commit squash title and append one deduplicated `BREAKING CHANGE:` footer per breaking commit in commit order (a `!`-only commit contributes its subject line; a non-Conventional title is left unchanged and logged); fail = fail the step as an `outcome` naming the breaking commits, without merging. A host without squash title/message support merges as today and logs that the PR text could not be passed, still running the check; if the commits cannot be read the check is skipped and the PR text is used. The step output and run log list the breaking commits (short sha and subject) and whether the PR text marks a break." },
+        "breaking_mismatch": { "x-types": ["pr_merge"], "type": "string", "enum": ["host", "ask", "pr", "commits", "fail"], "default": "host", "description": "pr_merge: with every mode except host, direct squash merges pass the PR's current title and body as the squash commit title and message (re-read at merge time); before enqueueing a PR into a merge queue the step runs the same check and decision, and with commits edits the PR title to add `!` (the queue cannot take a squash body or footers, which is logged; a failed title edit fails the step without enqueueing, and ask re-checks the re-read PR on resume); the step checks the branch commits for breaking markers (subject `type!:`/`type(scope)!:` or `BREAKING CHANGE:`/`BREAKING-CHANGE:` footer running to the end of its paragraph) against the PR text (title `!` before the colon or a body footer). When both agree the PR text is merged unchanged (including a marked PR text with or without breaking commits). On disagreement (breaking commits, unmarked PR text): host = merge and log the ignored breaking commits, and let the host build the squash title and message from its repository setting (default); ask = open a decision request listing the breaking commits (short sha, subject, footer text) and the PR's current title and pause the run instead of merging; on resume the PR is re-read: if the human corrected the PR text it is merged unchanged, if the human approved as-is the PR text is merged unchanged without a marker and the approval note is recorded with the run (the same checked mismatch — same PR, head and breaking-commit set — is not asked again, a new breaking commit asks again), and rejecting the request ends the run without merging (the default from 0.6.0); pr = merge the PR text unchanged and log the ignored breaking commits; commits = add `!` to a Conventional Commit squash title and append one deduplicated `BREAKING CHANGE:` footer per breaking commit in commit order (a `!`-only commit contributes its subject line; a non-Conventional title is left unchanged and logged); fail = fail the step as an `outcome` naming the breaking commits, without merging. A host without squash title/message support merges as today and logs that the PR text could not be passed, still running the check; if the commits cannot be read the check is skipped and the PR is merged. The step output and run log list the breaking commits (short sha and subject) and whether the PR text marks a break." },
         "delete_branch": { "x-types": ["pr_merge"], "type": "boolean", "default": true, "description": "pr_merge: delete the run's work branch on the host (and its local branch and tracking ref) after a confirmed merge, so a later feed starts from the base (default true; a failed deletion only warns)." },
         "update_branch_checks_timeout": { "x-types": ["pr_merge"], "$ref": "#/$defs/numeric", "description": "pr_merge: seconds (integer >= 0) to wait for the required checks and review blockers on the head being merged — the head `update_branch` creates, or the current head without it — before merging (default 1800; 0 = don't wait, merge at once). Pending or missing required checks, a branch behind its base and host errors (5xx, 401, rate limit) are retried with backoff inside the timeout; when the timeout runs out with a blocker still there the step fails `transient`. A red required check, unresolved review threads (when the base requires conversation resolution, from rulesets or classic protection; or, when no readable source says whether resolution is required, when the PR stays `blocked` with all required checks green, no review blocker, and unresolved threads — the summary names them as the probable blocker), changes requested or a missing/dismissed required review, a conflict, or a push by someone else fail `outcome` at once. A host that reports no such signals keeps the old fallback." },
         "number": { "x-types": ["issue"], "type": "string", "description": "issue: issue number (for edit/label/close/block; default: the triggering issue). create_from_file: parent issue number (default: the triggering issue)." },

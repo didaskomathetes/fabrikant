@@ -155,11 +155,11 @@ def cmd_validate(args):
 
 
 def _warn_connection_refs(name: str, spec: dict) -> None:
-    """Unknown ``connection:`` names as a warning (connections are host state, ADR 0052)."""
+    """Unknown ``connection:`` names and unused claude_code secrets as warnings (connections are host state, ADR 0052)."""
     from .. import connections
 
     try:
-        problems = connections.unknown_references(spec)
+        problems = connections.unknown_references(spec) + connections.unused_claude_secrets(spec)
     except Exception as e:  # DB not reachable or similar: validate should not fail because of that
         print(t("cli.connections_unchecked", name=name, error=e))
         return
@@ -168,7 +168,18 @@ def _warn_connection_refs(name: str, spec: dict) -> None:
 
 
 def cmd_project(args):
-    """project add <repo-path> [--paused] — register a target repo with `.fabrikant/fabrikant.yaml` (ADR 0047)."""
+    """project add|remove <repo-path> — register or deregister a target repo (ADR 0047)."""
+    if args.action == "remove":
+        if args.paused:
+            print(t(MSG_CLI_ERROR, error=t("cli.project_paused_only_add")))
+            sys.exit(1)
+        try:
+            root = spec_sources.unregister_target(args.path)
+        except (ValueError, OSError) as e:
+            print(t(MSG_CLI_ERROR, error=e))
+            sys.exit(1)
+        print(t("cli.unregistered", path=root))
+        return
     try:
         spec = spec_sources.register_target(args.path, paused=args.paused, actor=_cli_actor())
     except ValueError as e:

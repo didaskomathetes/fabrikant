@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
+from helpers import wait_until
 
 from fabrikant import config, egress, pushpolicy, sandbox, token_refresh
 from fabrikant.config import HARNESS_DIR, HARNESS_LOCAL_FILE, HARNESS_PRIVATE_DIR
@@ -1961,38 +1963,53 @@ def _start_container(ex: sandbox.Exchange, tmp_path: Path, agent: str) -> tuple[
     return p, pidfile
 
 
+#: Guard against a hanging stop, not its expected time: the stop scans /proc, which is slow on a loaded machine.
+STOP_GUARD_S = 60
+#: Lifetime of the processes a stop must kill: longer than the guard, so they never end on their own in time.
+AGENT_SLEEP_S = 300
+
+
+def _process_runs(pid: int) -> bool:
+    """Whether the process exists and is no zombie (nobody may have reaped a killed orphan yet)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rpartition(")")[2].split()[0] not in {"Z", "X"}
+
+
+def _kill_leftovers(*pidfiles: Path) -> None:
+    """Kill the agent processes that a broken stop left running."""
+    for pidfile in pidfiles:
+        if pidfile.exists() and _process_runs(pid := int(pidfile.read_text())):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
 def test_timeout_stop_keeps_commits_and_uncommitted_changes_and_kills_children(repo, tmp_path):
     """A timeout signals only the agent: its process tree stops, the entrypoint still exports the
     result bundle (own commits + uncommitted changes) and the host applies it."""
     ex = sandbox.prepare_exchange("sid-stop", str(repo))
-    child = tmp_path / "after-stop"
+    child_pidfile, ready = tmp_path / "child.pid", tmp_path / "agent-ready"
     agent = (
         "echo committed > committed.txt && git add committed.txt && "
         "git -c user.name=a -c user.email=a@a commit -q -m agent; "
-        f"(sleep 0.4; echo late > {child}) & "
-        "printf '\\nuncommitted\\n' >> a.txt; echo ready; sleep 30"
+        f"sh -c 'echo $$ > {child_pidfile}.tmp; mv {child_pidfile}.tmp {child_pidfile}; exec sleep {AGENT_SLEEP_S}' & "
+        f"printf '\\nuncommitted\\n' >> a.txt; : > {ready}; sleep {AGENT_SLEEP_S}"
     )
     p, pidfile = _start_container(ex, tmp_path, agent)
     try:
-        deadline = time.monotonic() + 10
-        while not (tmp_path / "container-work" / "repo" / "committed.txt").exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        deadline = time.monotonic() + 10
-        while (
-            "uncommitted" not in (tmp_path / "container-work" / "repo" / "a.txt").read_text()
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.02)
+        assert wait_until(lambda: ready.exists() and child_pidfile.exists(), timeout=30), "the agent did not start"
         os.kill(int(pidfile.read_text()), signal.SIGTERM)
-        p.communicate(timeout=10)
+        p.communicate(timeout=STOP_GUARD_S)
         assert p.returncode != 0
-        time.sleep(0.6)
-        assert not child.exists(), "a child of the agent wrote after the stop"
+        assert wait_until(lambda: not _process_runs(int(child_pidfile.read_text()))), "a child outlived the stop"
         assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
         assert sandbox.finish_exchange(ex, str(repo)) is None
         assert (repo / "committed.txt").read_text() == "committed\n"
         assert "uncommitted" in (repo / "a.txt").read_text()
     finally:
+        _kill_leftovers(child_pidfile)
         if p.poll() is None:
             p.kill()
             p.wait()
@@ -2087,36 +2104,26 @@ def test_timeout_stop_kills_reparented_and_term_ignoring_processes(repo, tmp_pat
     orphan_pidfile = tmp_path / "orphan.pid"
     stubborn_pidfile = tmp_path / "stubborn.pid"
     agent = (
-        f"( sh -c 'echo $$ > {orphan_pidfile}; sleep 30' & )\n"
-        f"( sh -c 'echo $$ > {stubborn_pidfile}; trap \"\" TERM; sleep 30' & )\n"
+        f"( sh -c 'echo $$ > {orphan_pidfile}.tmp; mv {orphan_pidfile}.tmp {orphan_pidfile}; exec sleep {AGENT_SLEEP_S}' & )\n"
+        f'( sh -c \'trap "" TERM; echo $$ > {stubborn_pidfile}.tmp; mv {stubborn_pidfile}.tmp {stubborn_pidfile}; '
+        f"exec sleep {AGENT_SLEEP_S}' & )\n"
         f": > {started}\n"
-        "sleep 30"
+        f"sleep {AGENT_SLEEP_S}"
     )
     p, pidfile = _start_container(ex, tmp_path, agent)
     try:
-        deadline = time.monotonic() + 10
-        while (
-            not (started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists())
-            and time.monotonic() < deadline
-        ):
-            time.sleep(0.02)
-        assert started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists()
+        assert wait_until(
+            lambda: started.exists() and orphan_pidfile.exists() and stubborn_pidfile.exists(), timeout=30
+        ), "the agent did not start"
         os.kill(int(pidfile.read_text()), signal.SIGTERM)
-        p.communicate(timeout=10)
+        p.communicate(timeout=STOP_GUARD_S)
         assert p.returncode != 0
-        for pidfile in (orphan_pidfile, stubborn_pidfile):
-            pid = int(pidfile.read_text())
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.02)
-            else:
-                pytest.fail(f"agent process {pid} is still alive after the stop")
+        for agent_pidfile in (orphan_pidfile, stubborn_pidfile):
+            pid = int(agent_pidfile.read_text())
+            assert wait_until(lambda pid=pid: not _process_runs(pid)), f"agent process {pid} outlived the stop"
         assert (ex.out_dir / sandbox.RESULT_BUNDLE_NAME).is_file()
     finally:
+        _kill_leftovers(orphan_pidfile, stubborn_pidfile)
         if p.poll() is None:
             p.kill()
             p.wait()

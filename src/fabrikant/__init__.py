@@ -11,8 +11,8 @@ Module layout:
   specs     spec loading & validation
   branches  branch overrides (in the store, ADR 0004)
   gitops    git worktrees, GitHub API, HTTP POST
-  runs      run records (via the run store) and run logs (via the run log port, ADR 0083)
-  runsearch run history: filters, full-text, cursor pagination (issue #163, ADR 0034)
+  runs/     run domain: records (api), store, schema, model, leases, artifacts, logs,
+            run history search (issue #163, ADR 0034) and requests
   backends/ agent backends (opencode)
   sandbox   ADR 0054 exchange (bundle in, checked result back) + Docker rendering
   execution/ sandbox runtime port + registry (where isolated executions run: docker, …)

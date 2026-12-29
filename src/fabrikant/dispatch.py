@@ -15,7 +15,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, retry_attempts, run_lease, runs
+from . import config, retry_attempts, runs
 from .engine_worker import _is_trigger_origin, _once_trigger_already_ran, _start_block_reason
 from .failures import Failure, classify_exception
 from .gitops import LeaseHeldError
@@ -24,6 +24,7 @@ from .launcher.port import RunHandle, RunLauncher
 from .runmodel import RunStatus
 from .runrequest import RunRequest
 from .runs import RunClaim
+from .runs import lease as run_lease
 from .runstore import STORE, BaseRunStore, PreconditionError, RunStoreError
 
 _log = logging.getLogger(__name__)

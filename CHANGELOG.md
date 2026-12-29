@@ -6,25 +6,70 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
+- The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
+  `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).
+  A too-large request names its size, the limit and the setting; a message over its own limit is refused with its
+  own text (#345).
+- Opt-in CPU/memory usage of step pods on Kubernetes (preview, #681): `metrics.enabled` in the `fabrikant-steps` chart
+  adds a Role/RoleBinding (`get`/`list` on `pods.metrics.k8s.io`), `FABRIKANT_K8S_POD_METRICS=true` turns the sampling
+  on; both are off by default. Peak and average values are stored next to `step_usage` (a missing sample stays unknown,
+  never zero) and exported as `fabrikant_step_cpu_seconds` and `fabrikant_step_memory_peak_bytes`. Step pods now also
+  carry the step name as label.
+- Bundled `self-improve` loop template preview (#684): deterministic host export of recent runs, running
+  runs, aggregates, KPIs, Prometheus lines, active memories, project metadata and earlier suggestions;
+  a sandboxed analysis agent with no code-host token that writes falsifiable suggestions (and memory
+  proposals only through the ADR 0095 file); and deterministic publish that drops invalid suggestions or
+  unknown run ids, keeps at most three and writes `<data>/self-improve/<run_id>.suggestions.{json,md}`.
+  The packaged helpers are `self_improve_export.py` and `self_improve_publish.py`; the trigger is manual
+  by default (cron example commented) and nothing is posted to a code host.
+- Memory gateway preview on Kubernetes (#671): the `fabrikant-steps` chart can deploy the optional gateway
+  (`memoryGateway.enabled`, default off) with the fabrikant image, its Service, and NetworkPolicies that admit only
+  sandbox pods and the engine to the gateway port and only the gateway to the server port. Both charts reference
+  `FABRIKANT_MEMORY_GATEWAY_TOKEN` through a `secretKeyRef` (never a rendered value); the server chart adds
+  `FABRIKANT_MEMORY_GATEWAY_URL`. The credential is excluded from agent processes, sandbox environments and session
+  files. The manual cluster check is documented in `docs/memory.md`.
+- Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
+
 ### Breaking changes
 
-- `claude_code` connections with a stored secret now need an explicit `auth_mode` (`api_key` or
-  `subscription`): existing connections that already have a secret fail as `environment` until an admin sets
-  the mode or removes the secret. The mode is never derived from the secret's shape.
-- A `password` set on a `claude_code` step was ignored and is now used as its login; it needs `auth_mode` on
-  the step (`api_key` or `subscription`), otherwise the step fails as `environment`.
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM
   connections (e.g. from `http` to a CLI driver); enter a new secret or clear the stored one.
-- **A direct `run_loop` call now takes its own run slot** (#72): without a free slot it raises
-  `RunRefusedError` (exported from `fabrikant` too) instead of starting the run. Callers that already
-  hold a claim must pass `claim_held=True`; the deliberate nested `alert_route` start passes `nested_under`.
+- Security: the `env:` of a shell step can no longer set `FABRIKANT_GH_IDENTITY`, `FABRIKANT_ENV_FILE` or
+  `FABRIKANT_PROJECT_ENV_FILE`; validation rejects such a spec. Remove them and choose the identity with
+  `github_identity` (#594).
+- The memory gateway answers an oversized request body with HTTP 413 instead of 400 (#638).
+- `compose.yaml` (local SonarQube) mounts the `postgresql` volume at another path, so an existing database is not
+  visible after the update. Dump it before and restore it after, see [docs/sonarqube.md](docs/sonarqube.md) (#530).
+- Four defaults that 0.4.2 announced with a warning now change; the setting in brackets keeps the old behaviour:
+  - `hotfix` template: a person approves every merge, not only a critical change, and the loop is tier 1
+    (`gate_always: false` with `tier: 2` on the loop; [docs/templates.md](docs/templates.md#hotfix)).
+    **Loops that already set `gate_always: false` for 0.4.2 must add `tier: 2`**: without it nobody approves a
+    non-critical hotfix. `fabrikant validate` and the server log warn about such a loop.
+  - Kubernetes sandbox: the server exits when the Kubernetes API is unreachable at startup
+    (`FABRIKANT_K8S_API_REQUIRED=false`).
+  - `wait-ci` fails when a required check has not started five minutes after the others (`--missing-grace 0`).
+  - Relay's verify command on the host (without the sandbox) gets no hosting token
+    (`relay.verify_host_tokens: true`; [docs/relay.md](docs/relay.md)).
 
 ### Added
 
+- The opencode agent backend registers the memory gateway as a remote MCP server for a session when reading is
+  allowed (ADR 0095, #670): the URL is built from `FABRIKANT_MEMORY_GATEWAY_URL` and the config carries only the
+  opaque session id in the `X-Fabrikant-Memory-Session` header, never the gateway credential or run token. The
+  prompt names the read tools only in a session that has this entry. Without a gateway, with `memory: false`, with
+  `access: {memory-read: forbidden}` and for every other backend nothing changes.
+- The shipped dogfood spec now publishes the develop test coverage report and tree stamp as step artifacts, checks out the PR head before the sonar-pr scan, and consumes those artifacts in the scan so a later PR analysis on the same tree reuses the report instead of rerunning the Python tests. The scan and its comment run the trusted scripts, not those of the pull request (#1130).
+- Opt-in structured test progress for shell steps (`report_log: <path>` or `true`, issue #674): a JSON-lines report in the session directory adds tests started/finished and currently running nodeids to `step.progress` events, including concurrent workers (pytest-xdist). Write it with the bundled pytest plugin (`pytest -p fabrikant.pytest_plugin --fabrikant-report-log=<path>`) or use pytest's `--report-log` format; `test_start`/`test_end` entries accept `nodeid` and optional `duration`. Only the structured file is read (never console text); a stale pre-existing file is ignored until rewritten or appended to, malformed lines are ignored with a warning, and exceeding the file size cap clears the running nodeids and marks `report_truncated` instead of freezing them. Effective `sandboxed: true` steps do not read the host worktree report and warn when `report_log` is set.
+- Step artifacts of a terminally finished run with a push branch are retained in a branch-scoped namespace for 30 days before the run-scoped copies are deleted; paused runs keep them run-scoped until they end (#1128).
+- Consumer steps fall back to branch-scoped step artifacts when their run-scoped entry is missing: the branch is resolved from the run's bound push branch, the PR head branch in context, or the code-host provider; the run log names the source and validation stays bound to the exact tree hash (#1129).
+- Opt-in shell-step progress sampling (`FABRIKANT_STEP_PROGRESS_INTERVAL`, default `0` = off) emits `step.progress` events with output byte counts/output age and CPU rate, exposed as live Prometheus gauges `fabrikant_step_last_output_age_seconds` and `fabrikant_step_cpu_rate` (ADR 0091/0088, #673). No output text is stored in events; an unavailable CPU source is reported as unknown, never zero. The series are removed when a step ends; under `FABRIKANT_LAUNCHER=k8s-job` they stay in the run Job process and are not visible in the server's `/api/metrics` (see `docs/metrics.md`).
 - `claude_code` agent connections authenticate with their own secret when their explicit `auth_mode` is set:
   `api_key` sends it as `ANTHROPIC_API_KEY` (the secret must start `sk-ant-api…`), `subscription` as
   `CLAUDE_CODE_OAUTH_TOKEN` (the secret must not). The mode is stated on the connection (Settings → Connections)
-  and never guessed from the secret; saving refuses a missing mode or a secret that does not fit. For those steps
+  and never guessed from the secret; saving refuses a secret that does not fit. For those steps
   the server-wide Claude routing (`ANTHROPIC_*`, `CLAUDE_CODE_USE_*` provider switches such as Bedrock or Vertex,
   `AWS_BEARER_TOKEN_BEDROCK`, the other auth variable) stays out of the agent env, and billing follows the mode
   (`api` or `subscription`). Steps without a connection secret keep the server's auth
@@ -62,6 +107,9 @@ All notable changes to fabrikant are documented here. The format follows
   access token in an env variable (`token_env`); see [triggers](docs/triggers.md) (#266).
 - `on_slack` reads a message's blocks and attachments as alert text, not only its `text`: integration bots that
   post with an empty `text` now start runs, and `pattern` matches e.g. an attachment title (#933).
+- `sandbox.cpu_request` and `sandbox.memory_request` in a project spec set the Kubernetes requests of its sandbox
+  pods (default as before: `100m` and `128Mi`), so the scheduler can account for their real use. Validation refuses a
+  request above its limit; the Docker runtime ignores them ([docs/steps.md](docs/steps.md#sandbox-resources-sandbox)).
 
 ### Changed
 
@@ -69,19 +117,30 @@ All notable changes to fabrikant are documented here. The format follows
   `corepack`; `npm` and `npx` stay. If a lint or test command of a target repository calls `yarn` or `corepack`,
   install them in your own image on top. The change applies once you rebuild the sandbox image, and images built on
   top of it, such as the Godot image, need a rebuild too.
-- Bundled loop templates now carry default retry policies: `develop` and `hotfix` retry failed runs up to 3 more
-  times (`backoff: [5m, 30m, 2h]`), `docs` and `dogfood` once (`[5m]`), for `interrupted`/`transient` failures with
-  `max_wait: 24h`; `review-pr`, `bugfix-hitm` and `escalation` keep no retry. Existing specs using these templates
-  start retrying after the upgrade (each retry can cost additional model usage), and `fabrikant retry-backfill`
-  now also covers their failed triggers; set `retry: {max: 0}` on a loop or project to switch it off. A loop or
-  project `retry:` block replaces the template default as a whole, cron-triggered loops get no default, and
-  attempts re-check trigger label conditions and blockers (#68; [docs/templates.md](docs/templates.md#default-retry-policy)).
+- Five defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
+  chooses either behaviour now:
+  - `pr_merge`: when a commit marks a breaking change and the pull request text does not, `breaking_mismatch: ask`
+    lets a person decide before the merge. The default is `host`, the old behaviour: merge, list the commits in the
+    run log, and let the host write the squash text. With `pr`, `ask` and `commits` a direct squash merge uses the
+    title and body of the pull request as its text; if the repository takes the squash text from the commits, their
+    breaking markers then only reach the base branch with `commits`. The `develop` and `hotfix` templates take the setting as a
+    parameter (#994).
+  - Session cookie: `FABRIKANT_COOKIE_NAME` sets the name, for example one per installation on the same host. With
+    `FABRIKANT_COOKIE_SECURE=1`, `__Host-fabrikant_session` is recommended and becomes the default (#1126).
+  - `run_loop` called from Python: `claim=True` takes a run slot for the call and raises `RunRefusedError` (exported
+    from `fabrikant`) without a free one. Callers that already hold a claim pass `claim_held=True` (#72).
+  - Template retries: with `template_retry: true` in the project, loops of the bundled templates repeat runs that
+    failed as `interrupted` or `transient`: `develop` and `hotfix` up to 3 more times, `docs` and `dogfood` once. Each
+    retry can cost additional model usage. `fabrikant retry-backfill` then covers their failed triggers too. A
+    `retry:` block of the loop or project replaces the default, and loops with a cron trigger get none
+    ([docs/templates.md](docs/templates.md#default-retry-policy), #68).
+  - `auth_mode` for a `claude_code` secret (`api_key` or `subscription`), on a connection or next to a step's
+    `password`: without it the secret stays unused and the server's Claude login applies, as before. A step whose
+    `password` has no mode uses its connection's secret instead, if that has one. From 0.6.0 a secret without a mode
+    is an error (#878).
 
 ### Fixed
 
-- Relay's verify command on the host (without the sandbox) no longer sees GitHub or GitLab tokens or any
-  token-file variable, also not with a project `github_env_file`; it matches the sandbox path and keeps
-  `PATH`, `HOME` and the hosting selection (#1106).
 - Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
   and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without
@@ -92,13 +151,6 @@ All notable changes to fabrikant are documented here. The format follows
   ([docs/backends.md](docs/backends.md#connection-of-a-fix-round)).
 - `FABRIKANT_AGENT_PASSWORD` reaches the `opencode` backend only. With another backend in `FABRIKANT_AGENT_BACKEND` it
   is ignored.
-- The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
-  option and the loop runs at tier 1, so a non-critical change still pauses and a critical change asks once
-  before the merge (naming its reasons) instead of again at the tier gate after it.
-- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already exists at the start revision instead of always `create`, which GitLab refused (#372).
-- `compose.yaml` now mounts the `postgresql` volume at the `postgres:17` image's `PGDATA` (`/var/lib/postgresql/data`)
-  instead of `/var/lib/postgresql`, so SonarQube's database lives in the named volume rather than an anonymous one;
-  existing installs are migrated once via `docs/sonarqube.md` (#530).
 - An agent session that ends with exit 75 and no other stated cause (e.g. a lost Kubernetes sandbox) is `transient`
   and restarts within the step's `retries` instead of failing as `unknown`; steps with a `github_identity` are not
   restarted for it. A temporary DNS failure of the egress proxy host now exits with 75 instead of 125 (#1012).
@@ -107,6 +159,67 @@ All notable changes to fabrikant are documented here. The format follows
   fetchable" and the PR report lost every measure; an undefined metric now shows as not measured.
 - An agent session whose push or reply GitHub rejected (expired or invalid token) no longer passes: it is retried with
   a fresh token and otherwise fails, and a sandboxed step does not start with a token that would expire under it (#534).
+- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
+  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
+  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
+- `pr_review`: a fix round whose builder committed its fix is detected by a moved `HEAD` and pushed through the
+  push policy after the fix checks, instead of pausing as a no-op; remaining uncommitted changes are committed on
+  top of the builder's commit (#457).
+
+## [0.4.2] - 2026-12-25
+
+0.4.1 changed the behaviour of existing setups in four places. This release makes each change optional: the 0.4.0
+behaviour is the default again, a warning says what 0.5.0 changes, and a setting chooses either behaviour now.
+
+### Changed
+
+- `hotfix` template: a person is asked before the merge only for a critical change again, and the loop is tier 2.
+  `gate_always: true` (with `tier: 1` on the loop) asks before every merge
+  ([docs/templates.md](docs/templates.md#hotfix)).
+- Kubernetes sandbox: an unreachable Kubernetes API at startup is logged as a warning and the server starts, without
+  the long wait of 0.4.0. `FABRIKANT_K8S_API_REQUIRED=true` makes the server exit instead.
+- `wait-ci` waits the whole timeout for a required check that has not started and warns after five minutes.
+  `--missing-grace SECONDS` fails after that time instead. A pull request that conflicts with its base fails at once
+  only while required checks are outstanding.
+- Relay's verify command on the host (without the sandbox) gets the host environment including hosting tokens again.
+  `relay.verify_host_tokens: false` removes them and is recommended ([docs/relay.md](docs/relay.md)).
+
+## [0.4.1] - 2026-12-25
+
+Four entries below change the behaviour of existing setups: the server exit without the Kubernetes API (#565), the
+`hotfix` gate, the five-minute grace of `wait-ci` (#910) and the verify command without tokens (#1106). 0.4.2 makes
+them optional.
+
+### Changed
+
+- With the Kubernetes sandbox, the server exits with an error that names the API endpoint and likely causes when the
+  Kubernetes API is unreachable at startup, instead of hanging without a log line (#565).
+
+### Fixed
+
+- An alert text whose redaction fails is withheld instead of sent unredacted (#1088).
+- `reply-pr` runs take part in the durable checkpoint, so work on a pull request branch survives a failed or killed
+  run (#590).
+- A run that pauses no longer overwrites shared agent state that another run changed in the meantime (#50).
+- A run resumed after an approved push continues on the pushed state of the branch (#339).
+- Runs waiting while a project is paused keep their trigger claim (#63) and their priority (#1043).
+- A trigger outage that lasts longer than 30 days stays visible (#1037).
+- A timeout ends the whole process group of network git commands (#976) and of relay's verify command on the
+  host (#975).
+- A nested git repository without commits no longer breaks staging; it is skipped and reported (#66).
+- `labels: "a,b"` on a `pr` step is read as two labels instead of single characters (#1071).
+- `codex exec` runs with an explicit approval policy (`never`), so unattended runs do not wait for an approval (#1059).
+- `fabrikant egress status` reports the filter of the running proxy and says when it differs from the
+  configuration (#59).
+- Global memory scopes are labelled as applying to every project in the web UI (#437).
+- Target-repo spec changes work on GitLab: the adapter's `commit_files` sends `update` for a file that already
+  exists at the start revision instead of always `create`, which GitLab refused (#372).
+- The `hotfix` template now waits for a person before every merge: its `human_gate` uses the new `always: true`
+  option and the loop runs at tier 1, so a non-critical change still pauses and a critical change asks once
+  before the merge (naming its reasons) instead of again at the tier gate after it.
+- Relay's verify command on the host (without the sandbox) no longer sees GitHub or GitLab tokens or any
+  token-file variable, also not with a project `github_env_file`; it matches the sandbox path and keeps
+  `PATH`, `HOME` and the hosting selection (#1106).
 - Text masking now covers Amazon Bedrock API keys (long-term `ABSK...` and short-term
   `bedrock-api-key-...`), and `AWS_BEARER_TOKEN_BEDROCK` is treated as a secret env name (#720).
 - `wait-ci` now fails at once when the PR conflicts with its base and reports a required check that never
@@ -114,12 +227,6 @@ All notable changes to fabrikant are documented here. The format follows
 - The server and agent-sandbox images now install the GitHub CLI (`gh` 2.108.0) from its official release,
   pinned and verified by SHA-256 per architecture instead of Debian's 2.46 package: `gh api --paginate --slurp`
   and other commands added in gh 2.48+ work in containers (#571).
-- `pr_review`: a fix round paused on the human gate resumes with the persisted findings and head instead of
-  re-reviewing the approved head (the human's note still reaches the resumed fix); after its fix push the stale
-  approved-head binding is dropped so a later `pr_merge` does not fail as "approval stale" (#593).
-- `pr_review`: a fix round whose builder committed its fix is detected by a moved `HEAD` and pushed through the
-  push policy after the fix checks, instead of pausing as a no-op; remaining uncommitted changes are committed on
-  top of the builder's commit (#457).
 
 ## [0.4.0] - 2026-12-21
 
@@ -1243,7 +1350,9 @@ First public release.
   or chat (see [README](README.md) and [docs/](docs/README.md)).
 - Community files: code of conduct, issue and PR templates, Dependabot, CODEOWNERS.
 
-[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/didaskomathetes/fabrikant/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.2
+[0.4.1]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.1
 [0.4.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.4.0
 [0.3.0]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.3.0
 [0.2.4]: https://github.com/didaskomathetes/fabrikant/releases/tag/v0.2.4

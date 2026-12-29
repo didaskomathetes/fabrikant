@@ -35,6 +35,8 @@ from .runstore import STORE, PreconditionError
 
 log = logging.getLogger(__name__)
 
+_MSG_WORKER_START_FAILED = "engine.worker_start_failed"
+
 
 class EnqueueError(RuntimeError):
     """A documented failure while enqueueing a run (e.g. the worker cannot be started).
@@ -734,7 +736,7 @@ def _submit_trigger_work(
         # do not suppress the trigger permanently — remove the entry and fail the placeholder.
         _clear_queued_trigger(qkey, finished, done)
         with contextlib.suppress(Exception):
-            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"), clear_trigger=True)
+            _fail_queued_record(name, run_id, _t(_MSG_WORKER_START_FAILED), clear_trigger=True)
         raise
 
 
@@ -912,7 +914,7 @@ def _start_priority_run(
 
     def on_start_error() -> None:
         if queued:
-            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"))
+            _fail_queued_record(name, run_id, _t(_MSG_WORKER_START_FAILED))
 
     def on_queued() -> None:
         nonlocal queued

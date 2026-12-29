@@ -92,7 +92,7 @@ The components map to code as follows:
 | Sandbox runtime port | where an execution runs: host, Docker or Kubernetes (`FABRIKANT_SANDBOX_RUNTIME`, ADR 0075); the core imports no adapter | `execution/`, `k8s/` |
 | Egress proxy | default-deny allowlist for agent traffic (ADR 0051) | `egress.py` |
 | Tool gateway (preview) | MCP tools for sandboxed agents in the egress network, forwarding to the server: memory reads now (ADR 0095), the fetcher and further providers later (#724); the sandbox holds only an opaque session id, the run token stays with the gateway | `memory/gateway_service.py`, `memory/gateway.py`, `fetch/` |
-| Run store | SQL store (SQLite or PostgreSQL), session log | `runstore.py`, `runstore_sql.py` |
+| Run store | SQL store (SQLite or PostgreSQL), session log | `runs/store.py`, `runs/store_sql.py` |
 | Code host (port) | GitHub, GitLab or registered provider | `hosting/` |
 
 ## Usage in practice

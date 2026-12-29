@@ -13,12 +13,30 @@ request or a run gate (`403`, ADR 0078 decision 5). With `FABRIKANT_AUTH=none` e
 (`fabrikant serve --host 0.0.0.0` / `FABRIKANT_HOST`) without `local` or `oidc` is refused; TLS via a reverse
 proxy (+ `FABRIKANT_COOKIE_SECURE=1`).
 
+**Session cookie name.** `FABRIKANT_COOKIE_NAME` sets the session cookie name (default
+`fabrikant_session`); the value must consist of cookie-token characters only and an invalid name is
+rejected with an error. Browsers scope cookies by host and ignore the port, so two installations on
+one host — e.g. a local `fabrikant serve` on `localhost:8321` and a port-forwarded installation on
+`localhost:8322` — overwrite each other's session unless they use different names. Configure a
+distinct name per installation. The configured name is used as given. With `FABRIKANT_COOKIE_SECURE=1` the
+cookie is sent with `Secure` and `Path=/` and no `Domain` attribute, so the name can carry the `__Host-` prefix,
+which keeps other hosts of the same domain from setting it: `FABRIKANT_COOKIE_NAME=__Host-fabrikant_session` is
+recommended there. In 0.6.0 that becomes the default name with secure cookies; until then the server logs a warning
+at startup while the name is not set. A `__Host-` or `__Secure-` name without secure cookies is rejected (matched
+case-insensitively, as in browsers). Changing the name logs existing browser sessions out once; sessions live in
+memory and a restart ends them anyway.
+
 ```bash
 export FABRIKANT_AUTH=local
 fabrikant user add anna operator        # the password is prompted for (or --password-stdin)
 fabrikant user passwd anna
 fabrikant user role anna admin
 ```
+
+**Stale CSRF token.** The UI keeps the CSRF token from `/api/session` in memory. If a write is answered with
+`403` for an invalid CSRF token (e.g. the session changed in another tab or installation), the UI refreshes the
+session once and retries the request if the session still belongs to the same user; if the user changed or is
+signed out, or the retry fails again, it asks the user to reload the page.
 
 Run records contain `started_by`, `approved_by`, `rejected_by`.
 

@@ -32,6 +32,9 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LOG_LEVEL` | `INFO` | Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `FABRIKANT_LOG_FORMAT` | `json` | Format of the process log on stderr: `json` (one event per line) or `text` |
 | `FABRIKANT_KILL_SWITCH` | `off` | Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back until it re-arms) or `stop` (held back until restart) |
+| `FABRIKANT_STEP_PROGRESS_INTERVAL` | `0` | Seconds between shell-step progress samples (output activity bytes/age and CPU rate, issue #673); `0` disables sampling |
+| `FABRIKANT_STEP_IDLE_CPU_THRESHOLD` | `0.05` | CPU-seconds per wall second at or below which a shell step with `stale_after` counts as near idle (issue #675) |
+| `FABRIKANT_STEP_IDLE_GRACE` | `5` | Seconds between SIGTERM and SIGKILL when a shell step's `stale_after` idle rule ends it (issue #675) |
 | `FABRIKANT_TRIGGERS` | `active` | Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are discarded; manual runs stay allowed) — useful for migrations and restores next to another instance |
 
 ### Server, authentication and API
@@ -45,7 +48,9 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
 | `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
+| `FABRIKANT_COOKIE_NAME` | `fabrikant_session` | Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`); with secure cookies the default becomes `__Host-fabrikant_session` in 0.6.0 |
 | `FABRIKANT_COOKIE_SECURE` | — | `1` marks the session cookie `Secure` (behind TLS) |
+| `FABRIKANT_GIT_PUSH_MAX_CHARS` | `200000` | Character cap of a `git_push` decision request's patch and message together (positive whole number; larger values mean larger stored requests and a larger diff to approve) |
 | `FABRIKANT_OIDC_ISSUER` | — | OIDC issuer URL (required for `oidc`) |
 | `FABRIKANT_OIDC_CLIENT_ID` | — | OIDC client ID (required for `oidc`) |
 | `FABRIKANT_OIDC_CLIENT_SECRET` (secret) | — | OIDC client secret (required for `oidc`) |
@@ -111,7 +116,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_MEMORY_GATEWAY_TOKEN` (secret) | — | Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent session; unset: agents cannot read memory during a run |
 | `FABRIKANT_MEMORY_GATEWAY_SERVER_URL` | `FABRIKANT_URL` | Memory gateway service: base URL of the fabrikant server it forwards reads to |
 | `FABRIKANT_MEMORY_GATEWAY_LISTEN` | — | Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on |
-| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) |
+| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) and registering it as the opencode session's remote MCP server (`<url>/mcp`, #670); the sandbox uses the same URL, so it must be reachable from there too |
 
 ### Agent sandbox and egress proxy
 
@@ -129,6 +134,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
 | `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
+| `FABRIKANT_K8S_API_REQUIRED` | `true` | Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, `false` = it logs a warning and starts |
+| `FABRIKANT_K8S_POD_METRICS` | `false` | Kubernetes runtime: sample step-pod CPU/memory from `pods.metrics.k8s.io` (needs the steps chart's `metrics.enabled=true` grant); off preserves the existing behaviour |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_K8S_RUN_JOB_IMAGE` | — | Kubernetes run job: image of the orchestrator container |
 | `FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT` | `default` | Kubernetes run job: ServiceAccount of the orchestrator pod |
@@ -390,7 +397,7 @@ and both line numbers, so a repeated loop name cannot silently drop the earlier 
 
 1. `FABRIKANT_PROJECTS_PATH` — colon-separated like `PATH` (folders with `*.fabrikant.yaml` or a repo with `.fabrikant/fabrikant.yaml`)
 2. `FABRIKANT_DATA/projects` (without `FABRIKANT_DATA`: `<home>/projects`)
-3. Target repos with `.fabrikant/fabrikant.yaml`, registered via `fabrikant project add <repo-path>` (without `name:` the repo folder applies, without `root:` the repo)
+3. Target repos with `.fabrikant/fabrikant.yaml`, registered via `fabrikant project add <repo-path>` (without `name:` the repo folder applies, without `root:` the repo). `fabrikant project remove <repo-path>` deregisters the repository only: it does not delete the spec, the repository, local git exclude entries, or stored project data (runs, memories, pause state), and specs reachable through another source remain visible.
 4. The bundled examples in `projects/`
 
 **Paths:** a `scripts/...` path that names a helper shipped with the running fabrikant version resolves to the

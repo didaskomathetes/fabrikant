@@ -29,15 +29,18 @@ from .pr_merge_update import _HOST_ERRORS, UPDATE_CHECKS_TIMEOUT_KEY, Emit, _Req
 _MERGE_METHODS = ("squash", "merge", "rebase")
 _MERGE_REFUSED_STATUSES = frozenset({405, 409})  # GitHub: not mergeable or conflict/head changed
 DELETE_BRANCH_KEY = "delete_branch"  # step key: false keeps the work branch after the merge (default true)
-BREAKING_MISMATCH_KEY = "breaking_mismatch"  # step key: breaking mismatch mode (default ask)
+BREAKING_MISMATCH_KEY = "breaking_mismatch"  # step key: breaking mismatch mode (default host, `ask` from 0.6.0)
+#: Merge like ``pr``, but the host builds the squash title and message from its repository setting.
+BREAKING_MISMATCH_HOST = "host"
 BREAKING_MISMATCH_ASK, BREAKING_MISMATCH_PR, BREAKING_MISMATCH_COMMITS, BREAKING_MISMATCH_FAIL = (
     "ask",
     "pr",
     "commits",
     "fail",
 )
-BREAKING_MISMATCH_DEFAULT = BREAKING_MISMATCH_ASK
+BREAKING_MISMATCH_DEFAULT = BREAKING_MISMATCH_HOST
 _BREAKING_MISMATCH_MODES = (
+    BREAKING_MISMATCH_HOST,
     BREAKING_MISMATCH_ASK,
     BREAKING_MISMATCH_PR,
     BREAKING_MISMATCH_COMMITS,
@@ -205,6 +208,10 @@ def _breaking_ask_decision(
     return {"ok": True, "needs_approval": True, "approval": approval, "summary": message}, ""
 
 
+def _mismatch_mode(step: dict) -> str:
+    return str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_DEFAULT).strip().lower()
+
+
 def _breaking_check(
     provider: Provider,
     repo: str,
@@ -239,7 +246,7 @@ def _breaking_check(
     note(t("steps.pr_merge.breaking_pr_marked") if pr_info.breaks else t("steps.pr_merge.breaking_pr_unmarked"))
     if not found or pr_info.breaks:
         return None, pr.title, pr.body, report, ""
-    mode = str(step.get(BREAKING_MISMATCH_KEY) or BREAKING_MISMATCH_DEFAULT).strip().lower()
+    mode = _mismatch_mode(step)
     if mode == BREAKING_MISMATCH_FAIL:
         message = t("steps.pr_merge.breaking_mismatch_fail", commits=listing)
         note(message)
@@ -253,7 +260,7 @@ def _breaking_check(
     if mode == BREAKING_MISMATCH_ASK:
         result, summary_note = _breaking_ask_decision(pr_number, pr, found, ctx, note)
         return result, pr.title, pr.body, report, summary_note
-    note(t("steps.pr_merge.breaking_ignored", commits=listing))
+    note(t("steps.pr_merge.breaking_ignored", mode=mode, commits=listing))
     return None, pr.title, pr.body, report, ""
 
 
@@ -284,6 +291,8 @@ def _direct_squash_text(
     if result is not None:
         result["output"] = report_text
         return result, {}, report_text, unsupported_warned, summary_note
+    if _mismatch_mode(step) == BREAKING_MISMATCH_HOST:
+        return None, {}, report_text, unsupported_warned, summary_note
     if commit_message_supported:
         return None, {"commit_title": title, "commit_message": message}, report_text, unsupported_warned, summary_note
     if not unsupported_warned:

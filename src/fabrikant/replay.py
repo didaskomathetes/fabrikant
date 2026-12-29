@@ -44,6 +44,7 @@ _DERIVED_KEYS = frozenset(
         "run_id",
         "fabrikant_home",
         "fabrikant_scripts",
+        "fabrikant_python",
         "branch",
         "head",
     }
@@ -128,6 +129,7 @@ def replay_run(
         actor=actor,
         held_scope=held_scope,
         claim_held=claim_held,
+        claim=True,
         replay_of=run_id,
     )
     return orig, rec

@@ -28,6 +28,61 @@ One observation per stored step with a recorded, finite, non-negative `duration_
 Answers *which step dominates the cycle time* (e.g. a test step that runs long, a lint step
 that re-runs). Steps without a recorded duration (skipped/waiting) are excluded.
 
+## Live shell-step progress
+
+Opt-in with `FABRIKANT_STEP_PROGRESS_INTERVAL` (default `0`, disabled). While a shell step runs,
+samples every interval update two live gauges (`step.progress` events through the observability
+pipeline, ADR 0088/0091); both series are removed when the step ends. A shell step can also opt into
+a structured test-progress report with `report_log` (`docs/spec-reference.md`): the `step.progress`
+events then additionally carry `tests_started`, `tests_finished`, and the currently running test
+nodeids (`running_tests`/`running_nodeids`), read only from the JSON-lines report file (never from
+console text). Write it with the bundled pytest plugin
+(`pytest -p fabrikant.pytest_plugin --fabrikant-report-log=.fabrikant-session/progress.jsonl`; it
+writes `test_start`/`test_end` lines from the controller, so pytest-xdist workers are not duplicated)
+or use pytest's `--report-log` format. Malformed lines are ignored with a warning; a stale file that
+already exists before the step starts is ignored until rewritten or appended to; exceeding the size
+cap marks the running set unknown (`report_truncated: true`, running lists empty, last counts kept).
+In an effective `sandboxed: true` step the report file lives inside the sandbox, not the host
+worktree: `report_log` is ignored with a warning and no test progress attributes are emitted
+(issue #674).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_step_last_output_age_seconds` | gauge | `project`, `run_id`, `step` | seconds since the last stdout/stderr output of a running shell step |
+| `fabrikant_step_cpu_rate` | gauge | `project`, `run_id`, `step` | CPU seconds per wall second of a running shell step; absent when the CPU source is unknown |
+| `fabrikant_shell_step_timeouts_total` | counter | `project`, `loop`, `step`, `reason` | shell-step timeouts derived from the run store, by reason `deadline` or `idle` (issue #675) |
+
+## Shell-step idle rule (hang detection)
+
+A shell step can set `stale_after` (seconds, off by default). It ends the step as `timeout` with
+`timeout_reason: idle` when its output has been silent and its CPU near idle
+(`FABRIKANT_STEP_IDLE_CPU_THRESHOLD`) for that window; a silent but busy step is not ended. Unknown
+CPU never fires the rule and the run log warns. Before ending, the process group gets SIGTERM and
+`FABRIKANT_STEP_IDLE_GRACE` seconds before SIGKILL. The step keeps its declared `failure_kind` and
+records the last progress sample (`progress`, including still-running test nodeids from `report_log`).
+A normal timeout records `timeout_reason: deadline`. Records without the field stay valid.
+
+**Kubernetes run Jobs (`FABRIKANT_LAUNCHER=k8s-job`):** the interval is forwarded to the run Job pod,
+so the orchestrator samples its shell steps, but the gauges live in the memory of that run Job process.
+`/api/metrics` renders the server process's registry, and `RunLogSink` only persists `log` events, so
+in this execution mode the live per-step gauges are not exposed by the server.
+
+## Step pod resource usage (preview, issue #681)
+
+Optional and off by default: with the steps chart's `metrics.enabled=true` and
+`FABRIKANT_K8S_POD_METRICS=true`, the Kubernetes runtime samples each step pod's CPU and memory from
+`pods.metrics.k8s.io` every 15 seconds and stores peak and average values next to `step_usage` (missing
+samples stay unknown, never zero). CPU seconds are an estimate: the first sample stands for one interval
+at most, so they are too low when the metrics API delivers its first values late. A step that ends before
+the first sample has no values. Fix rounds of a gate count towards the gate's step.
+
+The stored values are exported from `/api/metrics` and summarized in `/api/kpis`:
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_step_cpu_seconds` | gauge | `project`, `loop`, `step`, `step_type` | sampled CPU seconds of stored sandbox steps |
+| `fabrikant_step_memory_peak_bytes` | gauge | `project`, `loop`, `step`, `step_type` | highest sampled memory over the stored runs (a maximum, not a sum) |
+
 ## Fix rounds
 
 Derived from stored extra step records by their stable `kind` (ADR 0097, ADR 0039): one round per

@@ -55,8 +55,11 @@ scope: src/my_import/**, docs/my_import.md
   sandbox image, and downloads work only from hosts on the egress allowlist. Without the sandbox it runs
   on the host with the host environment, but also with no GitHub or GitLab token and no token-file
   variable (not even the project's `github_env_file`); `PATH`, `HOME` and the hosting selection stay
-  available. A command that fails there does not fail the step: the error becomes the progress evidence,
-  and if it stays the same, stall detection blocks the task.
+  available. `verify_host_tokens: true` in the `relay:` block keeps the general tokens and the token-file
+  variables; GitLab role tokens are always removed, and on a GitLab project the GitHub tokens too. The command
+  runs files the agent wrote, so set it only if the command needs the tokens. A command that fails there does
+  not fail the step: the error becomes the progress evidence, and if it stays the same, stall detection blocks
+  the task.
 - **Lint:** fabrikant writes `.fabrikant/relay/<N>/ruff.toml` (`exclude = ["*"]`) so worker scripts and audit
   evidence stay byte-for-byte and don't fail the target repo's ruff check. An existing file is kept.
 - **`scope`**: paths a session may commit in addition to `.fabrikant/relay/<N>/`. Everything else
@@ -144,6 +147,7 @@ relay:
   retry: {max: 3, backoff: [5m, 30m, 2h], "on": [interrupted, transient], max_wait: 24h}  # like run retry (ADR 0036); off by default
   trail_archive: {type: git-ref}  # after audit pass, archive the trail + remove it from the branch (git-ref | local)
   # optional: repo, base, label, dispatch (cron), max_session_minutes, verify_timeout,
+  #           verify_host_tokens: true (only without the sandbox, if verify needs hosting tokens),
   #           audit_timeout, audit: false
 ```
 

@@ -23,17 +23,18 @@ h. only fabrikant's own escalations touch the code host: a question made over th
 
 from __future__ import annotations
 
+import functools
 import re
 
 import pytest
 from helpers import load_script, put_run
 
-from fabrikant import chat, config
+from fabrikant import chat, config, engine
 from fabrikant.cli import _wake_sync
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import human_input, service, store
 from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid
-from fabrikant.engine import RunRefusedError, run_loop
+from fabrikant.engine import RunRefusedError
 from fabrikant.hosting import registry
 from fabrikant.hosting.base import BaseProvider, Comment, Issue, PullRequest, RepoRef
 from fabrikant.runmodel import DecisionStatus
@@ -42,6 +43,7 @@ from fabrikant.specs import load_projects
 from fabrikant.steps import escalation
 
 PROJECT = "hi"
+run_loop = functools.partial(engine.run_loop, claim=True)
 REPO = "o/r"
 OTHER_REPO = "o/other"
 LABEL = "needs human"

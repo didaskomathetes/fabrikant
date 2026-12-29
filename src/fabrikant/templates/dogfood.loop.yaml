@@ -18,7 +18,8 @@ params:
   builder_timeout: 3600  # timeout of the builder agent step, in seconds
   commit_add: [":/"]  # repo root — workdir may be a subpath
   poll: 120  # seconds between two polls of the trigger
-# Default retry policy (ADR 0036 amendment 2026-12-24): a loop or project `retry:` block replaces it.
+# Default retry policy (ADR 0036 amendment 2026-12-24), used only with `template_retry: true` in the project (default
+# from 0.6.0); a loop or project `retry:` block replaces it.
 default_retry:
   max: 1
   backoff: [5m]

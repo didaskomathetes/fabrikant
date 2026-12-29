@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import socket
@@ -12,9 +13,11 @@ from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
+from ..config import GIT_PUSH_MAX_CHARS_ENV, STEP_PROGRESS_INTERVAL_ENV
 from ..decisions.runlink import PUBLIC_URL_ENV
 from ..execution.registry import RUNTIME_VAR
 from ..i18n import t
+from ..memory.gateway import SERVICE_URL_VAR as MEMORY_GATEWAY_URL_VAR
 from ..runrequest import RUN_REQUEST_ENV
 from ..sandbox import (
     CPUS_VAR,
@@ -29,6 +32,8 @@ from ..sandbox import (
     WORK_SIZE_VAR,
 )
 
+log = logging.getLogger(__name__)
+
 NAMESPACE_VAR = "FABRIKANT_K8S_NAMESPACE"
 CONTEXT_VAR = "FABRIKANT_K8S_CONTEXT"
 PROXY_URL_VAR = "FABRIKANT_K8S_PROXY_URL"
@@ -39,6 +44,10 @@ RUNTIME_CLASS_VAR = "FABRIKANT_K8S_RUNTIME_CLASS"
 PULL_POLICY_VAR = "FABRIKANT_K8S_PULL_POLICY"
 ISOLATION_VAR = "FABRIKANT_K8S_NETWORK_ISOLATION"
 GATE_IMAGE_VAR = "FABRIKANT_K8S_GATE_IMAGE"
+API_REQUIRED_VAR = "FABRIKANT_K8S_API_REQUIRED"
+#: Read step-pod CPU/memory from ``pods.metrics.k8s.io`` (needs the steps chart's metrics grant; off by default).
+POD_METRICS_VAR = "FABRIKANT_K8S_POD_METRICS"
+POD_METRICS_VALUES = {"": False, "true": True, "false": False}
 #: The chat egress proxy (ADR 0078 "Chat copilot"): chat execution pods use it instead of the step proxy.
 CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
 #: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
@@ -83,6 +92,7 @@ DEFAULT_RUN_JOB_MEMORY_LIMIT = "1Gi"
 PULL_POLICIES = ("Always", "IfNotPresent", "Never")
 ISOLATION_REQUIRED = "required"
 ISOLATION_OFF = "off"
+API_REQUIRED_VALUES = {"": True, "true": True, "false": False}
 ISOLATION_MODES = (ISOLATION_REQUIRED, ISOLATION_OFF)
 _LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
 #: A namespace name: a DNS-1123 label (lowercase), as the Kubernetes API server requires it.
@@ -108,6 +118,10 @@ def check_profile(profile: str) -> str:
     if profile not in PROFILES:
         raise SettingsError(t("k8s.settings.unknown_profile", profile=profile))
     return profile
+
+
+def _invalid_value(var: str, value: object) -> str:
+    return t("k8s.settings.invalid_value", var=var, value=value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,9 +170,12 @@ class K8sSettings:
     runtime_class: str = ""
     pull_policy: str = DEFAULT_PULL_POLICY
     isolation: str = ISOLATION_REQUIRED  # "off" only for clusters without a policy-enforcing network plugin
+    api_required: bool = True  # an unreachable API ends the server start; False: only a warning
+    pod_metrics: bool = False  # sample step-pod CPU/memory (off by default: existing setups behave as before)
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
     chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
     chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
+    memory_gateway_url: str = ""  # the memory gateway base URL as the engine reaches it
     # Run orchestrator Jobs (ADR 0075 stage 3): rendered from configuration, never secret values.
     run_job_image: str = ""
     run_job_service_account: str = DEFAULT_RUN_JOB_SERVICE_ACCOUNT
@@ -205,29 +222,38 @@ class K8sSettings:
             # No default: two servers sharing a namespace under one name would remove each other's pods.
             raise SettingsError(t("k8s.settings.installation_missing", var=INSTALLATION_VAR))
         if not _LABEL_VALUE_RE.match(installation):
-            raise SettingsError(t("k8s.settings.invalid_value", var=INSTALLATION_VAR, value=installation))
+            raise SettingsError(_invalid_value(INSTALLATION_VAR, installation))
         pull_policy = env.get(PULL_POLICY_VAR, "").strip() or DEFAULT_PULL_POLICY
         if pull_policy not in PULL_POLICIES:
-            raise SettingsError(t("k8s.settings.invalid_value", var=PULL_POLICY_VAR, value=pull_policy))
+            raise SettingsError(_invalid_value(PULL_POLICY_VAR, pull_policy))
         isolation = env.get(ISOLATION_VAR, "").strip().lower() or ISOLATION_REQUIRED
         if isolation not in ISOLATION_MODES:
-            raise SettingsError(t("k8s.settings.invalid_value", var=ISOLATION_VAR, value=isolation))
+            raise SettingsError(_invalid_value(ISOLATION_VAR, isolation))
+        api_required = env.get(API_REQUIRED_VAR, "").strip().lower()
+        if api_required not in API_REQUIRED_VALUES:
+            raise SettingsError(_invalid_value(API_REQUIRED_VAR, api_required))
+        pod_metrics = env.get(POD_METRICS_VAR, "").strip().lower()
+        if pod_metrics not in POD_METRICS_VALUES:
+            raise SettingsError(_invalid_value(POD_METRICS_VAR, pod_metrics))
         proxy_url, gate_image = env.get(PROXY_URL_VAR, "").strip(), env.get(GATE_IMAGE_VAR, "").strip()
         if isolation == ISOLATION_REQUIRED:
             for var, value in ((PROXY_URL_VAR, proxy_url), (GATE_IMAGE_VAR, gate_image)):
                 if not value:
                     raise SettingsError(t("k8s.settings.isolation_needs", var=var, isolation_var=ISOLATION_VAR))
             proxy_address(proxy_url)  # validates the form
-        chat_proxy_url = env.get(CHAT_PROXY_URL_VAR, "").strip()
-        if chat_proxy_url:
-            proxy_address(chat_proxy_url, CHAT_PROXY_URL_VAR)
+        chat_proxy_url = _url_setting(env, CHAT_PROXY_URL_VAR)
+        try:
+            memory_gateway_url = _url_setting(env, MEMORY_GATEWAY_URL_VAR)
+        except SettingsError:
+            log.warning(t("k8s.settings.memory_gateway_invalid", var=MEMORY_GATEWAY_URL_VAR))
+            memory_gateway_url = ""
         pull_secrets = tuple(
             item.strip() for item in env.get(RUN_JOB_IMAGE_PULL_SECRETS_VAR, "").split(",") if item.strip()
         )
         secret_env = _secret_env_refs(env.get(RUN_JOB_SECRET_ENV_VAR, "").strip())
         run_job_namespace = env.get(RUN_JOB_NAMESPACE_VAR, "").strip()
         if run_job_namespace and not _NAMESPACE_RE.match(run_job_namespace):
-            raise SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_NAMESPACE_VAR, value=run_job_namespace))
+            raise SettingsError(_invalid_value(RUN_JOB_NAMESPACE_VAR, run_job_namespace))
         run_job_env = _plain_env(env.get(RUN_JOB_ENV_VAR, "").strip())
         run_job_ca = _ca_cert_ref(env.get(RUN_JOB_CA_VAR, "").strip())
         run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
@@ -235,6 +261,7 @@ class K8sSettings:
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
+            memory_gateway_url=memory_gateway_url,
             run_job_image=env.get(RUN_JOB_IMAGE_VAR, "").strip(),
             run_job_service_account=env.get(RUN_JOB_SERVICE_ACCOUNT_VAR, "").strip() or DEFAULT_RUN_JOB_SERVICE_ACCOUNT,
             run_job_ttl_seconds=_non_negative_int(env, RUN_JOB_TTL_VAR, DEFAULT_RUN_JOB_TTL_SECONDS),
@@ -252,6 +279,8 @@ class K8sSettings:
             run_job_affinity=run_job_affinity,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
+            api_required=API_REQUIRED_VALUES[api_required],
+            pod_metrics=POD_METRICS_VALUES[pod_metrics],
             proxy_url=proxy_url,
             startup_timeout=_positive_int(env, STARTUP_TIMEOUT_VAR, DEFAULT_STARTUP_TIMEOUT_S),
             max_seconds=_positive_int(env, MAX_SECONDS_VAR, DEFAULT_MAX_SECONDS),
@@ -263,18 +292,36 @@ class K8sSettings:
         )
 
     def with_proxy_ip(self) -> K8sSettings:
-        """These settings with the proxy's host name resolved here, where DNS works.
+        """These settings with the proxy's and memory gateway's host names resolved here, where DNS works.
 
-        Execution pods have no DNS (ADR 0075, #115), so they get the proxy as an address. A server in the
-        cluster resolves a Service name; outside the cluster configure the Service's address.
+        Execution pods have no DNS (ADR 0075, #115), so they get the proxy and the memory gateway as an
+        address. A server in the cluster resolves a Service name; outside the cluster configure its address.
+        An invalid or unresolvable memory gateway only loses memory reads (a warning, then empty); the proxies
+        fail closed.
 
         Raises:
-            ProxyTemporarilyUnresolved: the name service failed temporarily.
-            SettingsError: the host name does not resolve."""
-        proxy_url, chat_proxy_url = _with_ip(self.proxy_url), _with_ip(self.chat_proxy_url)
-        if (proxy_url, chat_proxy_url) == (self.proxy_url, self.chat_proxy_url):
+            ProxyTemporarilyUnresolved: the proxy's name service failed temporarily.
+            SettingsError: a proxy host name is invalid or does not resolve."""
+        proxy_url, chat_proxy_url = resolve_url(self.proxy_url), resolve_url(self.chat_proxy_url)
+        memory_gateway_url = self.memory_gateway_url
+        if memory_gateway_url:
+            try:
+                memory_gateway_url = resolve_memory_gateway_url(memory_gateway_url)
+            except SettingsError as e:
+                log.warning(t("k8s.settings.memory_gateway_unavailable", error=e))
+                memory_gateway_url = ""
+        if (proxy_url, chat_proxy_url, memory_gateway_url) == (
+            self.proxy_url,
+            self.chat_proxy_url,
+            self.memory_gateway_url,
+        ):
             return self
-        return replace(self, proxy_url=proxy_url, chat_proxy_url=chat_proxy_url)
+        return replace(
+            self,
+            proxy_url=proxy_url,
+            chat_proxy_url=chat_proxy_url,
+            memory_gateway_url=memory_gateway_url,
+        )
 
     def profile_proxy(self, profile: str) -> str:
         """The proxy URL of an execution of egress ``profile`` (the chat proxy for chat pods).
@@ -284,24 +331,75 @@ class K8sSettings:
         return self.chat_proxy_url if check_profile(profile) == EGRESS_CHAT else self.proxy_url
 
 
-def _with_ip(url: str) -> str:
-    """``url`` with its host resolved here (pods have no DNS); empty stays empty."""
+def resolve_url(url: str, *, var: str = PROXY_URL_VAR) -> str:
+    """``url`` with its host resolved here (pods have no DNS), preserving its path; empty stays empty.
+
+    Raises:
+        ProxyTemporarilyUnresolved: the name service failed temporarily.
+        SettingsError: the URL is invalid or its host does not resolve."""
     if not url:
         return url
-    host, port = proxy_address(url)
+    host, port = proxy_address(url, var)
+    try:
+        ip = _resolve_host(host, port)
+    except OSError as e:
+        raise _resolution_error(e, t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+    return url if ip == host else _with_host(url, ip, port)
+
+
+def resolve_memory_gateway_url(url: str) -> str:
+    """``url`` with its host resolved here (pods have no DNS), preserving its path; empty stays empty.
+
+    Credentials in the URL are dropped: the result goes into the sandbox.
+
+    Raises:
+        ProxyTemporarilyUnresolved: the name service failed temporarily.
+        SettingsError: the URL is invalid or its host does not resolve."""
+    if not url:
+        return url
+    host, port = proxy_address(url, MEMORY_GATEWAY_URL_VAR)
+    try:
+        ip = _resolve_host(host, port)
+    except OSError as e:
+        raise _resolution_error(e, t("k8s.settings.memory_gateway_unresolved", host=host, error=e)) from e
+    return _with_host(url, ip, port)
+
+
+def _resolve_host(host: str, port: int) -> str:
+    """``host`` if it is already an IP address, else the IP address it resolves to here; raises OSError."""
     try:
         ipaddress.ip_address(host)
-        return url
+        return host
     except ValueError:
         pass
     try:
-        ip = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0]
-    except OSError as e:
-        temporary = isinstance(e, socket.gaierror) and e.errno == socket.EAI_AGAIN
-        error_type = ProxyTemporarilyUnresolved if temporary else SettingsError
-        raise error_type(t("k8s.settings.proxy_unresolved", host=host, error=e)) from e
+        return str(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)[0][4][0])
+    except UnicodeError as e:  # IDNA cannot encode the name (an empty or over-long label)
+        raise OSError(str(e)) from e
+
+
+def _resolution_error(error: OSError, message: str) -> SettingsError:
+    """The error a failed resolution raises: temporary ``EAI_AGAIN`` may heal, everything else is permanent."""
+    temporary = isinstance(error, socket.gaierror) and error.errno == socket.EAI_AGAIN
+    return (ProxyTemporarilyUnresolved if temporary else SettingsError)(message)
+
+
+def _with_host(url: str, ip: str, port: int) -> str:
+    """``url`` with its host and port replaced by the resolved address ``ip`` and ``port``."""
     literal = f"[{ip}]" if ":" in str(ip) else str(ip)
-    return f"http://{literal}:{port}"
+    parts = urlsplit(url)
+    return parts._replace(netloc=f"{literal}:{port}").geturl()
+
+
+def _url_setting(env: Mapping[str, str], var: str) -> str:
+    """Read and strip ``env[var]``; when set, validate that it is an ``http://host:port`` URL.
+
+    Raises:
+        SettingsError: the value is not of that form."""
+    value = env.get(var, "").strip()
+    if value:
+        proxy_address(value, var)
+    return value
 
 
 def _positive_int(env: Mapping[str, str], var: str, default: int) -> int:
@@ -319,9 +417,9 @@ def _int_setting(env: Mapping[str, str], var: str, default: int, *, minimum: int
     try:
         value = int(raw)
     except ValueError:
-        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw)) from None
+        raise SettingsError(_invalid_value(var, raw)) from None
     if value < minimum:
-        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=raw))
+        raise SettingsError(_invalid_value(var, raw))
     return value
 
 
@@ -329,7 +427,7 @@ def _secret_env_refs(raw: str) -> tuple[SecretEnvRef, ...]:
     """Parse ``RUN_JOB_SECRET_ENV_VAR``: JSON list of ``{name, secret, key}`` references."""
     if not raw:
         return ()
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_SECRET_ENV_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_SECRET_ENV_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -356,7 +454,7 @@ def _plain_env(raw: str) -> tuple[PlainEnv, ...]:
     """Parse ``RUN_JOB_ENV_VAR``: JSON list of ``{name, value}`` plain environment variables."""
     if not raw:
         return ()
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_ENV_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_ENV_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -382,7 +480,7 @@ def _ca_cert_ref(raw: str) -> CaCertRef | None:
     """Parse ``RUN_JOB_CA_VAR``: JSON ``{secret, key}`` of the CA certificate Secret; empty: ``None``."""
     if not raw:
         return None
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_CA_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_CA_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -398,7 +496,7 @@ def _run_job_volume(raw: str) -> RunJobVolume | None:
     """Parse ``RUN_JOB_VOLUME_VAR``: JSON ``{claim, mountPath}`` of the mounted data PVC; empty: ``None``."""
     if not raw:
         return None
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_VOLUME_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_VOLUME_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -422,7 +520,7 @@ def _run_job_affinity(raw: str) -> tuple[tuple[str, str], ...]:
     """Parse ``RUN_JOB_AFFINITY_VAR``: JSON label map of the server pod; empty: no affinity."""
     if not raw:
         return ()
-    invalid = SettingsError(t("k8s.settings.invalid_value", var=RUN_JOB_AFFINITY_VAR, value=raw))
+    invalid = SettingsError(_invalid_value(RUN_JOB_AFFINITY_VAR, raw))
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
@@ -459,15 +557,17 @@ RUN_JOB_SANDBOX_VARS = (
     TMP_SIZE_VAR,
 )
 #: Host settings the run Job pod takes over for non-sandbox step behaviour: the public web UI URL for the
-#: notification links an escalation step posts (ADR 0078 decision 5).
-RUN_JOB_SERVER_VARS = (PUBLIC_URL_ENV,)
+#: notification links an escalation step posts (ADR 0078 decision 5), the shell-step progress sampling
+#: interval so a run Job samples like the server does (#673), and the git_push request size cap so the git
+#: step and the pr_review fixer validate against the server's setting (#345).
+RUN_JOB_SERVER_VARS = (PUBLIC_URL_ENV, STEP_PROGRESS_INTERVAL_ENV, GIT_PUSH_MAX_CHARS_ENV)
 
 
 def run_job_env(host: Mapping[str, str] | None = None) -> dict[str, str]:
     """The environment of the run Job pod: the client's variables plus the sandbox settings of the runs
-    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references) and the public UI URL
+    (:data:`RUN_JOB_SANDBOX_VARS` and the image name references) and the server steps' settings
     (:data:`RUN_JOB_SERVER_VARS`): the orchestrator starts the run's executions like the server does, with
-    the same selection and limits."""
+    the same selection, limits and progress sampling."""
     host = os.environ if host is None else host
     env = client_env(host)
     for name in (*RUN_JOB_SANDBOX_VARS, *RUN_JOB_SERVER_VARS):
@@ -533,7 +633,9 @@ class ClientProcessEnv:
 
 
 def proxy_address(url: str, var: str = PROXY_URL_VAR) -> tuple[str, int]:
-    """Host and port of an ``http://host:port`` proxy URL (``var`` names the setting in the error).
+    """Host and port of an ``http://host:port`` proxy URL.
+
+    The error names the setting ``var`` but not the value: a URL may carry credentials.
 
     Raises:
         SettingsError: not of that form."""
@@ -543,5 +645,5 @@ def proxy_address(url: str, var: str = PROXY_URL_VAR) -> tuple[str, int]:
     except ValueError:
         host, port, scheme = None, None, ""
     if scheme != "http" or not host or not port:
-        raise SettingsError(t("k8s.settings.invalid_value", var=var, value=url))
+        raise SettingsError(t("k8s.settings.invalid_url", var=var))
     return host, port

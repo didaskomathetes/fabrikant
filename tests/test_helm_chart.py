@@ -974,3 +974,193 @@ def test_server_network_policy_rejects_invalid_allowed_ports(needs_helm):
     )
     assert result.returncode != 0
     assert "allowedPorts" in result.stderr
+
+
+# ── the memory gateway preview (ADR 0095, #671) ──
+def test_memory_gateway_is_off_by_default(needs_helm):
+    _, _, env = _server(_render())
+    assert "FABRIKANT_MEMORY_GATEWAY_URL" not in env
+    assert "FABRIKANT_MEMORY_GATEWAY_TOKEN" not in env
+    objects = _render_all("--set", "dispatcher.enabled=true")
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert "FABRIKANT_MEMORY_GATEWAY_URL" not in env
+    assert "FABRIKANT_MEMORY_GATEWAY_TOKEN" not in env
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [{"name": "FABRIKANT_HOME", "value": "/data"}]
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"}
+    ]
+
+
+def test_memory_gateway_sets_url_and_token_secret_reference(needs_helm):
+    objects = _render(
+        "--set",
+        K8S + ",memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token",
+    )
+    _, _, env = _server({"Deployment": objects["Deployment"]})
+    assert env["FABRIKANT_MEMORY_GATEWAY_URL"] == "http://steps-fabrikant-steps-memory-gateway.steps.svc:8767"
+    assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+        "secretKeyRef": {"name": "gw-token", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+    }
+    pod = objects["Deployment"]["spec"]["template"]["spec"]
+    assert "gw-token" in json.dumps(pod)
+    assert not any(v == "gw-token" for item in pod["containers"][0]["env"] for v in item.values())
+
+
+def test_memory_gateway_token_can_come_from_existing_secret(needs_helm):
+    objects = _render("--set", K8S + ",existingSecret=env-secret,memoryGateway.enabled=true")
+    _, _, env = _server({"Deployment": objects["Deployment"]})
+    assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+        "secretKeyRef": {"name": "env-secret", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+    }
+
+
+def test_memory_gateway_reaches_the_dispatcher_and_its_run_jobs(needs_helm):
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true," + K8S + ",memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    url = "http://steps-fabrikant-steps-memory-gateway.steps.svc:8767"
+    assert env["FABRIKANT_MEMORY_GATEWAY_URL"] == url
+    assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+        "secretKeyRef": {"name": "gw-token", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+    }
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_ENV"]) == [
+        {"name": "FABRIKANT_HOME", "value": "/data"},
+        {"name": "FABRIKANT_MEMORY_GATEWAY_URL", "value": url},
+    ]
+    assert json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"]) == [
+        {"name": "FABRIKANT_DB_URL", "secret": "fabrikant-postgresql", "key": "url"},
+        {
+            "name": "FABRIKANT_MEMORY_GATEWAY_TOKEN",
+            "secret": "gw-token",
+            "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN",
+        },
+    ]
+    # The token is a Secret reference, never a value in the dispatcher's pod spec.
+    pod = _dispatcher(objects)["spec"]["template"]["spec"]
+    assert "gw-token" in json.dumps(pod)
+    assert not any(v == "gw-token" for item in container["env"] for v in item.values())
+
+
+def test_memory_gateway_dispatcher_uses_the_configured_url_and_token_secret(needs_helm):
+    objects = _render_all(
+        "--set",
+        "dispatcher.enabled=true,memoryGateway.enabled=true,memoryGateway.url=http://gw.example:9000,"
+        "memoryGateway.tokenSecret=gw-token,memoryGateway.tokenKey=token",
+    )
+    [container] = _dispatcher(objects)["spec"]["template"]["spec"]["containers"]
+    env = _env_of(container)
+    assert env["FABRIKANT_MEMORY_GATEWAY_URL"] == "http://gw.example:9000"
+    assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {"secretKeyRef": {"name": "gw-token", "key": "token"}}
+    assert {"name": "FABRIKANT_MEMORY_GATEWAY_URL", "value": "http://gw.example:9000"} in json.loads(
+        env["FABRIKANT_K8S_RUN_JOB_ENV"]
+    )
+    assert {
+        "name": "FABRIKANT_MEMORY_GATEWAY_TOKEN",
+        "secret": "gw-token",
+        "key": "token",
+    } in json.loads(env["FABRIKANT_K8S_RUN_JOB_SECRET_ENV"])
+
+
+def test_memory_gateway_dispatcher_env_cannot_be_overridden(needs_helm):
+    for name in ("FABRIKANT_MEMORY_GATEWAY_URL", "FABRIKANT_MEMORY_GATEWAY_TOKEN"):
+        result = _helm(
+            "template",
+            "fabrikant",
+            str(CHART),
+            "--set",
+            "dispatcher.enabled=true," + K8S + ",memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token",
+            "--set-string",
+            f"env.{name}=x",
+        )
+        assert result.returncode != 0
+        assert "set by the chart" in result.stderr
+
+
+def test_memory_gateway_needs_a_secret_reference(needs_helm):
+    result = _helm("template", "fabrikant", str(CHART), "--set", K8S + ",memoryGateway.enabled=true")
+    assert result.returncode != 0 and "tokenSecret" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://gw.example",
+        "https://gw.example:9000",
+        "gw.example:9000",
+        "http://gw.example:9000/path",
+        "http://user:pw@gw.example:9000",
+    ],
+)
+def test_memory_gateway_url_must_be_http_host_port(needs_helm, url):
+    result = _helm(
+        "template",
+        "fabrikant",
+        str(CHART),
+        "--set",
+        K8S + f",memoryGateway.enabled=true,memoryGateway.url={url},memoryGateway.tokenSecret=gw-token",
+    )
+    assert result.returncode != 0 and "memoryGateway/url" in result.stderr
+
+
+def test_memory_gateway_ignores_undocumented_aliases(needs_helm):
+    """Only the documented keys (`url`, `tokenSecret`, `tokenKey`) are read: aliases neither substitute
+    nor override them."""
+    base = K8S + ",memoryGateway.enabled=true"
+    for alias in ("url", "serverUrl", "serverURL", "fabrikantUrl", "fabrikantURL"):
+        objects = _render(
+            "--set",
+            f"{base},memoryGateway.{alias}=http://alias.example:9000,memoryGateway.tokenSecret=gw-token",
+        )
+        _, _, env = _server({"Deployment": objects["Deployment"]})
+        expected = (
+            "http://alias.example:9000"
+            if alias == "url"
+            else "http://steps-fabrikant-steps-memory-gateway.steps.svc:8767"
+        )
+        assert env["FABRIKANT_MEMORY_GATEWAY_URL"] == expected
+    for alias in ("tokenSecretName", "existingSecret", "secretName", "tokenSecretRef"):
+        result = _helm(
+            "template",
+            "fabrikant",
+            str(CHART),
+            "--set",
+            f"{base},memoryGateway.{alias}=alias-token",
+        )
+        assert result.returncode != 0 and "tokenSecret" in result.stderr
+    for alias in ("tokenSecretKey", "secretKey"):
+        objects = _render(
+            "--set",
+            f"{base},memoryGateway.url=http://gw.example:9000,memoryGateway.tokenSecret=gw-token,"
+            f"memoryGateway.{alias}=alias-key",
+        )
+        _, _, env = _server({"Deployment": objects["Deployment"]})
+        assert env["FABRIKANT_MEMORY_GATEWAY_TOKEN"] == {
+            "secretKeyRef": {"name": "gw-token", "key": "FABRIKANT_MEMORY_GATEWAY_TOKEN"}
+        }
+
+
+def test_memory_gateway_admits_only_the_gateway_in_the_server_network_policy(needs_helm):
+    objects = _render_all(
+        "--set",
+        K8S + ",networkPolicy.enabled=true,networkPolicy.apiServerAddresses={10.0.0.1},"
+        "memoryGateway.enabled=true,memoryGateway.tokenSecret=gw-token",
+    )
+    [policy] = [o for o in objects if o["kind"] == "NetworkPolicy"]
+    spec = policy["spec"]
+    ingress = spec["ingress"]
+    assert ingress[0]["from"] == [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "default"}}}]
+    gateway = {
+        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "steps"}},
+        "podSelector": {
+            "matchLabels": {
+                "fabrikant.dev/installation": "default",
+                "fabrikant.dev/component": "memory-gateway",
+            }
+        },
+    }
+    assert ingress[1] == {"from": [gateway], "ports": [{"protocol": "TCP", "port": 8321}]}
+    assert {"to": [gateway], "ports": [{"protocol": "TCP", "port": 8767}]} in spec["egress"]

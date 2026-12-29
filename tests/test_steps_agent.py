@@ -246,8 +246,8 @@ def test_agent_silent_timeout_emits_zero_byte_liveness(monkeypatch):
     assert "idle_s" not in res and "output_bytes" not in res
 
 
-def test_agent_claude_code_secret_without_auth_mode_fails_before_any_session(monkeypatch):
-    """A direct claude_code password without auth_mode fails as environment before health or a session."""
+def test_agent_claude_code_secret_that_does_not_fit_its_auth_mode_fails_before_any_session(monkeypatch):
+    """It fails as environment before health or a session."""
     from fabrikant.backends.claude_code import ClaudeCodeBackend
 
     called = []
@@ -263,6 +263,7 @@ def test_agent_claude_code_secret_without_auth_mode_fails_before_any_session(mon
             "prompt": "hello",
             "model": "sonnet",
             "password": secret,
+            "auth_mode": "api_key",
             "timeout": 900,
         },
         emits.append,

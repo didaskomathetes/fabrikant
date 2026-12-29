@@ -30,7 +30,7 @@ then `fabrikant validate`.
 | `develop` | issue → PR → cross-model review → merge (dual identity, ADR 0010) | yes (after `human_gate` for critical changes) |
 | `review-pr` | cross-model review of labeled PRs (ADR 0003) | n/a (no merge step) |
 | `docs` | documentation issues → PR | **no** (no merge step; PR creation needs approval) |
-| `hotfix` | fast fix onto a release branch | yes (after a `human_gate` that always pauses, before the merge) |
+| `hotfix` | fast fix onto a release branch | yes (after a `human_gate` that always pauses; `gate_always: false`: only for critical changes) |
 | `dogfood` | minimal self-hosting loop (ADR 0001 on-ramp) | **no** (no merge step; PR creation needs approval) |
 | `escalation` | `needs human` items → a `human_input` request the run waits on (ADR 0059, ADR 0078 stage 2) | n/a |
 | `bugfix-hitm` | bug issue → agreed failing test → root cause → fix → checks → cross-model review → PR, three engineer gates: test, root cause, push (human in the middle) | **no** (no merge step; the engineer approves test, root cause and push) |
@@ -98,7 +98,9 @@ sample parameters and validates the result against the spec schema.
 ## Default retry policy
 
 Bundled templates carry a default run retry policy (ADR 0036, amendment 2026-12-24). A loop that uses a
-bundled template with `use:` gets it automatically, including existing specs:
+bundled template with `use:` gets it when the project sets `template_retry: true`. While the setting is missing,
+nothing is retried and `fabrikant validate` and the server log name the affected loops; from 0.6.0 the default is
+`true`. The policies:
 
 | Template | `max` | `backoff` | `on` | `max_wait` |
 |---|---|---|---|---|
@@ -112,9 +114,9 @@ whole, and a present block counts even with `max: 0`. A loop with any cron trigg
 (neither do its issue/PR triggers); set `retry:` on the loop to retry it. Loops copied from a template, user
 templates shadowing a bundled name, and loops with `insert:` or `steps:` get no default either.
 
-To switch it off, set `retry: {max: 0}` on the loop, or project-wide on `retry:` for all loops without their
-own `retry:` block. Before every attempt the trigger is checked again: changed label conditions dismiss the
-chain, and an issue with unresolved blockers waits (under `skip_blocked: true`) without consuming budget.
+To switch it off for the project, set `template_retry: false`; for one loop, set `retry: {max: 0}` on it.
+Before every attempt the trigger is checked again: changed label conditions dismiss the chain, and an issue with
+unresolved blockers waits (under `skip_blocked: true`) without consuming budget.
 
 ## Parameters
 
@@ -186,6 +188,7 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `commit_add` | `[":/"]` | repo root — workdir can be a subpath |
 | `review_rounds` | `2` | fix rounds after the reviewer requests changes |
 | `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
+| `breaking_mismatch` | `"host"` | a commit marks a breaking change, the PR text does not: host = merge, the host writes the squash text; pr = merge with the PR text; ask = a person decides; commits = mark the merge; fail. `ask` becomes the default in 0.6.0 |
 | `fix_timeout` | `1800` | timeout per fix round of the PR review (builder session), s |
 | `builder_timeout` | `3600` | timeout of the builder agent step, in seconds |
 | `test_timeout` | `1800` | timeout of the test step and of each fix check of the PR review, in seconds |
@@ -266,9 +269,11 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `commit_add` | `[":/"]` | repo root — workdir may be a subpath |
 | `review_rounds` | `1` | fix rounds after the reviewer requests changes |
 | `escalate_on_fix_failure` | `false` | opt-in: a red check after a fix round posts an escalation comment and label on the PR; needs an `escalation` loop for these PRs |
+| `breaking_mismatch` | `"host"` | a commit marks a breaking change, the PR text does not: host = merge, the host writes the squash text; pr = merge with the PR text; ask = a person decides; commits = mark the merge; fail. `ask` becomes the default in 0.6.0 |
 | `fix_timeout` | `900` | timeout per fix round, in seconds |
 | `builder_timeout` | `1800` | timeout of the builder agent step, in seconds |
 | `poll` | `30` | seconds between two polls of the trigger |
+| `gate_always` | `true` | a person approves every merge; false = only critical ones |
 
 ### `review-pr`
 
@@ -284,6 +289,17 @@ Generated from the `params:` block of each bundled template; the comment next to
 | `review_context` | `[{"name": "linked_issues", "cmd": "GH_TOKEN=\"${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}\" python3 \"{fabrikant_scripts}/pr-status.py\" linked-issues {pr_number} --repo \"{repo}\""}, {"name": "quality_report", "cmd": "GH_TOKEN=\"${COPILOT_GITHUB_TOKEN:?COPILOT_GITHUB_TOKEN missing in the run environment}\" python3 \"{fabrikant_scripts}/sonar-pr-fetch.py\" --pr {pr_number} --repo \"{repo}\" --wait 300", "timeout": 360, "trusted": true}, {"name": "adr_index", "file": "docs/adr/README.md"}]` | extra_context of the review step: linked issue + quality report + ADR index |
 | `human_label` | `"needs human"` | do not review escalated PRs (ADR 0059) |
 | `stall_rounds` | `2` | this many changes_requested rounds without a builder commit → escalation `stalled` |
+
+### `self-improve`
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `model` | **required** | analysis model (configuration, ADR 0022) |
+| `backend` | `"claude_code"` | agent backend of the analysis |
+| `runs` | `20` | number of last runs to export |
+| `followups` | `3` | number of earlier suggestion files included for follow-up verdicts |
+| `prompt_file` | `"prompts/self_improve.prompt.md"` | bundled prompt (resolved in the package) |
+| `timeout` | `1800` | timeout of the analysis agent session, in seconds |
 
 <!-- [[[end]]] -->
 
@@ -362,9 +378,12 @@ The work branch starts at `origin/<base>`, so the pull request carries only the 
 runs on.
 
 Hotfixes cut ahead of dependency gates (`skip_blocked: false`). The `human_gate` runs its criticality check and
-uses `always: true`, so a person approves every merge before it happens: a critical change names its reasons in
-the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no second approval
-after the merge.
+always asks (`gate_always`, default `true`), so a person approves every merge before it happens: a critical change
+names its reasons in the request, a non-critical one says the loop always asks. The loop is tier 1, so there is no
+second approval after the merge. For the behaviour of 0.4.x, where only a critical change waits before the merge,
+set `gate_always: false` under `with:` and `tier: 2` on the loop. A loop that set only `gate_always: false` for
+0.4.2 must add `tier: 2`: otherwise nobody approves a non-critical hotfix, and `fabrikant validate` and the server
+log warn about it. An explicit `tier: 1` keeps it that way without the warning.
 
 ### dogfood — the on-ramp for new projects
 

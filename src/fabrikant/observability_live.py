@@ -27,6 +27,7 @@ be added as producers on that pipeline; a shared path that keeps this loop out i
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
@@ -36,9 +37,16 @@ from enum import StrEnum
 from typing import Any
 
 from .config import KILL_SWITCH_ENV
-from .metrics import FABRIKANT_EVENTS_TOTAL, Counter
+from .metrics import (
+    FABRIKANT_EVENTS_TOTAL,
+    STEP_CPU_RATE,
+    STEP_LAST_OUTPUT_AGE_SECONDS,
+    Counter,
+    Gauge,
+)
 from .observability import Event, EventPipeline, EventSink, Level
 from .secrets import redact_cached
+from .step_progress import STEP_PROGRESS_KIND
 
 _logger = logging.getLogger(__name__)
 
@@ -74,6 +82,51 @@ class MetricsSink:
     def handle(self, event: Event) -> None:
         """Increment the counter for the event's kind and level."""
         self._counter.inc(kind=event.kind, level=event.level.value)
+
+
+class StepProgressSink:
+    """Live step-progress series derived from ``step.progress`` events (ADR 0088, issue #673).
+
+    Updates the per-step last-output-age and CPU-rate gauges; other event kinds are ignored. An unknown
+    value (e.g. a runner without a CPU source) removes that series, never recorded as zero. A final
+    event with ``finished: true`` removes both series of the step.
+    """
+
+    def __init__(
+        self,
+        output_age: Gauge = STEP_LAST_OUTPUT_AGE_SECONDS,
+        cpu_rate: Gauge = STEP_CPU_RATE,
+    ):
+        self._output_age = output_age
+        self._cpu_rate = cpu_rate
+
+    def handle(self, event: Event) -> None:
+        """Apply one ``step.progress`` sample to the live gauges."""
+        if event.kind != STEP_PROGRESS_KIND:
+            return
+        labels = {
+            "project": event.correlation.project,
+            "run_id": event.correlation.run_id,
+            "step": event.correlation.step,
+        }
+        if event.attributes.get("finished"):
+            self._output_age.remove(**labels)
+            self._cpu_rate.remove(**labels)
+            return
+        self._apply(self._output_age, event.attributes.get("last_output_age_s"), labels)
+        self._apply(self._cpu_rate, event.attributes.get("cpu_rate"), labels)
+
+    @staticmethod
+    def _apply(gauge: Gauge, raw: Any, labels: dict[str, str]) -> None:
+        value = (
+            float(raw)
+            if isinstance(raw, int | float) and not isinstance(raw, bool) and math.isfinite(raw) and raw >= 0
+            else None
+        )
+        if value is None:
+            gauge.remove(**labels)
+        else:
+            gauge.set(value, **labels)
 
 
 class AlertTailSink:
@@ -275,6 +328,7 @@ class KillSwitch:
 METRICS_SINK = MetricsSink()
 ALERT_TAIL = AlertTailSink()
 LIVE_RUN_VIEW = LiveRunView()
+STEP_PROGRESS_SERIES = StepProgressSink()
 #: Pipeline of the process-log bridge (stdlib warning/error records): store-free redaction, since a
 #: store may log while it opens or migrates (ADR 0091 decision 6).
 PROCESS_PIPELINE = EventPipeline([METRICS_SINK, ALERT_TAIL], redact=redact_cached)
@@ -360,7 +414,7 @@ def kill_switch_from_env(env: Mapping[str, str]) -> OrchestratorKillSwitch | Non
 
 def live_sinks(extra: Iterable[EventSink] = ()) -> list[EventSink]:
     """The process-wide live sinks to register on a run's pipeline (plus ``extra``)."""
-    return [METRICS_SINK, ALERT_TAIL, LIVE_RUN_VIEW, *extra]
+    return [METRICS_SINK, ALERT_TAIL, LIVE_RUN_VIEW, STEP_PROGRESS_SERIES, *extra]
 
 
 #: The orchestrator kill-switch of this process (set by :func:`configure_kill_switch` at server start).

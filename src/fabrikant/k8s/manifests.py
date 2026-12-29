@@ -25,13 +25,14 @@ import re
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from .. import sandbox
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
-from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label
+from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label, step_label
 from .settings import (
     RUN_JOB_IMAGE_VAR,
     K8sSettings,
@@ -50,6 +51,7 @@ LABEL_INSTALLATION = f"{PREFIX}installation"
 LABEL_COMPONENT = f"{PREFIX}component"  # selected by the NetworkPolicies of the chart
 LABEL_SESSION = f"{PREFIX}session"
 LABEL_RUN_ID = f"{PREFIX}run-id"
+LABEL_STEP = f"{PREFIX}step"
 LABEL_RUN_DISPATCH = f"{PREFIX}run-dispatch"
 COMPONENT = "sandbox"
 #: Chat execution pods (ADR 0078 "Chat copilot"): their own NetworkPolicy, only the chat egress proxy.
@@ -97,7 +99,7 @@ RUN_JOB_POD_SECURITY = {
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
 SECRETS_VOLUME_BYTES = 1024 * 1024  # memory-backed: the environment of one execution
-RESOURCE_REQUESTS = {"cpu": "100m", "memory": "128Mi"}
+RESOURCE_REQUESTS = sandbox.RESOURCE_REQUESTS
 CONTAINER_SECURITY = {
     "allowPrivilegeEscalation": False,
     "readOnlyRootFilesystem": True,
@@ -128,13 +130,24 @@ code=$?
 {KILL_LEFTOVERS}
 exit $code
 """
-_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kmgt])b?$", re.IGNORECASE)
+_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kKmMgGtT])([bB])?$")
 
 
 def quantity(docker_size: str) -> str:
-    """Docker size (``4g``, ``512m``) as a Kubernetes quantity (``4Gi``); other values unchanged."""
+    """Docker size (``4g``, ``512m``) as a Kubernetes quantity (``4Gi``); other values unchanged.
+
+    Only Docker forms are rewritten: lowercase bare suffixes (``4g``) and any form with a byte
+    suffix (``2GB``, ``500MB``) are binary. An uppercase bare suffix (``500M``, ``2G``) is
+    Kubernetes decimal SI and passes through, matching ``_memory_bytes``' decimal parsing —
+    except bare ``K``, which Kubernetes does not accept (decimal kilo is lowercase ``k``),
+    so it is lowered to ``k``."""
     m = _DOCKER_SIZE_RE.match(docker_size.strip())
-    return f"{m.group(1)}{m.group(2).upper()}i" if m else docker_size.strip()
+    if m:
+        if m[3] or m[2].islower():
+            return f"{m[1]}{m[2].upper()}i"
+        if m[2] == "K":
+            return f"{m[1]}k"
+    return docker_size.strip()
 
 
 def component(profile: str) -> str:
@@ -145,13 +158,17 @@ def component(profile: str) -> str:
     return CHAT_COMPONENT if check_profile(profile) == sandbox.EGRESS_CHAT else COMPONENT
 
 
-def labels(settings: K8sSettings, session_id: str | None = None, profile: str = "", run_id: str = "") -> dict[str, str]:
+def labels(
+    settings: K8sSettings, session_id: str | None = None, profile: str = "", run_id: str = "", step_name: str = ""
+) -> dict[str, str]:
     """Labels of execution pods; with ``session_id`` those of one execution, with ``run_id`` the run's pods."""
     out = {LABEL_INSTALLATION: settings.installation, LABEL_COMPONENT: component(profile)}
     if session_id is not None:
         out[LABEL_SESSION] = session_label(session_id)
     if run_id:
         out[LABEL_RUN_ID] = run_label(run_id)
+    if step_name:
+        out[LABEL_STEP] = step_label(step_name)
     return out
 
 
@@ -191,10 +208,15 @@ def container_env(settings: K8sSettings, profile: str = "") -> dict[str, str]:
     the one of the execution's egress profile."""
     env = dict(sandbox.SANDBOX_ENV_OVERRIDES)
     if proxy_url := settings.profile_proxy(profile):
+        no_proxy = sandbox.NO_PROXY_HOSTS
+        if settings.memory_gateway_url:
+            gateway_host = urlsplit(settings.memory_gateway_url).hostname
+            if gateway_host and gateway_host not in no_proxy.split(","):
+                no_proxy = f"{no_proxy},{gateway_host}"
         for name, value in (
             ("HTTP_PROXY", proxy_url),
             ("HTTPS_PROXY", proxy_url),
-            ("NO_PROXY", sandbox.NO_PROXY_HOSTS),
+            ("NO_PROXY", no_proxy),
         ):
             env[name] = value
             env[name.lower()] = value
@@ -435,6 +457,10 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         **helpers,
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
+    requests = {
+        "cpu": req.cpu_request or RESOURCE_REQUESTS["cpu"],
+        "memory": quantity(req.memory_request or RESOURCE_REQUESTS["memory"]),
+    }
     container: dict[str, Any] = {
         "name": CONTAINER,
         "image": req.image,
@@ -442,7 +468,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "command": ["sh", "-c", HOLD_SCRIPT],
         "workingDir": sandbox.WORK_DIR,
         "env": [{"name": k, "value": v} for k, v in container_env(settings, req.profile).items()],
-        "resources": {"requests": RESOURCE_REQUESTS, "limits": limits},
+        "resources": {"requests": requests, "limits": limits},
         "securityContext": CONTAINER_SECURITY,
         "volumeMounts": [{"name": vol, "mountPath": path} for vol, path in mounts.items()],
     }
@@ -471,7 +497,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "kind": "Pod",
         "metadata": {
             "name": pod_name(req.session_id),
-            "labels": labels(settings, req.session_id, req.profile, run_id=req.run_id),
+            "labels": labels(settings, req.session_id, req.profile, run_id=req.run_id, step_name=req.step_name),
         },
         "spec": spec,
     }
