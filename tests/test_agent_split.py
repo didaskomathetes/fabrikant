@@ -78,7 +78,7 @@ def test_github_identity_uses_patched_oneshot_and_github_env(monkeypatch):
             self.retry_rejected_result = True
 
     monkeypatch.setattr(agent, "OneShotCliBackend", FakeOneShot)
-    monkeypatch.setattr(agent, "github_env", lambda role: {"GH_TOKEN": role})
+    monkeypatch.setattr(agent, "identity_env", lambda role: {"GH_TOKEN": role})
     be = FakeOneShot()
     assert agent_session._apply_github_identity(cast(Any, be), {"github_identity": "dev"}) is None
     assert be.extra_env == {"GH_TOKEN": "dev"}

@@ -3,7 +3,6 @@ queued/paused entry points, agent cancellation, CLI, and no retry/alert."""
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from datetime import datetime
@@ -11,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from helpers import put_run, stored_run
+from helpers import ProcessTreeProbe, put_run, stored_run
 from test_engine_worktree import _setup
 
 from fabrikant import cancellation, cli, dashboard, engine, kpis, procs, retry_chains
@@ -21,7 +20,7 @@ from fabrikant.hosting import PullRequest, RequiredChecks
 from fabrikant.launcher import InProcessLauncher
 from fabrikant.retry import RetryPolicy
 from fabrikant.runmodel import DecisionStatus, FailureKind, Run, RunStatus
-from fabrikant.runstore import STORE, RunStoreError
+from fabrikant.runstore import STORE, RunStoreError, sql_store
 from fabrikant.steps import agent as agent_step
 from fabrikant.steps import notify as notify_step
 from fabrikant.steps import pr_merge as pr_merge_step
@@ -84,40 +83,26 @@ def test_cancel_token_throttles_store_polling(monkeypatch):
     orig = cancellation.STORE.get_record
     proxy = SimpleNamespace(get_record=lambda *a, **k: calls.append(a) or orig(*a, **k))
     monkeypatch.setattr(cancellation, "STORE", proxy)
+    clock = [1000.0]  # a slow store lookup must not use up the interval
+    monkeypatch.setattr(cancellation, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     assert token.check() is False
+    clock[0] += cancellation.POLL_INTERVAL_S * 0.9
     assert token.check() is False  # inside POLL_INTERVAL_S: no second lookup
     assert len(calls) == 1
     assert token.check(force=True) is False
     assert len(calls) == 2
+    clock[0] += cancellation.POLL_INTERVAL_S
+    assert token.check() is False  # interval over: reads the store again
+    assert len(calls) == 3
 
 
 # ---------------------------------------------------------------- processes / sandbox
 def test_run_group_cancel_kills_process_group(tmp_path):
-    pid_file = tmp_path / "child.pid"
-    cmd = ["sh", "-c", f"sleep 30 & echo $! > {pid_file}; wait"]
-    cancel_flag = threading.Event()
-
-    def cancel():
-        if pid_file.exists():
-            cancel_flag.set()
-            return True
-        return False
-
-    started = time.monotonic()
-    with pytest.raises(cancellation.RunCanceled):
-        procs.run_group(cmd, timeout=20, cancel=cancel)
-    assert time.monotonic() - started < 5
-    child = int(pid_file.read_text().strip())
-
-    def alive() -> bool:
-        try:
-            os.kill(child, 0)
-        except ProcessLookupError:
-            return False
-        return True
-
-    # The whole process group is dead and reaped (no sleep 30 left behind).
-    assert _wait(lambda: not alive(), timeout=2.0), "child process still alive after cancellation"
+    with ProcessTreeProbe(tmp_path) as probe:
+        with pytest.raises(cancellation.RunCanceled):
+            procs.run_group(probe.command, timeout=20, cancel=lambda: probe.started)
+        probe.assert_killed("cancel")
+    assert not procs._live
 
 
 def test_engine_between_steps_books_canceled_with_audit_fields(runs_dir, projects_dir, tmp_path, monkeypatch):
@@ -570,7 +555,7 @@ def test_runstore_cancel_ops_reject_corrupt_status(runs_dir, monkeypatch):
     def fake_modify(self, project, run_id, mutate):
         return mutate({"id": run_id, "project": project, "status": "weird"})
 
-    monkeypatch.setattr(type(STORE.backend()), "_modify", fake_modify)
+    monkeypatch.setattr(type(sql_store()), "_modify", fake_modify)
     with pytest.raises(RunStoreError, match="corrupt run record"):
         STORE.request_cancel("p", "r1", actor="ann")
     with pytest.raises(RunStoreError, match="corrupt run record"):

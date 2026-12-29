@@ -147,7 +147,7 @@ def test_rejection_with_github_identity_is_not_restarted(pr_repo, monkeypatch):
     """#595: with a GitHub identity the agent pushes and replies itself — a rejected result fails the step
     as an `outcome` instead of restarting a session that would repeat those effects."""
     _configure_host_exchange(monkeypatch)
-    monkeypatch.setattr(agent_step, "github_env", lambda role: {"GH_TOKEN": ""})
+    monkeypatch.setattr(agent_step, "identity_env", lambda role: {"GH_TOKEN": ""})
     be = _CheckoutBackend(pr_repo)
     assert agent_step._apply_github_identity(cast(AgentBackend, be), {"github_identity": "dev"}) is None
     assert be.retry_rejected_result is False

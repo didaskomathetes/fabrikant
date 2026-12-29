@@ -19,6 +19,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any, cast
@@ -38,7 +39,9 @@ from websocket import ABNF  # noqa: E402
 from fabrikant import gitops, sandbox, token_refresh  # noqa: E402
 from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend  # noqa: E402
 from fabrikant.execution import registry as runtime_registry  # noqa: E402
-from fabrikant.execution.port import EX_UNAVAILABLE  # noqa: E402
+from fabrikant.execution.port import EX_UNAVAILABLE, NOT_STARTED_FILE  # noqa: E402
+from fabrikant.hosting import spec_context  # noqa: E402
+from fabrikant.i18n import t  # noqa: E402
 from fabrikant.k8s import client, cluster, manifests, runtime  # noqa: E402
 from fabrikant.k8s.request import PodRequest, pod_name, run_label, session_label  # noqa: E402
 from fabrikant.k8s.settings import (  # noqa: E402
@@ -171,12 +174,22 @@ def test_request_round_trips_and_names_are_dns_safe():
 
 
 def test_quantity_and_ids():
-    assert [manifests.quantity(v) for v in ("4g", "512m", "2048k", "4Gi", "100")] == [
+    assert [
+        manifests.quantity(v)
+        for v in ("4g", "512m", "2048k", "4Gi", "100", "500M", "2G", "2GB", "500MB", "4KB", "4K", "4k")
+    ] == [
         "4Gi",
         "512Mi",
         "2048Ki",
         "4Gi",
         "100",
+        "500M",  # decimal SI passes through unchanged
+        "2G",
+        "2Gi",  # byte-suffixed forms are binary, whatever the case
+        "500Mi",
+        "4Ki",
+        "4k",  # bare K is lowered: Kubernetes has no uppercase-K decimal SI
+        "4Ki",  # lowercase bare k stays the Docker form
     ]
     assert manifests._ids("") == (10001, 10001)
     assert manifests._ids("1000:2000") == (1000, 2000)
@@ -217,6 +230,40 @@ def test_pod_meets_restricted_pss_and_holds_no_secret(tmp_path):
     assert env["HTTPS_PROXY"] == env["https_proxy"] == SETTINGS.proxy_url and env["HOME"] == "/home/agent"
     assert "TOKEN" not in json.dumps(pod)  # only keys travel in the request, and not even those in the pod
     assert pod["metadata"]["labels"] == manifests.labels(SETTINGS, req.session_id)
+
+
+def test_execution_pod_requests_default_and_from_spec():
+    """Requests default to the manifest constant; a spec's cpu_request/memory_request wins."""
+    default = manifests.execution_pod(SETTINGS, _req())["spec"]["containers"][0]["resources"]
+    assert default["requests"] == {"cpu": "100m", "memory": "128Mi"}
+    custom = manifests.execution_pod(SETTINGS, _req(cpu_request="2", memory_request="2Gi"))["spec"]["containers"][0][
+        "resources"
+    ]
+    assert custom["requests"] == {"cpu": "2", "memory": "2Gi"}
+    assert custom["limits"] == {"memory": "4Gi", "cpu": "2"}  # limits untouched
+
+
+def test_spec_requests_reach_the_pod_through_the_client_request(monkeypatch, tmp_path):
+    """The whole path: bound run spec, sandbox config, client argv, pod manifest."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=tmp_path, base="b", ref="refs/x", session_id="s")
+
+    def resources(block: dict) -> dict:
+        with spec_context({"sandbox": block}):
+            cfg = sandbox.SandboxConfig.for_run()
+        argv = runtime.KubernetesRuntime().command(cfg, "s", ["agent"], ex, {})
+        pod = manifests.execution_pod(SETTINGS, PodRequest.from_json(argv[-1]))
+        return pod["spec"]["containers"][0]["resources"]
+
+    assert resources({}) == {
+        "requests": {"cpu": "100m", "memory": "128Mi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
+    assert resources({"cpu_request": "1500m", "memory_request": "3g"}) == {
+        "requests": {"cpu": "1500m", "memory": "3Gi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    }
 
 
 def test_execution_pod_labels_the_run_when_known():
@@ -345,8 +392,10 @@ def test_diagnose_lists_pods_in_the_namespace(monkeypatch):
     assert "403" in (runtime.KubernetesRuntime(SETTINGS).diagnose() or "")
 
 
-def test_diagnose_logs_the_endpoint_first_and_fails_on_timeout(monkeypatch, logs):
+@pytest.mark.parametrize("required", [False, True])
+def test_unreachable_api_at_start_fails_only_when_required(monkeypatch, logs, required):
     monkeypatch.setenv("FABRIKANT_LANG", "en")
+    deleted: list[str] = []
 
     class _Unreachable:
         endpoint = "https://10.96.0.1:443"
@@ -354,14 +403,33 @@ def test_diagnose_logs_the_endpoint_first_and_fails_on_timeout(monkeypatch, logs
         def can_list_pods(self):
             raise MaxRetryError(None, "/api", ConnectTimeoutError(None, "timed out"))  # type: ignore[arg-type]
 
+        def delete_pods(self, selector):
+            deleted.append(selector)
+            return 1
+
     monkeypatch.setattr(runtime, "runtime_api", lambda s: _Unreachable())
-    with pytest.raises(sandbox.SandboxError) as exc:
-        runtime.KubernetesRuntime(SETTINGS).diagnose()
-    text = str(exc.value)
+    rt = runtime.KubernetesRuntime(replace(SETTINGS, api_required=required))
+    if required:
+        with pytest.raises(sandbox.SandboxError) as exc:
+            rt.diagnose()
+        text = str(exc.value)
+    else:
+        text = rt.diagnose() or ""
+        assert rt.sweep() == 0 and deleted == []  # does not wait for the unreachable API a second time
     assert "https://10.96.0.1:443" in text and "ns" in text
     assert "NetworkPolicy" in text and "service account token" in text and "RBAC" in text
     out = logs()
     assert "https://10.96.0.1:443" in out and "ns" in out
+
+
+@pytest.mark.parametrize(("value", "expected"), [("", True), ("true", True), ("False", False)])
+def test_api_required_setting(value, expected):
+    assert K8sSettings.from_env({**_BASE_ENV, "FABRIKANT_K8S_API_REQUIRED": value}).api_required is expected
+
+
+def test_api_required_rejects_other_values():
+    with pytest.raises(SettingsError, match="FABRIKANT_K8S_API_REQUIRED"):
+        K8sSettings.from_env({**_BASE_ENV, "FABRIKANT_K8S_API_REQUIRED": "maybe"})
 
 
 def test_is_unreachable_inspects_the_whole_error_chain():
@@ -561,18 +629,51 @@ def test_a_create_time_not_found_exits_runtime(monkeypatch, capsys):
         MaxRetryError(None, "/api", "Connection refused"),  # type: ignore[arg-type]
     ],
 )
-def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, error):
+def test_an_unreachable_cluster_exits_unavailable(monkeypatch, capsys, tmp_path, error):
     """ADR 0075: an unreachable Kubernetes API fails the step as `transient`, not `environment`."""
     for key, value in _BASE_ENV.items():
         monkeypatch.setenv(key, value)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
 
     def boom(*a):
         raise error
 
     monkeypatch.setattr(client, "execute", boom)
     monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
-    assert client.main([_req().to_json()]) == EX_UNAVAILABLE
-    assert str(error) in capsys.readouterr().err
+    assert client.main([_req(out_dir=str(out_dir)).to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert str(error) in err
+    # no command_started attribute → uncertain counts as started, and no sidecar marker
+    assert not (out_dir.parent / NOT_STARTED_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"), EX_UNAVAILABLE),
+        (socket.gaierror(socket.EAI_NONAME, "Name or service not known"), client.EX_RUNTIME),
+        (OSError("no such host"), client.EX_RUNTIME),
+    ],
+)
+def test_only_a_temporary_dns_failure_of_the_proxy_exits_unavailable(monkeypatch, capsys, tmp_path, error, code):
+    """#1012: EAI_AGAIN may heal; an unknown proxy host stays a configuration error. Same message for both."""
+    env = {**_BASE_ENV, "FABRIKANT_K8S_PROXY_URL": "http://egress.steps.svc:8888"}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    def unresolvable(*a, **kw):
+        raise error
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    assert client.main([_req(out_dir=str(out_dir)).to_json()]) == code
+    message = t("k8s.settings.proxy_unresolved", host="egress.steps.svc", error=error)
+    assert capsys.readouterr().err == f"fabrikant k8s: {message}\n"
+    marker = out_dir.parent / NOT_STARTED_FILE
+    assert marker.is_file() is (code == EX_UNAVAILABLE)
 
 
 def test_main_reports_unexpected_client_errors_as_runtime_failure(monkeypatch, capsys):
@@ -621,6 +722,11 @@ def test_build_input_places_files_at_their_pod_paths_and_holds_no_env(tmp_path):
 
 
 # ── exec streams: the real client library against a fake kubelet ──
+# macOS gives a socket pair much smaller kernel buffers than Linux; enough for tests that preload every frame
+# before the client starts reading (a few hundred KiB of websocket frames).
+_SOCKET_BUFFER_BYTES = 1 << 20
+
+
 class _Kubelet:
     """The far end of an exec websocket, on a socket pair: the real ``kubernetes`` and ``websocket`` client
     code reads from it. Frames sent before the client reads are all pending at once, as under fast output
@@ -628,6 +734,9 @@ class _Kubelet:
 
     def __init__(self, monkeypatch) -> None:
         self.far, near = socket.socketpair()
+        for sock in (self.far, near):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _SOCKET_BUFFER_BYTES)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _SOCKET_BUFFER_BYTES)
         ws = websocket.WebSocket(skip_utf8_validation=True)
         ws.sock, ws.connected = near, True
         self._near_copy = near.dup()  # still readable after the client closed its socket
@@ -945,6 +1054,39 @@ def test_pod_termination_names_eviction_reason_and_kubelet_message():
     assert cluster.parse_pod_status(_pod("Failed")).termination() == "phase=Failed"
 
 
+def test_pod_termination_keeps_waiting_after_a_failed_status_read(monkeypatch):
+    """#1098: one failed status read at the moment the connection breaks does not hide a later reason."""
+    pod = _pod("Failed", reason="Evicted")
+    view = cluster.parse_pod_status(pod)
+    calls: list[str] = []
+
+    class _Kube:
+        def pod_status(self, name, **kw):
+            calls.append(name)
+            if len(calls) == 1:
+                raise cluster.ClusterError("connection reset")
+            return view
+
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.001)
+    cause = client._pod_termination(cast(Any, _Kube()), "p", wait_s=0.1)
+    assert cause is not None and "reason=Evicted" in cause
+    assert len(calls) == 2
+
+
+def test_pod_termination_failed_reads_stop_at_the_deadline(monkeypatch):
+    """#1098: repeated status read failures end as unknown reason when the wait limit is reached."""
+    calls: list[str] = []
+
+    class _Kube:
+        def pod_status(self, name, **kw):
+            calls.append(name)
+            raise cluster.ClusterError("connection reset")
+
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.001)
+    assert client._pod_termination(cast(Any, _Kube()), "p", wait_s=0.01) is None
+    assert len(calls) >= 1
+
+
 def test_pod_diagnostics_is_best_effort():
     """A refused pod read degrades to an unavailable line, never raises."""
 
@@ -956,6 +1098,218 @@ def test_pod_diagnostics_is_best_effort():
     assert text.startswith("p:") and "pod status unavailable" in text and "403" in text
 
 
+class _FakeExec:
+    """Minimal exec stream for the cgroup memory.events read."""
+
+    def __init__(self, output: bytes, code: int = 0):
+        self._frames = [(STDOUT_CHANNEL, output)] if output else []
+        self._code, self.open = code, True
+        self.closed = False
+
+    def next(self, timeout):
+        if self._frames:
+            return self._frames.pop(0)
+        self.open = False
+        return None
+
+    def exit_code(self):
+        return self._code
+
+    def close(self):
+        self.closed = True
+
+
+def _diag_cluster(exec_stream=None, *, exec_error=None):
+    """Cluster whose pod read succeeds and whose memory.events exec is scripted."""
+
+    class _Api:
+        def read_namespaced_pod(self, name, namespace, **kw):
+            return _pod("Failed", containers=[_st(manifests.CONTAINER, running=True)])
+
+    kube = _bound(_Api())
+
+    def fake_exec(name, container, command):
+        assert (name, container, command) == ("p", manifests.CONTAINER, ["cat", "/sys/fs/cgroup/memory.events"])
+        if exec_error is not None:
+            raise exec_error
+        return exec_stream
+
+    kube._exec_diagnostics = fake_exec  # type: ignore[method-assign]
+    return kube
+
+
+def test_pod_diagnostics_names_positive_oom_kill():
+    """A CLI-only OOM kill leaves the container running; memory.events names the count."""
+    stream = _FakeExec(b"low 0\nhigh 0\nmax 0\noom 0\noom_kill 3\noom_group_kill 0\n")
+    text = _diag_cluster(stream).pod_diagnostics("p")
+    assert "phase=Failed" in text
+    assert "oom_kill=3: the kernel killed 3 processes in this container for memory" in text
+    assert stream.closed
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [
+        _FakeExec(b"oom_kill 0\n"),
+        _FakeExec(b"oom_kill not-a-number\n"),
+        _FakeExec(b"other 1\n"),
+        _FakeExec(b"oom_kill 2\n", code=1),
+        _FakeExec(b""),
+    ],
+)
+def test_pod_diagnostics_without_positive_oom_kill_leaves_status_unchanged(stream):
+    text = _diag_cluster(stream).pod_diagnostics("p")
+    assert text == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
+
+
+def test_pod_diagnostics_survives_failed_or_hanging_oom_read(monkeypatch):
+    failed = _diag_cluster(exec_error=cluster.ClusterError("no such container")).pod_diagnostics("p")
+    assert failed == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
+
+    class _Hang:
+        def next(self, timeout):
+            time.sleep(0.5)
+            return None
+
+    monkeypatch.setattr(cluster, "DIAGNOSTICS_TIMEOUT_S", 0.05)
+    started = time.monotonic()
+    hanging = _diag_cluster(_Hang()).pod_diagnostics("p")
+    assert time.monotonic() - started < 1.0
+    assert hanging == "p:\nphase=Failed\nsandbox: restartCount=0; state.running"
+
+
+def test_hanging_diagnostics_exec_does_not_break_the_shared_client(monkeypatch, tmp_path):
+    """A diagnostics exec hanging inside stream() must not patch the shared ApiClient or hide the exit code.
+
+    stream() swaps ``ApiClient.call_api`` for the websocket call; a separate client for the diagnostics
+    exec keeps concurrent API calls and the following pod delete working while the handshake is stuck."""
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    shared_call_api, shared_request = object(), object()
+    poison = object()
+
+    class _RawApi:
+        def __init__(self):
+            self.api_client = k8s_client.ApiClient(k8s_client.Configuration(host="https://fake"))
+            self.api_client.call_api = shared_call_api  # type: ignore[method-assign]
+            setattr(self.api_client, "request", shared_request)  # noqa: B010
+            self.deleted: list[str] = []
+
+        def connect_get_namespaced_pod_exec(self):  # used only when a bug shares this client
+            pass
+
+        def create_namespaced_pod(self, namespace, body, **kw):
+            pass
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            return _pod("Failed", containers=[_st(manifests.CONTAINER, running=True)])
+
+        def delete_namespaced_pod(self, name, namespace, **kw):
+            assert self.api_client.call_api is shared_call_api
+            assert getattr(self.api_client, "request", None) is shared_request
+            self.deleted.append(name)
+
+    class _HangingCluster(cluster.Cluster):
+        def pod(self, name, container):
+            return self
+
+        def wait_pod(self, name, decide, timeout, clock=time.monotonic):
+            return True
+
+        def upload(self, source, size, then):
+            source.read()
+
+        def run(self, command, sinks, limit):
+            return 3
+
+        def read_file(self, path, dest, limit):
+            return False
+
+    raw = _RawApi()
+    kube = _HangingCluster(cast(Any, raw), "ns")
+
+    def hanging_stream(api_method, *args, **kwargs):
+        api_client = api_method.__self__.api_client
+        assert api_client is not raw.api_client  # never the shared client
+        original_call = api_client.call_api
+        original_request = getattr(api_client, "request", None)
+        api_client.call_api = poison  # type: ignore[method-assign]
+        if original_request is not None:
+            api_client.request = poison  # type: ignore[method-assign]
+        entered.set()
+        try:
+            release.wait(5)
+        finally:
+            api_client.call_api = original_call  # type: ignore[method-assign]
+            if original_request is not None:
+                setattr(api_client, "request", original_request)  # noqa: B010
+            finished.set()
+        raise RuntimeError("abandoned handshake")
+
+    monkeypatch.setattr(cluster, "stream", hanging_stream)
+    monkeypatch.setattr(cluster, "DIAGNOSTICS_TIMEOUT_S", 0.05)
+
+    # The cancel path: a hanging diagnostics read returns bounded and the shared client still deletes.
+    text = kube.pod_diagnostics("p")
+    assert "phase=Failed" in text and "oom_kill" not in text
+    assert entered.wait(1)
+    kube.delete_pod("p")
+    assert raw.deleted == ["p"]
+    release.set()
+    assert finished.wait(1)
+
+    # The failed-command path: the delete succeeds and the command's exit code is preserved.
+    entered.clear()
+    release.clear()
+    finished.clear()
+    raw.deleted.clear()
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    monkeypatch.setattr(cluster, "cluster_client", lambda settings, tmp: kube)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    code = client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO(), STDERR_CHANNEL: err})
+    assert code == 3
+    assert raw.deleted == [pod_name("claude_code-ABC123")]
+    assert "fabrikant pod diagnostics:" in err.getvalue().decode()
+    assert entered.wait(1)  # the diagnostics exec really was stuck in the handshake
+    release.set()
+    assert finished.wait(1)
+
+
+def test_diagnostics_exec_uses_a_per_thread_connect_timeout(monkeypatch):
+    """The diagnostics websocket gets the fixed timeout only on the diagnostics thread."""
+    seen: list[float | None] = []
+    monkeypatch.setattr(
+        websocket.WebSocket, "connect", lambda self, url, **options: seen.append(options.get("timeout"))
+    )
+    monkeypatch.setattr(cluster, "DIAGNOSTICS_TIMEOUT_S", 0.25)
+    cluster._install_timed_websocket()
+    ws = cluster._TimedWebSocket()
+    ws.connect("ws://example")
+    cluster._EXEC_CONNECT_TIMEOUT_S.seconds = 0.25
+    try:
+        ws.connect("ws://example")
+    finally:
+        cluster._EXEC_CONNECT_TIMEOUT_S.seconds = None
+    assert seen == [None, 0.25]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("oom_kill 0\n", 0),
+        ("oom_kill 7\n", 7),
+        ("oom_kill x\n", None),
+        ("oom_kill 1 2\n", None),
+        ("", None),
+    ],
+)
+def test_parse_oom_kill_count(text, expected):
+    assert cluster._oom_kill_count(text) == expected
+
+
 def test_runtime_diagnostics_reads_the_session_pod(monkeypatch):
     """Server-side cancel path: diagnostics() reads the deterministic session pod
     (status) before stop() deletes it; a dead client yields an empty string."""
@@ -963,6 +1317,10 @@ def test_runtime_diagnostics_reads_the_session_pod(monkeypatch):
     monkeypatch.setattr(runtime, "runtime_api", lambda s: fake)
     text = runtime.KubernetesRuntime(SETTINGS).diagnostics("claude_code-ABC123")
     assert "OOMKilled" in text and "fab-exec" in text
+
+    fake._read_memory_events = lambda name: "oom_kill 4\n"  # type: ignore[method-assign]
+    text = runtime.KubernetesRuntime(SETTINGS).diagnostics("claude_code-ABC123")
+    assert "oom_kill=4: the kernel killed 4 processes" in text
 
     def boom(settings):
         raise RuntimeError("cluster down")
@@ -1143,7 +1501,7 @@ class _FakeCluster(cluster.Cluster):
         self.uploads.append(data)
         self.calls.append(("upload", then))
 
-    def run(self, command, sinks, limit):
+    def run(self, command, sinks, limit, *, timeout=None):
         self.calls.append(("run", command[-1]))
         for ch, data in self.output:
             sinks[ch].write(data)
@@ -1191,6 +1549,14 @@ def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monk
     assert code == 3
     text = err.getvalue().decode()
     assert "fabrikant pod diagnostics:" in text and "OOMKilled" in text and "restartCount=1" in text
+
+    fake_oom = _FakeCluster(b"RESULT", exit_code=3)
+    fake_oom._read_memory_events = lambda name: "oom_kill 2\n"  # type: ignore[method-assign]
+    fake_oom.install(monkeypatch)
+    err_oom = io.BytesIO()
+    assert client.execute(req, SETTINGS, b"", {}, {STDOUT_CHANNEL: io.BytesIO(), STDERR_CHANNEL: err_oom}) == 3
+    text_oom = err_oom.getvalue().decode()
+    assert "oom_kill=2: the kernel killed 2 processes in this container for memory" in text_oom
     kinds = [c[0] for c in fake.calls]
     assert kinds.index("read-pod") < kinds.index("delete") and kinds[-1] == "delete"
 
@@ -1218,6 +1584,123 @@ def test_execute_emits_pod_diagnostics_when_the_run_raises(tmp_path, monkeypatch
     with pytest.raises(cluster.ClusterError, match="stream lost"):
         client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
     assert "OOMKilled" in err.getvalue().decode() and fake.calls[-1][0] == "delete"
+
+
+def test_execute_waits_briefly_for_eviction_status_after_a_lost_exec_session(tmp_path, monkeypatch):
+    """A lost exec session polls the still-Running pod until the kubelet reports Evicted, so the
+    termination reason and EmptyDir message reach both the error and execution_diagnostics."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _LateEvicted(_FakeCluster):
+        def __init__(self):
+            super().__init__(None)
+            self.reads = 0
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            self.reads += 1
+            self.calls.append(("read-pod", name))
+            if self.reads < 3:
+                return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+            pod = _pod("Failed", reason="Evicted")
+            pod.status.message = 'Usage of EmptyDir volume "tmp" exceeds the limit "4Gi"'
+            return pod
+
+    fake = _LateEvicted()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 1.0)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def broken(*args):
+        raise cluster.ClusterExecLost("failed to create exec: ttrpc: closed")
+
+    monkeypatch.setattr(fake, "run", broken)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost) as exc:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
+    assert "Evicted" in str(exc.value) and "EmptyDir" in str(exc.value)
+    text = err.getvalue().decode()
+    assert "fabrikant pod diagnostics:" in text and "reason=Evicted" in text and "EmptyDir" in text
+    assert fake.reads >= 3 and fake.calls[-1][0] == "delete"
+
+
+def test_execute_reports_a_lost_exec_session_with_unknown_reason_when_pod_stays_running(tmp_path, monkeypatch):
+    """The status wait is bounded: a stale Running pod is not polled forever and stays a lost session."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 0.02)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def still_running(name, namespace, **kw):
+        fake.calls.append(("read-pod", name))
+        return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+
+    def broken(*args):
+        raise cluster.ClusterExecLost("failed to create exec: ttrpc: closed")
+
+    monkeypatch.setattr(fake, "read_namespaced_pod", still_running)
+    monkeypatch.setattr(fake, "run", broken)
+    err = io.BytesIO()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost, match="ttrpc: closed"):
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: err})
+    assert sum(1 for kind, _ in fake.calls if kind == "read-pod") >= 2
+    assert "phase=Running" in err.getvalue().decode() and "Evicted" not in err.getvalue().decode()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionResetError("connection reset by peer"),
+        websocket.WebSocketTimeoutException("timed out"),
+        MaxRetryError(None, "/api", "Connection refused"),  # type: ignore[arg-type]
+        cluster.ClusterUnavailable("API server unavailable"),
+    ],
+)
+def test_execute_treats_a_connection_loss_after_start_as_a_lost_exec_session(tmp_path, monkeypatch, error):
+    """#1098: a raw connection error after pod.run started is a lost sandbox; the bounded wait
+    for the pod's terminal status still names its reason (e.g. Evicted)."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    class _LateEvicted(_FakeCluster):
+        def __init__(self):
+            super().__init__(None)
+            self.reads = 0
+
+        def read_namespaced_pod(self, name, namespace, **kw):
+            self.reads += 1
+            self.calls.append(("read-pod", name))
+            if self.reads < 2:
+                return _pod("Running", containers=[_st(manifests.CONTAINER, running=True)])
+            pod = _pod("Failed", reason="Evicted")
+            pod.status.message = 'Usage of EmptyDir volume "tmp" exceeds the limit "4Gi"'
+            return pod
+
+    fake = _LateEvicted()
+    fake.install(monkeypatch)
+    monkeypatch.setattr(client, "POD_STATUS_WAIT_S", 1.0)
+    monkeypatch.setattr(client, "POD_STATUS_POLL_S", 0.01)
+
+    def broken(*args):
+        raise error
+
+    monkeypatch.setattr(fake, "run", broken)
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    with pytest.raises(cluster.ClusterExecLost) as exc:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert "Evicted" in str(exc.value) and "EmptyDir" in str(exc.value)
+    assert exc.value.command_started is True  # type: ignore[attr-defined]
+    assert fake.reads >= 2 and fake.calls[-1][0] == "delete"
 
 
 def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatch, capsys):
@@ -1256,6 +1739,7 @@ def test_execute_reports_evicted_pod_as_runtime_unavailable(tmp_path, monkeypatc
     assert "ClusterExecLost" in err and "Evicted" in err and "EmptyDir" in err
     low = err.lower()
     assert ("exec session" in low or "exec-sitzung" in low) and "runtime" in low
+    assert not (out_dir.parent / NOT_STARTED_FILE).exists()  # a lost exec session certainly started
 
 
 def test_a_gate_refusal_before_start_exits_runtime_not_unavailable(tmp_path, monkeypatch, capsys):
@@ -1370,6 +1854,176 @@ def test_execute_refuses_an_environment_larger_than_the_memory_volume(tmp_path, 
     assert fake.calls == []  # refused before a pod exists
 
 
+def test_execute_annotates_command_started_before_and_after_pod_run(tmp_path, monkeypatch):
+    """#1016: failures before pod.run prove the command never started; a failure during/after it is started."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def upload_fails(*a):
+        raise cluster.ClusterError("input upload refused")
+
+    monkeypatch.setattr(fake, "upload", upload_fails)
+    with pytest.raises(cluster.ClusterError, match="input upload refused") as before:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert before.value.command_started is False  # type: ignore[attr-defined]
+
+    fake2 = _FakeCluster(None)
+    fake2.install(monkeypatch)
+
+    def broken_run(*args):
+        raise cluster.ClusterError("stream lost")
+
+    monkeypatch.setattr(fake2, "run", broken_run)
+    with pytest.raises(cluster.ClusterError, match="stream lost") as after:
+        client.execute(req, SETTINGS, b"", {}, {STDERR_CHANNEL: io.BytesIO()})
+    assert after.value.command_started is True  # type: ignore[attr-defined]
+
+
+def test_execute_annotates_proxy_resolution_failure_as_not_started(monkeypatch):
+    def unresolvable(*a, **kw):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    settings = K8sSettings(namespace="ns", proxy_url="http://egress.steps.svc:8888", gate_image="img@sha256:1")
+    with pytest.raises(SettingsError) as e:
+        client.execute(_req(), settings, b"", {}, {})
+    assert e.value.command_started is False  # type: ignore[attr-defined]
+
+
+def test_main_marks_unavailable_before_execute_as_not_started(monkeypatch, capsys, tmp_path):
+    """#1016: an EX_UNAVAILABLE failure before execute is known not-started; execute never ran."""
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    monkeypatch.setattr(client, "execute", lambda *a: pytest.fail("execute must not run"))
+
+    def boom():
+        raise ConnectionError("stdin read failed")
+
+    monkeypatch.setattr(client, "_read_stdin", boom)
+    assert client.main([_req(out_dir=str(out_dir)).to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert err.startswith("fabrikant k8s:") and "ConnectionError" in err
+    assert (out_dir.parent / NOT_STARTED_FILE).is_file()
+    assert not list(out_dir.iterdir())  # the sidecar stays outside the sandbox-writable output directory
+
+
+def test_main_marks_unavailable_failure_before_pod_run_as_not_started(tmp_path, monkeypatch, capsys):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def wait_lost(*args):
+        raise ConnectionError("api gone while waiting")
+
+    monkeypatch.setattr(fake, "wait_pod", wait_lost)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "fabrikant k8s:" in err and "ConnectionError" in err
+    assert (out_dir.parent / NOT_STARTED_FILE).is_file()
+    assert not any(c[0] == "run" for c in fake.calls)
+
+
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_main_marks_upload_loss_with_terminated_pod_as_not_started(tmp_path, monkeypatch, capsys, fail_on):
+    """#1016: a pod lost during bundle/env upload never ran the command, even once the pod had started."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+    original_upload = fake.upload
+    uploads = 0
+
+    def upload_fails(*args):
+        nonlocal uploads
+        uploads += 1
+        if uploads == fail_on:
+            raise cluster.ClusterError("exec stream closed during upload")
+        return original_upload(*args)
+
+    def gone(name):
+        raise cluster.ClusterNotFound(f"pod {name} was deleted")
+
+    monkeypatch.setattr(fake, "upload", upload_fails)
+    monkeypatch.setattr(fake, "pod_status", gone)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ClusterExecLost" in err and "exec stream closed during upload" in err
+    assert (out_dir.parent / NOT_STARTED_FILE).is_file()
+    assert uploads == fail_on
+    assert not any(c[0] == "run" for c in fake.calls)
+
+
+def test_main_does_not_mark_a_failure_after_pod_run_as_not_started(tmp_path, monkeypatch, capsys):
+    """#1016: once pod.run was entered the status is uncertain/started — no never-started marker."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def run_lost(command, sinks, limit):
+        fake.calls.append(("run", command[-1]))
+        raise ConnectionError("stream dropped after start")
+
+    monkeypatch.setattr(fake, "run", run_lost)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ConnectionError" in err and not (out_dir.parent / NOT_STARTED_FILE).exists()
+    assert any(c[0] == "run" for c in fake.calls)
+
+
+def test_main_reports_a_connection_reset_after_pod_run_as_a_lost_sandbox(tmp_path, monkeypatch, capsys):
+    """#1098: a raw ConnectionResetError from pod.run reaches main as a lost exec session (exit 75)
+    with the marker that marks `sandbox_lost` for the backend, not as a plain unavailable error."""
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"B")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(None)
+    fake.install(monkeypatch)
+
+    def run_lost(command, sinks, limit):
+        fake.calls.append(("run", command[-1]))
+        raise ConnectionResetError("connection reset by peer")
+
+    monkeypatch.setattr(fake, "run", run_lost)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(client.sys, "stdin", NS(isatty=lambda: True))
+    req = _req(in_bundle=str(bundle), out_dir=str(out_dir))
+    assert client.main([req.to_json()]) == EX_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "ClusterExecLost" in err and "ConnectionResetError" in err
+    assert "OOMKilled" in err and fake.calls[-1][0] == "delete"
+    assert not (out_dir.parent / NOT_STARTED_FILE).exists()
+
+
 # ── #573: a fresh GitHub token for `github_identity` runs > 1h (two-phase, simulated rotation) ──
 KEY = gitops.GH_TOKEN_ENV["dev"]
 
@@ -1380,7 +2034,8 @@ class _FakePod:
     def __init__(self, fail: int = 0) -> None:
         self.uploads: list[tuple[str, bytes]] = []
         self.fail = fail
-        self.uploaded = threading.Event()
+        self._lock = threading.Lock()
+        self._token_uploads: dict[bytes, threading.Event] = {}
 
     def upload(self, source, size, then):
         if self.fail:
@@ -1388,11 +2043,24 @@ class _FakePod:
             raise cluster.ClusterError("exec failed")
         data = source.read()
         assert len(data) == size
-        self.uploads.append((then, data))
-        self.uploaded.set()
+        with self._lock:
+            self.uploads.append((then, data))
+            if self._is_token(then):
+                self._token_uploads.setdefault(data, threading.Event()).set()
+
+    @staticmethod
+    def _is_token(then: str) -> bool:
+        return manifests.GH_TOKEN_FILE in then and "bin" not in then
 
     def tokens(self) -> list[bytes]:
-        return [data for then, data in self.uploads if manifests.GH_TOKEN_FILE in then and "bin" not in then]
+        with self._lock:
+            return [data for then, data in self.uploads if self._is_token(then)]
+
+    def wait_for_token(self, token: bytes, timeout: float = 5.0) -> bool:
+        """Wait until ``token`` was uploaded, or ``timeout`` seconds passed."""
+        with self._lock:
+            event = self._token_uploads.setdefault(token, threading.Event())
+        return event.wait(timeout)
 
 
 def _token_file(tmp_path: Path, token: str) -> Path:
@@ -1431,10 +2099,9 @@ def test_the_thread_picks_up_a_rotation_and_survives_failed_refreshes(tmp_path, 
             client._STORE_WRAPPER,
             token_refresh.gh_wrapper_script(manifests.GH_TOKEN_FILE, manifests.GH_BIN_DIR).encode(),
         )
-        pod.uploaded.clear()
         pod.fail = 1
         path.write_text(f"{KEY}=tok-2\n")
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-2")
     finally:
         ref.stop()
     ref.stop()  # idempotent
@@ -1534,13 +2201,107 @@ def test_github_env_names_its_identity_and_the_runtime_carries_the_token_source(
     assert "tok-1" not in " ".join(argv)
 
 
+def test_k8s_runtime_carries_own_identity_not_step_env_override(tmp_path, monkeypatch):
+    from fabrikant.steps import shell as shell_step
+
+    own = _token_file(tmp_path, "tok-own")
+    other = tmp_path / "other.env"
+    other.write_text(f"{KEY}=tok-other\n")
+    monkeypatch.delenv(KEY, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(own))
+    identity = {"GH_TOKEN": "tok-own", "GITHUB_TOKEN": "tok-own", gitops.GH_IDENTITY_VAR: "dev"}
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(identity, forged)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/r", session_id="s")
+    argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+    req = PodRequest.from_json(argv[-1])
+    assert (req.gh_token_file, req.gh_token_key) == (str(own), KEY)
+    assert not {gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(req.env_keys)
+    assert gitops.GH_IDENTITY_VAR in req.env_keys
+
+
+def test_k8s_runtime_without_identity_ignores_step_env_override(tmp_path, monkeypatch):
+    from fabrikant.steps import shell as shell_step
+
+    other = tmp_path / "other.env"
+    other.write_text(f"{KEY}=tok-other\n")
+    forged = {
+        gitops.GH_IDENTITY_VAR: "reviewer",
+        gitops.ENV_FILE_VAR: str(other),
+        gitops.PROJECT_ENV_FILE_VAR: str(other),
+    }
+    env = shell_step.container_env(None, forged)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/r", session_id="s")
+    argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+    req = PodRequest.from_json(argv[-1])
+    assert (req.gh_token_file, req.gh_token_key) == ("", "")
+    assert not {gitops.GH_IDENTITY_VAR, gitops.ENV_FILE_VAR, gitops.PROJECT_ENV_FILE_VAR} & set(req.env_keys)
+
+
+@pytest.mark.parametrize("host", ["github", "gitlab"])
+def test_k8s_identity_delivery_matches_host(tmp_path, monkeypatch, host):
+    """A GitLab project's pod request has no GitHub token source and uploads no wrapper/token."""
+    from fabrikant.steps import shell as shell_step
+
+    tokens = {
+        "GH_TOKEN": "ambient-gh-token-1234",
+        "GITHUB_TOKEN": "ambient-github-dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "ambient-github-reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "ambient-gitlab-general-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "ambient-gitlab-builder-token-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "ambient-gitlab-reviewer-token-1234",
+    }
+    for name, value in tokens.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(gitops.ENV_FILE_VAR, raising=False)
+    monkeypatch.delenv(gitops.PROJECT_ENV_FILE_VAR, raising=False)
+    monkeypatch.setattr(gitops, "_gh_wrapper_dir", lambda role, path: None)
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    source = tmp_path / "fabrikant.env"
+    source.write_text(
+        "GITHUB_TOKEN=project-github-dev-token-1234\nGITHUB_REVIEWER_TOKEN=project-github-review-token-1234\n"
+    )
+    spec = {"hosting": host, "github_env_file": str(source)}
+    ex = sandbox.Exchange(tmpdir=tmp_path / "ex", base="b", ref="refs/r", session_id="s")
+    ex.tmpdir.mkdir()
+    ex.in_bundle.write_bytes(b"B")
+    ex.out_dir.mkdir()
+    with spec_context(spec), gitops.project_github(spec):
+        env = shell_step.container_env(gitops.identity_env("dev"), {})
+        argv = runtime.KubernetesRuntime().command(sandbox.SandboxConfig(image="img"), "s", ["agent"], ex, env)
+        req = PodRequest.from_json(argv[-1])
+        if host == "gitlab":
+            assert (req.gh_token_file, req.gh_token_key) == ("", "")
+        else:
+            assert (req.gh_token_file, req.gh_token_key) == (str(source), KEY)
+        fake = _FakeCluster(b"R")
+        fake.install(monkeypatch)
+        assert client.execute(req, SETTINGS, b"", {}, {1: io.BytesIO()}) == 0
+    uploads = [then for kind, then in fake.calls if kind == "upload"]
+    if host == "gitlab":
+        assert all(manifests.GH_TOKEN_FILE not in then and client._STORE_WRAPPER not in then for then in uploads)
+    else:
+        assert client._STORE_WRAPPER in uploads
+        assert client._STORE_TOKEN in uploads
+
+
 def test_refresher_start_survives_a_failed_initial_upload_and_retries(tmp_path, capsys):
     path = _token_file(tmp_path, "tok-1")
     pod = _FakePod(fail=1)
     ref = _refresher(pod, path, interval=0.01)
     ref.start()
     try:
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-1")
     finally:
         ref.stop()
     assert pod.uploads[0] == (
@@ -1566,9 +2327,85 @@ def test_refresher_survives_an_invalid_utf8_token_file_and_recovers(tmp_path, ca
             )
         ]
         assert "UnicodeDecodeError" in capsys.readouterr().err
-        pod.uploaded.clear()
         path.write_text(f"{KEY}=tok-2\n")
-        assert pod.uploaded.wait(5)
+        assert pod.wait_for_token(b"tok-2")
     finally:
         ref.stop()
     assert pod.tokens() == [b"tok-2"]
+
+
+def test_fake_pod_waits_for_its_token_and_ignores_the_wrapper_upload():
+    pod = _FakePod()
+    pod.upload(io.BytesIO(b"wrapper"), len(b"wrapper"), client._STORE_WRAPPER)
+    assert not pod.wait_for_token(b"tok-1", timeout=0.05)
+    assert pod.tokens() == []
+
+    def upload_later() -> None:
+        time.sleep(0.05)
+        pod.upload(io.BytesIO(b"tok-1"), len(b"tok-1"), client._STORE_TOKEN)
+
+    uploader = threading.Thread(target=upload_later)
+    uploader.start()
+    try:
+        assert pod.wait_for_token(b"tok-1")
+    finally:
+        uploader.join()
+    assert pod.tokens() == [b"tok-1"]
+
+
+def test_stop_agent_signals_the_entrypoint_in_the_pod(monkeypatch):
+    from fabrikant import sandbox as sb
+
+    runs: list[tuple[list[str], int, float | None]] = []
+
+    class _Pod:
+        def run(self, cmd, sinks, limit, *, timeout=None):
+            runs.append((cmd, limit, timeout))
+            return 0
+
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: NS(pod=lambda name, container: _Pod()))
+    runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)
+    assert runs == [(["sh", "-c", sb.STOP_AGENT_SCRIPT], 4096, 5.0)]
+
+
+def test_stop_agent_uses_private_client_and_passes_the_timeout(monkeypatch):
+    """The stop exec never touches the shared cached client and bounds connect and pump by timeout."""
+    shared = k8s_client.ApiClient(k8s_client.Configuration(host="https://fake"))
+    shared.call_api = object()  # type: ignore[method-assign]
+    seen: dict[str, Any] = {}
+    pump_deadlines: list[float | None] = []
+
+    def fake_stream(api_method, name, namespace, **kwargs):
+        seen["client"] = api_method.__self__.api_client
+        seen["connect_timeout"] = getattr(cluster._EXEC_CONNECT_TIMEOUT_S, "seconds", None)
+        return _FakeExec(b"")
+
+    original_pump = cluster._pump
+
+    def fake_pump(resp, handle, deadline=None, wait=cluster.READ_TIMEOUT_S):
+        pump_deadlines.append(deadline)
+        return original_pump(resp, handle, deadline, wait)
+
+    monkeypatch.setattr(cluster, "ExecStream", lambda resp: resp)
+    monkeypatch.setattr(cluster, "stream", fake_stream)
+    monkeypatch.setattr(cluster, "_pump", fake_pump)
+    monkeypatch.setattr(runtime, "runtime_api", lambda s: _bound(NS(api_client=shared), s.namespace))
+
+    before = time.monotonic()
+    runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 1.5)
+    after = time.monotonic()
+    assert seen["client"] is not shared
+    assert seen["connect_timeout"] == 1.5
+    assert getattr(cluster._EXEC_CONNECT_TIMEOUT_S, "seconds", None) is None
+    assert pump_deadlines and pump_deadlines[0] is not None
+    assert before + 1.5 <= pump_deadlines[0] <= after + 1.5
+
+
+def test_stop_agent_failure_raises_sandbox_error(monkeypatch):
+    monkeypatch.setattr(
+        runtime,
+        "runtime_api",
+        lambda s: NS(pod=lambda name, container: NS(run=lambda cmd, sinks, limit, *, timeout=None: 1)),
+    )
+    with pytest.raises(sandbox.SandboxError):
+        runtime.KubernetesRuntime(SETTINGS).stop_agent("s1", 5.0)

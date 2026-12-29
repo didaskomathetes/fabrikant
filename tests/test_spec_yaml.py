@@ -91,6 +91,67 @@ def test_value_tag_key_loads_as_safe_load():
     assert spec_yaml.load_yaml(text) == yaml.safe_load(text) == {"=": 1, "b": 2}
 
 
+@pytest.mark.parametrize("base", [yaml.SafeLoader, getattr(yaml, "CSafeLoader", None)])
+def test_duplicate_key_parity_between_python_and_c_parsers(base, monkeypatch):
+    """The duplicate check, key name and line numbers are identical with both PyYAML parsers."""
+    if base is None:
+        pytest.skip("PyYAML has no C loader")
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    text = "name: p\nroot: .\nname: q\n"
+    with pytest.raises(spec_yaml.DuplicateKeyError) as exc:
+        spec_yaml._parse_with(spec_yaml._strict_loader(base), text)
+    msg = str(exc.value)
+    assert "'name'" in msg
+    assert "line 1" in msg and "line 3" in msg
+
+
+def test_merge_semantics_parity_between_python_and_c_parsers():
+    """Merge keys keep their standard semantics with the C parser too."""
+    c_loader = getattr(yaml, "CSafeLoader", None)
+    if c_loader is None:
+        pytest.skip("PyYAML has no C loader")
+    text = "a: &a\n  x: 1\n  y: 1\nb: &b\n  x: 2\nmerged:\n  <<: [*a, *b]\n"
+    for base in (yaml.SafeLoader, c_loader):
+        data = spec_yaml._parse_with(spec_yaml._strict_loader(base), text)
+        assert data["merged"] == {"x": 1, "y": 1}
+
+
+def test_load_yaml_reuses_parse_and_returns_independent_copies(monkeypatch):
+    """Equal content is parsed once; mutating a returned document never affects later calls."""
+    spec_yaml._parse_yaml.cache_clear()
+    calls = []
+    original = spec_yaml._parse_with
+
+    def spy(loader_type, text):
+        calls.append(text)
+        return original(loader_type, text)
+
+    monkeypatch.setattr(spec_yaml, "_parse_with", spy)
+    text = "a:\n  b: [1, 2]\n  c: keep\n"
+    first = spec_yaml.load_yaml(text)
+    first["a"]["b"].append(3)
+    first["a"]["c"] = "changed"
+    second = spec_yaml.load_yaml(text)
+    assert calls == [text]
+    assert second == {"a": {"b": [1, 2], "c": "keep"}}
+
+
+def test_base_loader_falls_back_to_python_without_c_parser(monkeypatch):
+    monkeypatch.delattr(yaml, "CSafeLoader", raising=False)
+    assert spec_yaml._base_loader() is yaml.SafeLoader
+
+
+def test_load_yaml_cache_is_bounded():
+    """The parse cache keeps only a limited number of entries."""
+    spec_yaml._parse_yaml.cache_clear()
+    for i in range(spec_yaml._YAML_CACHE_SIZE + 3):
+        assert spec_yaml.load_yaml(f"key_{i}: {i}\n") == {f"key_{i}": i}
+    info = spec_yaml._parse_yaml.cache_info()
+    assert info.currsize == spec_yaml._YAML_CACHE_SIZE
+    assert spec_yaml.load_yaml("key_0: 0\n") == {"key_0": 0}  # evicted: parsed again
+    assert spec_yaml._parse_yaml.cache_info().currsize == spec_yaml._YAML_CACHE_SIZE
+
+
 # ---------------------------------------------------------------- spec loading (validate/server/CLI)
 def test_duplicate_loop_name_fails_validation(tmp_path):
     path = _spec_file(

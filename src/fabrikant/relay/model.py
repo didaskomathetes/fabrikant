@@ -337,6 +337,7 @@ class RunOutcome:
     failure_kind: FailureKind | None = None  # ADR 0035; None = `unknown` (legacy / unclassified)
     finished: datetime | None = None
     retry_after: datetime | None = None  # ADR 0035: earliest sensible attempt (only for `transient`)
+    retry_blocked: bool = False  # known class but automatic retries are explicitly blocked
 
 
 def failure_streak(recent: list[RunOutcome], acknowledged: str = "") -> list[RunOutcome]:
@@ -360,6 +361,12 @@ def _retry_decision(streak: list[RunOutcome], policy: RetryPolicy | None, now: d
     last = streak[0]
     kind = last.failure_kind or FailureKind.UNKNOWN
     ack = last.run_id
+    if last.retry_blocked:
+        return Decision(
+            Action.BLOCK,
+            t("relay.model.run_failed_no_automatic_retry", v1=last.run_id, kind=kind),
+            failures_seen=ack,
+        )
     if policy is None or not policy.allows(kind) or last.finished is None:
         # Without an end time no backoff can be computed → treat as not retryable (fail closed).
         return Decision(

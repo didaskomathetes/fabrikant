@@ -15,10 +15,12 @@ from __future__ import annotations
 import shutil
 import subprocess
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from . import agent_state, checkpoint, config, gitops, pauseartifacts, pushtarget, retry_chains, runartifacts
-from .decisions.model import DecisionRequest
+from .approval import ApprovalRequest
+from .decisions.model import DecisionRequest, RequestNotFound
 from .decisions.runlink import run_vars
 from .failures import GitError
 from .gitops import run_worktree_path
@@ -30,6 +32,11 @@ from .runstore import STORE, RunStoreError
 
 if TYPE_CHECKING:
     from .engine import _Run
+
+_MSG_CHECKPOINT_FAILED = "engine.checkpoint_failed"
+_MSG_PAUSE_ARTIFACTS_FAILED = "engine.pause_artifacts_failed"
+_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED = "engine.pause_artifacts_restore_failed"
+_MSG_PAUSE_ARTIFACTS_CLEANUP_FAILED = "engine.pause_artifacts_cleanup_failed"
 
 
 def _eng() -> Any:
@@ -106,7 +113,7 @@ def _save_checkpoint(rn: _Run) -> checkpoint.SaveResult | None:
             STORE.update_fields(rn.project, rn.run_id, fields)
             rn.record.update(fields)
     except Exception as e:  # noqa: BLE001 - best effort: the checkpoint must never fail the run
-        rn.emit(_t("engine.checkpoint_failed", e=e))
+        rn.emit(_t(_MSG_CHECKPOINT_FAILED, e=e))
         return None
     if result.saved:
         rn.emit(_t("engine.checkpoint_saved", sha=result.sha[:10], store=store.name.value))
@@ -130,7 +137,7 @@ def _drop_run_checkpoint(project: str, run_id: str, store: str, emit: Callable[[
     try:
         STORE.update_fields(project, run_id, _CHECKPOINT_CLEARED)
     except RunStoreError as e:
-        emit(_t("engine.checkpoint_failed", e=e))
+        emit(_t(_MSG_CHECKPOINT_FAILED, e=e))
         return False
     emit(_t("engine.checkpoint_dropped", run_id=run_id, store=store))
     return True
@@ -181,7 +188,7 @@ def _record_pause_fields(rn: _Run, store: runartifacts.ArtifactStore, fields: di
         STORE.update_fields(rn.project, rn.run_id, fields)
         rn.record.update(fields)
     except Exception as e:  # noqa: BLE001 - best effort: recording must never fail the run
-        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_FAILED, error=e))
         return False
     return True
 
@@ -193,7 +200,7 @@ def _save_pause_artifacts(rn: _Run) -> bool:
     try:
         store = runartifacts.configured_store()
     except Exception as e:  # noqa: BLE001 - best effort: pause artifacts must never fail the run
-        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_FAILED, error=e))
         return False
     fields: dict[str, str] = {}
     try:
@@ -207,19 +214,42 @@ def _save_pause_artifacts(rn: _Run) -> bool:
                 checkpoints=pauseartifacts.checkpoint_strings(getattr(rn, "ctx", None) or {}),
             ),
             emit=rn.emit,
-            messages=(_t("engine.pause_artifacts_saved"), _t("engine.pause_artifacts_failed")),
+            messages=(_t("engine.pause_artifacts_saved"), _t(_MSG_PAUSE_ARTIFACTS_FAILED)),
             fields=fields,
         )
     except Exception as e:  # noqa: BLE001 - best effort: pause artifacts must never fail the run
-        rn.emit(_t("engine.pause_artifacts_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_FAILED, error=e))
         return False
     recorded = _record_pause_fields(rn, store, fields)
     return saved and recorded
 
 
+def _pushed_workspace_target(rn: _Run) -> tuple[str, str, str] | None:
+    """The approved push whose commit the resumed workspace reconciles to: ``(branch, pushed_sha, run_head)``.
+
+    Only an ``applied`` ``git_push`` request with the pushed SHA in its server-set context qualifies; a rejected,
+    failed or still-pending request changes nothing in the workspace (#339)."""
+    approval = ApprovalRequest.from_dict((getattr(rn, "record", None) or {}).get("approval"))
+    if not approval.decision_request:
+        return None
+    from .decisions import git_push, service
+
+    try:
+        req = service.get(approval.decision_request)
+    except RequestNotFound:
+        return None
+    if req.kind != git_push.KIND or req.status is not DecisionStatus.APPLIED:
+        return None
+    sha = str(req.context.get(git_push.PUSHED_SHA_CONTEXT) or "")
+    branch = str(req.subject.get("branch") or "")
+    if not sha:
+        return None
+    return branch, sha, str(req.context.get("head_sha") or "")
+
+
 def _restore_pause_artifacts(rn: _Run) -> bool:
     """Restore the paused run's workspace and agent state from the run-artifact store (ADR 0075, #141); best
-    effort."""
+    effort. An approved ``git_push`` reconciles the restored workspace to the pushed commit first (#339)."""
     if rn.base is None:
         return False
     record = getattr(rn, "record", None) or {}
@@ -227,38 +257,86 @@ def _restore_pause_artifacts(rn: _Run) -> bool:
         recorded = str(record.get(pauseartifacts.STORE_FIELD) or "")
         store = runartifacts.store_for(recorded) if recorded else runartifacts.configured_store()
     except Exception as e:  # noqa: BLE001 - best effort: restore problems never fail the resume
-        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED, error=e))
         return False
     workspace_digest = str(record.get(pauseartifacts.DIGEST_FIELD) or "")
     agent_digest = str(record.get(pauseartifacts.AGENT_DIGEST_FIELD) or "")
     restored = False
+    target = _pushed_workspace_target(rn)
+    pushed_branch, pushed_sha, run_head = target if target else ("", "", "")
     if _owns_workspace(rn):
         try:
             restored = pauseartifacts.restore_workspace(
-                rn.project, rn.run_id, rn.base, store, expected_digest=workspace_digest, emit=rn.emit
+                rn.project,
+                rn.run_id,
+                rn.base,
+                store,
+                expected_digest=workspace_digest,
+                emit=rn.emit,
+                pushed_sha=pushed_sha,
+                pushed_branch=pushed_branch,
+                run_head=run_head,
             )
+        except pauseartifacts.WorkspaceReconcileError:
+            raise  # a pushed tree mismatch stops the resume; never continue on a stale base
         except Exception as e:  # noqa: BLE001 - best effort: keep the existing worktree if restore fails
-            rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+            rn.emit(_t(_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED, error=e))
+        if target and not restored:
+            pauseartifacts.reconcile_pushed_workspace(
+                rn.project, rn.run_id, rn.base, pushed_branch, pushed_sha, run_head=run_head
+            )
     state = None
     try:
         state = pauseartifacts.load_agent_state(rn.project, rn.run_id, store, expected_digest=agent_digest)
     except Exception as e:  # noqa: BLE001 - best effort: agent state restore never fails the resume
-        rn.emit(_t("engine.pause_artifacts_restore_failed", error=e))
+        rn.emit(_t(_MSG_PAUSE_ARTIFACTS_RESTORE_FAILED, error=e))
     if state is not None:
         rn.agent_sessions = list(state.session_ids)
         rn.restored_checkpoints = pauseartifacts.checkpoint_vars(state.checkpoints)
-    if restored or state is not None:
+    if restored or state is not None or target:
         rn.emit(_t("engine.pause_artifacts_restored", run_id=rn.run_id))
     return restored
 
 
-def _drop_step_artifacts(project: str, run_id: str, emit: Callable[[str], None]) -> None:
-    """Delete the run's step-declared artifacts from the run-artifact store (best effort, at run end).
-
-    ``step-*`` artifacts live only for the run that declared them; deleting them at the end keeps the store from
-    accumulating stale payloads (the full retention policy for other kinds is #493)."""
+def _produced_at(started: str) -> datetime | None:
+    """The producing run's start time as aware UTC; ``None`` when absent or malformed."""
+    raw = started.strip()
+    if not raw:
+        return None
     try:
-        removed = runartifacts.configured_store().delete_prefix(project, run_id, runartifacts.STEP_KIND_PREFIX)
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
+
+
+def _drop_step_artifacts(
+    project: str, run_id: str, emit: Callable[[str], None], branch: str = "", started: str = ""
+) -> None:
+    """Move the run's step-declared artifacts to its branch scope (when bound) and delete the run-scoped copies.
+
+    Promotion is best effort: a failure is logged and the run-scoped copies are still deleted. The run's start
+    time is the producer time, so a late promotion cannot replace a newer producer's entry. ``step-*`` artifacts
+    of a run without a push branch live only for that run (the full retention policy for other kinds is #493)."""
+    try:
+        store = runartifacts.configured_store()
+    except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
+        emit(_t("engine.step_artifacts_cleanup_failed", run_id=run_id, e=e))
+        return
+    if branch:
+        produced_at = _produced_at(started)
+        try:
+            entries = store.list_prefix(project, run_id, runartifacts.STEP_KIND_PREFIX)
+        except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
+            emit(_t("engine.step_artifact_promote_failed", run_id=run_id, kind="*", e=e))
+            entries = []
+        for kind, data in entries:
+            try:
+                store.put_branch(project, branch, kind, data, created_at=produced_at)
+            except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
+                emit(_t("engine.step_artifact_promote_failed", run_id=run_id, kind=kind, e=e))
+    try:
+        removed = store.delete_prefix(project, run_id, runartifacts.STEP_KIND_PREFIX)
     except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
         emit(_t("engine.step_artifacts_cleanup_failed", run_id=run_id, e=e))
         return
@@ -324,7 +402,7 @@ def _drop_pause_artifacts(project: str, run_id: str, record: dict | None, emit: 
         store = runartifacts.store_for(recorded) if recorded else runartifacts.configured_store()
         pauseartifacts.delete_pause_artifacts(project, run_id, store)
     except (OSError, runartifacts.ArtifactError, RunStoreError) as e:
-        emit(_t("engine.pause_artifacts_cleanup_failed", run_id=run_id, e=e))
+        emit(_t(_MSG_PAUSE_ARTIFACTS_CLEANUP_FAILED, run_id=run_id, e=e))
         return
     if current is None or not any(current.get(field) for field in pauseartifacts.ARTIFACT_FIELDS):
         return
@@ -333,7 +411,7 @@ def _drop_pause_artifacts(project: str, run_id: str, record: dict | None, emit: 
         STORE.update_fields(project, run_id, cleared)
         current.update(cleared)
     except RunStoreError as e:
-        emit(_t("engine.pause_artifacts_cleanup_failed", run_id=run_id, e=e))
+        emit(_t(_MSG_PAUSE_ARTIFACTS_CLEANUP_FAILED, run_id=run_id, e=e))
 
 
 def cleanup_rejected_run(
@@ -344,7 +422,9 @@ def cleanup_rejected_run(
 ) -> dict[str, str]:
     """Clean up after reject/cancel of a paused run: artifacts, scratch/workdir, and cleanup errors for the record."""
     errors: dict[str, str] = {}
-    _drop_step_artifacts(project, run_id, emit)
+    branch = str((record or {}).get(pushtarget.PUSH_BRANCH_FIELD) or "")
+    started = str((record or {}).get("started") or "")
+    _drop_step_artifacts(project, run_id, emit, branch=branch, started=started)
     _drop_pause_artifacts(project, run_id, record, emit)
     scratch_error = _eng()._cleanup_scratch(run_id, emit)
     if scratch_error:
@@ -422,11 +502,25 @@ def _release_paused_branch(rn: _Run, pause_saved: bool) -> None:
         rn.emit(_t("engine.pause_branch_release_failed", branch=branch or "-", error=e), Level.WARNING)
 
 
+def _finish_worktree(rn: _Run, paused: bool) -> tuple[dict[str, str], bool]:
+    """Merge the run worktree's agent state and clean it up or save its pause; returns (errors, pause_saved)."""
+    errors: dict[str, str] = {}
+    errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
+    if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
+        errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+    pause_saved = False
+    if paused:
+        # The merge updates the persisted snapshot first: the pause bundle saves state/ with it (issue #50).
+        pause_saved = _eng()._save_pause_artifacts(rn)
+    return errors, pause_saved
+
+
 def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     """Run end or pause: clean up the workdir (ADR 0020/0028).
 
     Scratch workdir: always remove. Run worktree: merge agent state (also on
-    pause), remove except on `needs_approval` (resume keeps using it).
+    pause; before saving the pause artifacts so their snapshot is current),
+    remove except on `needs_approval` (resume keeps using it).
     Merge and cleanup are handled separately; errors land in the record and
     log, the run status stays untouched. On a merge error the worktree
     is kept — it contains the unmerged state. The worktree lease is always
@@ -435,14 +529,12 @@ def _finish_workdir(rn: _Run, *, paused: bool) -> None:
     errors: dict[str, str] = {}
     try:
         pause_saved = False
-        if paused:
-            pause_saved = _eng()._save_pause_artifacts(rn)
         if not rn.worktree:
+            if paused:
+                pause_saved = _eng()._save_pause_artifacts(rn)
             errors["scratch_cleanup_error"] = _eng()._cleanup_scratch(rn.run_id, rn.emit) or ""
         else:
-            errors["state_merge_error"] = _eng()._merge_agent_state(rn) or ""
-            if not paused and not errors["state_merge_error"] and rn.spec.get("repo"):
-                errors["worktree_cleanup_error"] = _eng()._cleanup_worktree(rn.project, rn.run_id, rn.emit) or ""
+            errors, pause_saved = _finish_worktree(rn, paused)
         _release_paused_branch(rn, pause_saved)
     finally:
         # Release the lease only after merge and cleanup: until then the run still works in the worktree.

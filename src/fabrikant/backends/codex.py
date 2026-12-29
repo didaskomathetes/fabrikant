@@ -152,7 +152,9 @@ class CodexBackend(OneShotCliBackend):
         )
 
     def _build_cmd(self) -> list[str]:
-        cmd = ["codex", "exec", "--json", "--sandbox", self.sandbox]
+        # Unattended runs must never pause for approval; from 0.174.0 `codex exec` applies the
+        # configured/default (on-request) policy unless it is set explicitly.
+        cmd = ["codex", "exec", "--json", "-c", 'approval_policy="never"', "--sandbox", self.sandbox]
         if self.model:
             cmd += ["--model", self.model]
         return cmd

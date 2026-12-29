@@ -49,6 +49,12 @@ SESSION_HEADER = "X-Fabrikant-Memory-Session"
 PATH = "/api/memory-gateway"
 SESSIONS_PATH = "/api/sessions"
 MAX_BODY_BYTES = 64 * 1024
+# Fixed English route errors (agent/model inputs never depend on FABRIKANT_LANG).
+UNAUTHORIZED = "the memory gateway's credential is missing or wrong"
+RUN_TOKEN_INVALID = "the run token is unknown, revoked or expired, or its run is no longer running"
+BODY_TOO_LARGE = "the call is larger than {limit} bytes"
+BAD_BODY = "the call must be a JSON object with tool and arguments"
+UNKNOWN_TOOL = "unknown memory tool; offered: {known}"
 #: Opaque session ids have their own prefix so they can never be mistaken for a run token.
 SESSION_PREFIX = "fbk_ses_"
 _SESSION_BYTES = 24
@@ -122,8 +128,21 @@ def _redact(text: str, *secrets_to_hide: str) -> str:
     return text
 
 
-def _service_url() -> str:
+#: Name an agent session knows the gateway's MCP server by (session config and prompt).
+MCP_SERVER_NAME = "fabrikant-memory"
+#: Path of the MCP endpoint on the gateway service.
+SERVICE_MCP_PATH = "/mcp"
+
+
+def service_url() -> str:
+    """Base URL of the gateway service as the engine reaches it ("" when unset)."""
     return os.environ.get(SERVICE_URL_VAR, "").strip().rstrip("/")
+
+
+def mcp_url() -> str:
+    """MCP endpoint URL of the configured gateway service ("" when no service URL is set)."""
+    base = service_url()
+    return f"{base}{SERVICE_MCP_PATH}" if base else ""
 
 
 def _registry_request(url: str, method: str, body: dict[str, Any] | None = None) -> None:
@@ -171,7 +190,7 @@ def session(run_id: str, store: RunMemoryStore | None = None) -> Iterator[str]:
         return
     session_id = SESSION_PREFIX + secrets.token_urlsafe(_SESSION_BYTES)
     nonce = secrets.token_hex(_NONCE_BYTES)
-    gateway_url = _service_url()
+    gateway_url = service_url()
     registered = False
     if gateway_url:
         try:
@@ -216,28 +235,29 @@ def handle(headers: Mapping[str, str], body: bytes, store: RunMemoryStore | None
     """One call of the gateway: ``{"tool": "<name>", "arguments": {...}}`` → ``(status, payload)``.
 
     404 without a configured gateway; 401 for a wrong gateway credential or an invalid run token (unknown, revoked,
-    expired, or its run no longer running); 400 for a malformed body; 404 for a tool not offered."""
+    expired, or its run no longer running); 413 for an oversized body; 400 for a malformed body; 404 for a tool not
+    offered."""
     credential = _credential()
     if not credential:
-        return 404, {"error": t("api.unknown_route")}
+        return 404, {"error": "unknown route"}
     supplied = _header(headers, "Authorization")
     if not hmac.compare_digest(supplied.encode(), f"Bearer {credential}".encode()):
-        return 401, {"error": t("memory_gateway.unauthorized")}
+        return 401, {"error": UNAUTHORIZED}
     store = store or run_memory_store()
     run_id = store.token_run(_header(headers, RUN_TOKEN_HEADER))
     scope = RunScope.for_run(run_id) if run_id else None
     if scope is None:
-        return 401, {"error": t("memory_gateway.run_token_invalid")}
+        return 401, {"error": RUN_TOKEN_INVALID}
     if len(body) > MAX_BODY_BYTES:
-        return 400, {"error": t("memory_gateway.body_too_large", limit=MAX_BODY_BYTES)}
+        return 413, {"error": BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES)}
     try:
         call = json.loads(body or b"{}")
     except (ValueError, RecursionError):
         call = None
     if not isinstance(call, dict) or not isinstance(call.get("arguments", {}), dict):
-        return 400, {"error": t("memory_gateway.bad_body")}
+        return 400, {"error": BAD_BODY}
     tool = TOOLS.get(str(call.get("tool") or ""))
     if tool is None:
-        return 404, {"error": t("memory_gateway.unknown_tool", known=", ".join(sorted(TOOLS)))}
+        return 404, {"error": UNKNOWN_TOOL.format(known=", ".join(sorted(TOOLS)))}
     result = tool(RunMemoryReader(scope, runs=store), call.get("arguments") or {})
     return 200, {"run_id": scope.run_id, "replay": scope.is_replay, "result": result}

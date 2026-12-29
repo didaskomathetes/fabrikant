@@ -35,6 +35,8 @@ from .runstore import STORE, PreconditionError
 
 log = logging.getLogger(__name__)
 
+_MSG_WORKER_START_FAILED = "engine.worker_start_failed"
+
 
 class EnqueueError(RuntimeError):
     """A documented failure while enqueueing a run (e.g. the worker cannot be started).
@@ -326,12 +328,16 @@ def run_request(
     replay_of: str = "",
     lease_token: str = "",
     record_claimed: bool = False,
+    claim_held: bool = False,
+    nested_under: str = "",
 ) -> dict:
     """Execute one run through the launcher's serialized request contract (ADR 0057/0075).
 
     Builds a :class:`RunRequest`, starts it via ``launcher.start`` and waits for the
     outcome; booking and errors stay in the core runner. Callers with a structured
-    claim pass its scope (``held_scope``) so the config-change note is preserved."""
+    claim pass its scope (``held_scope``) and ``claim_held=True`` so no second claim
+    is taken and the config-change note is preserved. ``nested_under`` is only for the
+    deliberate nested ``alert_route`` hotfix start (ADR 0045)."""
     request = RunRequest(
         project=name,
         loop=lname,
@@ -348,6 +354,8 @@ def run_request(
         held_scope=held_scope or "",
         lease_token=lease_token,
         record_claimed=record_claimed,
+        claim_held=claim_held,
+        nested_under=nested_under,
     )
     launcher = _eng()._get_launcher()
     if not (hasattr(launcher, "start") and hasattr(launcher, "wait")):
@@ -372,6 +380,8 @@ def run_request(
                 replay_of=replay_of,
                 lease_token=lease_token,
                 record_claimed=record_claimed,
+                claim_held=claim_held,
+                nested_under=nested_under,
             )
         finally:
             eng._leave_launcher_runner()
@@ -660,6 +670,7 @@ def _execute_claimed_trigger(
             initial_vars=initial_vars,
             run_id=run_id,
             held_scope=claim.scope,
+            claim_held=True,
             actor=actor,
         )
     except Exception as e:
@@ -725,7 +736,7 @@ def _submit_trigger_work(
         # do not suppress the trigger permanently — remove the entry and fail the placeholder.
         _clear_queued_trigger(qkey, finished, done)
         with contextlib.suppress(Exception):
-            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"), clear_trigger=True)
+            _fail_queued_record(name, run_id, _t(_MSG_WORKER_START_FAILED), clear_trigger=True)
         raise
 
 
@@ -894,6 +905,7 @@ def _start_priority_run(
                 initial_vars=initial_vars,
                 run_id=run_id,
                 held_scope=held.scope,
+                claim_held=True,
                 actor=actor,
             )
         except Exception as e:
@@ -902,7 +914,7 @@ def _start_priority_run(
 
     def on_start_error() -> None:
         if queued:
-            _fail_queued_record(name, run_id, _t("engine.worker_start_failed"))
+            _fail_queued_record(name, run_id, _t(_MSG_WORKER_START_FAILED))
 
     def on_queued() -> None:
         nonlocal queued

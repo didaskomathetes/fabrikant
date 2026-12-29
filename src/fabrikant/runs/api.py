@@ -1,7 +1,7 @@
 """Run records: run slots (project and loop max_parallel, dedup, priority), directories, list/get.
 
-Reading goes exclusively through the run store (:data:`fabrikant.runstore.STORE`, ADR 0034, SQL
-only). Run logs go through the run log port (:mod:`fabrikant.runlog`, ADR 0083): files
+Reading goes exclusively through the run store (:data:`fabrikant.runs.store.STORE`, ADR 0034, SQL
+only). Run logs go through the run log port (:mod:`fabrikant.runs.log`, ADR 0083): files
 (``runs/<project>/<id>.log``) by default, the database (``run_log_*`` tables) on Kubernetes."""
 
 from __future__ import annotations
@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypedDict
 
-from . import config, metrics, run_lease, sessionlog
-from .i18n import t
-from .runmodel import APPROVAL_QUEUED_VIEW, Run, RunStatus, StepStatus
-from .runstore import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
-from .steprecords import effective_status, effective_summary
+from .. import config, metrics, sessionlog
+from ..i18n import t
+from ..steprecords import effective_status, effective_summary
+from . import lease as run_lease
+from .model import APPROVAL_QUEUED_VIEW, Run, RunStatus, StepStatus
+from .store import STORE, RecordError, RunStoreError, parse_run, valid_project, valid_run_id
 
 LOCK_KEY_SEP = "::"  # separates project and loop in the scope key; forbidden in names (specs._validate_spec)
 CLAIM_KEY_VAR = "_fabrikant_claim_dedupe_key"
@@ -65,7 +66,7 @@ def lock_key(project: str, loop_name: str) -> str:
     """Scope key for ``project``/``loop_name`` per the current spec state.
 
     Unknown project/loop or broken spec → project scope."""
-    from .specs import load_projects  # local import: specs → branches → … (avoid import cycle)
+    from ..specs import load_projects  # local import: specs → branches → … (avoid import cycle)
 
     spec = load_projects().get(project) or {}
     loop = (spec.get("loops") or {}).get(loop_name) if not spec.get("_error") else None
@@ -97,7 +98,7 @@ class RunClaim:
             _slots_cond.notify_all()
 
 
-log = logging.getLogger(__name__)
+_log = logging.getLogger(__name__)
 # Errors of a run store that a queued (blocking) claim retries; anything else is a bug and propagates.
 _STORE_ERRORS = (OSError, RunStoreError, RecordError, sqlite3.Error)
 
@@ -120,7 +121,7 @@ def max_parallel_for(project: str, spec: dict | None = None) -> int:
     From `max_parallel` of the spec (default `config.DEFAULT_MAX_PARALLEL`). Specs
     without `repo:` work without isolation directly in `root` → fixed 1 (ADR 0028).
     `spec` already loaded → no repeated `load_projects()`."""
-    from .specs import load_projects
+    from ..specs import load_projects
 
     try:
         if spec is None:
@@ -138,13 +139,13 @@ def exclusive_groups(project: str, spec: dict | None = None) -> dict[str, str]:
     issue/PR (e.g. `review-pr` + `pr-reply`: no review of a head that the running fix is about to replace).
     Like the dedup, the check against running runs is process-local; concurrent processes for the same
     project are unsupported (ADR 0028)."""
-    from .specs import load_projects
+    from ..specs import load_projects
 
     try:
         if spec is None:
             spec = load_projects().get(project) or {}
     except (OSError, ValueError) as e:
-        log.warning("%s: spec unreadable, exclusive_group is not enforced for this claim: %s", project, e)
+        _log.warning("%s: spec unreadable, exclusive_group is not enforced for this claim: %s", project, e)
         return {}
     loops = spec.get("loops") or {}
     return {
@@ -158,13 +159,13 @@ def loop_limits(project: str, spec: dict | None = None) -> dict[str, int]:
     """Loop → its own `max_parallel` (loops without one are left out): at most that many runs of the loop at once,
     across all issues/PRs, on top of the project's limit. Applies to every loop of the project, also
     ``worktree: false`` and ``lane: system`` loops. Process-local like the project slots (ADR 0028)."""
-    from .specs import load_projects
+    from ..specs import load_projects
 
     try:
         if spec is None:
             spec = load_projects().get(project) or {}
     except (OSError, ValueError) as e:
-        log.warning("%s: spec unreadable, loop max_parallel is not enforced for this claim: %s", project, e)
+        _log.warning("%s: spec unreadable, loop max_parallel is not enforced for this claim: %s", project, e)
         return {}
     loops = spec.get("loops") or {}
     if not isinstance(loops, dict):
@@ -207,14 +208,19 @@ def claim_item(variables: Mapping | None) -> str:
     return (variables or {}).get(CLAIM_KEY_VAR) or dedupe_key(dict(variables or {}))
 
 
+def _change_priority(scope: str, delta: int) -> None:
+    """Adjust the priority waiters of `scope` (call under `_slots_cond`); removes empty entries."""
+    n = _priority_waiters.get(scope, 0) + delta
+    if n > 0:
+        _priority_waiters[scope] = n
+    else:
+        _priority_waiters.pop(scope, None)
+
+
 def mark_priority_waiter(scope: str, delta: int) -> None:
     """Count priority waiters of a scope (:func:`lock_key`) (+1 when queueing, -1 on abort)."""
     with _slots_cond:
-        n = _priority_waiters.get(scope, 0) + delta
-        if n > 0:
-            _priority_waiters[scope] = n
-        else:
-            _priority_waiters.pop(scope, None)
+        _change_priority(scope, delta)
         _slots_cond.notify_all()
 
 
@@ -255,7 +261,7 @@ class _StoreRetry:
         self.failures += 1
         if not self.blocking or self.failures >= config.CLAIM_STORE_MAX_ATTEMPTS:
             raise error
-        log.warning(t("runs.claim_store_error", project=self.project, e=error))
+        _log.warning(t("runs.claim_store_error", project=self.project, e=error))
         return min(config.CLAIM_STORE_RETRY_SECONDS * 2 ** (self.failures - 1), config.CLAIM_STORE_RETRY_MAX_SECONDS)
 
 
@@ -335,14 +341,107 @@ def _read_resumed(run_id: str, project: str, retry: _StoreRetry) -> dict | None:
             time.sleep(retry.delay(e))
 
 
-def _wait_without_priority(scope: str, seconds: float | None) -> None:
-    """Wait (holding `_slots_cond`) without holding back trigger runs: an approval or a broken store
-    can take long. No notify: no waiter depends on the count, and mutual wake-ups would spin."""
-    _priority_waiters[scope] = _priority_waiters.get(scope, 0) - 1
+class _Uncounted:
+    """Keeps a blocking claim out of the priority count; restores it on exit (balanced on errors).
+
+    Scope changes happen under `_slots_cond`, while the body may sleep or wait without the lock."""
+
+    def __init__(self, scope: str):
+        self.scope, self.active = scope, False
+
+    def __enter__(self) -> _Uncounted:
+        with _slots_cond:
+            self.drop()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        with _slots_cond:
+            self.restore()
+
+    def drop(self) -> None:
+        """Leave the priority count (call under `_slots_cond`); no-op if already out.
+
+        No notify: no waiter depends on the count, and mutual wake-ups would spin."""
+        if not self.active:
+            _change_priority(self.scope, -1)
+            self.active = True
+
+    def restore(self) -> None:
+        """Re-enter the priority count (call under `_slots_cond`); no-op if already counted."""
+        if self.active:
+            _change_priority(self.scope, +1)
+            self.active = False
+
+
+def _await_slot(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
+    """Wait (call under `_slots_cond`) until the claim can be checked. False: a non-blocking claim yields.
+
+    Waiting for a project slot or a busy key is counted, also after a pause was found before;
+    waiting only for the loop's own slot is not (ADR 0028)."""
+    while not (request.is_free() and (request.blocking or not request.must_yield())):
+        if not request.blocking:
+            return False
+        uncounted.restore()
+        if request.waits_for_loop_slot_only():
+            with uncounted:
+                _slots_cond.wait()
+        else:
+            _slots_cond.wait()
+    return True
+
+
+def _prepare_lookup(request: _ClaimRequest, uncounted: _Uncounted, known_pause: bool) -> int | None:
+    """Wait for a ready claim and capture the release sequence for the pause lookup. None: claim yields.
+
+    Leaves the priority count under the same lock before re-reading a known pause (#63)."""
+    with _slots_cond:
+        if not _await_slot(request, uncounted):
+            return None
+        if known_pause:
+            uncounted.drop()
+        return _release_seq
+
+
+def _read_pause(request: _ClaimRequest, retry: _StoreRetry, uncounted: _Uncounted) -> bool | None:
+    """Read whether a paused run holds the item; None: backed off after a store error and retries.
+
+    Only the backoff sleep after a store error is uncounted, and it leaves the count as it found it:
+    an already uncounted claim (re-reading a known pause) stays out, a counted claim is restored afterwards."""
     try:
-        _slots_cond.wait(seconds)
-    finally:
-        _priority_waiters[scope] = _priority_waiters.get(scope, 0) + 1
+        return request.paused_conflict()
+    except _STORE_ERRORS as e:
+        delay = retry.delay(e)  # re-raises for non-blocking claims, which are never counted
+        if uncounted.active:
+            time.sleep(delay)
+        else:
+            with uncounted:
+                time.sleep(delay)
+        return None
+
+
+def _wait_on_pause(request: _ClaimRequest, uncounted: _Uncounted) -> bool:
+    """Wait uncounted on a known pause re-check (ADR 0043); False: a non-blocking claim cannot be granted.
+
+    Stays uncounted after the wait until `_await_slot` or `_take` restores the count. The wait is bounded
+    because a decision (approve/reject) does not notify the condition."""
+    if not request.blocking:
+        return False
+    with _slots_cond:
+        uncounted.drop()
+        _slots_cond.wait(config.PAUSED_GROUP_RECHECK_SECONDS)
+    return True
+
+
+def _reserve(request: _ClaimRequest, seen: int) -> bool | None:
+    """Reserve the claim if still valid (call under `_slots_cond`). None: state changed, retry."""
+    if seen != _release_seq or not request.is_free():
+        return None
+    if not request.blocking and request.must_yield():
+        return False
+    _active_keys.add(request.key)
+    if request.limit is not None:
+        _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
+    return True
 
 
 def _take(request: _ClaimRequest) -> bool:
@@ -350,40 +449,34 @@ def _take(request: _ClaimRequest) -> bool:
 
     The store is read outside the lock, so a slow store does not stall other claims and releases.
     A pause is persisted before its claim is released, so a lookup is still valid if no release
-    happened since it started; otherwise it is repeated."""
+    happened since it started. A blocking claim is out of the priority count only while it waits on
+    or re-reads a known pause (#63), backs off after a store error, or waits for its own loop slot;
+    while it waits for a project slot or a busy key it is counted, also after finding a pause before."""
     retry = _StoreRetry(request.key[0], request.blocking)
-    while True:
-        with _slots_cond:
-            if not (request.is_free() and (request.blocking or not request.must_yield())):
-                if not request.blocking:
-                    return False
-                if request.waits_for_loop_slot_only():
-                    # Released by the loop's own runs (notify on release); other loops' triggers go ahead.
-                    _wait_without_priority(request.scope, None)
-                else:
-                    _slots_cond.wait()
-                continue
-            seen = _release_seq
-        pause_for = 0.0
-        try:
-            held_by_pause = request.paused_conflict()
-        except _STORE_ERRORS as e:
-            held_by_pause, pause_for = True, retry.delay(e)
-        with _slots_cond:
-            if held_by_pause:
-                if not request.blocking:
-                    return False
-                # A decision (approve/reject) does not notify the condition: re-check periodically.
-                _wait_without_priority(request.scope, pause_for or config.PAUSED_GROUP_RECHECK_SECONDS)
-                continue
-            if seen != _release_seq or not request.is_free():
-                continue
-            if not request.blocking and request.must_yield():
+    uncounted = _Uncounted(request.scope)
+    known_pause = False
+    try:
+        while True:
+            seen = _prepare_lookup(request, uncounted, known_pause)
+            if seen is None:
                 return False
-            _active_keys.add(request.key)
-            if request.limit is not None:
-                _slots_used[request.key[0]] = _slots_used.get(request.key[0], 0) + 1
-            return True
+            held = _read_pause(request, retry, uncounted)
+            if held is None:
+                continue
+            if held:
+                known_pause = True
+                if _wait_on_pause(request, uncounted):
+                    continue
+                return False
+            known_pause = False
+            with _slots_cond:
+                uncounted.restore()
+                outcome = _reserve(request, seen)
+            if outcome is not None:
+                return outcome
+    finally:
+        with _slots_cond:
+            uncounted.restore()
 
 
 def claim_run(
@@ -481,7 +574,7 @@ def runs_dir_for(project: str) -> Path:
 def load_runs(project: str | None = None) -> list[Run]:
     """Typed runs of all or one project (unsorted); unloadable records are skipped.
 
-    Read path of the run store (:class:`~fabrikant.runstore.BaseRunStore`); ``project`` is the directory name.
+    Read path of the run store (:class:`~fabrikant.runs.store.BaseRunStore`); ``project`` is the directory name.
     Unloadable
     records (with reason) are provided by ``STORE.load_report()``."""
     return STORE.load_all(project)
@@ -600,7 +693,7 @@ def is_queued_resume(run: Mapping | Run) -> bool:
 
 
 def display_status(run: Mapping) -> str:
-    """Status to show: :data:`~fabrikant.runmodel.APPROVAL_QUEUED_VIEW` for an approved run waiting for a slot,
+    """Status to show: :data:`~fabrikant.runs.model.APPROVAL_QUEUED_VIEW` for an approved run waiting for a slot,
     otherwise the stored status (CLI lists; the web UI mirrors it as ``runStatusKey``)."""
     return APPROVAL_QUEUED_VIEW if is_queued_resume(run) else str(run.get("status") or "")
 
@@ -742,27 +835,27 @@ def reap_orphaned_runs() -> list[str]:
     """Server start: orphaned 'running' records → error (no alert, log only).
 
     A 'running' record is orphaned unless another live process still holds its liveness
-    lease (:mod:`fabrikant.run_lease` — host-local file lease or heartbeat row in the
+    lease (:mod:`fabrikant.runs.lease` — host-local file lease or heartbeat row in the
     shared store, ADR 0075 stage 2 — e.g. a CLI ``fabrikant run`` started before the
     server, or a run whose orchestrator lives on another host sharing only the database);
     such runs are left alone. `needs_approval` stays (paused, resumable).
     Every cleaned-up run updates its retry chain (ADR 0036: the
     restart consumes the attempt, the next one is planned after backoff).
     Returns the cleaned-up run ids."""
-    from . import retry_chains  # local: retry_chains imports get_run from this module
-    from .specs import load_projects
+    from .. import retry_chains  # local: retry_chains imports get_run from this module
+    from ..specs import load_projects
 
     reaped: list[str] = []
     projects: dict[str, dict] | None = None  # load once, only when a run is cleaned up
     try:
         running = STORE.load_records(status=RunStatus.RUNNING)
     except (OSError, RunStoreError) as e:
-        log.warning(t("runs.fabrikant_orphaned_runs_unreadable", e=e))
+        _log.warning(t("runs.fabrikant_orphaned_runs_unreadable", e=e))
         running = []
     for r in running:
         project, run_id = r["project"], r.get("id", "")
         if run_lease.is_held_elsewhere(project, run_id):
-            log.info("run %s is still alive in another process → not reaped", run_id)
+            _log.info("run %s is still alive in another process → not reaped", run_id)
             continue
         # Via the store: precondition `running` — a run that has meanwhile a
         # different status is not overwritten (PreconditionError → skip).
@@ -777,7 +870,7 @@ def reap_orphaned_runs() -> list[str]:
         retry_chains.record_run_end(project, r, projects)
         metrics.FABRIKANT_REAPED_RUNS_TOTAL.inc(reason="restart")
         reaped.append(run_id)
-        log.warning("orphaned run %s → error (restart)", run_id)
+        _log.warning("orphaned run %s → error (restart)", run_id)
     # Release remaining claims of runs that are no longer running (ADR 0036,
     # decision 3) — otherwise the chain would stay claimed forever.
     retry_chains.release_stale_claims()
@@ -798,8 +891,28 @@ def get_run(run_id: str, project: str | None = None) -> dict | None:
         found = STORE.get_record(run_id, project) if project else None
         return found if found is not None else STORE.get_record(run_id)
     except RunStoreError as e:
-        log.warning(t("runs.fabrikant_run_unreadable", run_id=run_id, e=e))
+        _log.warning(t("runs.fabrikant_run_unreadable", run_id=run_id, e=e))
         return None
+
+
+#: How far a replay or retry chain is followed at most (guards a broken record that links in a circle).
+CHAIN_MAX = 50
+
+
+def linked_runs(run_id: str, project: str, link: str) -> list[dict]:
+    """The records linked from ``run_id`` by ``link`` (``replay_of`` or ``retry_of``), nearest first."""
+    out: list[dict] = []
+    seen = {run_id}
+    current = get_run(run_id, project)
+    while current is not None and len(out) < CHAIN_MAX:
+        target = str(current.get(link) or "")
+        if not target or target in seen:
+            break
+        seen.add(target)
+        current = get_run(target, project)
+        if current is not None:
+            out.append(current)
+    return out
 
 
 def export_run(run_id: str, project: str | None = None) -> dict | None:
@@ -843,7 +956,7 @@ def get_run_log_path(run_id: str, project: str | None = None) -> Path | None:
 
     Resolved through the configured store (ADR 0083): only the ``file`` adapter has a path — with the
     ``database`` store there is none, use :func:`get_run_log` or :func:`run_log_exists`."""
-    from .runlog import FileRunLogStore, configured_store
+    from .log import FileRunLogStore, configured_store
 
     store = configured_store()
     return store.find_path(project, run_id) if isinstance(store, FileRunLogStore) else None
@@ -851,7 +964,7 @@ def get_run_log_path(run_id: str, project: str | None = None) -> Path | None:
 
 def run_log_exists(run_id: str, project: str | None = None) -> bool:
     """Whether a run log exists in the configured store (ADR 0083 port); False on invalid ids."""
-    from .runlog import configured_store
+    from .log import configured_store
 
     return configured_store().exists(project, run_id)
 
@@ -860,6 +973,6 @@ def get_run_log(run_id: str, project: str | None = None) -> str | None:
     """Raw run log as text, read through the run log port (ADR 0083; file or database store).
 
     None if the id is invalid or no log exists (e.g. runs that ran before the log feature)."""
-    from .runlog import configured_store
+    from .log import configured_store
 
     return configured_store().read_text(project, run_id)

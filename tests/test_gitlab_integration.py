@@ -127,10 +127,15 @@ def test_issue_trigger_and_retry(provider, repo, fired):
         "issue_commit_type": "fix",
     }
     key = f"issue:{repo}#{wanted.number}"
-    assert retry_chains._attempt_vars(key) == (fired[0][1], False)
+    assert retry_chains._attempt_vars(key).vars == fired[0][1]
     provider.edit_issue(repo, wanted.number, state="closed")
-    assert retry_chains._attempt_vars(key) == (None, False)
-    assert retry_chains._attempt_vars(f"issue:{repo}#999999") == (None, False)
+    gone = retry_chains._attempt_vars(key)
+    assert (gone.vars, gone.dismissed, gone.reason) == (
+        None,
+        True,
+        retry_chains._t("retry_chains.trigger_no_longer_exists"),
+    )
+    assert retry_chains._attempt_vars(f"issue:{repo}#999999").vars is None
 
 
 def test_issue_comments_and_labels(provider, repo):
@@ -172,8 +177,9 @@ def test_merge_request_trigger_skips_forks(instance, provider, project, repo, fi
     values = next(v for _, v in fired if v["pr_number"] == own.number)
     assert (values["pr_title"], values["pr_body"], values["pr_head_ref"]) == ("Own", "mine", "own")
     assert len(values["pr_head_sha"]) == 40 and values["pr_url"] and values["pr_updated_at"]
-    assert retry_chains._attempt_vars(f"pr:{repo}#{own.number}")[0]["pr_head_sha"] == values["pr_head_sha"]
-    assert retry_chains._attempt_vars(f"pr:{repo}#{foreign['iid']}") == (None, False)  # retries skip forks too
+    assert retry_chains._attempt_vars(f"pr:{repo}#{own.number}").vars["pr_head_sha"] == values["pr_head_sha"]
+    fork_result = retry_chains._attempt_vars(f"pr:{repo}#{foreign['iid']}")
+    assert (fork_result.vars, fork_result.dismissed) == (None, True)  # retries skip forks too
 
 
 def test_merge_request_lifecycle(instance, provider, project, repo):
@@ -457,7 +463,8 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     """The relay ``git-ref`` archive stores the audit trail in a hidden ref ``refs/fabrikant/relay/<N>/audit-<k>``,
     outside ``refs/heads`` and ``refs/tags``. This verifies GitLab accepts such a push and serves it back
     (ADR 0076 stage 1). Checked over git: the REST API reads only branches and tags."""
-    from fabrikant import gitauth, gitops
+    from fabrikant import gitops
+    from fabrikant.gitops import auth as gitauth
     from fabrikant.hosting import spec_context
 
     branch = f"capref-{uuid.uuid4().hex[:6]}"
@@ -482,6 +489,56 @@ def test_capability_custom_ref_push(instance, provider, project, repo, tmp_path)
     assert push.returncode == 0, f"GitLab refused the custom ref push: {push.stderr}"
     assert listed.returncode == 0, listed.stderr
     assert listed.stdout.split() == [head, ref], f"GitLab does not serve the pushed ref back: {listed.stdout!r}"
+
+
+def test_commit_files_updates_an_existing_file_and_creates_a_new_one(instance, provider, project, repo):
+    """A target-repo spec change rewrites an existing file: GitLab must get ``update`` for it, not ``create``."""
+    main = instance.call("GET", f"/projects/{project['id']}")["default_branch"]
+    revision = instance.call("GET", f"/projects/{project['id']}/repository/branches/{main}")["commit"]["id"]
+    branch = f"files-{uuid.uuid4().hex[:6]}"
+    provider.commit_files(
+        repo,
+        branch,
+        "update spec and add a file",
+        [
+            {"path": "README.md", "content": "updated\n"},
+            {"path": "new.txt", "content": "new\n"},
+        ],
+        start_branch=main,
+        start_sha=revision,
+    )
+    files = f"/projects/{project['id']}/repository/files"
+    existing = instance.call("GET", f"{files}/README.md?ref={branch}")
+    new = instance.call("GET", f"{files}/new.txt?ref={branch}")
+    assert base64.b64decode(existing["content"]).decode() == "updated\n"
+    assert base64.b64decode(new["content"]).decode() == "new\n"
+
+
+def test_spec_change_opens_a_merge_request_for_an_existing_spec(instance, provider, project, repo, monkeypatch):
+    """A target-repo spec change for an existing spec opens its MR on GitLab through ``ensure_pull_request``."""
+    from fabrikant.decisions import model, spec_change
+
+    monkeypatch.setattr(spec_change, "_host", lambda req: provider)
+    main = provider.default_branch(repo)
+    revision = instance.call("GET", f"/projects/{project['id']}/repository/branches/{main}")["commit"]["id"]
+    req = model.DecisionRequest(
+        id=model.new_request_id(),
+        kind=spec_change.KIND,
+        source="mcp:1",
+        subject={
+            "spec": {"project": "p", "source": spec_change.SOURCE_TARGET_REPO, "path": "README.md", "repo": repo},
+            "source_revision": revision,
+            "content": "updated\n",
+            "changes": ["README.md changed"],
+        },
+        requested_by="mcp:1",
+        requested_at="2026-01-01T00:00:00.000000Z",
+        project="p",
+    )
+    ref = spec_change.ensure_pull_request(req)
+    assert provider.get_pr(repo, ref["number"]).head_ref == spec_change.branch_name(req)
+    files = _eventually(lambda: provider.pr_files(repo, ref["number"]))
+    assert [f.path for f in files] == ["README.md"]
 
 
 def test_sync_tracking_ref_against_gitlab(instance, provider, project, repo, tmp_path, monkeypatch):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -207,6 +208,7 @@ GITLAB_HOST_ENV = "FABRIKANT_GITLAB_HOST"
 GITLAB_BASE_URL_ENV = "FABRIKANT_GITLAB_BASE_URL"
 GITHUB = "github"
 GITHUB_HOST = "github.com"
+GITHUB_SSH_HOST = "ssh.github.com"  # SSH through the HTTPS port
 # Commands that work on every host fabrikant supports; the rest drive `gh` and are GitHub-only.
 PROVIDER_COMMANDS = ("escalation-check", "escalate")
 EX_USAGE = 2
@@ -214,18 +216,31 @@ EX_USAGE = 2
 
 def hosting_kind(repo: str) -> str:
     """Provider name for `repo`, chosen like fabrikant's `get_provider` (this script may run without the package):
-    `FABRIKANT_HOSTING`, else the host of a URL (`github.com` → GitHub, any other → GitLab), else GitHub."""
+    `FABRIKANT_HOSTING`, else the host of a URL (`github.com` → GitHub, any other → GitLab), else GitHub.
+    Ends the script for a URL without a readable host."""
     explicit = os.environ.get(HOSTING_ENV, "").strip().lower()
     if explicit:
         return explicit
     ref = repo.strip()
-    if ref.startswith(("http://", "https://")):  # NOSONAR # scheme check for user-supplied repo URL
-        host = ref.split("://", 1)[1].split("/", 1)[0].lower()
-    elif ref.startswith("git@"):
-        host = ref.split("@", 1)[1].split(":", 1)[0].lower()
+    if ref.lower().startswith("file://") or ref.startswith(("/", "./", "../", "~/")):
+        return GITHUB
+    if ref.startswith("git@"):
+        host = ref.partition("@")[2].partition(":")[0].lower()
+    elif "://" in ref:
+        try:
+            parts = urllib.parse.urlsplit(ref)
+            host = parts.hostname
+            _ = parts.port  # an invalid port raises: the host is then not the real one
+            if "@" in parts.path:  # a `/` in the password cut the host off
+                host = None
+        except ValueError:
+            host = None
+        if not host:
+            raise SystemExit("pr-status: the repository URL has no readable host")
+        host = host.lower()
     else:
         return GITHUB
-    return GITHUB if host == GITHUB_HOST else "gitlab"
+    return GITHUB if host in (GITHUB_HOST, GITHUB_SSH_HOST) else "gitlab"
 
 
 def _import_get_provider(kind: str):

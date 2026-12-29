@@ -9,6 +9,7 @@ secret scan, rebased onto the current base. The git step's branch start point pi
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 
@@ -148,6 +149,24 @@ def test_save_stores_the_worktree_state_without_touching_the_run(tmp_path, store
     # The same state again: nothing stored (the snapshot is content-addressed).
     again = checkpoint.save(wt, PROJECT, RUN_OLD, store, last_sha=found.sha)
     assert again.outcome is checkpoint.SaveOutcome.UNCHANGED and again.sha == found.sha
+
+
+def test_save_skips_and_logs_nested_repo_without_commits(tmp_path, store, caplog):
+    """A nested `git init` without commit must not fail the checkpoint snapshot (#66)."""
+    origin = _repo(tmp_path / "origin")
+    wt = _clone(origin, tmp_path / "wt")
+    _write(wt, "file.txt", "work in progress\n")
+    nested = wt / "scratch"
+    nested.mkdir()
+    _sh(nested, "init", "-q")
+    _write(nested, "x.txt", "x\n")
+    _record(RUN_OLD)
+    with caplog.at_level(logging.WARNING):
+        res = checkpoint.save(wt, PROJECT, RUN_OLD, store)
+    assert res.saved, res
+    assert "scratch" in caplog.text
+    assert _sh(wt, "show", f"{res.sha}:file.txt") == "work in progress"
+    assert _sh(wt, "ls-tree", "-r", "--name-only", res.sha).splitlines() == ["file.txt"]
 
 
 def test_save_keeps_staging_and_merge_state(tmp_path, store):
@@ -1016,23 +1035,23 @@ def test_init_record_seeds_the_start_vars(runs_dir, tmp_path):
     """A run that dies before it ends — a pod death — still carries its issue number in the record from the start:
     that is what the durable checkpoint matches a retried run against."""
     from fabrikant import engine
+    from fabrikant.engine import RunStart
 
     spec = {"_path": str(tmp_path / "none.yaml")}
     rec, _, _ = engine._init_record(
         spec,
-        "p",
         {},
-        "l",
-        "manual",
-        "",
-        None,
-        "r1",
+        RunStart(
+            "p",
+            "l",
+            initial_vars={
+                "issue_number": "42",
+                "decision_token": "forge",
+                **dict.fromkeys(checkpoint.ENGINE_ONLY_VARS, "forged"),
+            },
+            run_id="r1",
+        ),
         runs_dir,
-        initial_vars={
-            "issue_number": "42",
-            "decision_token": "forge",
-            **dict.fromkeys(checkpoint.ENGINE_ONLY_VARS, "forged"),
-        },
     )
 
     assert rec["vars"] == {"issue_number": "42"}  # decision_* and checkpoint* stay engine-only

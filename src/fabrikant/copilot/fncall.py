@@ -31,6 +31,10 @@ MAX_CALLS_PER_ROUND = 8
 #: HTTP statuses with which a provider refuses the ``tools`` parameter (it has no function calling).
 _NO_TOOLS_STATUSES = frozenset({400, 404, 422, 501})
 
+# Fixed English model-facing messages (never depend on FABRIKANT_LANG).
+_TOO_MANY_CALLS = "not run: at most {limit} tool calls per round"
+_ROUNDS_USED_UP = "The tool-call limit ({limit} rounds) is reached. Answer now with what you have read."
+
 Clock = Callable[[], float]
 
 
@@ -88,7 +92,7 @@ class _Loop:
             fn = item.get("function") or {}
             name = str(fn.get("name", ""))
             if i >= MAX_CALLS_PER_ROUND:
-                result = tools.CallResult(t("copilot.too_many_calls", limit=MAX_CALLS_PER_ROUND), error=True)
+                result = tools.CallResult(_TOO_MANY_CALLS.format(limit=MAX_CALLS_PER_ROUND), error=True)
             else:
                 self.check()
                 result = tools.call(name, _arguments(fn.get("arguments")), self.scope)
@@ -138,6 +142,6 @@ def answer(
             return Answer(res["text"], res["finish_reason"], loop.calls)
         messages.append(res["message"])
         messages += loop.run_calls(res["tool_calls"])
-    messages.append({"role": "user", "content": t("copilot.rounds_used_up", limit=MAX_ROUNDS)})
+    messages.append({"role": "user", "content": _ROUNDS_USED_UP.format(limit=MAX_ROUNDS)})
     res = loop.turn(messages, specs, tool_choice="none")
     return Answer(res["text"], res["finish_reason"], loop.calls)

@@ -81,6 +81,32 @@ def test_extract_dedupes_same_command_and_skips_assignments_and_step_env():
     assert spec_env.referenced_env(_spec([step])) == []
 
 
+@pytest.mark.parametrize(
+    ("spec_extra", "expected_missing"),
+    [
+        ({}, {"FABRIKANT_GITLAB_TOKEN"}),
+        ({"hosting": "github"}, {"FABRIKANT_GITLAB_TOKEN"}),
+        ({"github": "https://github.com/org/repo.git"}, {"FABRIKANT_GITLAB_TOKEN"}),
+        ({"hosting": "gitlab"}, {"GH_TOKEN", "GITHUB_TOKEN", "FABRIKANT_GH_IDENTITY"}),
+        ({"github": "https://gitlab.example.com/org/repo.git"}, {"GH_TOKEN", "GITHUB_TOKEN", "FABRIKANT_GH_IDENTITY"}),
+    ],
+)
+def test_identity_provided_token_names_depend_on_resolved_host(spec_extra, expected_missing):
+    step = {
+        "type": "shell",
+        "cmd": "echo ${FABRIKANT_GITLAB_TOKEN} ${GH_TOKEN} ${GITHUB_TOKEN} ${FABRIKANT_GH_IDENTITY}",
+        "github_identity": "dev",
+    }
+    spec = _spec([step]) | spec_extra
+    assert {r.name for r in spec_env.referenced_env(spec)} == expected_missing
+
+
+def test_gitlab_token_not_provided_without_identity_and_ambient_host_is_ignored(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_HOSTING", "gitlab")
+    step = {"type": "shell", "cmd": "echo ${GH_TOKEN} ${FABRIKANT_GITLAB_TOKEN}", "github_identity": "dev"}
+    assert {r.name for r in spec_env.referenced_env(_spec([step]))} == {"FABRIKANT_GITLAB_TOKEN"}
+
+
 def test_extract_walks_verify_checks_and_pr_review_fix_checks_and_filters_loop():
     spec = _spec(
         [],

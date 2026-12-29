@@ -3,7 +3,7 @@
 Owns backend validation, GitHub identity/result-anchor/run-id setup, billing detection,
 the multi-attempt session loop with polling and backoff, transient-error restart decisions,
 timeout/liveness classification and cancel/orphan cleanup. Collaborators that tests patch on
-:mod:`fabrikant.steps.agent` (``create_backend``, ``OneShotCliBackend``, ``github_env``,
+:mod:`fabrikant.steps.agent` (``create_backend``, ``OneShotCliBackend``, ``identity_env``,
 ``_cancel_and_flush_agent``) are resolved through that facade at call time.
 """
 
@@ -17,11 +17,12 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any
 
-from .. import cancellation, metrics, pushpolicy, sandbox
+from .. import cancellation, hosting, metrics, pushpolicy, sandbox
 from ..backends import AgentBackend, known_backends
 from ..backends._oneshot import OneShotCliBackend
 from ..billing import Billing
 from ..billing import for_step as billing_for_step
+from ..connections import InvalidConnection
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..failures import (
     ConfigError,
@@ -30,6 +31,7 @@ from ..failures import (
     is_github_auth_failure,
 )
 from ..gitops import cleared_tokens, subprocess_env, token_expiry_problem, token_overrides
+from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
 from ..i18n import t as _t
 from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
@@ -98,28 +100,45 @@ def _emit_agent_retry(
 
 
 def _apply_github_identity(be: AgentBackend, step: dict) -> str | None:
-    """`github_identity: dev|reviewer` → `gh` in the agent process runs as this identity (ADR 0010).
+    """`github_identity: dev|reviewer` → `gh`/`git` in the agent process runs as this identity (ADR 0010).
 
-    One-shot CLI backends only: `opencode serve` is a foreign process whose env
-    the step cannot set. Without an identity, one-shot agents on the host still get the
-    project settings (token file, `commit_via` for `python -m fabrikant.push`). In the
-    sandbox (ADR 0054), by contrast, NO token: without `github_identity` all token variables are empty —
-    otherwise every container would silently carry the project's builder token (GitHub is reachable
-    via the egress proxy). With an identity a rejected sandbox result fails the step instead of
-    restarting the session (#595). Returns an error message or None."""
+    The role selects the code-host identity on both hosts (ADR 0062 amendment decision 5): GitHub
+    sets the role's token and identity marker, GitLab sets the role's token as
+    ``FABRIKANT_GITLAB_TOKEN`` and clears all other code-host tokens. One-shot CLI backends only:
+    `opencode serve` is a foreign process whose env the step cannot set. Without an identity,
+    one-shot agents on the host still get the project settings (token file, `commit_via` for
+    `python -m fabrikant.push`); on GitHub only the GitLab role tokens are cleared, on GitLab all
+    code-host tokens are cleared (no mixing of hosts, ADR 0062 amendment decision 6). In the
+    sandbox (ADR 0054), by contrast, NO token: without `github_identity` all token variables are
+    empty — otherwise every container would silently carry the project's builder token (GitHub is
+    reachable via the egress proxy). All paths name the resolved host in the env (decision 4). With
+    an identity a rejected sandbox result fails the step instead of restarting the session (#595).
+    Returns an error message or None."""
     role = str(step.get("github_identity") or "").strip()
+    hosting_env = hosting.subprocess_env()
     if not role:
         if isinstance(be, _oneshot()) and sandbox.sandbox_enabled():
-            be.extra_env = cleared_tokens()
+            be.extra_env = {**cleared_tokens(), **hosting_env}
         elif isinstance(be, _oneshot()):
             # Override inherited global tokens (empty = `gh` ignores them), otherwise `gh` runs as the wrong identity.
-            # The push policy travels along: `python -m fabrikant.push` enforces it (ADR proposal 0078).
-            be.extra_env = {**token_overrides(), **subprocess_env(), **pushpolicy.subprocess_env()}
+            # GitLab role tokens never reach a host agent without an identity, on any project. The push policy
+            # travels along: `python -m fabrikant.push` enforces it (ADR proposal 0078). On a GitLab project no
+            # token of either host is inherited (no mixing of hosts, ADR 0062 amendment decision 6).
+            if hosting.resolve_kind() == "gitlab":
+                be.extra_env = {**cleared_tokens(), **subprocess_env(), **hosting_env, **pushpolicy.subprocess_env()}
+            else:
+                be.extra_env = {
+                    **token_overrides(),
+                    **subprocess_env(),
+                    **hosting_env,
+                    **pushpolicy.subprocess_env(),
+                    **dict.fromkeys(GITLAB_ROLE_TOKEN_ENV.values(), ""),
+                }
         return None
     if not isinstance(be, _oneshot()):
         return _t("steps.agent.github_identity_only_for_cli", v1=be.name)
     try:
-        be.extra_env = _a().github_env(role)
+        be.extra_env = _a().identity_env(role)
     except (RuntimeError, ValueError) as e:
         return f"github_identity {role!r}: {e}"
     # With a GitHub identity the agent pushes and posts itself: a rejected result is not restarted (#595),
@@ -133,6 +152,13 @@ RESULT_BRANCHES_KEY = sandbox.RESULT_BRANCHES_KEY
 
 # Prompt note for agent backends that cannot set per-step env (the shared `opencode serve`
 # process): the agent gets the run id to pass to fabrikant helpers explicitly (#623).
+# Fixed English warning appended to a restarted session prompt (model prompts never depend on FABRIKANT_LANG).
+EARLIER_SESSION_INTERRUPTED = (
+    "\n\n---\nAn earlier session of this agent step was interrupted. It may already have pushed commits or posted "
+    "comments, reviews or replies on GitHub. Before repeating any GitHub action, check the remote branches and "
+    "existing comments and replies so you do not duplicate them."
+)
+
 _RUN_ID_PROMPT_NOTE = (
     "\n\n---\n"
     "Fabrikant run id: {run_id}. This backend cannot set per-step environment variables, so "
@@ -222,7 +248,7 @@ def _refresh_identity_env(be: AgentBackend, role: str) -> str | None:
     if not role or not isinstance(be, _oneshot()):
         return None
     try:
-        fresh = _a().github_env(role)
+        fresh = _a().identity_env(role)
     except (RuntimeError, ValueError) as e:
         return f"github_identity {role!r}: {e}"
     be.extra_env = {**be.extra_env, **fresh}
@@ -260,6 +286,17 @@ def _flush_agent_messages(
         )
 
 
+def _refresh_stale_partial(last: dict, be: AgentBackend, sid: str) -> dict:
+    """Merge the backend's refreshed partial snapshot (tails, pod diagnostics) into a stale result."""
+    partial_fn = getattr(be, "partial_output", None)
+    if not callable(partial_fn):
+        return last
+    partial = partial_fn(sid)
+    if not isinstance(partial, dict):
+        return last
+    return {**last, **{k: v for k, v in partial.items() if v is not None and v != "" and v != {}}}
+
+
 def _handle_failed_agent_session(
     be: AgentBackend,
     sid: str,
@@ -278,18 +315,35 @@ def _handle_failed_agent_session(
     attempt: int,
     max_retries: int,
     wait,
+    restart_on_lost_sandbox: bool = False,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> tuple[dict | None, dict]:
-    """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result."""
-    be.cancel(sid, workdir)
+    """Finish a failed session: flush, restart on transient/prose errors, otherwise return its result.
+
+    A stale session (`_stale_failure`) is left running by the backend: a restarted attempt cancels
+    and discards it as before, a step that ends instead salvages a sandbox session's work (#1077)."""
+    stale = bool(last.get("stale"))
+    if not stale:
+        be.cancel(sid, workdir)
     messages = be.transcript(sid, workdir)
     _flush_agent_messages(emit, lg, sname, messages, state, tool_counter)
     text = str(last.get("text") or "")
     auth_evidence = _github_auth_evidence(last, messages)
-    auth_retryable = bool(identity_role) and (is_github_auth_failure(text) or bool(auth_evidence))
-    exhausted = is_context_exhausted(text)
-    failure = _session_failure(last, auth_retryable=auth_retryable, auth_evidence=auth_evidence)
+    acts_on_github = bool(identity_role)
+    auth_retryable = acts_on_github and (is_github_auth_failure(text) or bool(auth_evidence))
+    exhausted = is_context_exhausted(text) and not last.get("sandbox_lost")
+    failure = _session_failure(
+        last,
+        auth_retryable=auth_retryable,
+        auth_evidence=auth_evidence,
+        acts_on_github=acts_on_github,
+        restart_on_lost_sandbox=restart_on_lost_sandbox,
+    )
     reason = _restart_reason(last, failure)
     if reason and not exhausted and attempt < max_retries:
+        if stale:
+            be.cancel(sid, workdir)
+            last = _refresh_stale_partial(last, be, sid)
         # Flush the evidence before restarting (#427): a stale session the retry heals must still
         # leave its partial output in the run log — `_session_failed` never runs on this path.
         _emit_failure_evidence(emit, last)
@@ -307,9 +361,27 @@ def _handle_failed_agent_session(
             )
             raise
         return None, new_carry
+    canceled = False
+    if stale:
+        canceled = _salvage_or_cancel(be, sid, workdir, emit, cancel_requested=cancel_requested)
+        last = _refresh_stale_partial(last, be, sid)
     usage = _agent_usage(last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, last)
-    return _session_failed(last, sid, usage, emit, auth_retryable=auth_retryable, auth_evidence=auth_evidence), carry
+    if canceled:
+        _emit_failure_evidence(emit, last)
+        _emit_liveness(emit, last)
+        raise cancellation.RunCanceled()
+    result = _session_failed(
+        last,
+        sid,
+        usage,
+        emit,
+        auth_retryable=auth_retryable,
+        auth_evidence=auth_evidence,
+        acts_on_github=acts_on_github,
+        restart_on_lost_sandbox=restart_on_lost_sandbox,
+    )
+    return result, carry
 
 
 def _finish_done_agent_session(
@@ -328,30 +400,45 @@ def _finish_done_agent_session(
     attempt: int,
     max_retries: int,
     wait,
+    sandbox_enabled: bool = False,
 ) -> tuple[dict | None, dict]:
-    """Finish a `done` session: log/usage, then fail (or retry with a fresh token) when GitHub auth was blocked."""
+    """Finish a `done` session: log/usage, then fail (or retry with a fresh token) when GitHub auth was blocked.
+
+    A sandboxed session without `github_identity` only notes a GitHub login attempt: the sandbox has no
+    credential on purpose and the engine pushes later, so the following steps judge the result (#1082)."""
     final_txt = str(last.get("text") or "").strip()
     _log_final_text(emit, lg, sname, final_txt, messages)
     usage = _agent_usage(last, backend_name, model, carry, billing)
     auth_evidence = _github_auth_evidence(last, messages)
     if auth_evidence or _github_auth_blocked(final_txt):
-        # A clean session exit is not a pass when GitHub rejected the token and the deliverable
-        # (push/reply) never landed (#534).
-        emit(f"  agent final reported a GitHub authentication failure (session {sid})")
         output_text = auth_evidence or _redact(final_txt)
-        if identity_role and attempt < max_retries:
-            wait_s = 5 * (attempt + 1)
-            _emit_agent_retry(emit, backend_name, output_text, wait_s, attempt, max_retries)
-            wait(wait_s)
-            return None, usage
-        _record_cost(lg, sname, usage, last)
-        kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
-        return failed(
-            f"agent session reported a GitHub authentication failure: {_failure_tail(output_text)} (session {sid})",
-            kind,
-            usage=usage,
-            output=_cap(output_text),
-        ), carry
+        if sandbox_enabled and not identity_role:
+            # A sandbox has no GitHub credential on purpose: a gh call there fails with a login
+            # message however unimportant it was, and the engine pushes the changes later (#1082).
+            emit(
+                _t(
+                    "steps.agent.agent_tried_github_without_login",
+                    sid=sid,
+                    text=_failure_tail(output_text),
+                )
+            )
+        else:
+            # A clean session exit is not a pass when GitHub rejected the token and the deliverable
+            # (push/reply) never landed (#534).
+            emit(f"  agent final reported a GitHub authentication failure (session {sid})")
+            if identity_role and attempt < max_retries:
+                wait_s = 5 * (attempt + 1)
+                _emit_agent_retry(emit, backend_name, output_text, wait_s, attempt, max_retries)
+                wait(wait_s)
+                return None, usage
+            _record_cost(lg, sname, usage, last)
+            kind = FailureKind.TRANSIENT if identity_role else FailureKind.ENVIRONMENT
+            return failed(
+                f"agent session reported a GitHub authentication failure: {_failure_tail(output_text)} (session {sid})",
+                kind,
+                usage=usage,
+                output=_cap(output_text),
+            ), carry
     _record_cost(lg, sname, usage, last)
     return {
         "ok": True,
@@ -396,6 +483,35 @@ def _validate_agent_backend_config(backend_name: str, endpoint: str, model: str)
     return None
 
 
+def _salvage_or_cancel(
+    be: AgentBackend,
+    sid: str,
+    workdir: str,
+    emit,
+    cancel_requested: Callable[[], bool] | None = None,
+) -> bool:
+    """Stop a timed-out or stale session: take over a sandbox session's work if supported, else cancel.
+
+    ``cancel_requested`` is polled during the takeover wait at the normal polling rate and checked
+    fresh before the host applies a taken-over result and again after the takeover. A cancel during
+    or after the apply does not undo it: the changes stay in the worktree. Returns whether a cancel
+    was requested by the end of the takeover (whether or not the result was already applied): the
+    caller flushes the transcript/evidence and records usage before raising ``RunCanceled``."""
+    salvage = getattr(be, "salvage_timeout", None)
+    if callable(salvage):
+        try:
+            warning = salvage(sid, workdir, cancel_requested=cancel_requested)
+        except Exception as e:  # noqa: BLE001 - best effort takeover must not break the timeout result
+            warning = str(e)
+            with contextlib.suppress(Exception):
+                be.cancel(sid, workdir)
+        if warning:
+            emit(f"  ⚠ {warning}")
+    else:
+        be.cancel(sid, workdir)
+    return cancel_requested is not None and cancel_requested()
+
+
 def _flush_agent_timeout_transcript(
     be: AgentBackend,
     sid: str,
@@ -406,9 +522,13 @@ def _flush_agent_timeout_transcript(
     emitted_n: int,
     recorded_n: int,
     tool_counter: _ToolCallCounter,
-) -> None:
-    """Cancel a timed-out session and flush its remaining transcript to the log (best effort)."""
-    be.cancel(sid, workdir)
+    cancel_requested: Callable[[], bool] | None = None,
+) -> bool:
+    """Cancel a timed-out session and flush its remaining transcript to the log (best effort).
+
+    Returns whether a cancel request arrived during the takeover; the caller still records usage
+    and evidence before raising ``RunCanceled``."""
+    canceled = _salvage_or_cancel(be, sid, workdir, emit, cancel_requested=cancel_requested)
     # suppress: in the timeout case the backend may be gone — a transcript error must not additionally
     # crash the (already failed) step.
     with contextlib.suppress(Exception):
@@ -416,6 +536,7 @@ def _flush_agent_timeout_transcript(
         _emit_new_agent_messages(emit, messages, emitted_n, flush=True)
         if lg is not None:
             _record_agent_messages(lg, messages, recorded_n, sname, flush=True, counter=tool_counter)
+    return canceled
 
 
 def _agent_timeout_evidence(be: AgentBackend, sid: str, last: dict, emit) -> tuple[dict, str]:
@@ -528,11 +649,23 @@ def _agent_timeout_result(
     model: str,
     carry: dict,
     billing: Billing,
+    cancel_requested: Callable[[], bool] | None = None,
 ) -> dict:
     """Result of a session that timed out while polling."""
     # Timeout (while condition false) — no retry: restarting a hanging
     # session would only double the wait time.
-    _flush_agent_timeout_transcript(be, sid, workdir, emit, lg, sname, state.emitted_n, state.recorded_n, tool_counter)
+    canceled = _flush_agent_timeout_transcript(
+        be,
+        sid,
+        workdir,
+        emit,
+        lg,
+        sname,
+        state.emitted_n,
+        state.recorded_n,
+        tool_counter,
+        cancel_requested=cancel_requested,
+    )
     # Make the timeout output usable: last known text + tools,
     # so one sees WHAT the session was waiting for (instead of just
     # "timeout after 1800s"). On a persistent backend error name
@@ -540,6 +673,8 @@ def _agent_timeout_result(
     usage = _agent_usage(state.last, backend_name, model, carry, billing)
     _record_cost(lg, sname, usage, state.last)
     evidence, tail = _agent_timeout_evidence(be, sid, state.last, emit)
+    if canceled:
+        raise cancellation.RunCanceled()
     if state.last_err:
         err_extra: dict = {"usage": usage}
         if record := _record_evidence(evidence, tail):
@@ -609,6 +744,9 @@ class _AgentRun:
     max_retries: int
     sid: str | None = None  # latest session, aborted when an exception ends the step
     carry: dict = field(default_factory=dict)  # consumption of discarded attempts
+    restart_on_lost_sandbox: bool = False  # opt-in: restart a lost-midway sandbox with a GitHub identity (#1016)
+    prior_session_started: bool = False  # a previous attempt may already have acted on GitHub (#1016)
+    sandbox: bool = False  # the session runs in the sandbox (no GitHub credential without an identity)
 
     @property
     def lg(self):
@@ -621,8 +759,12 @@ class _AgentRun:
         return bool(self.ctx.get("project") and self.ctx.get("run_id"))
 
     def cancel_requested(self) -> bool:
-        """Whether a human asked to cancel this run."""
+        """Whether a human asked to cancel this run (polling the store at most every 0.5 s)."""
         return self.cancelable and cancellation.requested(str(self.ctx["project"]), str(self.ctx["run_id"]))
+
+    def cancel_requested_now(self) -> bool:
+        """Whether a human asked to cancel this run, reading the store without the polling throttle."""
+        return self.cancelable and cancellation.requested(str(self.ctx["project"]), str(self.ctx["run_id"]), force=True)
 
     def wait(self, delay: float) -> None:
         """Cancel-aware wait (ADR 0098): raises RunCanceled when the run is cancelled meanwhile."""
@@ -655,11 +797,15 @@ def _start_agent_attempt(run: _AgentRun, number: int) -> _AgentAttempt:
         f"  agent({run.backend_name}): session {sid} model={run.model or '-'} cwd={run.workdir}"
         + (f" [attempt {number + 1}/{run.max_retries + 1}]" if run.max_retries else "")
     )
-    run.be.send_prompt(sid, run.prompt, run.workdir)
+    # Optional hook: what the backend adds for its session (tools it registers). Sent and logged alike.
+    full_prompt = prompt = getattr(run.be, "session_prompt", lambda text: text)(run.prompt)
+    if number > 0 and run.identity_role and run.prior_session_started:
+        prompt += EARLIER_SESSION_INTERRUPTED
+    run.be.send_prompt(sid, prompt, run.workdir)
     if number == 0:
-        _emit_agent_prompt(run.emit, run.prompt)
+        _emit_agent_prompt(run.emit, full_prompt)
         if run.lg is not None:  # Full text for the transcript (UI), redacted in the SessionLog
-            run.lg.event("prompt", step_name=run.sname, step_type="agent", text=run.prompt)
+            run.lg.event("prompt", step_name=run.sname, step_type="agent", text=full_prompt)
     return _AgentAttempt(
         number, sid, started, _ToolCallCounter(run.backend_name, run.model), _Progress(started=started)
     )
@@ -765,6 +911,7 @@ def _attempt_timeout(run: _AgentRun, attempt: _AgentAttempt) -> dict:
         run.model,
         run.carry,
         run.billing,
+        run.cancel_requested_now,
     )
 
 
@@ -788,7 +935,11 @@ def _attempt_failed(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         attempt.number,
         run.max_retries,
         run.wait,
+        restart_on_lost_sandbox=run.restart_on_lost_sandbox,
+        cancel_requested=run.cancel_requested_now,
     )
+    if result is None and not attempt.state.last.get("sandbox_not_started"):
+        run.prior_session_started = True
     return result
 
 
@@ -813,7 +964,10 @@ def _attempt_done(run: _AgentRun, attempt: _AgentAttempt) -> dict | None:
         attempt.number,
         run.max_retries,
         run.wait,
+        sandbox_enabled=run.sandbox,
     )
+    if result is None:
+        run.prior_session_started = True
     return result
 
 
@@ -842,16 +996,23 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
       step keeps polling with backoff until the step timeout is reached. Only
       then is the persistent error reported.
     - **Status errors** (`poll()` → `failed` + `retryable`), a session that ended
-      with prose instead of an error (`prose_failure`), and text-classified
-      transient errors restart the session (`step.retries`, default 2 → max. 3
-      attempts, backoff 5s, 15s, …).
+      with prose instead of an error (`prose_failure`), and errors classified as
+      transient by their text or exit code restart the session (`step.retries`, default 2 → max. 3
+      attempts, backoff 5s, 15s, …). A proven never-started sandbox restarts even with
+      `github_identity`; a sandbox lost midway with an identity only when the step sets
+      `restart_on_lost_sandbox` (#1016), and the fresh prompt warns that the earlier session
+      may already have pushed or replied.
     """
     stale_after = _resolve_agent_stale_after(step)
     endpoint = (step.get("endpoint") or os.environ.get("FABRIKANT_AGENT_ENDPOINT", "")).strip()
     model = (step.get("model") or os.environ.get("FABRIKANT_AGENT_MODEL", "")).strip()
     if (config_failure := _validate_agent_backend_config(backend_name, endpoint, model)) is not None:
         return config_failure
-    be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
+    try:
+        be: AgentBackend = _a().create_backend(backend_name, step, endpoint, model, stale_after)
+    except InvalidConnection as e:
+        # A claude_code secret that does not fit its auth_mode fails before any session starts.
+        return failed(str(e), FailureKind.ENVIRONMENT)
     identity_role = str(step.get("github_identity") or "").strip()
     identity_err = _apply_github_identity(be, step) or _apply_result_anchors(be, ctx, step)
     prompt += _apply_run_id(be, ctx)  # after the identity: it may replace `extra_env`
@@ -882,6 +1043,8 @@ def _step_agent_backend(ctx: dict, step: dict, emit, backend_name: str, prompt: 
         # `step.retries` = number of RESTARTS after the first attempt (default 2
         # → max. 3 attempts). Backoff between attempts: 5s, 15s, …
         max_retries=max(0, int(step.get("retries", 2))),
+        restart_on_lost_sandbox=bool(step.get(sandbox.RESTART_ON_LOST_SANDBOX_KEY, False)),
+        sandbox=sandbox.sandbox_enabled(),
     )
     try:
         for number in range(run.max_retries + 1):

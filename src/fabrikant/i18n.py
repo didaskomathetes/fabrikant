@@ -14,7 +14,8 @@ from .messages import de, en
 DEFAULT_LANG = "en"
 SUPPORTED_LANGS = ("en", "de")
 
-_CATALOGS: dict[str, dict[str, str]] = {"de": de.MESSAGES, "en": en.MESSAGES}
+#: Message catalogs by language (internal; use :func:`t` to read text).
+_MESSAGES_BY_LANG: dict[str, dict[str, str]] = {"de": de.MESSAGES, "en": en.MESSAGES}
 
 
 def current_lang() -> str:
@@ -25,5 +26,5 @@ def current_lang() -> str:
 
 def t(key: str, /, **vars: object) -> str:
     """Text for ``key`` in the active language; ``{placeholders}`` are filled from ``vars``."""
-    text = _CATALOGS[current_lang()].get(key) or _CATALOGS[DEFAULT_LANG].get(key) or key
+    text = _MESSAGES_BY_LANG[current_lang()].get(key) or _MESSAGES_BY_LANG[DEFAULT_LANG].get(key) or key
     return text.format(**vars) if vars else text

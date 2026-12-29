@@ -2,7 +2,8 @@
 
 Covers the ``fabrikant.specs`` package re-exporting the former ``specs.py`` API, the six legacy
 top-level modules resolving to the same module objects as their ``fabrikant.specs.*`` counterparts
-(so attribute rebinding through either path reaches the live code), and the packaged schema resource.
+(so attribute rebinding through either path reaches the live code), that rebinding is undone when a
+patch context ends, the fixed order of validation error messages, and the packaged schema resource.
 """
 
 import ast
@@ -13,7 +14,7 @@ import pytest
 
 import fabrikant
 from fabrikant import config, spec_expand, spec_proposals, spec_snapshot, spec_sources, spec_yaml, specs, specschema
-from fabrikant.specs import core, expand, proposals, schema, snapshot, sources, yaml
+from fabrikant.specs import core, expand, proposals, schema, snapshot, sources, validation, yaml
 
 ALIASES = (
     ("spec_expand", expand),
@@ -41,6 +42,63 @@ def _defined(module) -> set[str]:
 def test_public_surface_reexports_core_names():
     for name in _defined(core):
         assert getattr(specs, name) is getattr(core, name), name
+
+
+def test_validation_names_are_reexported():
+    for name in _defined(validation):
+        assert getattr(core, name) is getattr(validation, name), name
+        assert getattr(specs, name) is getattr(validation, name), name
+
+
+@pytest.mark.parametrize("module", [specs, core])
+@pytest.mark.parametrize("name", ["origin_url", "step_registry", "access_profiles", "_logged_identity_warnings"])
+def test_rebinding_reaches_validation(module, name, monkeypatch):
+    marker = object()
+    monkeypatch.setattr(module, name, marker)
+    assert getattr(validation, name) is marker
+
+
+@pytest.mark.parametrize("module", [specs, core])
+@pytest.mark.parametrize("name", ["origin_url", "step_registry", "access_profiles", "_logged_identity_warnings"])
+def test_rebinding_is_restored_when_validation_patch_ends(module, name, monkeypatch):
+    """Leaving the patch context restores the original object in validation, core and the package."""
+    original = getattr(validation, name)
+    marker = object()
+    with monkeypatch.context() as patch:
+        patch.setattr(module, name, marker)
+        assert getattr(validation, name) is marker
+        assert getattr(core, name) is marker
+        if module is specs:
+            assert getattr(specs, name) is marker
+    assert getattr(validation, name) is original
+    assert getattr(core, name) is original
+    assert getattr(specs, name) is original
+
+
+@pytest.mark.parametrize("module", [specs, core, validation])
+def test_validation_error_message_order_is_stable(module):
+    """Metadata, trigger, loop option and step errors are reported in that fixed order."""
+    missing_root = "/nonexistent/split-spec-validation-root"
+    spec = {
+        "name": "p",
+        "root": missing_root,
+        "loops": {
+            "l1": {
+                "triggers": [{"type": "on_issue"}],  # no repo (trigger error)
+                "exclusive_group": " ",  # empty loop option
+                "steps": [{"type": "agent", "prompt": "x", "sandboxed": True}],  # sandboxed agent
+            }
+        },
+    }
+    with pytest.raises(ValueError) as exc:
+        module._validate_spec(spec)
+    assert str(exc.value).split("\n  ") == [
+        "Spec ungültig:",
+        f"root fehlt oder existiert nicht: {missing_root!r}",
+        "loop l1 trigger 0: on_issue ohne repo (Trigger- oder Spec-Ebene)",
+        "loop l1: exclusive_group darf nicht leer sein (ist ' ')",
+        "loop l1 step 0: sandboxed gilt nur für shell-Steps und muss true/false sein",
+    ]
 
 
 @pytest.mark.parametrize(("alias_name", "target"), ALIASES)

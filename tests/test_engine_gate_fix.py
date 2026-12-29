@@ -13,7 +13,6 @@ import pytest
 
 from fabrikant import cancellation, connections, engine, runs, secrets
 from fabrikant.engine import run_loop
-from fabrikant.i18n import t
 from fabrikant.steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary
 
 _STEPS = """\
@@ -64,15 +63,15 @@ def fake_agent(monkeypatch):
         calls["sessions"].append((step["name"], backend, prompt))
         return calls["fixes"].pop(0)(ctx)
 
-    orig_apply = connections.apply_to_step
+    orig_resolve = connections.resolve_step
 
-    def apply(step):
+    def resolve(step):
         calls["connections"].append(step.get("name"))
-        return orig_apply(step)
+        return orig_resolve(step)
 
     monkeypatch.setattr(engine, "_dispatch_step", dispatch)
     monkeypatch.setattr(engine, "_step_agent_backend", session)
-    monkeypatch.setattr(connections, "apply_to_step", apply)
+    monkeypatch.setattr(connections, "resolve_step", resolve)
     return calls
 
 
@@ -86,7 +85,7 @@ def _noop_fix(ctx):
 
 
 def _names(n):
-    return [t("gate_fix.fix_name", gate="test", n=n), t("gate_fix.retry_name", gate="test", n=n)]
+    return [f"test · fix {n}", f"test · retry {n}"]
 
 
 def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_path, fake_agent):
@@ -98,6 +97,7 @@ def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_p
     assert test["status"] == "fail" and test["failure_kind"] == "outcome"  # the original record is kept
     extras = test[EXTRA_RECORDS_KEY]
     assert [e["name"] for e in extras] == _names(1)
+    assert [e["kind"] for e in extras] == ["fix", "retry"]
     assert [e["status"] for e in extras] == ["pass", "pass"]
     assert extras[0]["usage"]["total_tokens"] == 7 and "fixed" in extras[0]["output"]
     assert effective_status(test) == "pass"
@@ -108,7 +108,7 @@ def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_p
     log = subprocess.run(["git", "-C", str(root), "log", "--format=%s"], capture_output=True, text=True).stdout
     assert log.splitlines()[0] == "fix(gate): test round 1"
     # The fix session resolves its agent step through the connection layer, named like its record.
-    assert t("gate_fix.fix_name", gate="test", n=1) in fake_agent["connections"]
+    assert "test · fix 1" in fake_agent["connections"]
     name, backend, prompt = fake_agent["sessions"][0]
     assert name == _names(1)[0] and backend == "opencode" and "test -f fixed" in prompt
     assert "builder context body" in prompt  # the builder step's extra_context is kept
@@ -137,9 +137,9 @@ def test_invalid_connection_fails_the_fix_session_as_environment(
     def bad(step):
         if step["type"] == "agent":
             raise connections.InvalidConnection("unknown connection 'x'")
-        return step
+        return step, ""
 
-    monkeypatch.setattr(connections, "apply_to_step", bad)
+    monkeypatch.setattr(connections, "resolve_step", bad)
     rec = run_loop("gf_conn", "s")
     test = next(s for s in rec["steps"] if s["name"] == "test")
     fix = test[EXTRA_RECORDS_KEY][0]

@@ -229,9 +229,11 @@ class Scheduler(PollMixin, CronMixin, threading.Thread):
         """Delete stored artifacts left behind by finished runs (#141.4 / ADR 0075); best effort, never stops a tick.
 
         A paused run's workspace bundle and agent state are orphans once the run is terminal (they are only
-        needed while it waits at a gate); step-declared artifacts and checkpoints of non-failed terminal runs
-        are cleaned as well. A failed/error run's checkpoint stays: a retry resumes from it (ADR 0082)."""
-        from . import pauseartifacts, runartifacts
+        needed while it waits at a gate); step-declared artifacts are promoted to their push branch (like at run
+        end) and checkpoints of non-failed terminal runs are cleaned as well. A failed/error run's checkpoint
+        stays: a retry resumes from it (ADR 0082)."""
+        from . import pauseartifacts, pushtarget, runartifacts
+        from .engine_checkpoint import _drop_step_artifacts
         from .runmodel import FAILED_RUN_STATUSES, TERMINAL_RUN_STATUSES
 
         try:
@@ -251,7 +253,9 @@ class Scheduler(PollMixin, CronMixin, threading.Thread):
                 recorded = str(record.get(pauseartifacts.STORE_FIELD) or "")
                 pause_store = runartifacts.store_for(recorded) if recorded else store
                 pauseartifacts.delete_pause_artifacts(project, run_id, pause_store)
-                store.delete_prefix(project, run_id, runartifacts.STEP_KIND_PREFIX)
+                branch = str(record.get(pushtarget.PUSH_BRANCH_FIELD) or "")
+                started = str(record.get("started") or "")
+                _drop_step_artifacts(project, run_id, _logger.info, branch=branch, started=started)
                 if record.get("status") not in FAILED_RUN_STATUSES:
                     store.delete(project, run_id, runartifacts.ArtifactKind.CHECKPOINT)
                 if had_pause_fields:

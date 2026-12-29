@@ -17,7 +17,7 @@
 
 # opencode 2.x is not on npm (only 1.x there): release binary from GitHub, verified by SHA-256.
 # Separate stage so curl does not end up in the agent image. Base pinned by digest.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS opencode
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS opencode
 
 # pipefail (hadolint DL4006): the checksum pipe below must fail the build, not pass silently.
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -43,7 +43,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 # GitHub CLI from its official release: Debian's package (2.46) predates `gh api --slurp` (2.48),
 # which project helper scripts use. Pinned version + SHA-256 per architecture.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS gh
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS gh
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 

@@ -97,7 +97,7 @@ RUN_JOB_POD_SECURITY = {
 SMALL_VOLUME = "256Mi"  # /tmp and HOME, as the Docker tmpfs sizes
 IO_VOLUME = "1Gi"  # input bundle and result bundle (sandbox.MAX_BUNDLE_BYTES and below)
 SECRETS_VOLUME_BYTES = 1024 * 1024  # memory-backed: the environment of one execution
-RESOURCE_REQUESTS = {"cpu": "100m", "memory": "128Mi"}
+RESOURCE_REQUESTS = sandbox.RESOURCE_REQUESTS
 CONTAINER_SECURITY = {
     "allowPrivilegeEscalation": False,
     "readOnlyRootFilesystem": True,
@@ -128,13 +128,24 @@ code=$?
 {KILL_LEFTOVERS}
 exit $code
 """
-_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kmgt])b?$", re.IGNORECASE)
+_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kKmMgGtT])([bB])?$")
 
 
 def quantity(docker_size: str) -> str:
-    """Docker size (``4g``, ``512m``) as a Kubernetes quantity (``4Gi``); other values unchanged."""
+    """Docker size (``4g``, ``512m``) as a Kubernetes quantity (``4Gi``); other values unchanged.
+
+    Only Docker forms are rewritten: lowercase bare suffixes (``4g``) and any form with a byte
+    suffix (``2GB``, ``500MB``) are binary. An uppercase bare suffix (``500M``, ``2G``) is
+    Kubernetes decimal SI and passes through, matching ``_memory_bytes``' decimal parsing —
+    except bare ``K``, which Kubernetes does not accept (decimal kilo is lowercase ``k``),
+    so it is lowered to ``k``."""
     m = _DOCKER_SIZE_RE.match(docker_size.strip())
-    return f"{m.group(1)}{m.group(2).upper()}i" if m else docker_size.strip()
+    if m:
+        if m[3] or m[2].islower():
+            return f"{m[1]}{m[2].upper()}i"
+        if m[2] == "K":
+            return f"{m[1]}k"
+    return docker_size.strip()
 
 
 def component(profile: str) -> str:
@@ -435,6 +446,10 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         **helpers,
     }
     limits = {"memory": quantity(req.memory or sandbox.DEFAULT_MEMORY), "cpu": req.cpus or sandbox.DEFAULT_CPUS}
+    requests = {
+        "cpu": req.cpu_request or RESOURCE_REQUESTS["cpu"],
+        "memory": quantity(req.memory_request or RESOURCE_REQUESTS["memory"]),
+    }
     container: dict[str, Any] = {
         "name": CONTAINER,
         "image": req.image,
@@ -442,7 +457,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "command": ["sh", "-c", HOLD_SCRIPT],
         "workingDir": sandbox.WORK_DIR,
         "env": [{"name": k, "value": v} for k, v in container_env(settings, req.profile).items()],
-        "resources": {"requests": RESOURCE_REQUESTS, "limits": limits},
+        "resources": {"requests": requests, "limits": limits},
         "securityContext": CONTAINER_SECURITY,
         "volumeMounts": [{"name": vol, "mountPath": path} for vol, path in mounts.items()],
     }

@@ -2,7 +2,18 @@
 
 import pytest
 
-from fabrikant.steprecords import EXTRA_RECORDS_KEY, ExtraRecord, effective_status, effective_summary
+from fabrikant.steprecords import (
+    EXTRA_RECORDS_KEY,
+    ExtraRecord,
+    RecordKind,
+    check_record_name,
+    effective_status,
+    effective_summary,
+    fix_record_name,
+    parse_record_kind,
+    retry_record_name,
+    review_round_record_name,
+)
 
 
 @pytest.mark.parametrize(
@@ -18,6 +29,50 @@ from fabrikant.steprecords import EXTRA_RECORDS_KEY, ExtraRecord, effective_stat
 def test_extra_record_from_result_maps_terminal_status(res, status, kind):
     rec = ExtraRecord.from_result("test · retry 1", "shell", res, 1.234)
     assert rec.status == status and rec.failure_kind == kind and rec.duration_s == 1.23
+
+
+def test_extra_record_round_trips_its_stable_kind():
+    rec = ExtraRecord.from_result("test · fix 1", "agent", {"ok": True}, 1.0, kind=RecordKind.FIX)
+    assert rec.to_dict()["kind"] == "fix"
+    assert "kind" not in ExtraRecord.from_result("x", "agent", {"ok": True}, 1.0).to_dict()
+
+
+def test_unknown_or_missing_kind_loads_without_a_kind():
+    for raw in (None, "", "bogus"):
+        rec = ExtraRecord.from_dict({"name": "legacy", "type": "agent", "status": "pass", "kind": raw})
+        assert rec.name == "legacy" and rec.kind is None
+    assert parse_record_kind("fix") is RecordKind.FIX and parse_record_kind("bogus") is None
+
+
+def test_extra_record_from_dict_round_trips_to_dict():
+    rec = ExtraRecord.from_result(
+        "test · fix 1",
+        "agent",
+        {
+            "ok": False,
+            "status": "timeout",
+            "failure_kind": "transient",
+            "summary": "s",
+            "output": "o",
+            "usage": {"total_tokens": 7},
+        },
+        1.239,
+        kind=RecordKind.FIX,
+    )
+    stored = rec.to_dict()
+    assert ExtraRecord.from_dict(stored) == rec
+    assert ExtraRecord.from_dict({"name": "legacy", "type": "agent", "status": "pass"}) == ExtraRecord(
+        name="legacy", type="agent", status="pass", duration_s=0.0
+    )
+    assert ExtraRecord.from_dict({"duration_s": "bad", "usage": {}}).usage is None
+
+
+def test_record_names_are_fixed_english_in_german(monkeypatch):
+    monkeypatch.setenv("FABRIKANT_LANG", "de")
+    assert fix_record_name("test", 1) == "test · fix 1"
+    assert retry_record_name("test", 2) == "test · retry 2"
+    assert review_round_record_name("review", 3) == "review · round 3"
+    assert check_record_name("review", 1) == "review · check 1"
 
 
 def test_effective_status_ignores_a_trailing_fix_record():

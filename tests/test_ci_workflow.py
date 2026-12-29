@@ -40,11 +40,19 @@ def test_release_publishes_only_after_the_whole_ci():
 
 
 def test_state_not_uploaded_as_artifact():
-    uploads = [s for s in _steps(_load()) if "upload-artifact" in s.get("uses", "")]
+    workflows = sorted(WORKFLOW.parent.glob("*.y*ml"))
+    uploads = [
+        step
+        for workflow in workflows
+        for step in _steps(yaml.safe_load(workflow.read_text()))
+        if "upload-artifact" in step.get("uses", "")
+    ]
+    assert uploads, "no workflow uploads an artifact any more: this guard checks nothing"
     for step in uploads:
-        path = str(step.get("with", {}).get("path", ""))
-        assert "state" not in path
-        assert path.strip() not in {".", "./", ""}
+        paths = str(step.get("with", {}).get("path", "")).split("\n")
+        for path in [p.strip() for p in paths if p.strip()] or [""]:
+            assert "state" not in path
+            assert path not in {".", "./", ""}
 
 
 def test_sonar_password_not_exposed_to_pr_code():
@@ -60,6 +68,18 @@ def test_playwright_installed_with_deps_before_browser_tests():
     browser = next(i for i, r in enumerate(runs) if re.search(r"""-m\s+["']?browser\b""", r))
     assert "--with-deps" in runs[install]
     assert install < browser
+
+
+def test_postgres_service_has_enough_shared_memory():
+    """Parallel test workers exhaust Docker's 64 MB /dev/shm; health check options stay unchanged."""
+    options = _load()["jobs"]["postgres"]["services"]["postgres"]["options"]
+    shm = re.search(r"--shm-size\s+(\d+)([mg])", options)
+    assert shm is not None, f"--shm-size missing from options: {options}"
+    size_mb = int(shm.group(1)) * (1024 if shm.group(2) == "g" else 1)
+    assert size_mb >= 512
+    assert (
+        '--health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10' in options
+    )
 
 
 def test_default_job_excludes_browser_tests():

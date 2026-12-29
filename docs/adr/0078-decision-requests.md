@@ -8,7 +8,8 @@ and ends the waiting run; PR notices quote text inert, secret-shaped answers wit
 the new kind `project_change`, for ADR 0090; amended 2026-12-17 by ADR 0099 (#605): a CLI-recorded decision's
 resume wake is deferred to the server's periodic requeue, never run synchronously in the CLI process — a rejected
 `step_run` gate still ends the run at once, in the CLI too, because ending runs no step; amended 2026-12-22:
-notification links use `FABRIKANT_PUBLIC_URL`, not the API's `FABRIKANT_URL`)
+notification links use `FABRIKANT_PUBLIC_URL`, not the API's `FABRIKANT_URL`; amended 2026-12-23 (PR #1000):
+starting a CI run is a second effect capability, `CiRunner`; it runs in the approved step)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -52,6 +53,7 @@ flowchart LR
     E --> E2["spec_change: write the spec<br/>(a PR merge is mirrored)"]
     E --> E3["memory_change: store entry"]
     E --> E4["step_run / human_input:<br/>wake the waiting run"]
+    E4 -- "ci_run step" --> E5["start the CI run<br/>(CiRunner, own CI identity)"]
 ```
 
 ## Decision
@@ -254,6 +256,12 @@ flowchart LR
      demand, narrowed to the repository and the permissions the effect needs, and never leaves the server
      process — never in a file, an environment variable, a run job, a sandboxed step or an agent. A host without
      the capability fails at spec load, not after a human has reviewed.
+   - **Starting a CI run is a second effect capability** (`CiRunner`). Unlike `SignedPush`, it runs in the approved
+     step, so its token is minted in the process that executes the run: the server, or the run job. It is narrowed to
+     the repository and never reaches a file, an environment variable, a sandboxed step or an agent. It uses its own
+     identity, never the push identity: whoever can change CI definitions must not also be able to run them or delete
+     their logs. It always needs a human approval. The port is host-neutral; GitHub Actions is the first adapter, and a
+     host without the capability fails at spec load.
    - **Runtime credentials** for git and API steps are minted by the run orchestrator through the code-host
      port and handed to a step only through ADR 0075's memory-only transport; the run orchestrator does not call
      the server for them. Until that exists, the `lane: system` token-refresh loop (#333) that writes the

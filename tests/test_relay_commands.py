@@ -5,7 +5,6 @@ import json
 import os
 import shutil
 import subprocess
-import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,6 +15,7 @@ from helpers import http_error, not_none
 from fabrikant import runs, sandbox
 from fabrikant.config import HARNESS_LOCAL_FILE
 from fabrikant.failures import EX_CONFIG, EX_TEMPFAIL, ConfigError
+from fabrikant.gitops import process_env, project_github
 from fabrikant.relay import __main__ as relay_main
 from fabrikant.relay import commands
 from fabrikant.relay import workspace as workspace_mod
@@ -304,6 +304,23 @@ def test_checkin_uses_progress_when_brief_has_no_verify_command(repo):
     commands.checkin(ctx, ISSUE, verify=fake_verify("unused"))
     h = not_none(ws.read_handoff())
     assert (h.verify_result, h.stalled) == ("", 0)
+
+
+@pytest.mark.parametrize("host_tokens", [True, False])
+def test_checkin_passes_the_host_token_setting_to_verify(repo, monkeypatch, host_tokens):
+    gh = FakeGitHub([make_task()])
+    _, ws = checked_out(repo, gh)
+    ctx = make_ctx(repo, gh, verify_host_tokens=host_tokens)
+    agent_writes(ws, progress="1")
+    seen: list[bool] = []
+
+    def run_verify(command, cwd, timeout, *, host_tokens=False):
+        seen.append(host_tokens)
+        return "1"
+
+    monkeypatch.setattr(commands, "run_verify", run_verify)
+    commands.checkin(ctx, ISSUE)
+    assert seen == [host_tokens]
 
 
 def test_checkin_done_is_not_stalled(repo):
@@ -1040,11 +1057,15 @@ def test_main_reports_failure_class_as_exit_code(monkeypatch, capsys, exc, code)
     assert relay_main.main(["dispatch", "--project", "demo"]) == code
 
 
-def run_record(rid, issue, status="fail", published=False, loop=LOOP_SESSION, kind=None, finished=None):
+def run_record(
+    rid, issue, status="fail", published=False, loop=LOOP_SESSION, kind=None, finished=None, retry_blocked=False
+):
     steps = [{"name": "session", "status": "fail"}, {"name": "publish", "status": "pass" if published else "fail"}]
     rec = {"id": rid, "loop": loop, "status": status, "vars": {"issue_number": str(issue)}, "steps": steps}
     if kind:
         rec["failure_kind"] = kind
+    if retry_blocked:
+        rec["retry_blocked"] = True
     if finished:
         rec["finished"] = finished
     return rec
@@ -1052,7 +1073,15 @@ def run_record(rid, issue, status="fail", published=False, loop=LOOP_SESSION, ki
 
 def test_recent_outcomes_groups_finished_relay_runs_by_issue(monkeypatch):
     records = [
-        run_record("r5", 7, status="fail", published=True, kind="transient", finished="2026-10-21T10:00:00+00:00"),
+        run_record(
+            "r5",
+            7,
+            status="fail",
+            published=True,
+            kind="transient",
+            finished="2026-10-21T10:00:00+00:00",
+            retry_blocked=True,
+        ),
         run_record("r4", 7, status="error"),
         run_record("r3", 7, status="running"),  # not finished
         run_record("r2", 8, loop="develop"),  # no relay loop
@@ -1063,7 +1092,7 @@ def test_recent_outcomes_groups_finished_relay_runs_by_issue(monkeypatch):
     got = commands.recent_outcomes(commands.relay_runs("demo"))
     assert got == {
         7: [
-            commands.RunOutcome("r5", True, FailureKind.TRANSIENT, datetime(2026, 10, 21, 10, tzinfo=UTC)),
+            commands.RunOutcome("r5", True, FailureKind.TRANSIENT, datetime(2026, 10, 21, 10, tzinfo=UTC), None, True),
             commands.RunOutcome("r4", False, FailureKind.UNKNOWN),  # legacy stock without a class
         ],
         9: [commands.RunOutcome("r0", True, None)],
@@ -1193,26 +1222,87 @@ def test_verify_never_falls_back_to_the_host_when_the_sandbox_fails(monkeypatch,
     assert not (tmp_path / "host-marker").exists()
 
 
-def test_verify_host_timeout_kills_grandchildren(tmp_path):
-    """The host verify path kills the whole process group, not just the shell."""
-    pidfile = tmp_path / "pid"
-    command = f"sleep 30 & echo $! > '{pidfile}'; wait"
-    started = time.time()
+def test_verify_on_host_clears_gitlab_role_tokens(tmp_path, monkeypatch):
+    """`_execute_verify` on the host runs with `process_env()`, so files the agent changed see no role token."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv("FABRIKANT_GITLAB_BUILDER_TOKEN", "builder-token-1234")
+    monkeypatch.setenv("FABRIKANT_GITLAB_REVIEWER_TOKEN", "reviewer-token-1234")
+    captured: list[dict[str, str]] = []
 
-    assert commands.run_verify(command, tmp_path, 1) == "timeout after 1s"
-    assert time.time() - started < 3
+    def fake_run_group(argv, *, timeout: int, cwd: Path, env=None, **kwargs):
+        captured.append(dict(os.environ if env is None else env))
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
 
-    deadline = time.time() + 3
-    while not (pidfile.is_file() and pidfile.read_text().strip()):
-        assert time.time() < deadline, "grandchild wrote no PID"
-        time.sleep(0.02)
-    pid = int(pidfile.read_text())
-    deadline = time.time() + 3
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.05)
-    else:
-        pytest.fail(f"grandchild {pid} survived the timeout")
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    assert commands._execute_verify("echo ok", tmp_path, 5).returncode == 0
+    assert not captured[0].get("FABRIKANT_GITLAB_BUILDER_TOKEN")
+    assert not captured[0].get("FABRIKANT_GITLAB_REVIEWER_TOKEN")
+
+
+@pytest.mark.parametrize("hosting", ["github", "gitlab"])
+def test_verify_on_host_gets_no_hosting_credentials_also_with_github_env_file(tmp_path, monkeypatch, hosting):
+    """The host path stays credential-free like the sandbox on both hosts, even with a project token file, and keeps PATH/HOME."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    token_file = tmp_path / "project-tokens.env"
+    token_file.write_text("GITHUB_TOKEN=project-token-1234\n")
+    dropped = {
+        "GH_TOKEN": "cli-token-1234",
+        "GITHUB_TOKEN": "dev-token-1234",
+        "GITHUB_REVIEWER_TOKEN": "reviewer-token-1234",
+        "FABRIKANT_GITLAB_TOKEN": "gitlab-token-1234",
+        "FABRIKANT_GITLAB_BUILDER_TOKEN": "gitlab-builder-1234",
+        "FABRIKANT_GITLAB_REVIEWER_TOKEN": "gitlab-reviewer-1234",
+        "FABRIKANT_ENV_FILE": str(tmp_path / "global.env"),
+        "FABRIKANT_PROJECT_ENV_FILE": str(token_file),
+        "FABRIKANT_GITLAB_TOKEN_FILE": str(tmp_path / "gitlab.token"),
+        "FABRIKANT_GH_IDENTITY": "dev",
+    }
+    for name, value in dropped.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PATH", "/test/bin")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("FABRIKANT_HOSTING", hosting)
+    captured: list[dict[str, str]] = []
+
+    def fake_run_group(argv, *, timeout: int, cwd: Path, env=None, **kwargs):
+        captured.append(dict(os.environ if env is None else env))
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    with project_github({"github_env_file": str(token_file)}):
+        if hosting == "github":
+            assert process_env()["GITHUB_TOKEN"] == "project-token-1234"
+        assert commands._execute_verify("echo ok", tmp_path, 5).returncode == 0
+
+    [env] = captured
+    assert not set(dropped) & set(env)
+    assert env["PATH"] == "/test/bin"
+    assert env["HOME"] == str(tmp_path)
+    assert env["FABRIKANT_HOSTING"] == hosting
+
+
+def test_verify_on_host_keeps_only_the_general_tokens_with_host_tokens(tmp_path, monkeypatch):
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "dev-token-1234")
+    assert commands._execute_verify('test -n "$GITHUB_TOKEN"', tmp_path, 5, host_tokens=True).returncode == 0
+    assert commands._execute_verify('test -n "$GITHUB_TOKEN"', tmp_path, 5).returncode == 1
+    monkeypatch.setenv("FABRIKANT_GITLAB_BUILDER_TOKEN", "role-token-1234")
+    role = 'test -n "$FABRIKANT_GITLAB_BUILDER_TOKEN"'
+    assert commands._execute_verify(role, tmp_path, 5, host_tokens=True).returncode == 1
+
+
+def test_verify_host_timeout_uses_run_group_and_reports_timeout(tmp_path, monkeypatch):
+    """The host verify path starts the command through procs.run_group with its timeout."""
+    monkeypatch.delenv(sandbox.ENABLE_VAR, raising=False)
+    calls: list[tuple[list[str], int, Path]] = []
+
+    def fake_run_group(argv, *, timeout: int, cwd: Path, **kwargs):
+        calls.append((list(argv), timeout, cwd))
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    monkeypatch.setattr(commands.procs, "run_group", fake_run_group)
+
+    assert commands.run_verify("echo verify", tmp_path, 7) == "timeout after 7s"
+    assert calls == [(["sh", "-c", "echo verify"], 7, tmp_path)]

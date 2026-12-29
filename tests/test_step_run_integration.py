@@ -458,7 +458,9 @@ def test_f_a_run_paused_on_an_old_approval_is_migrated_once_and_woken_by_the_dec
 
 def test_f_an_old_run_whose_approval_was_already_given_is_not_migrated(project, monkeypatch):
     old = _paused_before_stage_2(monkeypatch)
-    STORE.approve(PROJECT, old["id"], get_run(old["id"], PROJECT), "ann")  # its resume is pending
+    record = get_run(old["id"], PROJECT)
+    assert record is not None
+    STORE.approve(PROJECT, old["id"], record, "ann")  # its resume is pending
     assert step_run.migrate_waiting_runs() == []
     assert store.decision_store().list(store.Query(kind="step_run")).items == []
 
@@ -606,7 +608,7 @@ def test_cli_approve_subprocess_killed_after_recording_the_server_resumes_the_ru
             "FABRIKANT_WORKTREES": str(config.WORKTREES_DIR),
             "FABRIKANT_NO_ENV_FILE": "1",
             "FABRIKANT_LANG": "en",
-            "PYTHONPATH": str(Path(cli.__file__).resolve().parent.parent)
+            "PYTHONPATH": str(Path(cli.__file__).resolve().parents[2])
             + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""),
         }
     )

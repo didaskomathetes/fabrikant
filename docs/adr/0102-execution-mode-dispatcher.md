@@ -1,8 +1,9 @@
 # ADR 0102: Execution mode — the server only enqueues runs when `FABRIKANT_EXECUTION=dispatcher`
 
-Status: Proposed
+**Status:** Accepted (2026-12-25, shipped in 0.4.0; proposed 2026-12-18); corrected 2026-12-25: `fabrikant run` only enqueues in
+`dispatcher` mode
 
-**Amends:** ADR 0099 (decision 2 / Consequences: in `dispatcher` mode the dispatcher, not the server's resume worker, executes approved resumes; amendment proposed, pending the maintainer's decision)
+**Amends:** ADR 0099 (decision 2 / Consequences: in `dispatcher` mode the dispatcher, not the server's resume worker, executes approved resumes)
 
 ## Context
 
@@ -35,5 +36,6 @@ Add `FABRIKANT_EXECUTION` with two values:
 - The default deployment is unchanged: without the setting, runs execute in the server process.
 - Pre-existing standards remain: queued records are the queue, claiming is a compare-and-set transition, and
   the dispatcher hands its run lease to the engine.
-- The CLI's direct execution commands (`fabrikant run`, replay/eval) still execute in the CLI process; the
-  mode controls the server's start paths.
+- `fabrikant run` only enqueues in `dispatcher` mode, like every other start path; the dispatcher executes the run.
+  Replay and eval still execute in the CLI process. (Corrected 2026-12-25: the first version said that
+  `fabrikant run` executes in the CLI process in both modes.)

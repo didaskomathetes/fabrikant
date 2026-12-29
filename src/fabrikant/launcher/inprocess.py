@@ -470,6 +470,10 @@ def run_request(request: RunRequest) -> dict[str, Any]:
         kwargs["lease_token"] = request.lease_token
     if request.record_claimed:
         kwargs["record_claimed"] = True
+    if request.claim_held:
+        kwargs["claim_held"] = True
+    if request.nested_under:
+        kwargs["nested_under"] = request.nested_under
     engine._enter_launcher_runner()
     try:
         return engine.run_loop(request.project, request.loop, **kwargs)

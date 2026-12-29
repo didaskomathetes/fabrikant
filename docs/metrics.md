@@ -15,7 +15,8 @@
 ## KPI gauges
 
 `fabrikant_kpi_*` per `{project, loop}`: cycle-time average, judge veto rate, defects
-caught/escaped and escape rate, failed runs, summed runtime, tokens and cost of all stored runs.
+caught/escaped and escape rate, failed runs, summed runtime, tokens and cost of all stored runs,
+and fix rounds used (`fabrikant_kpi_rounds_total`).
 
 ## Per-step duration
 
@@ -26,6 +27,45 @@ caught/escaped and escape rate, failed runs, summed runtime, tokens and cost of 
 One observation per stored step with a recorded, finite, non-negative `duration_s`.
 Answers *which step dominates the cycle time* (e.g. a test step that runs long, a lint step
 that re-runs). Steps without a recorded duration (skipped/waiting) are excluded.
+
+## Live shell-step progress
+
+Opt-in with `FABRIKANT_STEP_PROGRESS_INTERVAL` (default `0`, disabled). While a shell step runs,
+samples every interval update two live gauges (`step.progress` events through the observability
+pipeline, ADR 0088/0091); both series are removed when the step ends. A shell step can also opt into
+a structured test-progress report with `report_log` (`docs/spec-reference.md`): the `step.progress`
+events then additionally carry `tests_started`, `tests_finished`, and the currently running test
+nodeids (`running_tests`/`running_nodeids`), read only from the JSON-lines report file (never from
+console text). Write it with the bundled pytest plugin
+(`pytest -p fabrikant.pytest_plugin --fabrikant-report-log=.fabrikant-session/progress.jsonl`; it
+writes `test_start`/`test_end` lines from the controller, so pytest-xdist workers are not duplicated)
+or use pytest's `--report-log` format. Malformed lines are ignored with a warning; a stale file that
+already exists before the step starts is ignored until rewritten or appended to; exceeding the size
+cap marks the running set unknown (`report_truncated: true`, running lists empty, last counts kept).
+In an effective `sandboxed: true` step the report file lives inside the sandbox, not the host
+worktree: `report_log` is ignored with a warning and no test progress attributes are emitted
+(issue #674).
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_step_last_output_age_seconds` | gauge | `project`, `run_id`, `step` | seconds since the last stdout/stderr output of a running shell step |
+| `fabrikant_step_cpu_rate` | gauge | `project`, `run_id`, `step` | CPU seconds per wall second of a running shell step; absent when the CPU source is unknown |
+
+**Kubernetes run Jobs (`FABRIKANT_LAUNCHER=k8s-job`):** the interval is forwarded to the run Job pod,
+so the orchestrator samples its shell steps, but the gauges live in the memory of that run Job process.
+`/api/metrics` renders the server process's registry, and `RunLogSink` only persists `log` events, so
+in this execution mode the live per-step gauges are not exposed by the server.
+
+## Fix rounds
+
+Derived from stored extra step records by their stable `kind` (ADR 0097, ADR 0039): one round per
+gate fix session and per `pr_review` fix session; gate retries, review iterations and total
+executions are not rounds. Steps with no fix rounds emit no rounds series.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_step_rounds_total` | gauge | `project`, `loop`, `step` | fix rounds of the step |
+| `fabrikant_step_round_duration_seconds` | histogram | `project`, `loop`, `step` | duration of each fix-session record (`_sum`/`_count`; gate re-runs excluded) |
 
 ## Agent backend metrics
 

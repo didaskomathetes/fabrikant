@@ -6,6 +6,7 @@ searchable run history (`relay #<N> s<k> …`).
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -22,6 +23,8 @@ from typing import Protocol
 
 from .. import httpsafe, procs, runs, sandbox
 from ..failures import StepFailure, classify_exception, parse_retry_after
+from ..gitops import IDENTITY_ENV_VARS, cleared_tokens, process_env
+from ..hosting.gitlab import TOKEN_FILE_ENV as GITLAB_TOKEN_FILE_ENV
 from ..i18n import t
 from ..runmodel import FailureKind, Run, RunStatus, StepStatus
 from ..secrets import _redact
@@ -209,7 +212,12 @@ def _outcome(run: Run) -> RunOutcome:
     published = any(s.name in PUBLISH_STEPS and s.status is StepStatus.PASS for s in run.steps)
     # Parse tolerantly (invalid → None): a broken record must not stop the dispatcher.
     return RunOutcome(
-        run.id, published, run.failure_kind, parse_retry_after(run.finished), parse_retry_after(run.retry_after)
+        run.id,
+        published,
+        run.failure_kind,
+        parse_retry_after(run.finished),
+        parse_retry_after(run.retry_after),
+        run.retry_blocked,
     )
 
 
@@ -369,22 +377,39 @@ def checkout(ctx: RelayContext, issue: int) -> str:
     return f"relay #{issue} s{plan.session}/{plan.max_sessions}: Checkout ({detail}) · end {plan.hard_deadline}"
 
 
-def _execute_verify(command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+def _verify_host_env() -> dict[str, str]:
+    """Host env for verify: `process_env()` without hosting tokens or token-file variables.
+
+    Uses `cleared_tokens()` so the host path drops the same hosting tokens as the sandbox path.
+    """
+    drop = {*cleared_tokens(), *IDENTITY_ENV_VARS, GITLAB_TOKEN_FILE_ENV}
+    return {k: v for k, v in process_env().items() if k not in drop}
+
+
+def _execute_verify(
+    command: str, cwd: Path, timeout: int, *, host_tokens: bool = False
+) -> subprocess.CompletedProcess[str]:
     """Run the verify command where the agent ran: it executes files the session just changed.
 
     With the sandbox on (ADR 0054) it runs in the agent container with the agent env and without a
-    GitHub token; otherwise on the host, like the agent itself. The host path runs in its own
-    process group (`procs.run_group`), so a timeout kills the whole command tree."""
+    hosting token; otherwise on the host, like the agent itself. ``host_tokens`` (``relay.verify_host_tokens``)
+    passes the host environment on as `process_env()` builds it: without GitLab role tokens, and on a GitLab
+    project without GitHub tokens. Without it the command gets `PATH`, `HOME` and the hosting selection but no
+    GitHub/GitLab token and no token-file variable (also not the project's `github_env_file`).
+    The host path runs in its own process group (`procs.run_group`), so a timeout kills the whole
+    command tree."""
     if sandbox.sandbox_enabled():
         env = container_env(None, {})
         return sandbox.run_shell(f"verify-{uuid.uuid4().hex[:12]}", command, str(cwd), env, timeout)
-    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout)
+    host_env = process_env() if host_tokens else _verify_host_env()
+    return procs.run_group(["sh", "-c", command], cwd=cwd, timeout=timeout, env=host_env)
 
 
-def run_verify(command: str, cwd: Path, timeout: int) -> str:
-    """Run the verify command → last output line (progress evidence), redacted."""
+def run_verify(command: str, cwd: Path, timeout: int, *, host_tokens: bool = False) -> str:
+    """Run the verify command → last output line (progress evidence), redacted (``host_tokens``: see
+    :func:`_execute_verify`)."""
     try:
-        p = _execute_verify(command, cwd, timeout)
+        p = _execute_verify(command, cwd, timeout, host_tokens=host_tokens)
     except subprocess.TimeoutExpired:
         return f"timeout after {timeout}s"
     except sandbox.SandboxError as e:  # never fall back to the host
@@ -402,8 +427,9 @@ def _evidence(handoff: Handoff, has_verify: bool) -> str:
     return handoff.verify_result if has_verify else handoff.progress
 
 
-def checkin(ctx: RelayContext, issue: int, verify: Callable[[str, Path, int], str] = run_verify) -> str:
+def checkin(ctx: RelayContext, issue: int, verify: Callable[[str, Path, int], str] | None = None) -> str:
     """After the agent session: check/repair handoff, verify, stall, scope, log line."""
+    verify = verify or functools.partial(run_verify, host_tokens=ctx.cfg.verify_host_tokens)
     ws = ctx.workspace(issue)
     plan, before = ws.load_plan()
     notes: list[str] = ws.settle_session(plan.head, ctx.cfg.base)

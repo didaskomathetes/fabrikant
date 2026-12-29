@@ -27,11 +27,12 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_DATA` | `FABRIKANT_HOME` | Data directory for own specs and templates |
 | `FABRIKANT_PROJECTS_PATH` | — | Extra spec search path, colon-separated |
 | `FABRIKANT_WORKTREES` | `$XDG_STATE_HOME/fabrikant/worktrees/<installation>` | Root of the run worktrees |
-| `FABRIKANT_LANG` | `en` | Language of CLI and server messages: `en` or `de` |
+| `FABRIKANT_LANG` | `en` | Language of user-facing CLI and server messages: `en` or `de` (model prompts, system prompts and MCP instructions stay English) |
 | `FABRIKANT_PROFILE` | `homelab` | Deployment profile: `homelab` or `cloud` (`--profile` wins) |
 | `FABRIKANT_LOG_LEVEL` | `INFO` | Level of the process log on stderr (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 | `FABRIKANT_LOG_FORMAT` | `json` | Format of the process log on stderr: `json` (one event per line) or `text` |
 | `FABRIKANT_KILL_SWITCH` | `off` | Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back until it re-arms) or `stop` (held back until restart) |
+| `FABRIKANT_STEP_PROGRESS_INTERVAL` | `0` | Seconds between shell-step progress samples (output activity bytes/age and CPU rate, issue #673); `0` disables sampling |
 | `FABRIKANT_TRIGGERS` | `active` | Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are discarded; manual runs stay allowed) — useful for migrations and restores next to another instance |
 
 ### Server, authentication and API
@@ -45,6 +46,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_AUTH` | `none` | Login mode: `none`, `local` or `oidc` |
 | `FABRIKANT_TOKEN` (secret) | — | Bearer token for the writing API routes |
 | `FABRIKANT_SESSION_TTL` | `28800` | Lifetime of a login session in seconds (at least 60) |
+| `FABRIKANT_COOKIE_NAME` | `fabrikant_session` | Name of the session cookie (cookie-token characters only; a `__Host-` or `__Secure-` name needs `FABRIKANT_COOKIE_SECURE=1`); with secure cookies the default becomes `__Host-fabrikant_session` in 0.6.0 |
 | `FABRIKANT_COOKIE_SECURE` | — | `1` marks the session cookie `Secure` (behind TLS) |
 | `FABRIKANT_OIDC_ISSUER` | — | OIDC issuer URL (required for `oidc`) |
 | `FABRIKANT_OIDC_CLIENT_ID` | — | OIDC client ID (required for `oidc`) |
@@ -111,7 +113,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_MEMORY_GATEWAY_TOKEN` (secret) | — | Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent session; unset: agents cannot read memory during a run |
 | `FABRIKANT_MEMORY_GATEWAY_SERVER_URL` | `FABRIKANT_URL` | Memory gateway service: base URL of the fabrikant server it forwards reads to |
 | `FABRIKANT_MEMORY_GATEWAY_LISTEN` | — | Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on |
-| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) |
+| `FABRIKANT_MEMORY_GATEWAY_URL` | — | Base URL of the memory gateway service as the engine reaches it, for registering session id -> run token (#632) and registering it as the opencode session's remote MCP server (`<url>/mcp`, #670); the sandbox uses the same URL, so it must be reachable from there too |
 
 ### Agent sandbox and egress proxy
 
@@ -129,6 +131,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_MAX_SECONDS` | `21600` | Kubernetes runtime: upper bound of a pod's lifetime |
 | `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
+| `FABRIKANT_K8S_API_REQUIRED` | `true` | Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, `false` = it logs a warning and starts |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_K8S_RUN_JOB_IMAGE` | — | Kubernetes run job: image of the orchestrator container |
 | `FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT` | `default` | Kubernetes run job: ServiceAccount of the orchestrator pod |
@@ -178,8 +181,10 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_ENV_FILE` | `~/.config/fabrikant/fabrikant.env` | Env file with the GitHub tokens |
 | `FABRIKANT_COMMIT_VIA` | `git` | How commits are pushed: `git` or `api` (the project's `commit_via` wins) |
 | `FABRIKANT_REVIEWER_LOGIN` | — | Reviewer login for the escalation check; unset: asked from `gh`, which GitHub App tokens may not do |
-| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host (the spec's `gitlab_host` wins) |
-| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token |
+| `FABRIKANT_GITLAB_HOST` | `gitlab.com` | GitLab host fallback (order: URL in the step's `repo`, `gitlab_host`, URL in `github`, this variable, `gitlab.com`) |
+| `FABRIKANT_GITLAB_TOKEN` (secret) | — | GitLab token (fallback for every role) |
+| `FABRIKANT_GITLAB_BUILDER_TOKEN` (secret) | — | GitLab project access token for the builder (`dev`) role |
+| `FABRIKANT_GITLAB_REVIEWER_TOKEN` (secret) | — | GitLab project access token for the reviewer (`reviewer`) role |
 | `FABRIKANT_GITLAB_TOKEN_FILE` | `~/.config/gitlab/token` | File holding the GitLab token |
 
 ### Set by fabrikant or its tests
@@ -193,11 +198,12 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
 | `FABRIKANT_RUN_REQUEST` | Serialized run request read by `fabrikant run-job` in the orchestrator container |
+| `FABRIKANT_SANDBOX_AGENT_ID` | Marker of one sandbox run on the agent's processes, used to stop all of them |
 | `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |
-| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573) |
+| `FABRIKANT_GH_IDENTITY` | The `github_identity` of a step (agent env or sandboxed shell), set by fabrikant: an isolated runtime keeps that identity's token fresh in the sandbox while the step runs (#573). A shell step's `env:` cannot set it (or `FABRIKANT_ENV_FILE`/`FABRIKANT_PROJECT_ENV_FILE`): validation rejects it and the sandbox env keeps fabrikant's derived value or its absence (#594) |
 | `FABRIKANT_GH_WRAPPER_ACTIVE` | Recursion guard marker set by the sandbox `gh` wrapper before exec; a re-entered wrapper exits 127 |
 | `FABRIKANT_PROTECTED_PATHS` | The spec's `protected_paths` (JSON), set for the agents and shell steps of a run: `python -m fabrikant.push` enforces them (ADR proposal 0078) |
 | `FABRIKANT_NO_ENV_FILE` | Set (to anything) to import fabrikant without `fabrikant.env`; used by the tests |
@@ -252,14 +258,61 @@ loops:
       skip_blocked: false  # GitLab has no issue dependencies
 ```
 
-and the token in `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`). A personal access token with
-the `api` scope covers the API and git; a project or group access token also needs `write_repository`. A sandboxed
-agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+and a token. The simplest setup sets `FABRIKANT_GITLAB_TOKEN` (or the file `FABRIKANT_GITLAB_TOKEN_FILE`) for every
+role; separate builder and reviewer tokens are described below. A personal access token with the `api` scope
+covers the API and git; a project or group access token used as the builder also needs `write_repository`. A
+sandboxed agent reaches the GitLab host only once it is on the egress allowlist (`FABRIKANT_EGRESS_ALLOWLIST`).
+
+**Scoped identities.** GitLab has no GitHub Apps, but a project access token has a role and scopes and acts as its
+own bot user. Use one token per role for separate builder and reviewer accounts (ADR 0062 amendment 2026-12-24):
+
+| Role | Token variable | Suggested rights |
+|---|---|---|
+| `dev` (builder) | `FABRIKANT_GITLAB_BUILDER_TOKEN` | Developer; `api`, `read_repository`, `write_repository` |
+| `reviewer` | `FABRIKANT_GITLAB_REVIEWER_TOKEN` | Developer; `api`, `read_repository` (cannot push over Git) |
+
+A role without its own token falls back to `FABRIKANT_GITLAB_TOKEN`, then the token file. Set both role tokens
+for separate accounts; when only one is set, `fabrikant validate` warns that the other role acts with the general
+token (naming the missing variable). With neither or both set there is no warning. Every write through the API
+needs the indivisible `api` scope, so a reviewer token can still write issues or files through the API within its
+role; only the Git push is blocked by scope. Narrowing is by role and repository scope, not by resource.
+
+What a step receives on a GitLab project:
+
+| Step | GitLab token in its environment |
+|---|---|
+| in-process step (`pr`, `pr_review`, `pr_merge`, `issue`, `git`) | none; the provider uses the role's token (`pr_review` reads as `dev` and posts as `reviewer`, the others use `dev`) |
+| host `shell` step with `github_identity` | the token of that role, as `FABRIKANT_GITLAB_TOKEN` |
+| `agent` step, or `shell` with `sandboxed: true`, with `github_identity` and `allow_agent_token: true` (ADR 0054) | the token of that role, as `FABRIKANT_GITLAB_TOKEN` |
+| host `shell` step without a `github_identity` | never a role token; the general token as before |
+| `agent` or sandboxed step without a `github_identity` | none |
+
+Despite its name, `github_identity` selects the role on both hosts. A step of a GitLab project never receives a
+GitHub token, also not through the token delivery of the sandbox runtimes; the GitHub token-expiry check does not
+apply to it. `fabrikant validate` warns when an agent or sandboxed shell step opts into `github_identity` with
+`allow_agent_token: true`: the sandbox then holds a static GitLab project access token that stays valid until
+someone rotates it. Every GitLab token is registered for masking before use, also one read from the token file.
+
+Project access tokens belong to one project each. Since the environment variables are server-wide, a server that
+runs several GitLab projects uses group access tokens (which cover multiple projects) or the general
+`FABRIKANT_GITLAB_TOKEN` alone; project access tokens in the role variables suit one project per fabrikant
+installation.
+
+`pr_merge` runs as the builder (`dev`). With a Developer builder token, GitLab's default protection (only
+Maintainers may merge) refuses a merge into the default branch; set the project's **Allowed to merge** setting for
+Developers so the builder can merge, rather than making the builder a Maintainer (a leaked Maintainer token could
+change the protected branch).
+
+The GitLab host is resolved in this order (first match wins): a non-GitHub URL in the step's `repo`,
+`gitlab_host`, a non-GitHub URL in `github`, `FABRIKANT_GITLAB_HOST`, `gitlab.com`. A URL in `github` therefore
+wins over the variable (and over the old behaviour that only looked at `gitlab_host` / `FABRIKANT_GITLAB_HOST`).
+With `gitlab_base_url` the API calls go to that URL; without `gitlab_host`, a step's `FABRIKANT_GITLAB_HOST` then
+names its host too.
 
 `git fetch` and `git push` (the `git` step, `pr_review` fix rounds, run worktrees) authenticate with the GitLab token
-when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or `gitlab_host`, else
-`FABRIKANT_GITLAB_HOST`, else `gitlab.com`. The token goes to git as an HTTP header in git's environment, not in the
-remote URL. Other hosts, SSH remotes and remotes with their own credentials use git's own setup.
+when `origin` is an `http(s)` URL on the configured GitLab host: `gitlab_base_url` or the host resolved in the order
+above. The token goes to git as an HTTP header in git's environment, not in the remote URL. Other hosts, SSH remotes
+and remotes with their own credentials use git's own setup.
 
 **Works on GitLab** (tested against GitLab CE in CI, `tests/test_gitlab_integration.py`):
 
@@ -268,8 +321,8 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
 - steps `git`, `pr`, `pr_review` (approval through GitLab's approve call, other verdicts as notes),
   `human_gate`, `pr_merge`, `escalation`, and `issue` (with `number: "{pr_number}"` on the merge request);
 - templates: `develop` end to end (with `skip_blocked: false`, see below), `review-pr` and `escalation`.
-  `pr-status.py escalation-check` and `escalate` work on merge requests without `gh`. `docs`, `dogfood` and
-  `hotfix` use the same steps but are not run end to end in CI.
+  `pr-status.py escalation-check` and `escalate` run as the reviewer role and work on merge requests without `gh`.
+  `docs`, `dogfood` and `hotfix` use the same steps but are not run end to end in CI.
 
 **GitHub only:**
 
@@ -283,9 +336,7 @@ remote URL. Other hosts, SSH remotes and remotes with their own credentials use 
   message, `queue: auto` merges directly as before;
 - the other `pr-status.py` commands (`post-review`, `merge-check`, `new-comments`, `threads`, ...), which drive
   `gh`; off GitHub they exit with a message. A review prompt on GitLab writes its verdict as a merge request note
-  with the review marker for `escalation-check` to find it;
-- dual identity (ADR 0010) and `github_identity`: GitLab uses one token, so builder and reviewer are the same
-  account.
+  with the review marker for `escalation-check` to find it.
 
 **Still different on GitLab:** the engine posts `pr_review` verdicts as merge request notes (GitLab has no review
 object). An approval is bound to the reviewed commit through the approve call's `sha`, so GitLab refuses it when
@@ -293,8 +344,9 @@ the head moved; a plain note has no commit binding, so for a note only the engin
 applies (a push in between is not rejected). `list_reviews` reads the notes back, so the verdict marker keeps a
 second run for the same SHA from posting another note. Inline comments are folded into the note body (no per-line
 anchoring). A merge request opened by the reviewing account (own MR) gets a `COMMENT` note instead of an approval,
-because one token is both builder and reviewer; a project whose approval rules forbid approval by the author would
-otherwise refuse it.
+because GitLab refuses approval by the author; this happens when builder and reviewer share one token (the
+single-token fallback), while separate role tokens make the reviewer a different account. A project whose
+approval rules forbid approval by the author would otherwise refuse it.
 
 ## Minimal spec
 
@@ -433,6 +485,17 @@ and what is missing. No cron job: fabrikant mints its token when a human approve
 the repository and the permissions the patch needs, and keeps it in the server process only (never in a file, an
 environment variable, a step or an agent). A failed mint reports GitHub's message. The code-host capability is
 `SignedPush` (ADR 0076 ports); hosts without it (GitLab today) cannot use `decide`.
+
+**CI identity for `ci_run` steps:** `ci_identity: <name>` names one more GitHub App,
+configured the same way (`<NAME>_APP_ID`, `<NAME>_APP_KEY_FILE`, `<NAME>_INSTALLATION_ID`), with the repository
+permissions **Actions: read and write** and **Metadata: read** only, no events, installed on the target repository
+only. It must not be the push identity: an app that can write workflow files and also run them, cancel them and delete
+their logs is more than either job needs. Fabrikant mints its token per call, narrowed to the repository
+(`actions: write` to start, `actions: read` for each poll), in the process that executes the run: the server, or the
+run Job pod, which then needs this configuration too. It keeps the token in that process only (never in a file, an
+environment variable, a sandboxed step or an agent). The token itself is not limited to one workflow, GitHub has no
+such permission: that only the workflow in the spec is started is enforced by fabrikant's code, and the app's
+installation limits which repositories it reaches.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
 replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell

@@ -27,6 +27,7 @@ from collections.abc import Mapping
 from . import api_tokens, auth, mcp_server
 from .i18n import t
 from .mcp_asgi import (
+    BODY_TOO_LARGE,
     FORBIDDEN,
     INVALID_REQUEST,
     MAX_BODY_BYTES,
@@ -49,6 +50,13 @@ REALM = "fabrikant-mcp"
 #: The methods the endpoint answers; ``GET`` (a server-initiated stream) and ``DELETE`` (end a session) do not exist
 #: in stateless mode, so they get ``405`` as the protocol asks.
 ALLOWED_METHODS = "POST"
+#: Fixed English error text of the stateless endpoint (model inputs never depend on FABRIKANT_LANG).
+METHOD_NOT_ALLOWED = "the hosted MCP endpoint is stateless: only POST"
+_UNAUTHORIZED = (
+    "unauthorized: send a valid API token as `Authorization: Bearer <token>` "
+    "(create one with `fabrikant token create <user>`)"
+)
+_FORBIDDEN = "not allowed for role {role}: {tool} (allowed: {allowed})"
 
 log = logging.getLogger("fabrikant.mcp")
 
@@ -84,17 +92,15 @@ def handle(headers: Mapping[str, str], body: bytes) -> HttpResponse:
     a ``tools/call`` the caller's role (or the server-wide read-only limit) does not allow → ``403``."""
     principal = api_tokens.authenticate(bearer_token(headers))
     if principal is None:
-        return jsonrpc_error(401, UNAUTHORIZED, t("mcp.hosted_unauthorized"), realm=REALM)
+        return jsonrpc_error(401, UNAUTHORIZED, _UNAUTHORIZED, realm=REALM)
     if len(body) > MAX_BODY_BYTES:
-        return jsonrpc_error(413, INVALID_REQUEST, t("copilot.mcp_body_too_large", limit=MAX_BODY_BYTES))
+        return jsonrpc_error(413, INVALID_REQUEST, BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES))
     caller = _caller(principal)
     permitted = mcp_server.hosted_tools(caller)
     called = tool_calls(body)
     # A name that is no tool at all goes on to the app, which answers it with the protocol's error.
     if refused := [name for name in called if name in mcp_server.TOOL_NAMES and name not in permitted]:
-        message = t(
-            "mcp.hosted_forbidden", tool=", ".join(refused), role=caller.role, allowed=", ".join(sorted(permitted))
-        )
+        message = _FORBIDDEN.format(tool=", ".join(refused), role=caller.role, allowed=", ".join(sorted(permitted)))
         return jsonrpc_error(403, FORBIDDEN, message)
     for name in called:
         if name in mcp_server.TOOL_NAMES:  # known names only: the request's own string may not reach the log

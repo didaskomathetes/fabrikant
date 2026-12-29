@@ -42,8 +42,12 @@ applies to a session that exited non-zero but delivered prose without an error e
 `outcome`, not `unknown`. A backend error is not retried (own retry logic, ADR 0012).
 
 The fix rounds are written by the **builder** (ADR 0010), not the reviewer:
-backend/model/variant of the last agent step (`last_agent_backend`/`last_agent_model`/
-`last_agent_variant`), overridable via `fix_backend`/`fix_model`/`fix_variant`.
+backend/model/variant/connection of the last agent step (`last_agent_backend`/`last_agent_model`/
+`last_agent_variant`/`last_agent_connection`), overridable via
+`fix_backend`/`fix_model`/`fix_variant`. The builder's connection name (never its secret) is
+recorded by the engine; a `fix_backend` selecting another backend resolves that backend's own
+connection instead and, without `fix_model`/`fix_variant`, uses the model of that connection (else
+the server's configuration) and drops the builder's variant.
 
 If issue context is present (`issue_number`/`issue_title`/`issue_body`), the
 reviewer checks the diff against the acceptance criteria — without it it only judges the
@@ -76,12 +80,15 @@ Step def:
                            # (default: none — the PR author is always allowed; other names get a
                            # zero-width space, images are not rendered)
     fix_backend: …         # optional; default: backend of the builder agent step
-    fix_model: …           # optional; default: model of the builder agent step
-    fix_variant: …         # optional; default: `variant` of the builder agent step (opencode)
+    fix_model: …           # optional; default: model of the builder agent step; on another fix_backend,
+                           # the default connection's model else the server configuration
+    fix_variant: …         # optional; default: `variant` of the builder agent step (opencode);
+                           # not inherited on another fix_backend
     fix_timeout: 1800      # optional; timeout of the fix-round agent session in s (default 1800)
     fix_checks: [cmd, …]   # optional; shell checks (e.g. lint/test) after the fix, BEFORE commit/push
     fix_check_timeout: 900 # optional; timeout per fix check in s (default 900)
     fix_checks_sandboxed: false # optional; run fix_checks like a `sandboxed: true` shell step (ADR 0054)
+    escalate_on_fix_failure: false # optional; on a red fix check, post an `exhausted` escalation marker + label
 
 `fix_checks` run in the step workdir after the fix agent has made changes. If
 one fails, nothing is committed or pushed and the step fails (`outcome`) with the
@@ -103,6 +110,7 @@ from ..apicommit import push_branch
 from ..context import _cap, _substitute
 from ..failures import ConfigError, failed, from_result
 from ..hosting import Provider, PullRequest, get_provider
+from ..hosting.select import current_spec
 from ..i18n import t
 from ..inert import MENTION_AT, ZWSP, defuse_at_entities
 from ..pushpolicy import PushNeedsDecision, PushRefused
@@ -111,7 +119,7 @@ from ..runmodel import FailureKind
 from ..spec_sources import resolve_relative
 from ..steprecords import EXTRA_RECORDS_KEY
 from .agent import _step_agent_backend
-from .escalation import GRANT_ROUNDS_CTX
+from .escalation import GRANT_ROUNDS_CTX, escalation_label
 from .extra_context import render_extra_context, with_human_decision
 from .git import STAGE_ALL, _git, request_push_decision
 from .pr_merge import APPROVED_HEAD_CTX, APPROVED_HEAD_NUMBER_CTX, VERIFIED_HEAD_CTX
@@ -122,21 +130,27 @@ from .pr_review_fix import (
     _FIX_TEMPLATE,
     DEFAULT_FIX_CHECK_TIMEOUT_S,
     DEFAULT_FIX_TIMEOUT_S,
+    ESCALATE_ON_FIX_FAILURE_KEY,
     FIX_CHECKS_SANDBOXED_KEY,
+    NO_FINDINGS_FOR_PROMPT,
     PENDING_FIX_CTX,
     _after_fix_round,
     _changed_files,
+    _commit_and_push_fix,
     _decode_pending_fix,
     _encode_pending_fix,
+    _escalate_fix_failure,
     _extras,
     _fix_record_output,
     _fix_round,
+    _fix_round_no_changes,
     _fix_step,
     _next_extra_name,
     _PendingFix,
     _record_fix,
     _resume_pending_fix,
     _run_fix_checks,
+    _run_fix_checks_and_escalate,
     _snapshot_files,
     _take_pending_fix,
 )
@@ -236,6 +250,7 @@ __all__ = [
     "DEFAULT_FIX_TIMEOUT_S",
     "DEFAULT_MAX_FINDINGS",
     "DEFAULT_REVIEW_BACKEND",
+    "ESCALATE_ON_FIX_FAILURE_KEY",
     "FIX_CHECKS_SANDBOXED_KEY",
     "FailureKind",
     "GRANT_ROUNDS_CTX",
@@ -243,6 +258,7 @@ __all__ = [
     "MAX_INLINE_BODY_CHARS",
     "MAX_REVIEW_BODY_CHARS",
     "MENTION_AT",
+    "NO_FINDINGS_FOR_PROMPT",
     "PENDING_FIX_CTX",
     "Provider",
     "PullRequest",
@@ -301,14 +317,17 @@ __all__ = [
     "_cap_review_body",
     "_check_cold_critic",
     "_code_fence",
+    "_commit_and_push_fix",
     "_decode_pending_fix",
     "_defuse_images",
     "_diff_hunks",
     "_encode_pending_fix",
+    "_escalate_fix_failure",
     "_exhausted_result",
     "_finding_in_hunk",
     "_finding_label",
     "_fix_round",
+    "_fix_round_no_changes",
     "_fix_step",
     "_format_acceptance",
     "_format_findings",
@@ -336,6 +355,7 @@ __all__ = [
     "_reviewer_login",
     "_reviewer_step",
     "_run_fix_checks",
+    "_run_fix_checks_and_escalate",
     "_sanitize_agent_text",
     "_settle_round",
     "_split_findings_inline",
@@ -349,9 +369,11 @@ __all__ = [
     "_verdict_label",
     "_wait_for_head",
     "cancellation",
+    "current_spec",
     "dataclass",
     "defuse_at_entities",
     "discarding_changes",
+    "escalation_label",
     "failed",
     "field",
     "from_result",
@@ -376,7 +398,7 @@ def _step_pr_review(ctx: dict, step: dict, emit) -> dict:
         raise ConfigError(t("steps.pr_review.pr_review_repo_owner_name"))
     _reviewer_step(step, _resolve_backend(step))  # fail closed before any host call: no read-only reviewer
     # Dual identity (ADR 0010): dev provider for diff/head polling, reviewer provider
-    # for posting the review (self-approval is forbidden). GitLab: both use the same token.
+    # for posting the review (self-approval is forbidden). GitLab: `dev` reads, `reviewer` posts.
     dev_provider = get_provider(repo, role="dev")
     reviewer_provider = get_provider(repo, role="reviewer")
     pr_number = _resolve_pr_number(ctx, step, repo, dev_provider)

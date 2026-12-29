@@ -278,10 +278,20 @@ POLICY = RetryPolicy(max=2, backoff=(timedelta(minutes=5), timedelta(minutes=30)
 
 
 def outcome(
-    n: int, published=False, kind="transient", finished: datetime | None = NOW - timedelta(hours=1), retry_after=None
+    n: int,
+    published=False,
+    kind="transient",
+    finished: datetime | None = NOW - timedelta(hours=1),
+    retry_after=None,
+    retry_blocked=False,
 ):
     return RunOutcome(
-        f"20261021T{n:02d}0000Z-relay-session", published, FailureKind(kind) if kind else None, finished, retry_after
+        f"20261021T{n:02d}0000Z-relay-session",
+        published,
+        FailureKind(kind) if kind else None,
+        finished,
+        retry_after,
+        retry_blocked,
     )
 
 
@@ -296,6 +306,13 @@ def test_failure_streak_stops_at_published_and_acknowledged():
 def test_unknown_or_non_retryable_failure_blocks_immediately(kind):
     d = decide(make_task(), handoff(), recent=[outcome(1, kind=kind)], retry=POLICY)
     assert d.action is Action.BLOCK and f"`{kind or 'unknown'}`" in d.reason
+    assert d.failures_seen == outcome(1).run_id
+
+
+def test_retry_blocked_failure_blocks_immediately():
+    """A known class with `retry_blocked` is never retried automatically despite retry policy."""
+    d = decide(make_task(), handoff(), recent=[outcome(1, kind="transient", retry_blocked=True)], retry=POLICY)
+    assert d.action is Action.BLOCK and "`transient`" in d.reason
     assert d.failures_seen == outcome(1).run_id
 
 

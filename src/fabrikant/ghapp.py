@@ -104,7 +104,7 @@ def token_request(repositories: list[str] | None = None, permissions: Mapping[st
     return body
 
 
-def _http_error_message(error: urllib.error.HTTPError) -> str:
+def http_error_message(error: urllib.error.HTTPError) -> str:
     """GitHub's own error message from an HTTP error body, else the HTTP status line."""
     try:
         raw = error.read().decode("utf-8", errors="replace")
@@ -131,7 +131,7 @@ def mint_installation_token(
     try:
         res = http("POST", url, jwt, token_request(repositories, permissions))
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"GitHub App {identity.name}: {_http_error_message(e)}") from e
+        raise RuntimeError(f"GitHub App {identity.name}: {http_error_message(e)}") from e
     token = str(res.get("token") or "")
     if not token:
         raise RuntimeError(f"GitHub App {identity.name}: no token in the installation-token response")

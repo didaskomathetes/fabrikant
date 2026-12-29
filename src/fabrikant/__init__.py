@@ -11,15 +11,15 @@ Module layout:
   specs     spec loading & validation
   branches  branch overrides (in the store, ADR 0004)
   gitops    git worktrees, GitHub API, HTTP POST
-  runs      run records (via the run store) and run logs (via the run log port, ADR 0083)
-  runsearch run history: filters, full-text, cursor pagination (issue #163, ADR 0034)
+  runs/     run domain: records (api), store, schema, model, leases, artifacts, logs,
+            run history search (issue #163, ADR 0034) and requests
   backends/ agent backends (opencode)
   sandbox   ADR 0054 exchange (bundle in, checked result back) + Docker rendering
   execution/ sandbox runtime port + registry (where isolated executions run: docker, …)
   steps/    step implementations (shell, git, pr, agent, http, llm, notify)
-  engine    run_loop, step dispatch (re-exports the three slices below)
-  engine_intent / engine_checkpoint / engine_worker
-            intent formatting / checkpoint glue / worker pool + run starting
+  engine    run_loop, step dispatch (re-exports the four slices below)
+  engine_intent / engine_checkpoint / engine_worker / engine_gates
+            intent formatting / checkpoint glue / worker pool + run starting / gates + decisions
   scheduler cron + on_file + on_issue + on_pr
   chat      chat commands + LLM copilot
   server    HTTP API + UI
@@ -30,7 +30,7 @@ from . import config, llm  # noqa: F401
 from .backends import OpenCodeBackend
 from .chat import _chat, _chat_alert_test, _chat_resume, _chat_start_run
 from .config import new_run_id, now_id, utcnow
-from .engine import _get_run_pool, _safe_run, _WorkerPool, run_loop
+from .engine import RunRefusedError, _get_run_pool, _safe_run, _WorkerPool, run_loop
 from .launcher import InProcessLauncher, RunLauncher, create_launcher
 from .observability import redact_run_record
 from .runs import claim_run, get_run, get_run_log, list_runs, runs_dir_for
@@ -58,6 +58,7 @@ __all__ = [
     "new_run_id",
     "now_id",
     "run_loop",
+    "RunRefusedError",
     "runs_dir_for",
     "RunLauncher",
     "serve",

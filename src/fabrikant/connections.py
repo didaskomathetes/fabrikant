@@ -25,9 +25,11 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import Connection as DbConnection
 from sqlalchemy import RowMapping, delete, insert, select, update
 
 from . import config, secrets
+from .agentenv import CLAUDE_API_KEY_PREFIX
 from .i18n import t as _t
 from .runschema import connections as connections_table
 from .tokens import MILLION, TokenCounts
@@ -39,6 +41,7 @@ SECRET_KEY_FILE = "secret.key"  # nosec B105 # key file name, not a secret
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 ENV_AGENT_NAME = "env"
 DRIVER_HTTP = "http"  # LLM: OpenAI-compatible endpoint (counterpart to the CLI drivers)
+CLAUDE_CODE_DRIVER = "claude_code"
 # LLM: opencode's built-in provider (free models; no endpoint). Agent backend (sandboxed `opencode`) and, as the
 # `opencode` CLI provider, chat and `llm` steps.
 DRIVER_OPENCODE = "opencode"
@@ -56,6 +59,78 @@ class UndecryptableSecret(InvalidConnection):
 class ConnectionKind(StrEnum):
     LLM = "llm"
     AGENT = "agent"
+
+
+class AuthMode(StrEnum):
+    """Explicit authentication mode of a CLI agent connection's secret (ADR 0052 amendment 2026-12-24)."""
+
+    API_KEY = "api_key"
+    SUBSCRIPTION = "subscription"
+
+
+def parse_auth_mode(value: Any) -> AuthMode | None:
+    """Payload/step value → :class:`AuthMode`; empty → ``None``, anything else must be a known mode."""
+    if isinstance(value, AuthMode):
+        return value
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return AuthMode(text)
+    except ValueError:
+        raise InvalidConnection(_t("connections.auth_mode_invalid")) from None
+
+
+def claude_connection_subject(name: str) -> str:
+    """Localized message subject naming a connection, e.g. ``Connection 'cc'``."""
+    return _t("connections.claude_code_subject_connection", name=name)
+
+
+def claude_step_subject(name: str) -> str:
+    """Localized message subject naming a step, e.g. ``Step 'build'``."""
+    return _t("connections.claude_code_subject_step", name=name)
+
+
+def _stored_auth_mode(value: Any) -> AuthMode | None:
+    """The mode of a stored row; a malformed one counts as unset, so it breaks neither listings nor an update."""
+    try:
+        return parse_auth_mode(value)
+    except InvalidConnection:
+        return None
+
+
+def validate_claude_auth(secret: str, auth_mode: Any, *, subject: str, required: bool = True) -> AuthMode | None:
+    """Check a claude_code secret against its explicit authentication mode.
+
+    A secret requires a mode; ``api_key`` needs the Anthropic API-key prefix and ``subscription``
+    must not carry it. Every error starts with ``subject`` (the connection or the step owning the
+    password) and names the ``auth_mode`` setting, never the secret or a submitted mode value.
+
+    ``required=False``: a secret without a mode gives ``None`` and a logged warning. The caller must then not use
+    the secret: a step password falls back to the connection's secret if that has a mode; otherwise the step runs on
+    the server's Claude login, as before the mode existed (an error from 0.6.0)."""
+    try:
+        mode = parse_auth_mode(auth_mode)
+    except InvalidConnection:
+        raise InvalidConnection(_t("connections.claude_code_auth_mode_invalid", subject=subject)) from None
+    if not secret.strip():
+        return mode
+    if mode is None:
+        if not required:
+            log.warning(
+                _t("connections.claude_code_secret_unused", subject=subject, release=config.NEXT_DEFAULTS_RELEASE)
+            )
+            return None
+        raise InvalidConnection(_t("connections.claude_code_auth_mode_required", subject=subject))
+    if mode is AuthMode.API_KEY and not secret.startswith(CLAUDE_API_KEY_PREFIX):
+        raise InvalidConnection(
+            _t("connections.claude_code_api_key_prefix", subject=subject, prefix=CLAUDE_API_KEY_PREFIX)
+        )
+    if mode is AuthMode.SUBSCRIPTION and secret.startswith(CLAUDE_API_KEY_PREFIX):
+        raise InvalidConnection(
+            _t("connections.claude_code_subscription_prefix", subject=subject, prefix=CLAUDE_API_KEY_PREFIX)
+        )
+    return mode
 
 
 class Source(StrEnum):
@@ -199,25 +274,57 @@ class Connection:
     models: tuple[ModelSpec, ...] = ()  # ADR 0052 amendment: the models this connection serves
     username: str = ""
     secret: str = field(default="", repr=False)
+    auth_mode: AuthMode | None = None
     is_default: bool = False
     source: Source = Source.DB
     secret_unreadable: bool = False  # stored but not decryptable (key changed/lost)
 
-    def validate(self) -> None:
-        """Check required fields per kind/driver; raises :class:`InvalidConnection`."""
-        from . import llm_cli
-        from .backends.registry import known_backends
+    def __post_init__(self) -> None:
+        # Accept the enum or its string value at the boundary; invalid values are reported by validate().
+        if isinstance(self.auth_mode, str):
+            text = self.auth_mode.strip()
+            if not text:
+                object.__setattr__(self, "auth_mode", None)
+            else:
+                with contextlib.suppress(ValueError):
+                    object.__setattr__(self, "auth_mode", AuthMode(text))
 
+    def validate(self, *, secret: str | None = None, require_auth_mode: bool = True) -> None:
+        """Check required fields per kind/driver and the secret's fit to ``auth_mode``; raises
+        :class:`InvalidConnection`. ``secret`` overrides ``self.secret`` (e.g. a stored secret kept on update).
+        ``require_auth_mode``: see ``required`` of :func:`validate_claude_auth`."""
         if not NAME_RE.match(self.name):
             raise InvalidConnection(_t("connections.name_1_48_characters_from"))
         if self.kind is ConnectionKind.AGENT:
-            if self.driver not in known_backends():
-                raise InvalidConnection(
-                    _t("connections.backend_unknown_available", v1=self.driver, v2=", ".join(known_backends()))
-                )
-            if self.driver == "opencode" and not (self.endpoint and self.model):
-                raise InvalidConnection(_t("connections.opencode_needs_endpoint_and_model"))
-        elif self.driver == DRIVER_OPENCODE:  # also a CLI (llm_cli.CLIS), with its own message
+            self._check_agent_driver()
+        else:
+            self._check_llm_driver()
+        if self.auth_mode is not None and not isinstance(self.auth_mode, AuthMode):
+            raise InvalidConnection(_t("connections.auth_mode_invalid"))
+        if self.kind is ConnectionKind.AGENT and self.driver == CLAUDE_CODE_DRIVER:
+            validate_claude_auth(
+                self.secret if secret is None else secret,
+                self.auth_mode,
+                subject=claude_connection_subject(self.name),
+                required=require_auth_mode,
+            )
+        elif self.auth_mode is not None:
+            raise InvalidConnection(_t("connections.auth_mode_only_claude_code", name=self.name))
+
+    def _check_agent_driver(self) -> None:
+        from .backends.registry import known_backends
+
+        if self.driver not in known_backends():
+            raise InvalidConnection(
+                _t("connections.backend_unknown_available", v1=self.driver, v2=", ".join(known_backends()))
+            )
+        if self.driver == "opencode" and not (self.endpoint and self.model):
+            raise InvalidConnection(_t("connections.opencode_needs_endpoint_and_model"))
+
+    def _check_llm_driver(self) -> None:
+        from . import llm_cli
+
+        if self.driver == DRIVER_OPENCODE:  # also a CLI (llm_cli.CLIS), with its own message
             if not self.model:
                 raise InvalidConnection(_t("connections.opencode_builtin_needs_model"))
         elif self.driver in llm_cli.CLIS:
@@ -249,6 +356,7 @@ class Connection:
             "username": self.username,
             "secret_set": bool(self.secret) or self.secret_unreadable,
             "secret_unreadable": self.secret_unreadable,
+            "auth_mode": self.auth_mode.value if isinstance(self.auth_mode, AuthMode) else "",
             "is_default": self.is_default,
             "source": self.source.value,
         }
@@ -281,6 +389,7 @@ class Connection:
             models=parse_models(data),
             username=text("username"),
             secret=str(data.get("secret") or "").strip(),
+            auth_mode=parse_auth_mode(data.get("auth_mode")),
             is_default=bool(data.get("is_default")),
         )
 
@@ -377,6 +486,7 @@ def _from_row(row: RowMapping, *, with_secret: bool = True) -> Connection:
         models=_load_models(row["models"]),
         username=row["username"],
         secret=secret,
+        auth_mode=_stored_auth_mode(row.get("auth_mode", "")),
         is_default=bool(row["is_default"]),
         secret_unreadable=unreadable,
     )
@@ -409,6 +519,9 @@ def env_connections() -> list[Connection]:
     ]
     backend = os.environ.get("FABRIKANT_AGENT_BACKEND", "").strip()
     if backend:
+        # FABRIKANT_AGENT_PASSWORD is the opencode server's basic-auth password; for another driver
+        # the implicit env connection has no secret (a `claude_code` step keeps the server auth).
+        secret = os.environ.get("FABRIKANT_AGENT_PASSWORD", "").strip() if backend == DRIVER_OPENCODE else ""
         out.append(
             Connection(
                 name=ENV_AGENT_NAME,
@@ -417,7 +530,7 @@ def env_connections() -> list[Connection]:
                 endpoint=os.environ.get("FABRIKANT_AGENT_ENDPOINT", "").strip(),
                 model=os.environ.get("FABRIKANT_AGENT_MODEL", "").strip(),
                 username=os.environ.get("FABRIKANT_AGENT_USERNAME", "").strip(),
-                secret=os.environ.get("FABRIKANT_AGENT_PASSWORD", "").strip(),
+                secret=secret,
                 source=Source.ENV,
             )
         )
@@ -474,12 +587,51 @@ def resolve_connection(name: str | None, kind: ConnectionKind, *, with_secret: b
         return _env_connection(name, kind, with_secret=with_secret)
 
 
-def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models: bool = False) -> Connection:
+def save_connection(
+    conn: Connection, *, keep_secret: bool = False, keep_models: bool = False, keep_auth_mode: bool = False
+) -> Connection:
     """Create/replace a connection (after validation). ``keep_secret``: keep the existing secret.
     ``keep_models``: keep the existing model list (a payload without ``models`` must not wipe it).
+    ``keep_auth_mode``: keep the existing mode of the same driver (a payload without ``auth_mode``, from a client that
+    does not know it). Without a stored mode the secret is saved but not used until one is set.
 
-    One default per kind: ``is_default`` clears the mark on the others."""
-    conn.validate()
+    One default per kind: ``is_default`` clears the mark on the others. An update keeping a stored
+    claude_code secret validates that kept secret against the submitted ``auth_mode`` too. Changing
+    the driver cannot keep a stored secret; enter a new one or clear it."""
+    t = connections_table
+    with _store().write_tx() as db:
+        existing = (
+            db.execute(select(t.c.kind, t.c.driver, t.c.secret, t.c.models, t.c.auth_mode).where(t.c.name == conn.name))
+            .mappings()
+            .first()
+        )
+        if keep_auth_mode and existing and existing["driver"] == conn.driver:
+            conn = replace(conn, auth_mode=_stored_auth_mode(existing["auth_mode"]))
+        _write_connection(db, conn, existing, keep_secret, keep_models, require_auth_mode=not keep_auth_mode)
+    _invalidate()
+    secrets.refresh_source_snapshot()  # process logs mask the new/rotated secret immediately
+    saved = next(c for c in db_connections(conn.kind) if c.name == conn.name)
+    return replace(saved)
+
+
+def _secret_to_check(conn: Connection, kept: RowMapping | None) -> str:
+    """The secret ``conn`` is validated with: for claude_code the stored one of the row ``kept``, if it is kept."""
+    if kept and conn.kind is ConnectionKind.AGENT and conn.driver == CLAUDE_CODE_DRIVER:
+        return decrypt(kept["secret"]) if kept["secret"] else ""
+    return conn.secret
+
+
+def _write_connection(
+    db: DbConnection,
+    conn: Connection,
+    existing: RowMapping | None,
+    keep_secret: bool,
+    keep_models: bool,
+    *,
+    require_auth_mode: bool,
+) -> None:
+    """Validate ``conn`` against the stored row and insert or update it."""
+    t = connections_table
     values = {
         "kind": conn.kind.value,
         "driver": conn.driver,
@@ -487,27 +639,25 @@ def save_connection(conn: Connection, *, keep_secret: bool = False, keep_models:
         "model": conn.model,
         "models": _dump_models(conn.models),
         "username": conn.username,
+        "auth_mode": conn.auth_mode.value if isinstance(conn.auth_mode, AuthMode) else "",
         "is_default": conn.is_default,
         "updated_at": config.utcnow().isoformat(),
     }
-    t = connections_table
-    with _store().write_tx() as db:
-        existing = db.execute(select(t.c.kind, t.c.secret, t.c.models).where(t.c.name == conn.name)).mappings().first()
-        if existing and existing["kind"] != conn.kind.value:
-            raise InvalidConnection(_t("connections.already_exists_as_a_connection", v1=conn.name, v2=existing["kind"]))
-        values["secret"] = existing["secret"] if (keep_secret and existing) else encrypt(conn.secret)
-        if keep_models and existing:
-            values["models"] = existing["models"]  # pass the stored JSON text through unchanged
-        if conn.is_default:
-            db.execute(update(t).where(t.c.kind == conn.kind.value).values(is_default=False))
-        if existing:
-            db.execute(update(t).where(t.c.name == conn.name).values(**values))
-        else:
-            db.execute(insert(t).values(name=conn.name, **values))
-    _invalidate()
-    secrets.refresh_source_snapshot()  # process logs mask the new/rotated secret immediately
-    saved = next(c for c in db_connections(conn.kind) if c.name == conn.name)
-    return replace(saved)
+    if existing and existing["kind"] != conn.kind.value:
+        raise InvalidConnection(_t("connections.already_exists_as_a_connection", v1=conn.name, v2=existing["kind"]))
+    if keep_secret and existing and existing["secret"] and existing["driver"] != conn.driver:
+        raise InvalidConnection(_t("connections.driver_change_keep_secret", name=conn.name))
+    kept = existing if keep_secret else None
+    conn.validate(secret=_secret_to_check(conn, kept), require_auth_mode=require_auth_mode)
+    values["secret"] = existing["secret"] if (keep_secret and existing) else encrypt(conn.secret)
+    if keep_models and existing:
+        values["models"] = existing["models"]  # pass the stored JSON text through unchanged
+    if conn.is_default:
+        db.execute(update(t).where(t.c.kind == conn.kind.value).values(is_default=False))
+    if existing:
+        db.execute(update(t).where(t.c.name == conn.name).values(**values))
+    else:
+        db.execute(insert(t).values(name=conn.name, **values))
 
 
 def delete_connection(name: str) -> bool:
@@ -566,8 +716,59 @@ def unknown_references(spec: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _unused_secret_subjects(step: Mapping[str, Any], conn: Connection | None) -> list[str]:
+    """The owners of the claude_code secrets an agent step leaves unused: the step itself, its connection ``conn``.
+    A step password without a mode does not hide the connection: the step then falls back to the connection's secret."""
+    if (step.get("backend") or (conn.driver if conn else "")) != CLAUDE_CODE_DRIVER:
+        return []
+    subjects = []
+    if str(step.get("password") or "").strip():
+        if step.get("auth_mode"):
+            return []
+        subjects.append(claude_step_subject(str(step.get("name") or step["type"])))
+    if conn and conn.driver == CLAUDE_CODE_DRIVER and conn.secret.strip() and conn.auth_mode is None:
+        subjects.append(claude_connection_subject(conn.name))
+    return subjects
+
+
+def unused_claude_secrets(spec: Mapping[str, Any]) -> list[str]:
+    """claude_code secrets the spec's agent steps do not use because no ``auth_mode`` is set (for ``fabrikant
+    validate``): a step's own password, or the secret of its connection. Host-dependent like
+    :func:`unknown_references`."""
+    steps = [
+        step
+        for loop in (spec.get("loops") or {}).values()
+        for step in (loop.get("steps") or [])
+        if isinstance(step, dict) and step.get("type") in AGENT_STEP_TYPES
+    ]
+    if not steps:
+        return []
+    known = {c.name: c for c in list_connections(ConnectionKind.AGENT)}
+    default = resolve_connection(None, ConnectionKind.AGENT)  # as a run does, incl. the env connection
+    subjects: dict[str, None] = {}  # ordered, each connection once
+    for step in steps:
+        conn = known.get(str(step["connection"]).strip()) if step.get("connection") else default
+        subjects.update(dict.fromkeys(_unused_secret_subjects(step, conn)))
+    return [
+        _t("connections.claude_code_secret_unused", subject=subject, release=config.NEXT_DEFAULTS_RELEASE)
+        for subject in subjects
+    ]
+
+
 # ---------------------------------------------------------------- resolution in the step
 _STEP_FIELDS = (("backend", "driver"), ("endpoint", "endpoint"), ("model", "model"), ("username", "username"))
+
+
+#: Step fields that carry a resolved connection; a step that moves to another connection drops them together.
+CONNECTION_FIELDS = ("connection", "endpoint", "username", "password", "auth_mode")
+
+#: Run variable with the name of the builder's connection (never its secret), set by the engine only.
+BUILDER_CONNECTION_VAR = "last_agent_connection"
+
+
+def without_connection(step: Mapping[str, Any]) -> dict:
+    """``step`` without the fields of the connection it was resolved for."""
+    return {k: v for k, v in step.items() if k not in CONNECTION_FIELDS}
 
 
 def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
@@ -576,8 +777,12 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
     ``connection: <name>`` in the step selects explicitly (unknown or differing ``backend`` → error);
     without it the default connection applies, provided its backend matches the step.
     ``with_secret=False``: display fields only (no decrypting, no ``password``) — e.g. for the step intent."""
-    if step.get("type") not in AGENT_STEP_TYPES:
-        return step
+    return resolve_step(step, with_secret=with_secret)[0]
+
+
+def _step_connection(step: Mapping[str, Any], *, with_secret: bool) -> Connection | None:
+    """The connection an agent step runs on: the named one (unknown or another backend → error), else the default one
+    if its backend matches the step; None without one."""
     name = str(step.get("connection") or "").strip()
     if name:
         conn = resolve_connection(name, ConnectionKind.AGENT, with_secret=with_secret)
@@ -590,10 +795,24 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
             raise InvalidConnection(
                 _t("connections.backend_does_not_match_connection", v1=step["backend"], name=name, v3=conn.driver)
             )
-    else:
-        conn = resolve_connection(None, ConnectionKind.AGENT, with_secret=with_secret)
-        if conn is None or (step.get("backend") and step["backend"] != conn.driver):
-            return step
+        return conn
+    conn = resolve_connection(None, ConnectionKind.AGENT, with_secret=with_secret)
+    if conn is None or (step.get("backend") and step["backend"] != conn.driver):
+        return None
+    return conn
+
+
+def resolve_step(step: dict, *, with_secret: bool = True) -> tuple[dict, str]:
+    """:func:`apply_to_step` plus the name of the connection the step runs on.
+
+    The name is ``""`` without a connection, and when the step sets its own endpoint, username or password (for
+    claude_code, which ignores the other two, only the password): the connection alone then does not describe
+    where and as whom the step runs."""
+    if step.get("type") not in AGENT_STEP_TYPES:
+        return step, ""
+    conn = _step_connection(step, with_secret=with_secret)
+    if conn is None:
+        return step, ""
     if conn.secret_unreadable:
         raise UndecryptableSecret(_t("connections.connection_secret_cannot_be_decrypted", v1=conn.name))
     out = dict(step)
@@ -601,6 +820,44 @@ def apply_to_step(step: dict, *, with_secret: bool = True) -> dict:
         value = getattr(conn, attr)
         if value and not out.get(step_key):
             out[step_key] = value
-    if conn.secret and not out.get("password"):
+    own_password = _apply_login(out, step, conn, check=with_secret)
+    own_target = own_password or (
+        out.get("backend") != CLAUDE_CODE_DRIVER
+        and any(str(step.get(field) or "").strip() for field in ("endpoint", "username"))
+    )
+    return out, "" if own_target else conn.name
+
+
+def _own_password(step: Mapping[str, Any], *, claude: bool, check: bool) -> str:
+    """The step's own password, ``""`` without a usable one: a claude_code password needs the step's ``auth_mode``."""
+    password = str(step.get("password") or "").strip()
+    if not password or not claude:
+        return password
+    if check:
+        step_name = str(step.get("name") or step.get("type") or "step").strip() or "step"
+        validate_claude_auth(password, step.get("auth_mode"), subject=claude_step_subject(step_name), required=False)
+    return password if str(step.get("auth_mode") or "").strip() else ""
+
+
+def _apply_login(out: dict, step: dict, conn: Connection, *, check: bool) -> bool:
+    """Set ``password`` and ``auth_mode`` of the resolved step ``out``; True = the step's own password is used.
+
+    A claude_code secret without its own mode is left out (:func:`validate_claude_auth`). ``check=False``: display
+    only, without validation and warnings."""
+    claude = out.get("backend") == CLAUDE_CODE_DRIVER
+    out.pop("password", None)
+    if password := _own_password(step, claude=claude, check=check):
+        # A step's auth_mode applies only to the step's own password, never to a connection secret.
+        out["password"] = password
+        return True
+    if not conn.secret:
+        if conn.auth_mode is not None and not out.get("auth_mode"):
+            out["auth_mode"] = conn.auth_mode.value
+        return False
+    # The connection's mode decides for its secret; never let a step auth_mode replace or supply it.
+    out["auth_mode"] = conn.auth_mode.value if conn.auth_mode is not None else ""
+    if claude and check:
+        validate_claude_auth(conn.secret, conn.auth_mode, subject=claude_connection_subject(conn.name), required=False)
+    if not claude or conn.auth_mode is not None:
         out["password"] = conn.secret
-    return out
+    return False

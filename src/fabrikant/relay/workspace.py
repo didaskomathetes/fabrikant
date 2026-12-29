@@ -23,7 +23,7 @@ from pathlib import Path
 from .. import config, gitops, pushpolicy
 from ..apicommit import ApiPusher
 from ..failures import GitError
-from ..gitenv import hardened_git_env
+from ..gitops.env import hardened_git_env
 from ..i18n import t
 from ..pathglob import matches
 from ..secrets import _redact
@@ -118,7 +118,7 @@ class Workspace:
 
     # ── Git ──────────────────────────────────────────────────────────────────
     def _run_git(self, *args: str, env: dict | None = None) -> subprocess.CompletedProcess[str]:
-        """``git -C <root> <args>`` with repository hooks off (:func:`~fabrikant.gitenv.hardened_git_env`)."""
+        """``git -C <root> <args>`` with repository hooks off (:func:`~fabrikant.gitops.env.hardened_git_env`)."""
         return subprocess.run(
             ["git", "-C", str(self.root), *args],
             capture_output=True,

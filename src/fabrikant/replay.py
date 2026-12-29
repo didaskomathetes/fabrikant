@@ -80,6 +80,7 @@ def replay_run(
     project: str | None = None,
     actor: str | None = None,
     held_scope: str | None = None,
+    claim_held: bool = False,
     original: dict | None = None,
     trigger: str = TRIGGER_REPLAY,
     allow_unknown_environment: bool = False,
@@ -126,6 +127,8 @@ def replay_run(
         initial_vars=_pinned_vars(orig, spec) or None,
         actor=actor,
         held_scope=held_scope,
+        claim_held=claim_held,
+        claim=True,
         replay_of=run_id,
     )
     return orig, rec
@@ -163,7 +166,9 @@ def _step_label(step: dict) -> str:
 
 def diff_runs(original: dict, replay: dict) -> str:
     """Text diff report of original vs. replay: spec hash, status, per-step
-    status/summary/verdict (matched by index — step order is pinned by the spec)."""
+    status/verdict comparison (matched by index — step order is pinned by the spec).
+    Summary differences are shown but do not mark a step as different, since translated
+    summaries depend on FABRIKANT_LANG."""
     lines: list[str] = []
     lines.append(f"replay diff: {original.get('id', '?')} → {replay.get('id', '?')}")
 
@@ -190,11 +195,7 @@ def diff_runs(original: dict, replay: dict) -> str:
         if r is None:
             lines.append(f"step {i}: {_step_label(o)}  <missing in replay>")
             continue
-        same = (
-            o.get("status") == r.get("status")
-            and o.get("summary", "") == r.get("summary", "")
-            and o.get("verdict", "") == r.get("verdict", "")
-        )
+        same = o.get("status") == r.get("status") and o.get("verdict", "") == r.get("verdict", "")
         lines.append(
             f"step {i} {o['name']} [{o['type']}]: {o.get('status')} {'==' if same else '!='} {r.get('status')}"
         )

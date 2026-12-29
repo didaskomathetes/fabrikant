@@ -92,7 +92,7 @@ def test_database_small_appends_coalesce_into_chunks(monkeypatch):
     from sqlalchemy import func, select
 
     from fabrikant.runschema import run_log_chunks
-    from fabrikant.runstore import STORE
+    from fabrikant.runstore import sql_store
 
     monkeypatch.setattr(runlog, "CHUNK_BYTES", 16)
     store = runlog.DatabaseRunLogStore()
@@ -101,7 +101,7 @@ def test_database_small_appends_coalesce_into_chunks(monkeypatch):
         store.append(PROJECT, RID, f"line {i}\n".encode())
     assert store.read_from(PROJECT, RID) == expected
     assert store.read_from(PROJECT, RID, offset=17, limit=9) == expected[17:26]
-    with STORE.backend().engine.connect() as conn:
+    with sql_store().engine.connect() as conn:
         rows = conn.execute(
             select(run_log_chunks.c.start_offset, func.length(run_log_chunks.c.data))
             .where(run_log_chunks.c.run_id == RID)

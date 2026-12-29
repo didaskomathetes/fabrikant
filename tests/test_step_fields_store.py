@@ -16,7 +16,7 @@ import pytest
 
 from fabrikant import engine, llm, runmigrate, runs
 from fabrikant.billing import Billing
-from fabrikant.runstore import STORE
+from fabrikant.runstore import sql_store
 from fabrikant.runstore_sql import SqlRunStore
 from fabrikant.steps import agent as agent_step
 from fabrikant.steps import human_gate as human_gate_step
@@ -33,9 +33,7 @@ VERDICT = {"verdict": "approved", "findings": FINDINGS, "summary": "ok", "accept
 
 @pytest.fixture
 def sql(monkeypatch, runs_dir) -> SqlRunStore:
-    store = STORE.backend()
-    assert isinstance(store, SqlRunStore)
-    return store
+    return sql_store()
 
 
 class _Provider:
@@ -152,7 +150,18 @@ SCENARIOS = {
 
 
 # builtin step types whose results carry none of ``engine.STEP_RESULT_FIELDS``
-NO_RESULT_FIELDS = {"alert_route", "escalation", "git", "http", "issue", "notify", "pr", "pr_merge", "state"}
+NO_RESULT_FIELDS = {
+    "alert_route",
+    "escalation",
+    "git",
+    "http",
+    "issue",
+    "notify",
+    "pr",
+    "pr_merge",
+    "state",
+    "ci_run",
+}
 
 
 def test_every_builtin_step_type_is_covered_by_the_guard():

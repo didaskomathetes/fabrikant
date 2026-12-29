@@ -19,6 +19,7 @@ from ..execution.port import DIAGNOSTICS_MARKER
 from ..failures import (
     Failure,
     classify_agent_output,
+    classify_exit_code,
     describe_exit,
     failed,
     from_result,
@@ -57,6 +58,31 @@ def _failure_tail(text: str, budget: int = _FAILURE_TEXT_CHARS) -> str:
     if 0 <= space < len(tail) - _FAILURE_TEXT_MIN_KEPT:
         tail = tail[space + 1 :]
     return _ELLIPSIS + tail
+
+
+_POD_REASON = re.compile(r"\breason=(\S+)(?:\s+message=(.*))?$")
+# Only the execution container reports the loss of the sandbox; an init container's terminated state
+# (e.g. `isolation-gate ... reason=Completed`) says nothing about why the sandbox went away.
+_POD_TERMINATED_REASON = re.compile(r"^sandbox:.*\bstate\.terminated\b[^\n]*\breason=(\S+)")
+
+
+def _sandbox_lost_reason(last: dict) -> str:
+    """Known reason the sandbox was lost, from the runtime's pod diagnostics; ``""`` when unknown.
+
+    The pod status summary's first line names e.g. ``phase=Failed reason=Evicted message=…``;
+    a terminated container state (e.g. ``OOMKilled``) is the fallback. A stale ``Running`` status,
+    missing diagnostics or an unavailable pod status yields ``""`` so the summary says unknown."""
+    diagnostics = str(last.get("execution_diagnostics") or "")
+    for line in diagnostics.splitlines():
+        if line.startswith("phase="):
+            if match := _POD_REASON.search(line):
+                reason, message = match.group(1), (match.group(2) or "").strip()
+                return f"{reason}: {message}" if message else reason
+            break
+    for line in diagnostics.splitlines():
+        if match := _POD_TERMINATED_REASON.search(line):
+            return match.group(1)
+    return ""
 
 
 def _emit_agent_prompt(emit, prompt: str) -> None:
@@ -304,13 +330,34 @@ def _auth_excerpt(text: str) -> str:
     return github_auth_excerpt(_redact(text), _FAILURE_TEXT_CHARS)
 
 
-def _session_failure(last: dict, *, auth_retryable: bool = False, auth_evidence: str = "") -> Failure:
+def _session_failure(
+    last: dict,
+    *,
+    auth_retryable: bool = False,
+    auth_evidence: str = "",
+    acts_on_github: bool = False,
+    restart_on_lost_sandbox: bool = False,
+) -> Failure:
     """Class of a `failed` session (ADR 0035): the backend's statement, otherwise `retryable` → transient,
     otherwise text fallback for the agent CLI output. A session that ended with model prose
     instead of an error (`prose_failure`, opencode CLI: exit ≠ 0 without an error event) is an
     ``outcome``: no usable verdict. The agent step still restarts such a session (the worktree
     keeps the work), see :func:`_step_agent_backend`. A GitHub auth failure with a configured identity
-    is ``transient``: a fresh token can heal it (#534)."""
+    is ``transient``: a fresh token can heal it (#534). A runtime that proves the command never
+    started (``sandbox_not_started``, #1016) is ``transient`` even with a GitHub identity: no prior
+    action on GitHub is possible. A lost sandbox (``sandbox_lost``, #1098) is never classified by the
+    agent's text or a backend text classification: the loss is the cause, so classify from the exit
+    code (and a retryable/transient backend signal) while blocking retries for a GitHub identity
+    unless ``restart_on_lost_sandbox`` opts in. When neither statement nor text names a cause, the
+    exit code decides (:func:`_exit_code_failure`)."""
+    if last.get("sandbox_not_started"):
+        return Failure(FailureKind.TRANSIENT)
+    if last.get("sandbox_lost"):
+        return _block_github_retry(
+            _lost_sandbox_failure(last),
+            acts_on_github=acts_on_github,
+            restart_on_lost_sandbox=restart_on_lost_sandbox,
+        )
     text = str(last.get("text") or "")
     if auth_retryable and (is_github_auth_failure(text) or auth_evidence):
         return Failure(FailureKind.TRANSIENT)
@@ -323,17 +370,64 @@ def _session_failure(last: dict, *, auth_retryable: bool = False, auth_evidence:
         return Failure(FailureKind.OUTCOME)
     if auth_evidence and not is_github_auth_failure(text):
         return Failure(FailureKind.ENVIRONMENT)
-    return classify_agent_output(text)
+    failure = classify_agent_output(text)
+    if failure.kind is FailureKind.UNKNOWN:
+        return _exit_code_failure(last, acts_on_github=acts_on_github, restart_on_lost_sandbox=restart_on_lost_sandbox)
+    return failure
+
+
+def _lost_sandbox_failure(last: dict) -> Failure:
+    """Class of a lost sandbox's failure without reading the agent's text (#1098).
+
+    The exit code decides (75 → ``transient``); a backend's explicit retryable/transient signal is
+    kept when the exit code names no cause. A rejected sandbox result stays ``unknown``."""
+    if last.get("result_rejected"):
+        return Failure()
+    code = last.get("exit_code")
+    kind = classify_exit_code(code) if isinstance(code, int) else FailureKind.UNKNOWN
+    if kind is FailureKind.UNKNOWN and (last.get("retryable") or from_result(last).kind is FailureKind.TRANSIENT):
+        kind = FailureKind.TRANSIENT
+    return Failure(kind)
+
+
+def _block_github_retry(failure: Failure, *, acts_on_github: bool, restart_on_lost_sandbox: bool) -> Failure:
+    """Block automatic retries of a ``transient`` failure when the step acts on GitHub (#595/#1016/#1098).
+
+    Keeping the class while setting ``retry_blocked`` withholds session restarts and run retries;
+    the explicit ``restart_on_lost_sandbox`` opt-in lifts the block."""
+    if acts_on_github and failure.kind is FailureKind.TRANSIENT and not restart_on_lost_sandbox:
+        return Failure(failure.kind, failure.retry_after, retry_blocked=True)
+    return failure
+
+
+def _exit_code_failure(last: dict, *, acts_on_github: bool, restart_on_lost_sandbox: bool = False) -> Failure:
+    """Class of a failed session from its exit code alone, e.g. 75 (lost sandbox) → ``transient`` (#1012).
+
+    A rejected sandbox result (``result_rejected``) stays ``unknown``: the rejection is the cause, whatever the
+    exit code. A temporary failure of an agent that acts on GitHub itself (``github_identity``) keeps its
+    ``transient`` class but blocks automatic retries (``retry_blocked``): it may already have pushed or replied,
+    and a new session or a run retry would repeat that (#595). The agent step's explicit
+    ``restart_on_lost_sandbox`` opt-in lifts that block for its session restarts (#1016)."""
+    code = last.get("exit_code")
+    if last.get("result_rejected") or not isinstance(code, int):
+        return Failure()
+    return _block_github_retry(
+        Failure(classify_exit_code(code)),
+        acts_on_github=acts_on_github,
+        restart_on_lost_sandbox=restart_on_lost_sandbox,
+    )
 
 
 def _restart_reason(last: dict, failure: Failure) -> str | None:
     """Why a failed session is worth restarting: ``"prose"`` (the model ended with prose instead
-    of a result), ``"transient"`` (retryable status or text-classified transient error, e.g. a
-    truncated stream), or ``None``. Context exhaustion is decided by the caller — it wins over
-    both reasons."""
+    of a result), ``"transient"`` (retryable status or an error classified as transient, e.g. a
+    truncated stream or a lost sandbox), or ``None``. Context exhaustion is decided by the caller — it wins over
+    both reasons. A failure with ``retry_blocked`` never restarts the session."""
+    if failure.retry_blocked:
+        return None  # e.g. an agent with a GitHub identity may already have acted
     if failure.kind is FailureKind.AUTH:
         return None  # stale credentials never heal by restarting a session
-    if last.get("prose_failure"):
+    if last.get("prose_failure") and not last.get("sandbox_lost"):
         return "prose"
     if last.get("retryable") or failure.kind is FailureKind.TRANSIENT:
         return "transient"
@@ -419,8 +513,43 @@ def _record_evidence(evidence: dict, base: str = "") -> str:
     return "\n".join(blocks)
 
 
+def _failure_output_fields(last: dict, emit, auth_evidence: str) -> dict:
+    """The record's ``output`` field from the failure evidence (or auth evidence when there is none)."""
+    # Record `output`: preferred tail (or model prose) *plus* the triage evidence
+    # (liveness counts, pod diagnostics) — the record, not only the log, must carry it (#466).
+    tail = _emit_failure_evidence(emit, last)
+    model_output = _redact(str(last.get("model_output") or ""))
+    # A prose failure's extracted prose wins over the raw stdout tail (JSONL events):
+    # the caller (pr_review) parses its verdict from `output`, which concatenated
+    # JSONL events would defeat — the tail still reaches the run log above.
+    base = model_output if last.get("prose_failure") and model_output else (tail or model_output)
+    if record := _record_evidence(last, base):
+        return {"output": _cap(record)}
+    if auth_evidence:
+        return {"output": _cap(auth_evidence)}
+    return {}
+
+
+def _lost_sandbox_summary(last: dict, sid: str, exit_note: str, liveness: str, text: str) -> str:
+    """Failed-session summary that names the lost sandbox and its reason before the agent output."""
+    reason = _sandbox_lost_reason(last)
+    lost = _t("steps.agent.sandbox_lost", reason=reason) if reason else _t("steps.agent.sandbox_lost_unknown")
+    agent_output = _failure_tail(text)
+    if agent_output:
+        lost = f"{lost} — {_t('steps.agent.sandbox_lost_agent_output', text=agent_output)}"
+    return f"agent session failed{exit_note}: {lost} (session {sid}){liveness}"
+
+
 def _session_failed(
-    last: dict, sid: str, usage: dict, emit, *, auth_retryable: bool = False, auth_evidence: str = ""
+    last: dict,
+    sid: str,
+    usage: dict,
+    emit,
+    *,
+    auth_retryable: bool = False,
+    auth_evidence: str = "",
+    acts_on_github: bool = False,
+    restart_on_lost_sandbox: bool = False,
 ) -> dict:
     """Step result of a failed session. Exit code (with signal name) into the summary, the end
     of stderr (one-shot CLIs: `stderr_tail`) redacted into the run log and as `output` into the record
@@ -436,38 +565,36 @@ def _session_failed(
     code = last.get("exit_code")
     exit_note = f" ({describe_exit(code)})" if isinstance(code, int) else ""
     extra: dict = {"exit_code": code} if isinstance(code, int) else {}
-    # Record `output`: preferred tail (or model prose) *plus* the triage evidence
-    # (liveness counts, pod diagnostics) — the record, not only the log, must carry it (#466).
-    tail = _emit_failure_evidence(emit, last)
-    model_output = _redact(str(last.get("model_output") or ""))
-    # A prose failure's extracted prose wins over the raw stdout tail (JSONL events):
-    # the caller (pr_review) parses its verdict from `output`, which concatenated
-    # JSONL events would defeat — the tail still reaches the run log above.
-    base = model_output if last.get("prose_failure") and model_output else (tail or model_output)
-    if record := _record_evidence(last, base):
-        extra["output"] = _cap(record)
-    elif auth_evidence:
-        extra["output"] = _cap(auth_evidence)
+    extra.update(_failure_output_fields(last, emit, auth_evidence))
     liveness = _emit_liveness(emit, last)
     # Classify from the backend's normalized error, not the stderr tail: CLIs echo the prompt there,
     # and a prompt that mentions "context window" must not turn e.g. an auth error into `outcome`.
     text = str(last.get("text") or "")
-    exhausted = is_context_exhausted(text)
+    sandbox_lost = bool(last.get("sandbox_lost"))
+    exhausted = is_context_exhausted(text) and not sandbox_lost
     failure = (
         _context_exhausted(sid, emit)
         if exhausted
-        else _session_failure(last, auth_retryable=auth_retryable, auth_evidence=auth_evidence)
+        else _session_failure(
+            last,
+            auth_retryable=auth_retryable,
+            auth_evidence=auth_evidence,
+            acts_on_github=acts_on_github,
+            restart_on_lost_sandbox=restart_on_lost_sandbox,
+        )
     )
     if failure.kind is FailureKind.AUTH:
-        emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))
-    if last.get("prose_failure"):
+        if last.get("connection_auth"):
+            emit(_t("steps.agent.agent_connection_auth_failed", detail=_redact(_failure_tail(text))))
+        else:
+            emit(_t("steps.agent.agent_auth_failed", detail=_redact(_failure_tail(text))))
+    if last.get("prose_failure") and not sandbox_lost:
         extra["prose_failure"] = True  # the verdict retry (pr_review) applies, see _session_failure
-    return failed(
-        f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid}){liveness}",
-        failure,
-        usage=usage,
-        **extra,
-    )
+    if sandbox_lost:
+        summary = _lost_sandbox_summary(last, sid, exit_note, liveness, text)
+    else:
+        summary = f"agent session failed{exit_note}: {_failure_tail(text)} (session {sid}){liveness}"
+    return failed(summary, failure, usage=usage, **extra)
 
 
 class _Progress:

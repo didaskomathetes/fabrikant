@@ -411,9 +411,11 @@ def test_wait_exception_books_failure_and_failure_booking_is_best_effort(runs_di
 
         raise RunStoreError("write down")
 
+    from fabrikant.runstore import sql_store
+
     # Patch the concrete backend, not the lazy STORE proxy: restoring the proxy's bound method would leak
     # this test's store into later tests.
-    monkeypatch.setattr(cast(Any, dispatcher2.store).backend(), "abort", bad_abort)
+    monkeypatch.setattr(sql_store(dispatcher2.store), "abort", bad_abort)
     try:
         dispatcher2._book_failure("p", "q2", RuntimeError("x"), lease)
     finally:

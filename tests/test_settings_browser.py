@@ -123,6 +123,49 @@ def test_connection_form_hints(page):
     assert page.get_attribute("#cf-endpoint", "placeholder") == ""
 
 
+def test_claude_code_connection_form_shows_auth_mode_only_for_claude_code(page):
+    page.click("#settingstoggle")
+    page.wait_for_selector("text=no connections yet")
+    page.click("#connadd")
+    page.select_option("#cf-driver", "opencode")
+    assert page.is_hidden("#cf-auth-mode-row")
+    assert page.is_hidden("#cf-auth-mode")
+    page.select_option("#cf-driver", "claude_code")
+    assert page.is_visible("#cf-auth-mode-row")
+    assert page.is_visible("#cf-auth-mode")
+    assert page.inner_text("label[for=cf-auth-mode]") == "Authentication mode"
+    assert page.eval_on_selector("#cf-auth-mode", "s => [...s.options].map(o => o.value)") == [
+        "",
+        "api_key",
+        "subscription",
+    ]
+    # A secret without a mode is refused by the server; the form shows the auth_mode error and saves nothing.
+    page.fill("#cf-name", "claude-sub")
+    page.fill("#cf-model", "sonnet")
+    page.fill("#cf-secret", "sk-ant-oat01-browser")
+    page.click("#connform button[type=submit]")
+    page.wait_for_function("document.querySelector('#cf-error').textContent.includes('auth_mode')")
+    assert "sk-ant-oat01-browser" not in page.content()
+    assert connections.get_connection("claude-sub", connections.ConnectionKind.AGENT) is None
+
+    page.select_option("#cf-auth-mode", "subscription")
+    page.click("#connform button[type=submit]")
+    page.wait_for_selector("#connform", state="detached")
+    page.wait_for_selector("[data-conn-edit=claude-sub]")
+    saved = connections.get_connection("claude-sub", connections.ConnectionKind.AGENT)
+    assert saved is not None and saved.auth_mode == "subscription"
+    assert saved.secret == "sk-ant-oat01-browser"
+
+    # Editing shows the stored mode; switching to an LLM connection hides the selector again.
+    page.click("[data-conn-edit=claude-sub]")
+    assert page.is_visible("#cf-auth-mode")
+    assert page.input_value("#cf-auth-mode") == "subscription"
+    page.select_option("#cf-kind", "llm")
+    assert page.is_hidden("#cf-auth-mode-row")
+    page.select_option("#cf-driver", "http")
+    assert page.is_hidden("#cf-auth-mode-row")
+
+
 def test_llm_connection_form_edits_the_model_list(page):
     """ADR 0052 amendment: LLM connections edit the models list as rows (id + default radio +
     remove); the checked row (else the first) is the saved default model, and the form has no

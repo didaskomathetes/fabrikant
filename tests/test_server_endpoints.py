@@ -1,7 +1,7 @@
 """Endpoint-mixin split: ``FabrikantHandler`` composes the per-area mixins.
 
-The endpoint bodies moved verbatim from ``fabrikant.server`` into
-``server_endpoints_*`` modules (issue: split the god class); these tests pin
+The endpoint bodies moved verbatim from ``fabrikant.server.handler`` into
+``endpoints_*`` modules (issue: split the god class); these tests pin
 the composition: every former handler method still resolves on the handler,
 from the mixin that now owns it, and ``ROUTES`` handlers are unchanged.
 """
@@ -10,15 +10,17 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from fabrikant import server
 from fabrikant.decisions.model import DecisionError
 from fabrikant.server import ROUTES, FabrikantHandler
-from fabrikant.server_endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
-from fabrikant.server_endpoints_connections import ConnectionEndpointsMixin
-from fabrikant.server_endpoints_decisions import DecisionEndpointsMixin
-from fabrikant.server_endpoints_projects import ProjectEndpointsMixin
-from fabrikant.server_endpoints_runs import RunEndpointsMixin
-from fabrikant.server_handler_base import HandlerBase
+from fabrikant.server.endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
+from fabrikant.server.endpoints_connections import ConnectionEndpointsMixin
+from fabrikant.server.endpoints_decisions import DecisionEndpointsMixin
+from fabrikant.server.endpoints_projects import ProjectEndpointsMixin
+from fabrikant.server.endpoints_runs import RunEndpointsMixin
+from fabrikant.server.handler_base import HandlerBase
 
 EXPECTED = {
     AuthEndpointsMixin: [
@@ -149,7 +151,7 @@ def test_handler_base_state_and_stubs():
 
 
 def test_runs_helpers_live_in_runs_module(monkeypatch):
-    from fabrikant import server_endpoints_runs as runs_mod
+    from fabrikant.server import endpoints_runs as runs_mod
 
     result = runs_mod.RunStartResult({"ok": True}, 201)
     assert (result.payload, result.status) == ({"ok": True}, 201)
@@ -170,6 +172,39 @@ def test_runs_helpers_live_in_runs_module(monkeypatch):
 
     monkeypatch.setattr(runs_mod.decision_service, "get", boom)
     assert runs_mod._waiting_decision({}) is None
+
+
+def test_get_run_loads_only_run_project_spec_once(monkeypatch):
+    from fabrikant.server import endpoints_runs as runs_mod
+
+    record = {"id": "r1", "project": "p", "loop": "l", "trigger": "manual", "status": "failed"}
+    spec = {"github": "o/r", "loops": {}}
+    loads = []
+    monkeypatch.setattr(runs_mod, "get_run", lambda rid, proj=None: record)
+    monkeypatch.setattr(runs_mod, "load_project", lambda name: loads.append(name) or spec)
+    monkeypatch.setattr("fabrikant.specs.load_projects", lambda: pytest.fail("must not load all specs"))
+    monkeypatch.setattr(runs_mod, "parse_runs", lambda runs, project: [])
+    monkeypatch.setattr(runs_mod, "_waiting_decision", lambda r: None)
+    monkeypatch.setattr(runs_mod, "is_queued_resume", lambda r: True)
+    monkeypatch.setattr(runs_mod, "load_records", lambda project: [])
+    seen = {}
+
+    def fake_queued_resumes(records, specs):
+        seen.update(specs)
+        return []
+
+    monkeypatch.setattr(runs_mod, "queued_resumes", fake_queued_resumes)
+    handler = object.__new__(FabrikantHandler)
+    sent = []
+    handler._json = lambda obj, code=200: sent.append((obj, code))  # type: ignore[method-assign]
+    handler._query_param = lambda name: None
+    retry_args = []
+    handler._run_retry_info = lambda r, loaded=None, **kw: retry_args.append((loaded, kw))  # type: ignore[method-assign]
+    handler._get_run("r1")
+    assert loads == ["p"]
+    assert retry_args == [(spec, {"spec_loaded": True})]
+    assert seen == {"p": spec}
+    assert sent and sent[0][1] == 200
 
 
 def test_handler_still_serves_via_mixin_delegates():

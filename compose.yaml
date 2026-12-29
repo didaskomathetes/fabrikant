@@ -40,7 +40,9 @@ services:
       POSTGRES_PASSWORD: sonar
       POSTGRES_DB: sonar
     volumes:
-      - postgresql:/var/lib/postgresql
+      # postgres:17 declares VOLUME /var/lib/postgresql/data (PGDATA) — mount the named volume
+      # there, not at the parent: a parent mount leaves the data in an anonymous volume.
+      - postgresql:/var/lib/postgresql/data
     networks:
       - ${NETWORK_TYPE:-ipv4}
 

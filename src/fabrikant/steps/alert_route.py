@@ -33,7 +33,13 @@ def _step_alert_route(ctx: dict, step: dict, emit) -> dict:
         return {"ok": False, "summary": t("steps.alert_route.route_points_to_the_triage", target=target)}
     initial = {k: v for k, v in ctx.items() if k.startswith(VAR_PREFIX)} | {"category": category}
     emit(f"  alert_route: Kategorie '{category}' → Loop '{target}'")
-    rec = run_loop(ctx["project"], target, trigger=f"alert:{ctx['run_id']}", initial_vars=initial)
+    rec = run_loop(
+        ctx["project"],
+        target,
+        trigger=f"alert:{ctx['run_id']}",
+        initial_vars=initial,
+        nested_under=str(ctx["run_id"]),
+    )
     ctx["hotfix_run_id"] = rec["id"]
     ctx["hotfix_status"] = rec["status"]
     return {

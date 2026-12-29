@@ -21,7 +21,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from .steps.gate_fix import parse_fix_round
-from .steps.pr import normalize_labels
+from .steps.pr import normalize_labels, parse_labels
 
 _log = logging.getLogger(__name__)
 
@@ -128,10 +128,7 @@ def _labels(value: object) -> tuple[str, ...]:
     """A spec label field (list or ``"a,b"``) as a tuple, without empties and duplicates."""
     if value is None:
         return ()
-    items: Iterable[object] = (
-        value.split(",") if isinstance(value, str) else value if isinstance(value, list) else [value]
-    )
-    return tuple(normalize_labels(items))
+    return tuple(normalize_labels(parse_labels(value)))
 
 
 def _item_ref(number: object, default_var: str = ISSUE_VAR) -> tuple[ItemKind, str]:

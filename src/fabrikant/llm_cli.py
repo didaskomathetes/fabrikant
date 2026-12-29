@@ -351,6 +351,8 @@ def _run(
     while True:
         res = backend.poll(sid, workdir)
         if res["status"] != "running":
+            if res.get("stale"):
+                backend.cancel(sid, workdir)
             return res
         if cancel_event is not None and cancel_event.is_set():
             backend.cancel(sid, workdir)

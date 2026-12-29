@@ -1,8 +1,10 @@
 """Shared fixtures: import fabrikant, isolate RUNS_DIR / PROJECTS_DIR / env per test."""
 
 import functools
+import itertools
 import logging
 import os
+import shlex
 import shutil
 import sys
 import threading
@@ -15,12 +17,12 @@ import pytest
 # Before the first fabrikant import: the developer's fabrikant.env must not leak into tests (CI has none).
 os.environ["FABRIKANT_NO_ENV_FILE"] = "1"
 
-from pg_support import TEST_DB_URL, SchemaPerTest
+from pg_support import TEST_DB_URL, DatabasePerTest, template_database
 from sqlite_support import SqliteFromTemplate, build_template
 
 from fabrikant import agentenv, auth, config, connections, engine, procs, runs, sandbox, schedule
 from fabrikant import llm as llm_registry
-from fabrikant.runstore import STORE
+from fabrikant.runstore import sql_store
 from fabrikant.server import FabrikantHandler
 
 # Env prefixes of real external backends (LLM providers, agent servers) that config
@@ -45,6 +47,70 @@ SERVER_POLL_INTERVAL_S = 0.01
 STUB_DIR = Path(__file__).parent / "sandbox_stub"
 # The stand-in agent CLIs in STUB_DIR (also in the stub image).
 STUB_CLIS = ("claude", "copilot", "opencode")
+# Every agent CLI the backends and LLM CLI providers can start (src/fabrikant/backends, llm_cli).
+AGENT_CLIS = ("claude", "codex", "copilot", "opencode")
+AGENT_CLI_GUARD_EXIT_CODE = 97
+# Wrapper files written into a temporary directory prepended to PATH: they record an attempt and refuse to start.
+AGENT_CLI_GUARD_SCRIPT = """#!/bin/sh
+# Written by tests/conftest.py: fail the test instead of starting a real agent CLI.
+printf '%s\\n' {program} >> {marker}
+echo "fabrikant test guard: real agent CLI '{program}' would be started; mock the backend or use the agent_runtime fixture" >&2
+exit {exit_code}
+"""
+
+
+def install_agent_cli_guard(guard_dir: Path) -> Path:
+    """Write refusing wrappers for :data:`AGENT_CLIS` into ``guard_dir``; return the attempt-marker file."""
+    guard_dir.mkdir(parents=True, exist_ok=True)
+    marker = guard_dir / "attempted"
+    for program in AGENT_CLIS:
+        wrapper = guard_dir / program
+        wrapper.write_text(
+            AGENT_CLI_GUARD_SCRIPT.format(
+                program=shlex.quote(program), marker=shlex.quote(str(marker)), exit_code=AGENT_CLI_GUARD_EXIT_CODE
+            )
+        )
+        wrapper.chmod(0o755)
+    return marker
+
+
+def agent_cli_guard_failure(marker: Path) -> str | None:
+    """The failure message naming every attempted real agent CLI, or None when the guard caught nothing."""
+    if not marker.exists():
+        return None
+    attempted = sorted({line for line in marker.read_text().splitlines() if line.strip()})
+    if not attempted:
+        return None
+    return (
+        f"real agent CLI would be started: {', '.join(attempted)} (mock the backend or use the agent_runtime fixture)"
+    )
+
+
+@pytest.fixture(scope="session")
+def _agent_cli_guard_dirs(tmp_path_factory):
+    """New directories for the guard of each test, below one directory per pytest process.
+
+    ``mktemp`` per test would list the whole base directory each time, which grows with every test."""
+    root = tmp_path_factory.mktemp("agent-cli-guard")
+    return (root / str(n) / "_agent-cli-guard" for n in itertools.count())
+
+
+@pytest.fixture(autouse=True)
+def _guard_real_agent_clis(_agent_cli_guard_dirs, monkeypatch):
+    """Refuse to start real agent CLIs by default (#88).
+
+    The guard directory comes first on PATH, so a test that forgets to mock a backend fails with the program
+    name instead of running an installed CLI. The ``agent_runtime`` stand-ins and tests that prepend
+    ``STUB_DIR`` still win because they are put in front of it. Docker/Kubernetes runtimes drop the guard
+    directory together with the host CLIs via ``path_without(STUB_CLIS)``."""
+    # Keep the guard out of the test's own tmp_path: tests assert on its exact contents.
+    guard_dir = next(_agent_cli_guard_dirs)
+    marker = install_agent_cli_guard(guard_dir)
+    monkeypatch.setenv("PATH", f"{guard_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    yield
+    failure = agent_cli_guard_failure(marker)
+    if failure:
+        pytest.fail(failure, pytrace=False)
 
 
 def path_without(programs: tuple[str, ...]) -> str:
@@ -130,18 +196,24 @@ def use_kubernetes_runtime(monkeypatch) -> None:
 
 
 @pytest.fixture(scope="session")
-def _sqlite_template(tmp_path_factory):
-    return build_template(tmp_path_factory.mktemp("sqlite") / "template.db")
+def _default_db_factory(tmp_path_factory):
+    """Makes the default database of a test: a copy of one migrated template per pytest process, on PostgreSQL if
+    requested (see pg_support), else a SQLite file (sqlite_support)."""
+    if TEST_DB_URL:
+        with template_database(TEST_DB_URL) as template:
+            yield functools.partial(DatabasePerTest, TEST_DB_URL, template)
+    else:
+        yield functools.partial(SqliteFromTemplate, build_template(tmp_path_factory.mktemp("sqlite") / "template.db"))
 
 
 @pytest.fixture(autouse=True)
-def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
+def _isolate_fabrikant_home(tmp_path, monkeypatch, _default_db_factory):
     """Redirect all writing FABRIKANT_HOME paths (runs/, state/)
     for every test into a tmp directory. Without this, engine tests that
     only isolate PROJECTS_DIR would write run records into the real fabrikant/runs/ (visible
     in `fabrikant runs` / UI). Tests that need their own paths override them
     afterwards per monkeypatch (e.g. fixture `runs_dir`). The default database is per test as well
-    (a PostgreSQL schema or a SQLite copy) and is dropped again after the test."""
+    (a copy of a PostgreSQL or SQLite template) and is dropped again after the test."""
     home = tmp_path / "_fabrikant_home"
     monkeypatch.setattr(config, "RUNS_DIR", home / "runs")
     monkeypatch.setattr(config, "STATE_DIR", home / "state")
@@ -164,8 +236,7 @@ def _isolate_fabrikant_home(tmp_path, monkeypatch, _sqlite_template):
     # The test runner may itself sit in a Kubernetes pod: the run-log/checkpoint defaults must stay the
     # host ones unless a test opts in (ADR 0082/0083 select ``database`` on Kubernetes).
     monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
-    # Default DB: PostgreSQL if requested (see pg_support), else a pre-migrated SQLite file (sqlite_support).
-    default_db = SchemaPerTest(TEST_DB_URL) if TEST_DB_URL else SqliteFromTemplate(_sqlite_template)
+    default_db = _default_db_factory()
     monkeypatch.setattr(config, "db_url", default_db)
     connections._invalidate()  # secret cache belongs to the previous test's DB
     yield
@@ -254,7 +325,7 @@ def _isolated_spec_sources(tmp_path, monkeypatch):
 def _dispose_sql_stores():
     """Close SQL run stores (own DB URL in the tmp state dir per test) after the test."""
     yield
-    sql = sys.modules.get("fabrikant.runstore_sql")
+    sql = sys.modules.get("fabrikant.runs.store_sql") or sys.modules.get("fabrikant.runstore_sql")
     if sql is not None:
         sql.dispose_stores()
 
@@ -268,7 +339,7 @@ def store_backend(runs_dir):
 @pytest.fixture
 def store(store_backend):
     """Concrete backend behind ``STORE`` for the parametrized store suite."""
-    return STORE.backend()
+    return sql_store()
 
 
 @pytest.fixture

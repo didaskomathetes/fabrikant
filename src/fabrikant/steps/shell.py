@@ -60,13 +60,15 @@ come back through the checked bundle exchange. Without `FABRIKANT_SANDBOX` the s
 
 from __future__ import annotations
 
+import logging
+import os
 import subprocess
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import cancellation, hosting, pushpolicy, sandbox, step_artifacts
+from .. import cancellation, config, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
 from ..envvars import RUN_ID_ENV
@@ -79,11 +81,13 @@ from ..gitops import (
     GH_CLI_TOKEN_VAR,
     GH_IDENTITY_VAR,
     GH_TOKEN_ENV,
+    IDENTITY_ENV_VARS,
     cleared_tokens,
-    github_env,
+    identity_env,
     process_env,
     token_expiry_problem,
 )
+from ..hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
 from ..i18n import t
 from ..runmodel import (
     FailureKind,
@@ -95,9 +99,18 @@ from ..runmodel import (
 )
 from ..secrets import _redact, register_secret
 from ..spec_sources import resolve_helper_paths, resolve_script_references
+from ..step_progress import (
+    CURRENT_STEP_CTX,
+    DEFAULT_REPORT_LOG_PATH,
+    REPORT_LOG_KEY,
+    STEP_PROGRESS_KIND,
+    ReportLogSource,
+    StepProgressSampler,
+)
 
+_logger = logging.getLogger(__name__)
 SANDBOXED_KEY = "sandboxed"  # step key (bool): run the command in the agent container (ADR 0054)
-_TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"])  # only the role token goes into the container
+_TOKEN_VARS = (GH_CLI_TOKEN_VAR, GH_TOKEN_ENV["dev"], GITLAB_TOKEN_ENV)  # only the role token goes into the container
 _TAIL_LINES = 8  # output lines the summary is taken from
 
 
@@ -107,19 +120,23 @@ def run_shell(cmd: str, workdir: str, env: dict, timeout: int) -> subprocess.Com
 
 
 def container_env(identity_env: dict[str, str] | None, step_env: dict[str, str]) -> dict[str, str]:
-    """Env in the container: agent allowlist + the role's token (if any) + the step's `env:`.
+    """Env in the container: agent allowlist + the code-host role token (if any) + provider selection + the step's `env:`.
 
-    GitHub token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
-    a step without `github_identity` gets no token unless its own `env:` sets one."""
-    tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS}
+    Code-host token variables never come from the allowlist (`FABRIKANT_AGENT_ENV_EXTRA` could name one):
+    a step without `github_identity` gets no token of either host unless its own `env:` sets one. An
+    identity on GitHub contributes ``GH_TOKEN``/``GITHUB_TOKEN``; on GitLab it contributes
+    ``FABRIKANT_GITLAB_TOKEN``. The identity marker and token-file location are never chosen by `env:`
+    either: fabrikant's derived identity (or its absence) wins (#594)."""
+    tokens = {k: v for k, v in (identity_env or {}).items() if k in _TOKEN_VARS and v}
     if (identity := (identity_env or {}).get(GH_IDENTITY_VAR)) is not None:
         tokens[GH_IDENTITY_VAR] = identity  # not masked, not a secret: tells an isolated runtime which token to refresh
-    inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens()}
-    return {**inherited, **tokens, **step_env}
+    inherited = {k: v for k, v in build_agent_env().items() if k not in cleared_tokens() and k not in IDENTITY_ENV_VARS}
+    step = {k: v for k, v in step_env.items() if k not in IDENTITY_ENV_VARS}
+    return {**inherited, **hosting.subprocess_env(), **tokens, **step}
 
 
 def _mask_tokens(identity_env: dict[str, str] | None) -> None:
-    """Mask the role token: a rotated or project-file token is not in the startup secret snapshot."""
+    """Mask the role token (GitHub or GitLab): a rotated or project-file token is not in the startup snapshot."""
     for name in _TOKEN_VARS:
         register_secret((identity_env or {}).get(name, ""))
 
@@ -150,19 +167,74 @@ def _execute(
     sandboxed: bool,
     helpers: list[str],
     cancel=None,
+    progress=None,
 ):
     """Execute the command through the sandbox runtime port (ADR 0075): isolated through the ADR 0054 exchange
     (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors, timeouts and cancellation
     propagate."""
     session_id = f"shell-{uuid.uuid4().hex[:12]}"
     if sandboxed:
-        if cancel is None:
-            return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers))
-        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), cancel=cancel)
+        options = {}
+        if cancel is not None:
+            options["cancel"] = cancel
+        if progress is not None:
+            options["progress"] = progress
+        return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), **options)
     request = ExecutionRequest(session_id=session_id, cmd=("sh", "-c", cmd), workdir=workdir, env=env, shell_step=True)
-    if cancel is None:
-        return run_execution(runtime_for(isolated=False), request, timeout)
-    return run_execution(runtime_for(isolated=False), request, timeout, cancel=cancel)
+    options = {}
+    if cancel is not None:
+        options["cancel"] = cancel
+    if progress is not None:
+        options["progress"] = progress
+    return run_execution(runtime_for(isolated=False), request, timeout, **options)
+
+
+def _report_log_source(step: dict, workdir: str) -> ReportLogSource | None:
+    """Structured test-progress source for an explicitly opted-in shell step (``report_log``)."""
+    raw = step.get(REPORT_LOG_KEY, False)
+    if raw is False:
+        return None
+    if raw is True:
+        raw = DEFAULT_REPORT_LOG_PATH
+    if not isinstance(raw, str) or not raw.strip():
+        _logger.warning("%s", t("steps.shell.report_log_invalid_path", key=REPORT_LOG_KEY, path=raw))
+        return None
+    raw = raw.strip()
+    if "\x00" in raw or "\\" in raw:
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=REPORT_LOG_KEY, path=raw))
+        return None
+    target = Path(raw)
+    if not target.is_absolute():
+        # A bare file name lives in the session directory (issue #674); other relative paths are workdir-relative.
+        target = Path(workdir) / (Path(config.HARNESS_DIR) / target if len(target.parts) == 1 else target)
+    real_wd = os.path.realpath(workdir)
+    real_target = os.path.realpath(target)
+    if real_target == real_wd or os.path.commonpath((real_wd, real_target)) != real_wd:
+        _logger.warning("%s", t("steps.shell.report_log_outside_worktree", key=REPORT_LOG_KEY, path=raw))
+        return None
+    return ReportLogSource(target)
+
+
+def _progress_sampler(ctx: dict, step: dict, emit, *, sandboxed: bool = False) -> StepProgressSampler | None:
+    """The step's progress sampler when configured and an observability event emitter is available.
+
+    A sandboxed step runs in a container whose file writes never reach the host worktree, so its
+    ``report_log`` is ignored with a warning instead of reading a stale file on the host."""
+    if sandboxed and step.get(REPORT_LOG_KEY, False) is not False:
+        emit(f"  ⚠ {t('steps.shell.report_log_sandbox_unsupported', key=REPORT_LOG_KEY)}")
+    event_emit = getattr(emit, "event", None)
+    if not callable(event_emit):
+        return None
+    interval = config.configured_step_progress_interval()
+    if interval <= 0:
+        return None
+    step_name = str(ctx.get(CURRENT_STEP_CTX) or step.get("name") or "")
+
+    def emit_progress(attributes: dict) -> None:
+        event_emit(STEP_PROGRESS_KIND, attributes, step=step_name)
+
+    report_source = None if sandboxed else _report_log_source(step, step_workdir(ctx, step))
+    return StepProgressSampler(emit_progress, interval=interval, report_source=report_source)
 
 
 def _inline_placeholder_clash(raw_cmd: str, env_step: dict, emit) -> str | None:
@@ -189,7 +261,7 @@ def _github_identity_env(role: str, sandboxed: bool, timeout: int, emit) -> tupl
     if not role:
         return None, None
     try:
-        identity_env = github_env(role)
+        identity = identity_env(role)
     except (RuntimeError, ValueError) as e:
         msg = t("steps.shell.github_identity_failed", role=role, error=e)
         emit(f"  ERROR: {msg}")
@@ -197,7 +269,7 @@ def _github_identity_env(role: str, sandboxed: bool, timeout: int, emit) -> tupl
     if sandboxed and (problem := token_expiry_problem(role, timeout_s=timeout)):
         emit(f"  ERROR: {problem}")
         return None, failed(problem, FailureKind.TRANSIENT, exit_code=1, output="", reason="github-token-expiry")
-    return identity_env, None
+    return identity, None
 
 
 def _use_sandbox(step: dict, emit) -> bool:
@@ -279,7 +351,9 @@ class _ArtifactExchange:
         if (exchange.outputs or inputs) and not exchange.has_run:
             emit(f"  ⚠ {t('steps.shell.artifact_needs_run_context')}")
         if inputs and exchange.has_run:
-            exchange.loaded = step_artifacts.load_inputs(exchange.project, exchange.run_id, workdir, inputs, emit)
+            exchange.loaded = step_artifacts.load_inputs(
+                exchange.project, exchange.run_id, workdir, inputs, emit, ctx=ctx, step=step
+            )
         return exchange
 
     @property
@@ -441,12 +515,19 @@ def _step_shell(ctx: dict, step: dict, emit) -> dict:
     emit(f"  $ {raw_cmd}  (cwd={workdir}, timeout={timeout}s{', sandbox' if sandboxed else ''})")
     artifacts = _ArtifactExchange.load(ctx, step, workdir, sandboxed, emit)
     exec_cmd = artifacts.prepare(cmd, emit)
+    progress = _progress_sampler(ctx, step, emit, sandboxed=sandboxed)
+    if progress is not None:
+        progress.start()
     try:
-        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx))
+        exec_options = {} if progress is None else {"progress": progress}
+        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx), **exec_options)
         artifacts.collect()
     except sandbox.SandboxError as e:
         return _sandbox_failure(e, emit)
     finally:
+        if progress is not None:
+            progress.stop()
+            progress.finish()
         artifacts.cleanup()
     out = _ShellOutput.parse(p.stdout or "", p.stderr or "", done_marker=step.get("done_marker") is True)
     if out.created_issues:  # also when the step failed: the issues were created before the failure

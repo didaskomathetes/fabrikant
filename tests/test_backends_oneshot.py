@@ -1,15 +1,18 @@
 """OneShotCliBackend: pipe mechanics against a REAL subprocess (no fake)."""
 
 import io
+import logging
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import types
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from helpers import wait_until
 from kubernetes.stream.ws_client import STDERR_CHANNEL
 
 from fabrikant import egress, sandbox
@@ -17,7 +20,7 @@ from fabrikant.backends import ClaudeCodeBackend, CodexBackend, CopilotBackend, 
 from fabrikant.backends._oneshot import _PipeDrain, _pod_diagnostics_from_stderr
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.execution.exchange import ExchangeExecution
-from fabrikant.execution.port import DIAGNOSTICS_MARKER
+from fabrikant.execution.port import DIAGNOSTICS_MARKER, EX_UNAVAILABLE, NOT_STARTED_FILE
 from fabrikant.i18n import t as _t
 from fabrikant.runmodel import FailureKind
 
@@ -214,11 +217,26 @@ class _RecordingExecution:
         self.calls.append("discard")
 
 
+class _NotStartedExecution(_RecordingExecution):
+    """Execution whose optional `not_started()` capability reports (or raises) the runtime's proof."""
+
+    def __init__(self, not_started: bool | Exception = True, error: str | Exception = "") -> None:
+        super().__init__(error)
+        self._not_started = not_started
+
+    def not_started(self) -> bool:
+        if isinstance(self._not_started, Exception):
+            raise self._not_started
+        return self._not_started
+
+
 def test_sandbox_result_rejection_fails_the_step(tmp_path):
     be = _EnvBackend()
     sid = be.create_task(str(tmp_path), "t")
     be.send_prompt(sid, "prompt", str(tmp_path))
-    be._sessions[sid]["execution"] = _RecordingExecution("result rejected: path '.git/x' touches .git")
+    be._sessions[sid]["execution"] = _RecordingExecution(
+        sandbox.SandboxResultRejected("result rejected: path '.git/x' touches .git")
+    )
     deadline = time.monotonic() + 10.0
     r = be.poll(sid, str(tmp_path))
     while r["status"] == "running" and time.monotonic() < deadline:
@@ -226,6 +244,182 @@ def test_sandbox_result_rejection_fails_the_step(tmp_path):
         r = be.poll(sid, str(tmp_path))
     assert r["status"] == "failed" and "touches .git" in r["text"]
     assert not r.get("retryable")  # deliberate .git tampering is not a transient state
+    assert r["result_rejected"] is True  # the exit code must not reclassify it (#1012)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        sandbox.SandboxError("exchange broken"),
+        sandbox.SandboxUnavailable("pod vanished"),
+    ],
+)
+def test_temporary_sandbox_failure_is_not_a_result_rejection(tmp_path, error):
+    """#1013: only a permanent result validation rejection is `result_rejected`; a generic/temporary
+    sandbox failure stays a plain failed session (its exit code is not a verdict about the result)."""
+    be = _EnvBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid]["execution"] = _RecordingExecution(error)
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and str(error) in r["text"]
+    assert "result_rejected" not in r and "retryable" not in r
+
+
+def _exit_backend(code: int, err: str = "boom\n") -> _EchoBackend:
+    class _ExitBackend(_EchoBackend):
+        def _build_cmd(self) -> list[str]:
+            script = f"import sys; sys.stdin.read(); sys.stderr.write({err!r}); sys.exit({code})"
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, stderr: str, returncode: int) -> dict:
+            return {
+                "status": "done" if returncode == 0 else "failed",
+                "text": stderr.strip() or out.strip() or "done",
+            }
+
+    return _ExitBackend()
+
+
+def _poll_with_execution(be: OneShotCliBackend, tmp_path, execution: object) -> dict:
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid]["execution"] = execution
+    deadline = time.monotonic() + _POLL_DEADLINE_S
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    return r
+
+
+def test_command_output_never_marks_sandbox_not_started(tmp_path):
+    """The proof is out of band: stderr is untrusted command output and cannot forge it (#1016)."""
+    be = _exit_backend(EX_UNAVAILABLE, f"{NOT_STARTED_FILE} fabrikant k8s: unavailable\n")
+    r = _poll_with_execution(be, tmp_path, _RecordingExecution())
+    assert r["status"] == "failed" and r["exit_code"] == EX_UNAVAILABLE
+    assert "sandbox_not_started" not in r
+    assert NOT_STARTED_FILE in r["stderr_tail"]
+
+
+@pytest.mark.parametrize(
+    ("capability", "value", "code", "marked"),
+    [
+        ("not_started", True, EX_UNAVAILABLE, True),
+        ("not_started", False, EX_UNAVAILABLE, False),
+        ("missing", None, EX_UNAVAILABLE, False),
+        ("raises", RuntimeError("status unavailable"), EX_UNAVAILABLE, False),
+        ("not_started", True, 1, False),
+        ("not_started", True, 127, False),
+        ("not_started", True, 0, False),
+    ],
+)
+def test_sandbox_not_started_requires_the_proof_and_exit_75(tmp_path, capability, value, code, marked):
+    if capability == "missing":
+        execution: _RecordingExecution = _RecordingExecution()
+    else:
+        execution = _NotStartedExecution(value)
+    r = _poll_with_execution(_exit_backend(code), tmp_path, execution)
+    assert r["status"] == ("done" if code == 0 else "failed")
+    if marked:
+        assert r["sandbox_not_started"] is True
+    else:
+        assert "sandbox_not_started" not in r
+
+
+def test_poll_reads_not_started_before_finish_removes_the_exchange(tmp_path):
+    order: list[str] = []
+
+    class _Ordered(_NotStartedExecution):
+        def not_started(self) -> bool:
+            order.append("not_started")
+            return super().not_started()
+
+        def finish(self) -> bool:
+            order.append("finish")
+            return super().finish()
+
+    r = _poll_with_execution(_exit_backend(EX_UNAVAILABLE), tmp_path, _Ordered(True))
+    assert r["sandbox_not_started"] is True
+    assert order == ["not_started", "finish"]
+
+
+def test_exchange_execution_reads_not_started_marker_only_from_the_private_exchange_root(tmp_path):
+    exchange = sandbox.Exchange(tmpdir=tmp_path / "exchange", base="", ref="refs/x")
+    exchange.tmpdir.mkdir()
+    execution = ExchangeExecution(
+        exchange=exchange,
+        top=str(tmp_path),
+        transport=cast(Any, SimpleNamespace()),
+        argv=[],
+        env={},
+        cwd=str(tmp_path),
+    )
+    assert execution.not_started() is False
+    exchange.out_dir.mkdir()
+    (exchange.out_dir / NOT_STARTED_FILE).write_text("forged in the mountable output directory")
+    assert execution.not_started() is False
+    (exchange.tmpdir / NOT_STARTED_FILE).write_text("proof from the runtime client")
+    assert execution.not_started() is True
+
+
+@pytest.mark.parametrize(
+    ("res", "rc", "proved", "marked"),
+    [
+        ({"status": "failed", "text": "boom"}, EX_UNAVAILABLE, True, True),
+        ({"status": "failed", "text": "boom"}, EX_UNAVAILABLE, False, False),
+        ({"status": "failed", "text": "boom"}, 1, True, False),
+        ({"status": "done", "text": "ok"}, EX_UNAVAILABLE, True, False),
+        ({"status": "done", "text": "ok"}, 0, True, False),
+    ],
+)
+def test_with_exit_marks_only_a_failed_unavailable_result_with_the_proof(res, rc, proved, marked):
+    out = OneShotCliBackend._with_exit(dict(res), rc, "stderr", sandbox_not_started=proved)
+    if marked:
+        assert out["sandbox_not_started"] is True
+    else:
+        assert "sandbox_not_started" not in out
+
+
+def test_with_exit_marks_a_lost_exec_session():
+    lost = "fabrikant k8s: exec session or execution pod unavailable: ClusterExecLost: ttrpc: closed\n"
+    out = OneShotCliBackend._with_exit({"status": "failed", "text": "model error"}, EX_UNAVAILABLE, lost)
+    assert out["sandbox_lost"] is True and out["exit_code"] == EX_UNAVAILABLE
+    unavailable = OneShotCliBackend._with_exit(
+        {"status": "failed", "text": "x"}, EX_UNAVAILABLE, "fabrikant k8s: ClusterUnavailable: unreachable"
+    )
+    assert "sandbox_lost" not in unavailable
+    lost_other_code = OneShotCliBackend._with_exit({"status": "failed", "text": "x"}, 1, lost)
+    assert "sandbox_lost" not in lost_other_code
+    lost_done = OneShotCliBackend._with_exit({"status": "done", "text": "x"}, EX_UNAVAILABLE, lost)
+    assert "sandbox_lost" not in lost_done
+
+
+def test_failed_isolated_session_reports_the_client_exit_code(tmp_path):
+    """The agent step classifies a lost sandbox by this exit code (#1012)."""
+
+    class _LostSandbox(_EnvBackend):
+        def _build_cmd(self) -> list[str]:
+            return [sys.executable, "-c", "import sys; sys.stdin.read(); sys.stderr.write('pod gone'); sys.exit(75)"]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "failed", "text": err}
+
+    be = _LostSandbox()
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    be._sessions[sid].update(execution=_RecordingExecution(), isolated=True)
+    deadline = time.monotonic() + 10.0
+    r = be.poll(sid, str(tmp_path))
+    while r["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        r = be.poll(sid, str(tmp_path))
+    assert r["status"] == "failed" and r["exit_code"] == 75
+    assert "result_rejected" not in r
 
 
 @pytest.mark.parametrize("restart", [True, False])
@@ -695,6 +889,25 @@ def test_silent_session_fails_stale_retryable_with_partial_output(tmp_path):
         be.cancel(sid, str(tmp_path))
 
 
+def test_stale_isolated_session_is_left_running_for_the_step_to_decide(tmp_path):
+    """A stale isolated session is not cancelled in poll(): the agent step cancels it when it
+    restarts a session, or salvages its sandbox work when the step ends (issue #1077)."""
+    be = _HangBackend(stale_after=1)
+    sid = be.create_task(str(tmp_path), "t")
+    be.send_prompt(sid, "prompt", str(tmp_path))
+    execution = _RecordingExecution()
+    be._sessions[sid].update(execution=execution, isolated=True)
+    try:
+        assert _wait_for(lambda: "partial-stdout-marker" in be.partial_output(sid).get("stdout_tail", ""))
+        be._sessions[sid]["drain"]._last_activity = time.monotonic() - 10
+        result = be.poll(sid, str(tmp_path))
+        assert result["status"] == "failed" and result["retryable"] is True and result["stale"] is True
+        assert execution.calls == [] and "execution" in be._sessions[sid]
+        assert "partial-stdout-marker" in result.get("stdout_tail", "")
+    finally:
+        be.cancel(sid, str(tmp_path))
+
+
 def test_printing_session_is_not_stale_despite_total_age(tmp_path):
     """Byte-level liveness: steady output keeps the session alive past `stale_after` total age."""
     be = _ChattyBackend(stale_after=1)
@@ -1030,3 +1243,822 @@ def test_live_partial_reparse_is_bounded_for_large_output():
     drain.output_bytes = int((free + 10) * be._LIVE_REPARSE_GROWTH) + 1
     be._live_partial(s)
     assert len(parses) == n + 1
+
+
+# --- timeout salvage of sandbox work (issue #1077) -------------------------------------------------
+
+
+class _SalvageExecution:
+    """Fake isolated execution recording stop_agent/finish_sandbox/finish_host/discard for salvage tests."""
+
+    def __init__(
+        self,
+        *,
+        stop=None,
+        finish_result: bool = True,
+        finish_error: Exception | None = None,
+        sandbox_error: Exception | None = None,
+    ):
+        self.calls: list[str] = []
+        self._stop = stop
+        self._finish_result = finish_result
+        self._finish_error = finish_error
+        self._sandbox_error = sandbox_error
+        self._diagnostics = ""
+
+    def stop_agent(self, timeout: float) -> None:
+        self.calls.append("stop_agent")
+        if self._stop:
+            self._stop()
+
+    def finish_sandbox(self) -> bool:
+        self.calls.append("finish_sandbox")
+        if self._sandbox_error:
+            raise self._sandbox_error
+        return self._finish_result
+
+    def finish_host(self) -> None:
+        self.calls.append("finish_host")
+        if self._finish_error:
+            raise self._finish_error
+
+    def discard(self) -> None:
+        self.calls.append("discard")
+
+    def diagnostics(self) -> str:
+        return self._diagnostics
+
+
+@pytest.fixture(autouse=True)
+def _short_salvage_settle(monkeypatch):
+    """Failed stops with a client that keeps running wait only briefly in these tests."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "_SALVAGE_STOP_SETTLE_S", 0.2)
+
+
+class _JumpClock:
+    """Stand-in for the ``time`` module of ``_oneshot``: real time plus jumps.
+
+    A fake sandbox call that hangs jumps past the limit under test, so the limits keep their production
+    values and a slow thread start on a loaded machine cannot use them up."""
+
+    # Reads of the waiting thread after which its deadline is set: starting the wait takes at most three.
+    _READS_UNTIL_POLLING = 4
+
+    def __init__(self) -> None:
+        self._offset = 0.0
+        self._waiting_thread = threading.current_thread()
+        self._reads = 0
+
+    def monotonic(self) -> float:
+        now = time.monotonic() + self._offset
+        if threading.current_thread() is self._waiting_thread:
+            self._reads += 1
+        return now
+
+    def expire(self, seconds: float) -> None:
+        """Jump ahead, called by the hanging call: only once the test thread polls the deadline of its wait.
+
+        An earlier jump could come before that deadline is computed and would then move it along."""
+        polling = self._reads + self._READS_UNTIL_POLLING
+        assert wait_until(lambda: self._reads >= polling, timeout=30)
+        self._offset += seconds
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
+@pytest.fixture
+def salvage_clock(monkeypatch) -> _JumpClock:
+    from fabrikant.backends import _oneshot
+
+    clock = _JumpClock()
+    monkeypatch.setattr(_oneshot, "time", clock)
+    return clock
+
+
+class _HangingCall:
+    """A sandbox call that hangs until :meth:`finish`; ``on_start`` runs in its thread first."""
+
+    def __init__(self, on_start=lambda: None):
+        self.started = threading.Event()
+        self._on_start = on_start
+        self._release = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __call__(self) -> bool:
+        self._thread = threading.current_thread()
+        self.started.set()
+        self._on_start()
+        self._release.wait(30)
+        return True
+
+    @property
+    def hangs(self) -> bool:
+        return self.started.is_set() and not self._release.is_set()
+
+    def finish(self) -> None:
+        """Let the abandoned call return and wait for the end of its thread."""
+        self._release.set()
+        if self._thread is not None:
+            self._thread.join(30)
+            assert not self._thread.is_alive()
+
+
+def _cancel_checks_only_between_waits(monkeypatch) -> None:
+    """The takeover waits never read the cancel request, so only the check before the host apply does."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "_WAIT_POLL_S", 3600.0)
+
+
+def _salvage_session(tmp_path, execution, *, stop=None):
+    from fabrikant import procs
+    from fabrikant.backends._oneshot import _PipeDrain
+
+    be = _EnvBackend()
+    sid = be.create_task(str(tmp_path), "t")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    procs.track(proc)
+    be._sessions[sid].update(proc=proc, drain=_PipeDrain(proc), execution=execution, isolated=True)
+    return be, sid, proc
+
+
+def test_salvage_timeout_stops_agent_and_takes_over_result(tmp_path):
+    be, sid, proc = _salvage_session(tmp_path, None)
+    execution = _SalvageExecution(stop=proc.kill)
+    execution._diagnostics = "pod diag"
+    be._sessions[sid]["execution"] = execution
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+        assert "execution" not in be._sessions[sid]
+        assert be.partial_output(sid).get("execution_diagnostics") == "pod diag"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+@pytest.mark.parametrize(
+    ("stop", "finish_result", "finish_error", "needle", "host_called"),
+    [
+        (lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")), True, None, "exec failed", False),
+        (None, False, None, "Bundle", False),
+        (None, True, sandbox.SandboxResultRejected("Result rejected: does not descend"), "does not descend", True),
+    ],
+)
+def test_salvage_timeout_failure_discards_with_warning(
+    tmp_path, stop, finish_result, finish_error, needle, host_called
+):
+    execution = _SalvageExecution(stop=stop, finish_result=finish_result, finish_error=finish_error)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    if stop is None:
+        execution._stop = proc.kill
+    try:
+        warning = be.salvage_timeout(sid, str(tmp_path))
+        assert warning is not None and needle in warning
+        assert "discard" in execution.calls
+        assert ("finish_host" in execution.calls) is host_called
+        assert proc.poll() is not None, "fallback must kill the client process"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_skips_stop_when_client_already_exited(tmp_path):
+    execution = _SalvageExecution(stop=lambda: pytest.fail("stop_agent must be skipped for an exited client"))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    proc.kill()
+    proc.wait()
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_salvage_timeout_takes_over_result_when_client_exits_while_stop_fails(tmp_path):
+    def stop():
+        proc.kill()
+        proc.wait()
+        raise sandbox.SandboxError("exec failed")
+
+    execution = _SalvageExecution(stop=stop)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_salvage_timeout_waits_for_client_that_delivers_after_a_failed_stop(tmp_path, monkeypatch):
+    """The agent ended on its own and its result is still being copied out when the stop fails."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "_SALVAGE_STOP_SETTLE_S", 10.0)
+
+    def stop():
+        threading.Timer(0.5, proc.kill).start()
+        raise sandbox.SandboxError("exec failed")
+
+    execution = _SalvageExecution(stop=stop)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_exception_after_removal_discards_and_reraises(tmp_path, monkeypatch):
+    def cancel_requested():
+        raise OSError("cancel store down")
+
+    _cancel_checks_only_between_waits(monkeypatch)
+    execution = _SalvageExecution()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = lambda: (proc.kill(), proc.wait())
+    try:
+        with pytest.raises(OSError, match="cancel store down"):
+            be.salvage_timeout(sid, str(tmp_path), cancel_requested=cancel_requested)
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+        assert "execution" not in be._sessions[sid]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_failed_stop_with_running_client_discards(tmp_path):
+    execution = _SalvageExecution(stop=lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        warning = be.salvage_timeout(sid, str(tmp_path))
+        assert warning is not None and "exec failed" in warning
+        assert execution.calls == ["stop_agent", "discard"]
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_salvage_timeout_slow_stop_that_took_effect_still_takes_over_work(tmp_path, monkeypatch):
+    """The stop signal arrived, only its reply is late: the client gets the full takeover limit."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 2.0)
+    execution = _SalvageExecution()
+
+    def slow_stop() -> None:
+        proc.kill()
+        time.sleep(0.5)
+
+    execution._stop = slow_stop
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        started = time.monotonic()
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert time.monotonic() - started < 1.5
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_stop_error_at_its_time_limit_counts_as_timeout(tmp_path, monkeypatch):
+    """A stop error raised when its own limit expires is a timeout, not a failure.
+
+    The adapters enforce the same limit as the outer wait and report expiry as an ordinary error; if
+    the waiting thread wakes late, the error arrives after the limit and must still get the full
+    takeover wait for the client to deliver its result."""
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 2.0)
+    real_join = threading.Thread.join
+
+    def late_join(self, timeout=None):
+        if timeout is not None:
+            time.sleep(timeout + 0.02)  # the waiting thread is scheduled late
+        return real_join(self)
+
+    monkeypatch.setattr(threading.Thread, "join", late_join)
+
+    def stop_timed_out() -> None:
+        time.sleep(0.06)
+        raise sandbox.SandboxError("docker exec timed out")
+
+    execution = _SalvageExecution(stop=stop_timed_out)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    threading.Timer(0.5, proc.kill).start()
+    try:
+        started = time.monotonic()
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert time.monotonic() - started >= 0.5
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_stop_agent_taking_too_long_falls_back(tmp_path, salvage_clock):
+    from fabrikant.backends import _oneshot
+
+    # The hanging stop uses up its own limit and the whole takeover limit.
+    stop = _HangingCall(lambda: salvage_clock.expire(_oneshot.SALVAGE_TIMEOUT_S))
+    execution = _SalvageExecution(stop=stop)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        warning = be.salvage_timeout(sid, str(tmp_path))
+        assert stop.hangs, "the takeover must not wait for the stop call"
+        assert warning == _t("backends._oneshot.sandbox_stop_agent_timeout")
+        assert execution.calls == ["stop_agent", "discard"]
+        assert proc.poll() is not None
+    finally:
+        stop.finish()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_result_taking_too_long_falls_back(tmp_path, monkeypatch):
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 0.05)
+    execution = _SalvageExecution()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        warning = be.salvage_timeout(sid, str(tmp_path))
+        assert warning == _t("backends._oneshot.sandbox_result_timeout")
+        assert execution.calls == ["stop_agent", "discard"]
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_sandbox_finish_taking_too_long_falls_back_without_host_apply(tmp_path, salvage_clock):
+    from fabrikant.backends import _oneshot
+
+    finish = _HangingCall(lambda: salvage_clock.expire(_oneshot.SALVAGE_TIMEOUT_S))
+
+    class _HangingFinish(_SalvageExecution):
+        def finish_sandbox(self) -> bool:
+            self.calls.append("finish_sandbox")
+            return finish()
+
+    execution = _HangingFinish()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        warning = be.salvage_timeout(sid, str(tmp_path))
+        assert finish.hangs, "the takeover must not wait for the sandbox finish"
+        assert warning == _t("backends._oneshot.sandbox_result_timeout")
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+        finish.finish()  # the abandoned sandbox-finish thread finishes after the fallback
+        assert "finish_host" not in execution.calls
+    finally:
+        finish.finish()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_before_host_apply_discards(tmp_path, monkeypatch):
+    _cancel_checks_only_between_waits(monkeypatch)
+    execution = _SalvageExecution()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = lambda: (proc.kill(), proc.wait())
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: True) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+        assert "finish_host" not in execution.calls
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_client_wait_discards_immediately(tmp_path, monkeypatch):
+    """A cancel during the wait for the client ends it at once and applies nothing."""
+    from fabrikant import cancellation
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.05)
+    execution = _SalvageExecution(stop=lambda: None)
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        started = time.monotonic()
+        warning = be.salvage_timeout(
+            sid,
+            str(tmp_path),
+            cancel_requested=lambda: time.monotonic() - started >= 0.1,
+        )
+        assert warning is None
+        assert time.monotonic() - started < 1.0
+        assert execution.calls == ["stop_agent", "discard"]
+        assert "finish_sandbox" not in execution.calls and "finish_host" not in execution.calls
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_captures_diagnostics_before_finish(tmp_path):
+    """Diagnostics are captured before finish_sandbox can delete the sandbox, not after it."""
+
+    class _OrderedDiagnostics(_SalvageExecution):
+        def diagnostics(self) -> str:
+            self.calls.append("diagnostics")
+            return "pod diag"
+
+    execution = _OrderedDiagnostics()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "diagnostics", "finish_sandbox", "finish_host"]
+        assert be.partial_output(sid).get("execution_diagnostics") == "pod diag"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_slow_stop_discards_immediately(tmp_path, monkeypatch):
+    """A cancel noticed while stop_agent is still running ends the takeover without finishing."""
+    from fabrikant import cancellation
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(_oneshot, "STOP_AGENT_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.05)
+    started = time.monotonic()
+    execution = _SalvageExecution(stop=lambda: time.sleep(0.5))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        warning = be.salvage_timeout(
+            sid,
+            str(tmp_path),
+            cancel_requested=lambda: time.monotonic() - started >= 0.1,
+        )
+        assert warning is None
+        assert time.monotonic() - started < 1.0
+        assert execution.calls == ["stop_agent", "discard"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_result_wait_discards_immediately(tmp_path, monkeypatch):
+    """A cancel while the sandbox is finishing the result ends that wait without host apply."""
+    from fabrikant import cancellation
+    from fabrikant.backends import _oneshot
+
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(cancellation, "POLL_INTERVAL_S", 0.05)
+    finish = _HangingCall()
+
+    class _HangingFinish(_SalvageExecution):
+        def finish_sandbox(self) -> bool:
+            self.calls.append("finish_sandbox")
+            return finish()
+
+    execution = _HangingFinish()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        # Canceled once the finish runs; without the cancel the wait would end with a timeout warning.
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=finish.started.is_set) is None
+        assert finish.hangs, "the cancel must not wait for the sandbox finish"
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+        finish.finish()  # the abandoned finish thread finishes after the fallback
+        assert "finish_host" not in execution.calls
+    finally:
+        finish.finish()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_takeover_discards_before_host_apply(tmp_path):
+    class _CancelDuringSandbox(_SalvageExecution):
+        canceled = False
+
+        def finish_sandbox(self):
+            result = super().finish_sandbox()
+            self.canceled = True
+            return result
+
+    execution = _CancelDuringSandbox()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: execution.canceled) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "discard"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_cancel_during_host_apply_does_not_abandon_it(tmp_path):
+    class _CancelDuringHost(_SalvageExecution):
+        canceled = False
+
+        def finish_host(self):
+            super().finish_host()
+            self.canceled = True
+
+    execution = _CancelDuringHost()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path), cancel_requested=lambda: execution.canceled) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_host_apply_is_not_bounded_by_salvage_timeout(tmp_path, monkeypatch):
+    # Deterministic clock instead of real delays: the host apply burns
+    # far past the salvage deadline and must still run to completion
+    # (it takes no timeout and runs in the calling thread). The
+    # previous version used a 0.05 s real budget, so thread-start
+    # jitter under pytest -n 4 on a 2-vCPU node flaked the sandbox
+    # phase before finish_host was ever reached. The clock must not be
+    # advanced inside finish_sandbox: it runs in the bounded worker
+    # thread, and _wait_until polls monotonic() against the deadline,
+    # so a jump there would race the worker's exit.
+    from types import SimpleNamespace
+
+    from fabrikant.backends import _oneshot
+
+    clock = [1000.0]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep, time=time.time)
+    monkeypatch.setattr(_oneshot, "time", fake_time)
+    monkeypatch.setattr(_oneshot, "SALVAGE_TIMEOUT_S", 60.0)
+
+    class _PastDeadlineExecution(_SalvageExecution):
+        host_thread = None
+
+        def finish_host(self):
+            # The host apply itself runs far past the salvage deadline:
+            # it takes no timeout, so nothing may cut it short. It must
+            # also run in the calling thread — a bounded call would run
+            # in a worker thread and could be abandoned halfway.
+            clock[0] += 120.0
+            self.host_thread = threading.current_thread()
+            return super().finish_host()
+
+    execution = _PastDeadlineExecution()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+        assert execution.host_thread is threading.current_thread()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_execution_without_split_finish_is_canceled_without_wait(tmp_path):
+    class _OnePhase(_SalvageExecution):
+        finish_sandbox = None  # type: ignore[assignment]
+        finish_host = None  # type: ignore[assignment]
+
+        def finish(self) -> bool:
+            self.calls.append("finish")
+            return True
+
+    execution = _OnePhase()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    execution._stop = proc.kill
+    try:
+        started = time.monotonic()
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert time.monotonic() - started < 1.0
+        assert execution.calls == ["discard"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_execution_with_only_stop_agent_is_canceled_without_wait(tmp_path):
+    class _StopOnly:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def stop_agent(self, timeout: float) -> None:
+            self.calls.append("stop_agent")
+
+        def discard(self) -> None:
+            self.calls.append("discard")
+
+    execution = _StopOnly()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        started = time.monotonic()
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert time.monotonic() - started < 1.0
+        assert execution.calls == ["discard"]
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_discard_taking_too_long_is_bounded(tmp_path, salvage_clock, caplog):
+    from fabrikant.backends import _oneshot
+
+    discard = _HangingCall(lambda: salvage_clock.expire(_oneshot.STOP_AGENT_TIMEOUT_S))
+
+    class _HangingDiscard(_SalvageExecution):
+        def discard(self) -> None:
+            self.calls.append("discard")
+            discard()
+
+    execution = _HangingDiscard(stop=lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        with caplog.at_level(logging.WARNING):
+            warning = be.salvage_timeout(sid, str(tmp_path))
+        assert discard.hangs, "the takeover must not wait for the discard"
+        assert warning is not None and "exec failed" in warning
+        assert execution.calls == ["stop_agent", "discard"]
+        assert _t("backends._oneshot.sandbox_discard_timeout") in caplog.text
+    finally:
+        discard.finish()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_without_sandbox_keeps_host_behavior(tmp_path):
+    be, sid, proc = _salvage_session(tmp_path, _SalvageExecution())
+    be._sessions[sid]["isolated"] = False
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_docker_runtime_stop_agent_execs_the_entrypoint_signal(monkeypatch):
+    from fabrikant.execution import docker
+    from fabrikant.execution.docker import DockerRuntime
+
+    calls = []
+
+    def _run(argv, **kw):
+        calls.append((argv, kw))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(docker.subprocess, "run", _run)
+    DockerRuntime().stop_agent("sid-1", 3.0)
+    argv, kw = calls[0]
+    assert argv == ["docker", "exec", sandbox.container_name("sid-1"), "sh", "-c", sandbox.STOP_AGENT_SCRIPT]
+    assert kw["timeout"] == 3.0
+
+
+def test_docker_runtime_stop_agent_failure_raises(monkeypatch):
+    from fabrikant.execution import docker
+    from fabrikant.execution.docker import DockerRuntime
+
+    monkeypatch.setattr(
+        docker.subprocess,
+        "run",
+        lambda argv, **kw: subprocess.CompletedProcess(argv, 1, "", "no such container"),
+    )
+    with pytest.raises(sandbox.SandboxError, match="no such container"):
+        DockerRuntime().stop_agent("sid-1", 3.0)
+
+
+def test_exchange_execution_stop_agent_requires_transport_capability(tmp_path):
+    from fabrikant.execution.exchange import ExchangeExecution
+
+    marker = cast(sandbox.Exchange, SimpleNamespace(session_id="sid-x", tmpdir=tmp_path))
+    execution = ExchangeExecution(
+        exchange=marker, top=str(tmp_path), transport=cast(Any, object()), argv=[], env={}, cwd=""
+    )
+    with pytest.raises(sandbox.SandboxError):
+        execution.stop_agent(1.0)
+
+
+def test_exchange_execution_satisfies_execution_and_salvageable_capabilities(tmp_path):
+    from fabrikant.execution.exchange import ExchangeExecution
+    from fabrikant.execution.port import Execution, SalvageableExecution
+
+    marker = cast(sandbox.Exchange, SimpleNamespace(session_id="sid-x", tmpdir=tmp_path))
+    execution = ExchangeExecution(
+        exchange=marker, top=str(tmp_path), transport=cast(Any, object()), argv=[], env={}, cwd=""
+    )
+    assert isinstance(execution, Execution)
+    assert isinstance(execution, SalvageableExecution)
+
+
+def test_exchange_execution_finish_discards_exchange_when_stop_fails(tmp_path):
+    exchange_dir = tmp_path / "exchange-dir"
+    exchange_dir.mkdir()
+    ex = sandbox.Exchange(tmpdir=exchange_dir, base="", ref="refs/x", session_id="sid")
+    transport = SimpleNamespace(stop=lambda sid: (_ for _ in ()).throw(OSError("down")))
+    execution = ExchangeExecution(
+        exchange=ex, top=str(tmp_path), transport=cast(Any, transport), argv=[], env={}, cwd=str(tmp_path)
+    )
+    with pytest.raises(sandbox.SandboxError, match="down"):
+        execution.finish()
+    assert not exchange_dir.exists()
+
+
+def test_salvage_timeout_without_client_process_takes_over_result(tmp_path):
+    execution = _SalvageExecution()
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    be._sessions[sid]["proc"] = None
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert execution.calls == ["stop_agent", "finish_sandbox", "finish_host"]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_unknown_session_and_missing_execution(tmp_path):
+    be = _EnvBackend()
+    assert be.salvage_timeout("missing", str(tmp_path)) is None
+    be, sid, proc = _salvage_session(tmp_path, None)
+    be._sessions[sid]["execution"] = None
+    try:
+        assert be.salvage_timeout(sid, str(tmp_path)) is None
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_salvage_timeout_swallows_discard_errors(tmp_path, caplog):
+    class _BadDiscard(_SalvageExecution):
+        def discard(self) -> None:
+            self.calls.append("discard")
+            raise OSError("gone")
+
+    execution = _BadDiscard(stop=lambda: (_ for _ in ()).throw(sandbox.SandboxError("exec failed")))
+    be, sid, proc = _salvage_session(tmp_path, execution)
+    try:
+        with caplog.at_level(logging.WARNING):
+            warning = be.salvage_timeout(sid, str(tmp_path))
+        assert warning is not None and "exec failed" in warning
+        assert execution.calls == ["stop_agent", "discard"]
+        assert _t("backends._oneshot.sandbox_discard_failed", error="gone") in caplog.text
+        assert "gone" in caplog.text
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def test_docker_runtime_stop_agent_timeout_and_os_error_raise(monkeypatch):
+    from fabrikant.execution import docker
+    from fabrikant.execution.docker import DockerRuntime
+
+    def _timeout(argv, **kw):
+        raise subprocess.TimeoutExpired(argv, 3.0)
+
+    monkeypatch.setattr(docker.subprocess, "run", _timeout)
+    with pytest.raises(sandbox.SandboxError):
+        DockerRuntime().stop_agent("sid-1", 3.0)
+    monkeypatch.setattr(docker.subprocess, "run", lambda argv, **kw: (_ for _ in ()).throw(OSError("no docker")))
+    with pytest.raises(sandbox.SandboxError, match="no docker"):
+        DockerRuntime().stop_agent("sid-1", 3.0)

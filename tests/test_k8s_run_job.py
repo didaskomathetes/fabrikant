@@ -454,6 +454,7 @@ def test_manifest_carries_the_client_and_sandbox_environment_of_the_server():
         "FABRIKANT_SANDBOX_WORK_SIZE": "3g",
         "FABRIKANT_SANDBOX_TMP_SIZE": "4g",
         "FABRIKANT_SANDBOX_NETWORK": "docker-only",
+        "FABRIKANT_STEP_PROGRESS_INTERVAL": "2.5",
         "FABRIKANT_EXECUTION_ENV_TOKEN": "step-only",
         "UNRELATED": "x",
     }
@@ -470,6 +471,7 @@ def test_manifest_carries_the_client_and_sandbox_environment_of_the_server():
     # The execution limits travel too: without them the orchestrator's pods get the sandbox defaults (#828).
     for name in ("MEMORY", "CPUS", "PIDS_LIMIT", "USER", "WORK_SIZE", "TMP_SIZE"):
         assert env[f"FABRIKANT_SANDBOX_{name}"] == host[f"FABRIKANT_SANDBOX_{name}"]
+    assert env["FABRIKANT_STEP_PROGRESS_INTERVAL"] == "2.5"  # sampling runs in the run Job pod too
     assert "UNRELATED" not in env and "FABRIKANT_EXECUTION_ENV_TOKEN" not in env
     assert "FABRIKANT_SANDBOX_NETWORK" not in env  # a Docker setting, meaningless to the Kubernetes runtime
 
