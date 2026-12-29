@@ -265,7 +265,7 @@ function formatRun(rec) {
   }
   // A step's extra visible records (ADR 0097: a gate's "· fix N" / "· retry N") follow it as rows of their own.
   for (const s of (rec.steps || []).flatMap((st) => [st, ...(st.extra_records || [])])) {
-    out += `<div class="runstep ${esc(s.status)}">
+    out += `<div class="runstep ${esc(s.status)}" data-trace-step="${esc(s.name)}" title="${esc(t("run.tab.trace"))}">
       <span class="rsicon">${STEP_ICONS[s.status] || "✖"}</span>
       <span class="rsname">${esc(s.name)}</span>
       <span class="rstype">[${esc(s.type)}]</span>${kindBadge(s, FAILED_STEP_STATUSES)}${timeoutReasonBadge(s)}${verdictBadge(s)}
