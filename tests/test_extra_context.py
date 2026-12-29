@@ -466,6 +466,23 @@ def test_review_step_delivers_run_note_and_placeholder_once(monkeypatch, tmp_pat
     assert "## Operator instructions" not in prompts[1]
 
 
+def test_review_note_in_unrendered_target_still_appends_note(monkeypatch, tmp_path):
+    from fabrikant.steps import review as review_mod
+
+    prompts = []
+    monkeypatch.setattr(
+        review_mod,
+        "_step_agent_backend",
+        lambda c, s, e, b, p: prompts.append(p) or {"ok": True, "output": '{"verdict": "approved", "findings": []}'},
+    )
+    pf = tmp_path / "review.txt"
+    pf.write_text("Review the diff without a target placeholder")
+    step = {"model": "critic", "backend": "opencode", "prompt_file": str(pf), "spec_path": "", "target": "note: {note}"}
+    review_mod._step_review(_ctx(tmp_path, note="ONLY slice 2"), step, lambda _m: None)
+    assert prompts[0].count("ONLY slice 2") == 1
+    assert "## Operator instructions" in prompts[0]
+
+
 def test_pr_review_review_round_delivers_note_and_honours_placeholder(monkeypatch, tmp_path):
     prompts = []
     verdict = json.dumps({"verdict": "approved", "findings": []})

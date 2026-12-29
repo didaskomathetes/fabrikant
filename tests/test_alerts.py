@@ -296,12 +296,17 @@ def incident(fabrikant_home, tmp_path, monkeypatch):  # noqa: F811
         llm_registry, "complete", lambda *a, **k: {"text": answer["text"], "usage": usage, "finish_reason": "stop"}
     )
 
-    def run_sync(self, name, lname, note, initial_vars, trigger, actor=None):
-        rec = run_loop(name, lname, trigger=trigger, note=note, initial_vars=initial_vars, actor=actor)
+    operator_notes: list[str | None] = []
+
+    def run_sync(self, name, lname, note, initial_vars, trigger, actor=None, *, operator_note=None):
+        operator_notes.append(operator_note)
+        rec = run_loop(
+            name, lname, trigger=trigger, note=note, initial_vars=initial_vars, actor=actor, operator_note=operator_note
+        )
         return {"started": True, "run_id": rec["id"]}, 200
 
     monkeypatch.setattr(server.FabrikantHandler, "_start_run", run_sync)
-    return {"prs": prs, "answer": answer}
+    return {"prs": prs, "answer": answer, "operator_notes": operator_notes}
 
 
 def _post(url, body: dict, headers=None):
@@ -354,6 +359,7 @@ def test_e2e_alert_to_triage_to_hotfix_pr(incident, fabrikant_url):  # noqa: F81
     (triage,) = _runs("triage")
     (hotfix,) = _runs("hotfix")
     assert triage["status"] == "pass" and hotfix["status"] == "pass"
+    assert incident["operator_notes"] == [""]
     assert triage["vars"]["route"] == "hotfix" and triage["vars"]["hotfix_run_id"] == hotfix["id"]
     assert hotfix["trigger"] == f"alert:{triage['id']}"
     assert hotfix["vars"]["alert_title"] == "KeyError: x"

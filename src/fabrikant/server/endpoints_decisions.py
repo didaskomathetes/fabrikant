@@ -53,7 +53,9 @@ class DecisionEndpointsMixin(HandlerBase):
         if config.triggers_paused():
             self._json({"error": t("pause.triggers_paused")}, 409)
             return
-        self._json(*self._start_run(name, lname, "webhook", vars_ or None, "on_webhook", actor="webhook"))
+        self._json(
+            *self._start_run(name, lname, "webhook", vars_ or None, "on_webhook", actor="webhook", operator_note="")
+        )
 
     def _alert(self, path: str):
         """POST /api/alert/<project>/<loop>: verify HMAC, normalize alert, start triage run."""
@@ -76,7 +78,11 @@ class DecisionEndpointsMixin(HandlerBase):
         if config.triggers_paused():
             self._json({"error": t("pause.triggers_paused")}, 409)
             return
-        self._json(*self._start_run(name, lname, "alert", alert.to_vars(), alerts.TRIGGER_TYPE, actor="alert"))
+        self._json(
+            *self._start_run(
+                name, lname, "alert", alert.to_vars(), alerts.TRIGGER_TYPE, actor="alert", operator_note=""
+            )
+        )
 
     # ---- decision requests (ADR proposal 0078, decision 12) ----
 

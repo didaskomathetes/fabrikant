@@ -201,7 +201,7 @@ def _review_prompt(ctx: dict, step: dict, emit) -> tuple[str, dict | None]:
     else:
         template = _REVIEW_TEMPLATE
     prompt = _substitute(template, {**prompt_values(ctx), "target": target})
-    note_template = template + raw_target if raw_target else template
+    note_template = template + raw_target if "{target}" in template else template
     prompt = with_human_decision(with_run_note(prompt + render_extra_context(ctx, step, emit), ctx, note_template), ctx)
     return prompt, None
 
