@@ -652,9 +652,44 @@ def proxy_user(rootless: bool | None = None) -> str:
     return "0:0" if rootless else f"{os.getuid()}:{os.getgid()}"
 
 
-def _ensure_network(name: str, subnet: str, *, internal: bool) -> None:
+def _network_mismatch_message(
+    name: str, *, is_internal: str, internal: bool, subnets: list[str], subnet: str, subnet_var: str
+) -> str:
+    """Explain why an existing network was refused, naming `subnet_var` only when it can fix the subnet."""
+    if (is_internal == "true") != internal:
+        return t(
+            "egress.network_exists_with_a_different",
+            name=name,
+            is_internal=is_internal,
+            subnets=subnets,
+            v4=str(internal).lower(),
+            subnet=subnet,
+        )
+    existing = ", ".join(subnets)
+    if not subnets:
+        return t("egress.network_exists_without_a_subnet", name=name, subnet=subnet)
+    if len(subnets) == 1:
+        return t(
+            "egress.network_exists_with_a_different_subnet",
+            name=name,
+            existing=existing,
+            subnet=subnet,
+            var=subnet_var,
+            value=existing,
+        )
+    return t(
+        "egress.network_exists_with_other_subnets",
+        name=name,
+        existing=existing,
+        subnet=subnet,
+        var=subnet_var,
+    )
+
+
+def _ensure_network(name: str, subnet: str, *, internal: bool, subnet_var: str) -> None:
     """Create a network; if it already exists, it MUST match subnet and `internal` —
-    otherwise the isolation (or the `Allow` lines) would rest on a foreign network."""
+    otherwise the isolation (or the `Allow` lines) would rest on a foreign network.
+    ``subnet_var`` names the setting that selects ``subnet`` for this network."""
     flags = ["--internal"] if internal else []
     r = _docker("network", "create", *flags, "--subnet", subnet, name)
     if r.returncode == 0:
@@ -667,13 +702,8 @@ def _ensure_network(name: str, subnet: str, *, internal: bool) -> None:
     is_internal, *subnets = r.stdout.split()
     if (is_internal == "true") != internal or subnet not in subnets:
         raise RuntimeError(
-            t(
-                "egress.network_exists_with_a_different",
-                name=name,
-                is_internal=is_internal,
-                subnets=subnets,
-                v4=str(internal).lower(),
-                subnet=subnet,
+            _network_mismatch_message(
+                name, is_internal=is_internal, internal=internal, subnets=subnets, subnet=subnet, subnet_var=subnet_var
             )
         )
 
@@ -683,8 +713,18 @@ def ensure_networks(cfg: EgressConfig) -> None:
     Subnets are PINNED — the `Allow` lines in the proxy config reference
     exactly these values (without a pin Docker allocates from the default pool, and
     rendered `Allow` lines would never hit the real container IPs)."""
-    _ensure_network(cfg.profile.egress_net, cfg.egress_subnet, internal=False)
-    _ensure_network(cfg.profile.sandbox_net, cfg.sandbox_subnet, internal=True)
+    _ensure_network(
+        cfg.profile.egress_net,
+        cfg.egress_subnet,
+        internal=False,
+        subnet_var=cfg.profile.egress_subnet_var,
+    )
+    _ensure_network(
+        cfg.profile.sandbox_net,
+        cfg.sandbox_subnet,
+        internal=True,
+        subnet_var=cfg.profile.sandbox_subnet_var,
+    )
 
 
 def start(cfg: EgressConfig) -> str:

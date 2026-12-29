@@ -388,15 +388,91 @@ def test_existing_network_with_wrong_config_is_rejected(monkeypatch):
     _fake_docker(
         monkeypatch, [(1, "", "network with name fabrikant-egress already exists"), (0, "false 172.27.0.0/16 ", "")]
     )
-    egress._ensure_network(egress.EGRESS_NET, egress.EGRESS_SUBNET, internal=False)  # matches → ok
+    egress._ensure_network(
+        egress.EGRESS_NET, egress.EGRESS_SUBNET, internal=False, subnet_var=egress.EGRESS_SUBNET_VAR
+    )  # matches → ok
     _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "false 172.28.0.0/16 ", "")])
-    with pytest.raises(RuntimeError, match="anderer Konfiguration"):
-        egress._ensure_network(egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True)
+    with pytest.raises(RuntimeError, match="anderer Konfiguration") as exc:
+        egress._ensure_network(
+            egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True, subnet_var=egress.SANDBOX_SUBNET_VAR
+        )
+    assert egress.SANDBOX_SUBNET_VAR not in str(exc.value)
     _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "true 10.9.0.0/16 ", "")])
-    with pytest.raises(RuntimeError, match="anderer Konfiguration"):
-        egress._ensure_network(egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True)
+    with pytest.raises(RuntimeError, match="10.9.0.0/16"):
+        egress._ensure_network(
+            egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True, subnet_var=egress.SANDBOX_SUBNET_VAR
+        )
     _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "true 172.28.0.0/16 ", "")])
-    egress._ensure_network(egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True)  # matches → ok
+    egress._ensure_network(
+        egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True, subnet_var=egress.SANDBOX_SUBNET_VAR
+    )  # matches → ok
+
+
+def test_existing_network_with_only_a_different_subnet_names_variable(monkeypatch):
+    _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "true 10.9.0.0/16 ", "")])
+    with pytest.raises(RuntimeError) as exc:
+        egress._ensure_network(
+            egress.SANDBOX_NET, egress.SANDBOX_SUBNET, internal=True, subnet_var=egress.SANDBOX_SUBNET_VAR
+        )
+    msg = str(exc.value)
+    assert egress.SANDBOX_NET in msg
+    assert "10.9.0.0/16" in msg and egress.SANDBOX_SUBNET in msg
+    assert f"{egress.SANDBOX_SUBNET_VAR}=10.9.0.0/16" in msg
+    assert f"docker network rm {egress.SANDBOX_NET}" in msg
+    assert "andere Instanz" in msg
+
+
+def test_setting_named_subnet_variable_accepts_existing_network(monkeypatch):
+    cfg = egress.EgressConfig.from_env({egress.SANDBOX_SUBNET_VAR: "10.9.0.0/16"})
+    _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "true 10.9.0.0/16 ", "")])
+    egress._ensure_network(
+        cfg.profile.sandbox_net,
+        cfg.sandbox_subnet,
+        internal=True,
+        subnet_var=cfg.profile.sandbox_subnet_var,
+    )
+
+
+def test_network_with_several_or_no_subnets_gets_correct_message(monkeypatch):
+    _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "false 10.9.0.0/16 10.10.0.0/16 ", "")])
+    with pytest.raises(RuntimeError) as exc:
+        egress._ensure_network(
+            egress.EGRESS_NET, egress.EGRESS_SUBNET, internal=False, subnet_var=egress.EGRESS_SUBNET_VAR
+        )
+    msg = str(exc.value)
+    assert "10.9.0.0/16" in msg and "10.10.0.0/16" in msg and egress.EGRESS_SUBNET in msg
+    assert egress.EGRESS_SUBNET_VAR in msg and f"docker network rm {egress.EGRESS_NET}" in msg
+
+    _fake_docker(monkeypatch, [(1, "", "already exists"), (0, "false ", "")])
+    with pytest.raises(RuntimeError) as exc:
+        egress._ensure_network(
+            egress.EGRESS_NET, egress.EGRESS_SUBNET, internal=False, subnet_var=egress.EGRESS_SUBNET_VAR
+        )
+    msg = str(exc.value)
+    assert egress.EGRESS_NET in msg and egress.EGRESS_SUBNET in msg
+    assert egress.EGRESS_SUBNET_VAR not in msg
+    assert f"docker network rm {egress.EGRESS_NET}" in msg
+
+
+@pytest.mark.parametrize(
+    ("inspect_stdout", "net", "var", "prior"),
+    [
+        ("false 10.0.0.0/16 ", egress.CHAT_EGRESS_NET, egress.CHAT_EGRESS_SUBNET_VAR, []),
+        ("true 10.1.0.0/16 ", egress.CHAT_SANDBOX_NET, egress.CHAT_SANDBOX_SUBNET_VAR, [(0, "", "")]),
+    ],
+)
+def test_chat_already_existing_network_names_chat_variable(monkeypatch, inspect_stdout, net, var, prior):
+    cfg = egress.EgressConfig(
+        profile=egress.CHAT_PROFILE,
+        egress_subnet=egress.CHAT_EGRESS_SUBNET,
+        sandbox_subnet=egress.CHAT_SANDBOX_SUBNET,
+    )
+    _fake_docker(monkeypatch, [*prior, (1, "", "already exists"), (0, inspect_stdout, "")])
+    with pytest.raises(RuntimeError) as exc:
+        egress.ensure_networks(cfg)
+    msg = str(exc.value)
+    assert net in msg and var in msg
+    assert f"docker network rm {net}" in msg
 
 
 def test_docker_missing_or_hanging_raises_runtime_error(monkeypatch):
