@@ -321,7 +321,8 @@
           "type": "boolean"
         },
         "url": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^(http://[^/]+:[0-9]+)?$"
         },
         "tokenSecret": {
           "type": "string"

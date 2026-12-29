@@ -7,6 +7,7 @@ lets pods run only where the step namespace's NetworkPolicies are in force.
 from __future__ import annotations
 
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -76,31 +77,33 @@ def test_proxy_address_and_resolution(monkeypatch):
     assert K8sSettings(namespace="ns", isolation="off").with_proxy_ip().proxy_url == ""
 
 
-def test_memory_gateway_url_is_validated_resolved_and_keeps_its_path(monkeypatch):
-    from fabrikant.k8s.settings import MEMORY_GATEWAY_URL_VAR, resolve_url
+def test_memory_gateway_url_is_validated_resolved_and_keeps_its_path(monkeypatch, caplog):
+    from fabrikant.k8s.settings import MEMORY_GATEWAY_URL_VAR, resolve_memory_gateway_url
 
-    with pytest.raises(SettingsError, match=MEMORY_GATEWAY_URL_VAR):
-        K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "not-a-url"})
+    with caplog.at_level("WARNING"):
+        invalid = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "not-a-url"})
+    assert invalid.memory_gateway_url == ""
+    assert MEMORY_GATEWAY_URL_VAR in caplog.text and "not-a-url" in caplog.text
+
     settings = K8sSettings.from_env({**ISOLATED, MEMORY_GATEWAY_URL_VAR: "http://gateway.steps.svc:8767"})
     monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("10.1.2.3", port))])
     resolved = settings.with_proxy_ip()
     assert resolved.memory_gateway_url == "http://10.1.2.3:8767"
     assert resolved.proxy_url == settings.proxy_url
-    assert (
-        resolve_url(
-            "http://gateway.steps.svc:8767/mcp",
-            var=MEMORY_GATEWAY_URL_VAR,
-            memory_gateway=True,
-        )
-        == "http://10.1.2.3:8767/mcp"
-    )
+    assert resolve_memory_gateway_url("http://gateway.steps.svc:8767/mcp") == "http://10.1.2.3:8767/mcp"
 
-    def unresolvable(*a, **kw):
-        raise OSError("no such host")
+    for error in (OSError("no such host"), socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")):
 
-    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
-    with pytest.raises(SettingsError, match=r"gateway\.steps\.svc.*no such host"):
-        settings.with_proxy_ip()
+        def unresolvable(*a, _error=error, **kw):
+            raise _error
+
+        monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+        caplog.clear()
+        with caplog.at_level("WARNING"):
+            failed = settings.with_proxy_ip()
+        assert failed.memory_gateway_url == ""
+        assert failed.proxy_url == settings.proxy_url
+        assert "gateway.steps.svc" in caplog.text and str(error) in caplog.text
 
 
 def test_memory_gateway_ip_is_exempted_from_the_pod_proxy(monkeypatch):

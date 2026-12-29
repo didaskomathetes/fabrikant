@@ -111,7 +111,7 @@ memoryGateway:
   # Base URL of the fabrikant server as the gateway reaches it, e.g. http://fabrikant.fabrikant.svc:8321.
   # Required when enabled.
   serverUrl: ""
-  # Where the fabrikant server pods run (the gateway's only NetworkPolicy egress peer).
+  # Where the fabrikant server pods run (the gateway's NetworkPolicy egress reaches these pods and the cluster DNS).
   serverNamespaceSelector: {kubernetes.io/metadata.name: fabrikant}
   serverPodSelector: {app.kubernetes.io/name: fabrikant}
   # TCP port of the fabrikant server.

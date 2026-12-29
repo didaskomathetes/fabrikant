@@ -186,7 +186,7 @@ def test_config_uses_the_runtime_resolved_memory_gateway_url(conn, monkeypatch):
     assert "gateway-secret-value" not in json.dumps(data)
 
 
-def test_config_reports_an_unresolvable_memory_gateway(conn, monkeypatch):
+def test_config_omits_an_unresolvable_memory_gateway(conn, monkeypatch, caplog):
     monkeypatch.setenv(gateway.TOKEN_VAR, "gateway-secret-value")
     monkeypatch.setenv(gateway.SERVICE_URL_VAR, "http://gateway.internal:8765")
     monkeypatch.setattr(gateway, "register_session", lambda *a, **k: None)
@@ -198,11 +198,10 @@ def test_config_reports_an_unresolvable_memory_gateway(conn, monkeypatch):
 
     monkeypatch.setattr(opencode_cli, "runtime_for", lambda isolated: _Unresolvable())
     cfg = OpenCodeConfig.from_connection("lan/qwen")
-    with (
-        gateway.session("r1", store=_MemoryStore()),  # type: ignore[arg-type]
-        pytest.raises(sandbox.SandboxError, match="does not resolve"),
-    ):
-        cfg.content()
+    with caplog.at_level("WARNING"), gateway.session("r1", store=_MemoryStore()):  # type: ignore[arg-type]
+        data = json.loads(cfg.content())
+    assert "mcp" not in data
+    assert "memory gateway" in caplog.text and "does not resolve" in caplog.text
 
 
 def test_builtin_config_also_registers_the_memory_gateway(conn, monkeypatch):

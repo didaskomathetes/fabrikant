@@ -96,7 +96,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `chatMcp.port` | integer | `8766` | type `"integer"`; min `1`; max `65535` | Port of the listener (FABRIKANT_CHAT_MCP_LISTEN) and of its Service. |
 | `chatMcp.chatProxyPodSelector.fabrikant\.dev/component` | string | `"chat-egress-proxy"` | — | The step namespace's chat proxy pods, the only peers of the listener. |
 | `memoryGateway.enabled` | boolean | `false` | type `"boolean"` | Enable memory reads through the gateway: sets FABRIKANT_MEMORY_GATEWAY_TOKEN (secretKeyRef) and FABRIKANT_MEMORY_GATEWAY_URL, and admits the gateway to the server port in the server NetworkPolicy. |
-| `memoryGateway.url` | string | `""` | type `"string"` | Base URL of the memory gateway service as the engine (and the sandbox) reach it. Empty: the Service of a fabrikant-steps release named `steps` in `sandbox.kubernetes.namespace`. |
+| `memoryGateway.url` | string | `""` | type `"string"`; pattern `^(http://[^/]+:[0-9]+)?$` | Base URL of the memory gateway service as the engine (and the sandbox) reach it, in the form `http://host:port`. Empty: the Service of a fabrikant-steps release named `steps` in `sandbox.kubernetes.namespace`. |
 | `memoryGateway.tokenSecret` | string | `""` | type `"string"` | Secret in the release namespace holding FABRIKANT_MEMORY_GATEWAY_TOKEN. Empty: use `existingSecret`. |
 | `memoryGateway.tokenKey` | string | `"FABRIKANT_MEMORY_GATEWAY_TOKEN"` | type `"string"`; min length `1` | Key of that Secret (or of `existingSecret`) holding the credential. |
 | `memoryGateway.port` | integer | `8767` | type `"integer"`; min `1`; max `65535` | Port of the gateway service (the default URL's port; matches the steps chart's memoryGateway.port). |
@@ -166,7 +166,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `chat.resources.requests` | object |  | — | — |
 | `chat.resources.limits` | object |  | — | — |
 | `memoryGateway` | object |  | type `"object"` | The memory gateway (ADR 0095, preview): a Deployment and Service next to the egress proxy. It serves the memory read tools to sandbox pods and calls the fabrikant server with its own credential. Off by default. |
-| `memoryGateway.serverNamespaceSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | Where the fabrikant server pods run (the gateway's only NetworkPolicy egress peer). |
+| `memoryGateway.serverNamespaceSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | Where the fabrikant server pods run (the gateway's NetworkPolicy egress reaches these pods and the cluster DNS). |
 | `memoryGateway.serverPodSelector` | object |  | type `"object"`; additionalProperties `{"type": "string"}` | — |
 | `memoryGateway.resources` | object |  | type `"object"` | Requests and limits of the gateway pod (ephemeral-storage: the /tmp emptyDir and logs). |
 | `memoryGateway.resources.requests` | object |  | type `"object"` | — |
@@ -208,7 +208,7 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `chat.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the chat proxy pod. |
 | `memoryGateway.enabled` | boolean | `false` | type `"boolean"` | Deploy the memory gateway and its NetworkPolicies (sandbox pods -> gateway, gateway -> server). |
 | `memoryGateway.serverUrl` | string | `""` | type `"string"` | Base URL of the fabrikant server as the gateway reaches it, e.g. http://fabrikant.fabrikant.svc:8321. Required when enabled. |
-| `memoryGateway.serverNamespaceSelector.kubernetes\.io/metadata\.name` | string | `"fabrikant"` | — | Where the fabrikant server pods run (the gateway's only NetworkPolicy egress peer). |
+| `memoryGateway.serverNamespaceSelector.kubernetes\.io/metadata\.name` | string | `"fabrikant"` | — | Where the fabrikant server pods run (the gateway's NetworkPolicy egress reaches these pods and the cluster DNS). |
 | `memoryGateway.serverPodSelector.app\.kubernetes\.io/name` | string | `"fabrikant"` | — | The memory gateway (ADR 0095, preview): a Deployment and Service next to the egress proxy. It serves the memory read tools to sandbox pods and calls the fabrikant server with its own credential. Off by default. |
 | `memoryGateway.serverPort` | integer | `8321` | type `"integer"`; min `1`; max `65535` | TCP port of the fabrikant server. |
 | `memoryGateway.port` | integer | `8767` | type `"integer"`; min `1`; max `65535` | Port the gateway listens on and its Service exposes. |

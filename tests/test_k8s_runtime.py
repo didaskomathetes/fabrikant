@@ -1564,6 +1564,40 @@ def test_execute_streams_input_runs_and_brings_the_result_back(tmp_path, monkeyp
     assert manifests.ENV_FILE in fake.calls[2][1] and "umask 077" in fake.calls[2][1]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [OSError("no such host"), socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")],
+)
+def test_execute_without_memory_starts_when_the_gateway_does_not_resolve(tmp_path, monkeypatch, caplog, error):
+    bundle = tmp_path / "base.bundle"
+    bundle.write_bytes(b"BUNDLE")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    fake = _FakeCluster(b"RESULT")
+    fake.install(monkeypatch)
+
+    def unresolvable(*a, **kw):
+        raise error
+
+    monkeypatch.setattr("socket.getaddrinfo", unresolvable)
+    settings = K8sSettings(
+        namespace="ns",
+        isolation="off",
+        memory_gateway_url="http://gateway.steps.svc:8767",
+    )
+    out = io.BytesIO()
+    with caplog.at_level("WARNING"):
+        code = client.execute(
+            _req(in_bundle=str(bundle), out_dir=str(out_dir)),
+            settings,
+            b"",
+            {},
+            {STDOUT_CHANNEL: out},
+        )
+    assert code == 0 and out.getvalue() == b"out"
+    assert "gateway.steps.svc" in caplog.text and str(error) in caplog.text
+
+
 def test_execute_emits_pod_diagnostics_before_deleting_on_failure(tmp_path, monkeypatch):
     """ADR 0081/#466: a non-zero end captures pod status (OOMKilled, restartCount)
     onto stderr before the pod is deleted; a clean end captures nothing."""

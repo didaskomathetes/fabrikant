@@ -118,5 +118,6 @@ Enable it for a Kubernetes installation:
    records the read in the run's memory refs. In a sandboxed shell step, confirm `FABRIKANT_MEMORY_GATEWAY_TOKEN`
    is absent from the environment, mounted files and session files (`env | grep FABRIKANT_MEMORY` prints nothing).
 
-Disable it again with `memoryGateway.enabled=false` in both charts; without the value the rendered manifests stay
-as before.
+Disable it again with `memoryGateway.enabled=false` in both charts — switch the server chart off first, then the
+steps chart, so the engine stops using the gateway before its Service disappears; without the value the rendered
+manifests stay as before.

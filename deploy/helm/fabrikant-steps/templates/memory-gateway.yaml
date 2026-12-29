@@ -97,7 +97,7 @@ spec:
         - {protocol: TCP, port: {{ $gw.port }}}
 ---
 # The gateway accepts sandbox pods and the engine's server, dispatcher and run Job pods (session registration),
-# and reaches the fabrikant server only — nothing else.
+# and reaches only the fabrikant server and the cluster DNS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

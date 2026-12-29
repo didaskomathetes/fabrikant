@@ -1085,6 +1085,26 @@ def test_memory_gateway_needs_a_secret_reference(needs_helm):
     assert result.returncode != 0 and "tokenSecret" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://gw.example",
+        "https://gw.example:9000",
+        "gw.example:9000",
+        "http://gw.example:9000/path",
+    ],
+)
+def test_memory_gateway_url_must_be_http_host_port(needs_helm, url):
+    result = _helm(
+        "template",
+        "fabrikant",
+        str(CHART),
+        "--set",
+        K8S + f",memoryGateway.enabled=true,memoryGateway.url={url},memoryGateway.tokenSecret=gw-token",
+    )
+    assert result.returncode != 0 and "memoryGateway/url" in result.stderr
+
+
 def test_memory_gateway_ignores_undocumented_aliases(needs_helm):
     """Only the documented keys (`url`, `tokenSecret`, `tokenKey`) are read: aliases neither substitute
     nor override them."""

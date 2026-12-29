@@ -30,7 +30,7 @@ from .settings import (
     K8sSettings,
     SettingsError,
     client_env,
-    resolve_url,
+    resolve_memory_gateway_url,
 )
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -132,11 +132,7 @@ class KubernetesRuntime:
         Raises:
             SandboxError: the URL is invalid or its host does not resolve."""
         try:
-            return resolve_url(
-                url,
-                var=MEMORY_GATEWAY_URL_VAR,
-                memory_gateway=True,
-            )
+            return resolve_memory_gateway_url(url)
         except SettingsError as e:
             raise SandboxError(str(e)) from e
 
