@@ -10,13 +10,14 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-#: Step type whose approval starts an irreversible merge.
+#: Default name of a ``pr_merge`` step: marks requests that carry no ``irreversible`` field.
 IRREVERSIBLE_STEP = "pr_merge"
 
 #: Words that make an approval note sound like a rejection (English and German, case-insensitive).
 _REJECTION_RE = re.compile(
-    r"\b(?:reject(?:ed|ing|ion)?|ab(?:ge)?lehn\w*|don'?t\s+merge|do\s+not\s+merge|not\s+merge|"
-    r"nicht\s+mergen|nicht\s+zusammenführ\w*)\b",
+    r"\b(?:reject(?:s|ed|ing|ion)?|ab(?:ge)?lehn\w*|lehn(?:e|en|t)\b[^.!?\n]{0,60}\bab|"
+    r"(?:don['’]?t|do\s+not|not(?:\s+be)?)\s+(?:merged?|approved?)|"
+    r"nicht\s+(?:mergen|gemerged|gemergt|freigeb\w*|zusammenführ\w*))\b",
     re.IGNORECASE,
 )
 

@@ -792,7 +792,6 @@ $("#runactions").addEventListener("click", (e) => {
   }
 });
 $("#inbox").addEventListener("change", onInboxChange);
-$("#inbox").addEventListener("keydown", onInboxKeydown);
 $("#memory").addEventListener("click", onMemoryClick);
 $("#memory").addEventListener("change", onMemoryChange);
 $("#dashboard").addEventListener("click", onDashboardClick);

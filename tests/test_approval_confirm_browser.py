@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import pytest
+from test_approval_guard import NEUTRAL_NOTES, REJECTING_NOTES
 from test_ui_browser import fabrikant_home, fabrikant_url, page  # noqa: F401
 
 from fabrikant.decisions import model, step_run, store
@@ -113,3 +114,10 @@ def test_approval_note_that_sounds_like_a_rejection_warns_first(page, fabrikant_
     assert page.evaluate("i18n.catalogs.de['inbox.noteSoundsRejection']") != page.evaluate(
         "i18n.catalogs.en['inbox.noteSoundsRejection']"
     )
+
+
+def test_the_page_matches_the_same_notes_as_the_cli(page, fabrikant_url):
+    page.goto(fabrikant_url)
+    match = "notes => notes.map(n => soundsLikeRejection(n))"
+    assert page.evaluate(match, REJECTING_NOTES) == [True] * len(REJECTING_NOTES)
+    assert page.evaluate(match, NEUTRAL_NOTES) == [False] * len(NEUTRAL_NOTES)

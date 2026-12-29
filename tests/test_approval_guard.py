@@ -8,24 +8,31 @@ from fabrikant import approval_guard
 from fabrikant.decisions import step_run
 from fabrikant.decisions.model import RequestInvalid
 
+REJECTING_NOTES = [
+    "Rejected: Fix the reviewer's code quality issues before we merge.",
+    "please reject this",
+    "Rejects this",
+    "don't merge yet",
+    "don’t merge",
+    "Do not merge",
+    "do not approve",
+    "should not be merged",
+    "abgelehnt",
+    "Bitte nicht mergen",
+    "nicht gemergt",
+    "nicht freigeben",
+    "Ich lehne das ab",
+    "Ablehnung wegen offener Fragen",
+]
+NEUTRAL_NOTES = ["", None, "looks good", "ship it", "merge after checks", "Ich lehne mich zurück. Ab dafür"]
 
-@pytest.mark.parametrize(
-    "note",
-    [
-        "Rejected: Fix the reviewer's code quality issues before we merge.",
-        "please reject this",
-        "don't merge yet",
-        "Do not merge",
-        "abgelehnt",
-        "Bitte nicht mergen",
-        "Ablehnung wegen offener Fragen",
-    ],
-)
+
+@pytest.mark.parametrize("note", REJECTING_NOTES)
 def test_sounds_like_rejection_matches_en_and_de(note):
     assert approval_guard.sounds_like_rejection(note)
 
 
-@pytest.mark.parametrize("note", ["", None, "looks good", "ship it", "merge after checks"])
+@pytest.mark.parametrize("note", NEUTRAL_NOTES)
 def test_sounds_like_rejection_ignores_neutral_notes(note):
     assert not approval_guard.sounds_like_rejection(note)
 

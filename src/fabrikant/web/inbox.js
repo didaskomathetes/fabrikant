@@ -647,7 +647,7 @@ async function sendDecision(key, { act, choice = "", push = false }, send) {
 }
 
 // Advisory guards for approvals (issue #661). The UI mirrors fabrikant.approval_guard (CLI/tests).
-const REJECTION_NOTE_RE = /\b(?:reject(?:ed|ing|ion)?|ab(?:ge)?lehn\w*|don'?t\s+merge|do\s+not\s+merge|not\s+merge|nicht\s+mergen|nicht\s+zusammenführ\w*)\b/i;
+const REJECTION_NOTE_RE = /\b(?:reject(?:s|ed|ing|ion)?|ab(?:ge)?lehn\w*|lehn(?:e|en|t)\b[^.!?\n]{0,60}\bab|(?:don['’]?t|do\s+not|not(?:\s+be)?)\s+(?:merged?|approved?)|nicht\s+(?:mergen|gemerged|gemergt|freigeb\w*|zusammenführ\w*))\b/i;
 function soundsLikeRejection(note) {
   return REJECTION_NOTE_RE.test(String(note || ""));
 }
@@ -658,10 +658,8 @@ function irreversibleConfirm(d) {
   const action = d?.merge_action || d?.what || d?.step || "";
   return t("inbox.confirmIrreversible", { action, head: d?.head_sha || "-" });
 }
-function confirmRepetition(note, approve) {
-  if (!approve) return true;
-  if (soundsLikeRejection(note) && !confirm(t("inbox.noteSoundsRejection"))) return false;
-  return true;
+function confirmContradictingNote(note) {
+  return !soundsLikeRejection(note) || confirm(t("inbox.noteSoundsRejection"));
 }
 
 // Answer a decision request: reject needs a note (the server checks it too), approve may carry one.
@@ -677,7 +675,7 @@ async function respondRequest(approve) {
   }
   const giveUp = !approve && d.kind === HUMAN_INPUT;
   if (giveUp && !confirm(t("inbox.confirmGiveUp", { id: d.id }))) return;
-  if (approve && !confirmRepetition(note, true)) return;
+  if (approve && !confirmContradictingNote(note)) return;
   if (approve) {
     const rv = d.review || {};
     const question = isIrreversibleDecision(rv)
@@ -734,7 +732,7 @@ async function inboxDecide(ok) {
   }
   if (ok) {
     const approval = { ...(d.approval || {}), step: d.approval?.step || d.waiting_step || "" };
-    if (!confirmRepetition(note, true)) return;
+    if (!confirmContradictingNote(note)) return;
     const question = isIrreversibleDecision(approval)
       ? irreversibleConfirm(approval) : t("history.confirm", { runId: d.id, action: t("history.approve") });
     if (!confirm(question)) return;
@@ -797,11 +795,6 @@ async function resumeDecidedRun(project, runId) {
   }
   if (location.hash.startsWith("#/requests")) renderInboxDetail();
   void refresh();
-}
-
-// Plain Enter in a note/answer textarea inserts a newline; it never submits a decision (explicit click only).
-function onInboxKeydown(e) {
-  if (e.key === "Enter" && e.target.matches("textarea") && (e.ctrlKey || e.metaKey)) e.preventDefault();
 }
 
 function onInboxChange(e) {

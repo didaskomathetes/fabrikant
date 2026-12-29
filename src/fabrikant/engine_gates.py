@@ -218,32 +218,44 @@ def _gate_head_checks(rn: _Run, approval: ApprovalRequest, *, step_index: int | 
         return {"head_sha": head, "unavailable": True}
 
 
-def _gate_merge_base(rn: _Run, merge: Mapping[str, Any], number: str) -> str:
-    """The PR's base branch for the merge-action text, read from the host when the gate opens.
+def _gate_merge_base(rn: _Run, number: str) -> str:
+    """The PR's base branch for the merge-action text, read from the host when the gate opens; ``""`` when unknown.
 
-    The host's ``PullRequest.base_ref`` is authoritative (a hotfix or stacked PR targets a branch other than
-    ``main``). Only when it cannot be read do we fall back to an explicit step/run-context ``base``, and never to a
-    guessed default: naming the wrong branch in a confirmation is worse than naming none."""
-    if number.isdigit():
-        loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
-        repo = _gate_repo(rn.spec, loop_name)
-        if repo:
-            try:
-                base = str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).base_ref or "").strip()
-                if base:
-                    return base
-            except cancellation.RunCanceled:
-                raise
-            except hosting.HostingNotSupported:
-                pass
-            except Exception as e:  # noqa: BLE001 — a failed base read falls back to the configured base, never a guess
-                rn.emit(_t("engine.gate_merge_base_read_failed", repo=repo, number=number, error=e), Level.WARNING)
+    ``pr_merge`` merges into the PR's own base, whatever ``base`` the step or the run context names: naming the wrong
+    branch in a confirmation is worse than naming none."""
+    loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+    repo = _eng()._gate_repo(rn.spec, loop_name)
+    if not repo or not number:
+        return ""
+    try:
+        return str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).base_ref or "").strip()
+    except cancellation.RunCanceled:
+        raise
+    except hosting.HostingNotSupported:
+        return ""
+    except Exception as e:  # noqa: BLE001 — a failed base read must not block opening the gate
+        rn.emit(_t("engine.gate_merge_base_read_failed", repo=repo, number=number, error=e), Level.WARNING)
+        return ""
+
+
+def _gate_merge_action(rn: _Run, approval: ApprovalRequest, merge: Mapping[str, Any]) -> str:
+    """The merge a gate releases, in words: the PR the merge step itself resolves, its base and the method."""
     from .steps import registry
 
-    base = registry._substitute(str(merge.get("base") or ""), rn.ctx).strip()
-    if not base or base.startswith("{"):
-        base = str(rn.ctx.get("base") or "").strip()
-    return base
+    gate_number = _eng()._gate_pr_number(rn.ctx, approval.pr)
+    number = registry._resolved_pr_number(dict(merge), rn.ctx)
+    if not number and not merge.get("pr"):
+        number = gate_number
+    method = str(merge.get("method") or "squash").strip().lower() or "squash"
+    if not number:
+        return _t("approval.merge_action_no_number", method=method)
+    if base := _gate_merge_base(rn, number):
+        action = _t("approval.merge_action", number=number, base=base, method=method)
+    else:
+        action = _t("approval.merge_action_no_base", number=number, method=method)
+    if gate_number and gate_number != number:  # the gate is bound to the head of another PR
+        action = _t("approval.merge_action_other_head", action=action, number=gate_number)
+    return action
 
 
 def _gate_merge_fields(rn: _Run, approval: ApprovalRequest, *, step_index: int | None) -> dict[str, Any]:
@@ -252,20 +264,7 @@ def _gate_merge_fields(rn: _Run, approval: ApprovalRequest, *, step_index: int |
     merge = gate_checks.merge_step(rn.spec, loop_name, approval.step, step_index)
     if merge is None:
         return {}
-    from .steps import registry
-
-    number = _eng()._gate_pr_number(rn.ctx, approval.pr) or registry._resolved_pr_number(dict(merge), rn.ctx)
-    base = _gate_merge_base(rn, merge, number)
-    method = str(merge.get("method") or "squash").strip().lower() or "squash"
-    if number and base:
-        action = _t("approval.merge_action", number=number, base=base, method=method)
-    elif number:
-        action = _t("approval.merge_action_no_base", number=number, method=method)
-    elif base:
-        action = _t("approval.merge_action_no_number", base=base, method=method)
-    else:
-        action = _t("approval.merge_action_no_number_no_base", method=method)
-    return {"irreversible": True, "merge_action": action}
+    return {"irreversible": True, "merge_action": _gate_merge_action(rn, approval, merge)}
 
 
 def _resolve_gate_head(rn: _Run, approval: ApprovalRequest) -> ApprovalRequest:

@@ -251,7 +251,7 @@ def _confirm_approve(args, data: dict) -> bool:
         return True
     if approval_guard.sounds_like_rejection(getattr(args, "note", None)):
         print(t("cli.approve.note_sounds_rejection"))
-    action = approval_guard.action_text(data) or str(data.get("step") or "")
+    action = approval_guard.action_text(data)
     head = approval_guard.head_sha(data)
     if head:
         print(t("cli.approve.irreversible", action=action, head=head))
