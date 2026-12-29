@@ -312,6 +312,25 @@ def agent_proxy_url() -> str:
     return proxy_url(AGENT_PROFILE)
 
 
+def uses_local_proxy(profile: ProxyProfile = AGENT_PROFILE, env: Mapping[str, str] | None = None) -> bool:
+    """Whether ``profile``'s containers use fabrikant's own egress proxy.
+
+    False when the operator configured their own sandbox network or proxy URL (``FABRIKANT_SANDBOX_NETWORK``/
+    ``FABRIKANT_EGRESS_PROXY_URL`` or their chat counterparts): fabrikant's proxy is then neither ensured before
+    a step nor reported in health."""
+    from . import sandbox  # local: sandbox imports egress
+
+    env = os.environ if env is None else env
+    net_var, url_var = (
+        (sandbox.CHAT_NETWORK_VAR, sandbox.CHAT_PROXY_URL_VAR)
+        if profile is CHAT_PROFILE
+        else (sandbox.NETWORK_VAR, sandbox.PROXY_URL_VAR)
+    )
+    return (env.get(net_var) or profile.sandbox_net) == profile.sandbox_net and (
+        env.get(url_var) or proxy_url(profile)
+    ) == proxy_url(profile)
+
+
 def chat_mcp_host(env: Mapping[str, str] | None = None) -> str:
     """Host of `FABRIKANT_CHAT_MCP_URL` ("" when unset): the chat proxy lets its containers reach it."""
     env = os.environ if env is None else env
@@ -880,10 +899,16 @@ def proxy_state(profile: ProxyProfile = AGENT_PROFILE, env: Mapping[str, str] | 
     return ProxyState(profile.name, profile.container, port, running, port_open, error)
 
 
-def proxy_states(env: Mapping[str, str] | None = None) -> dict[str, ProxyState]:
-    """Local proxy states by profile: the agent proxy and, when configured, the chat proxy."""
+def local_proxy_profiles(env: Mapping[str, str] | None = None) -> list[ProxyProfile]:
+    """Profiles that use fabrikant's own local proxy: the agent proxy and, when configured, the chat proxy —
+    each only when the operator did not configure a network or proxy URL of their own."""
     profiles = [AGENT_PROFILE] + ([CHAT_PROFILE] if chat_proxy_wanted(env) else [])
-    return {profile.name: proxy_state(profile, env) for profile in profiles}
+    return [profile for profile in profiles if uses_local_proxy(profile, env)]
+
+
+def proxy_states(env: Mapping[str, str] | None = None) -> dict[str, ProxyState]:
+    """Local proxy states by profile, skipping proxies replaced by operator network/proxy settings."""
+    return {profile.name: proxy_state(profile, env) for profile in local_proxy_profiles(env)}
 
 
 def health(env: Mapping[str, str] | None = None) -> dict[str, Any]:
@@ -953,12 +978,13 @@ def ensure_running(profile: ProxyProfile = AGENT_PROFILE, env: Mapping[str, str]
 def ensure_sandbox_proxy(profile: ProxyProfile = AGENT_PROFILE) -> None:
     """Preflight before a sandboxed execution: ensure ``profile``'s proxy on local Docker/Podman.
 
-    No-op while the sandbox is off or for Kubernetes (its step chart manages the proxy). Raises
+    No-op while the sandbox is off, for Kubernetes (its step chart manages the proxy), or when the operator
+    configured their own sandbox network or proxy URL (:func:`uses_local_proxy`). Raises
     :class:`EgressProxyError` when the proxy is down and cannot be started."""
     from . import sandbox  # local: sandbox imports egress
     from .execution.registry import configured_runtime
 
-    if sandbox.sandbox_enabled() and configured_runtime() in LOCAL_RUNTIMES:
+    if sandbox.sandbox_enabled() and configured_runtime() in LOCAL_RUNTIMES and uses_local_proxy(profile):
         ensure_running(profile)
 
 

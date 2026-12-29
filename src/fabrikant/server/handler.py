@@ -745,10 +745,7 @@ def _check_sandbox_runtime() -> None:
 
 def _ensure_egress_proxies() -> None:
     """Start the local egress proxies at server start when they are down (logs the outcome; never fatal)."""
-    profiles = [egress.AGENT_PROFILE]
-    if egress.chat_proxy_wanted():
-        profiles.append(egress.CHAT_PROFILE)
-    for profile in profiles:
+    for profile in egress.local_proxy_profiles():
         try:
             state = egress.ensure_running(profile)
         except egress.EgressProxyError as e:

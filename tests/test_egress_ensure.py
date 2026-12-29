@@ -23,6 +23,28 @@ def _state(profile=egress.AGENT_PROFILE, *, running=False, port_open=False, erro
     return egress.ProxyState(profile.name, profile.container, profile.port, running, port_open, error)
 
 
+# ---------------------------------------------------------------- local proxy selection
+def test_uses_local_proxy_by_default():
+    assert egress.uses_local_proxy(egress.AGENT_PROFILE, {}) is True
+    assert egress.uses_local_proxy(egress.CHAT_PROFILE, {}) is True
+    explicit = {sandbox.NETWORK_VAR: egress.SANDBOX_NET, sandbox.PROXY_URL_VAR: egress.agent_proxy_url()}
+    assert egress.uses_local_proxy(egress.AGENT_PROFILE, explicit) is True
+
+
+@pytest.mark.parametrize(
+    ("profile", "env"),
+    [
+        (egress.AGENT_PROFILE, {sandbox.NETWORK_VAR: "none"}),
+        (egress.AGENT_PROFILE, {sandbox.NETWORK_VAR: "own-net"}),
+        (egress.AGENT_PROFILE, {sandbox.PROXY_URL_VAR: "http://own-proxy:8888"}),
+        (egress.CHAT_PROFILE, {sandbox.CHAT_NETWORK_VAR: "own-chat-net"}),
+        (egress.CHAT_PROFILE, {sandbox.CHAT_PROXY_URL_VAR: "http://own-proxy:8888"}),
+    ],
+)
+def test_uses_local_proxy_false_with_own_network_or_proxy(profile, env):
+    assert egress.uses_local_proxy(profile, env) is False
+
+
 # ---------------------------------------------------------------- proxy state / health
 def test_proxy_state_healthy_and_to_dict(monkeypatch):
     monkeypatch.setattr(egress, "is_running", lambda profile: True)
@@ -72,6 +94,26 @@ def test_proxy_states_includes_chat_only_when_configured(monkeypatch):
     states = egress.proxy_states(env={egress.CHAT_MCP_URL_VAR: "https://fabrikant.example"})
     assert list(states) == ["agent", "chat"]
     assert states["chat"].container == egress.CHAT_PROXY_CONTAINER
+
+
+def test_proxy_states_skips_proxies_replaced_by_operator_settings(monkeypatch):
+    monkeypatch.setattr(egress, "proxy_state", lambda profile, env=None: _state(profile))
+    assert egress.proxy_states(env={sandbox.NETWORK_VAR: "none"}) == {}
+    chat_env = {
+        egress.CHAT_MCP_URL_VAR: "https://fabrikant.example",
+        sandbox.CHAT_NETWORK_VAR: "own-chat-net",
+        sandbox.CHAT_PROXY_URL_VAR: "http://own-proxy:8888",
+    }
+    assert list(egress.proxy_states(env=chat_env)) == ["agent"]
+    agent_own = {sandbox.NETWORK_VAR: "none", egress.CHAT_MCP_URL_VAR: "https://fabrikant.example"}
+    assert list(egress.proxy_states(env=agent_own)) == ["chat"]
+
+
+def test_health_ignores_proxy_replaced_by_operator_settings(monkeypatch):
+    monkeypatch.setattr(
+        egress, "proxy_state", lambda profile, env=None: _state(profile, running=False, port_open=False)
+    )
+    assert egress.health(env={sandbox.NETWORK_VAR: "none"}) == {"ok": True, "degraded": False, "proxies": {}}
 
 
 @pytest.mark.parametrize(
@@ -157,6 +199,34 @@ def test_ensure_running_wraps_invalid_config_failure(monkeypatch):
     monkeypatch.setattr(egress, "start", lambda cfg: pytest.fail("invalid config must not start"))
     with pytest.raises(egress.EgressProxyError, match=egress.PORT_VAR):
         egress.ensure_running(env={egress.PORT_VAR: "bad"})
+
+
+@pytest.mark.parametrize("runtime", ["docker", "podman"])
+def test_ensure_sandbox_proxy_ensures_local_proxy_by_default(monkeypatch, runtime):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, runtime)
+    calls = []
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: calls.append(profile) or "running")
+    egress.ensure_sandbox_proxy()
+    assert calls == [egress.AGENT_PROFILE]
+
+
+@pytest.mark.parametrize(
+    ("profile", "env"),
+    [
+        (egress.AGENT_PROFILE, {sandbox.NETWORK_VAR: "none"}),
+        (egress.AGENT_PROFILE, {sandbox.PROXY_URL_VAR: "http://own-proxy:8888"}),
+        (egress.CHAT_PROFILE, {sandbox.CHAT_NETWORK_VAR: "own-chat-net"}),
+        (egress.CHAT_PROFILE, {sandbox.CHAT_PROXY_URL_VAR: "http://own-proxy:8888"}),
+    ],
+)
+def test_ensure_sandbox_proxy_skips_proxies_replaced_by_operator_settings(monkeypatch, profile, env):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    monkeypatch.setattr(egress, "ensure_running", lambda p: pytest.fail(f"must not ensure {p.name}"))
+    egress.ensure_sandbox_proxy(profile)
 
 
 def test_ensure_running_concurrent_callers_start_the_proxy_once(monkeypatch):
@@ -255,6 +325,25 @@ def test_server_start_includes_configured_chat_proxy(monkeypatch, logs):
     assert egress.PROXY_CONTAINER in out and egress.CHAT_PROXY_CONTAINER in out and "chat down" in out
 
 
+def test_server_start_skips_proxies_replaced_by_operator_settings(monkeypatch, logs):
+    monkeypatch.setenv(sandbox.NETWORK_VAR, "none")
+    monkeypatch.delenv(egress.CHAT_MCP_URL_VAR, raising=False)
+    monkeypatch.setattr(server, "create_runtime", lambda: _LocalRuntime())
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: pytest.fail(f"must not ensure {profile.name}"))
+    server._check_sandbox_runtime()
+    assert logs() == ""
+
+
+def test_server_start_skips_chat_proxy_replaced_by_operator_settings(monkeypatch, logs):
+    monkeypatch.setenv(egress.CHAT_MCP_URL_VAR, "https://fabrikant.example")
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "own-chat-net")
+    monkeypatch.setattr(server, "create_runtime", lambda: _LocalRuntime())
+    calls = []
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: calls.append(profile) or "running")
+    server._check_sandbox_runtime()
+    assert calls == [egress.AGENT_PROFILE]
+
+
 def test_server_start_skips_proxy_ensure_when_runtime_has_problem(monkeypatch, logs):
     monkeypatch.setattr(server, "create_runtime", lambda: _LocalRuntime("no docker"))
     monkeypatch.setattr(egress, "ensure_running", lambda profile: pytest.fail("must not ensure with runtime problem"))
@@ -325,6 +414,19 @@ def test_health_endpoint_skips_local_proxy_probe_when_sandbox_is_off(monkeypatch
     """Default installs run without the sandbox: there is no local proxy to report as degraded."""
     monkeypatch.setattr(endpoints_auth.egress, "health", lambda: pytest.fail("must not probe without the sandbox"))
     payload = _health_payload(monkeypatch, {}, runtime="docker", sandbox_on=False)
+    assert payload["status"] == "ok" and payload["degraded"] is False and payload["egress"] == {}
+
+
+def test_health_endpoint_ignores_proxy_replaced_by_operator_network(monkeypatch):
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv(sandbox.NETWORK_VAR, "none")
+    monkeypatch.setattr(endpoints_auth.egress, "proxy_state", lambda profile, env=None: pytest.fail("no local proxy"))
+    handler = object.__new__(FabrikantHandler)
+    sent = []
+    handler._json = lambda obj, code=200, headers=None: sent.append((obj, code))
+    handler._get_health()
+    payload = sent[0][0]
     assert payload["status"] == "ok" and payload["degraded"] is False and payload["egress"] == {}
 
 
@@ -503,6 +605,23 @@ def test_chat_cli_provider_ensures_chat_proxy(monkeypatch):
     assert calls == [egress.CHAT_PROFILE]
 
 
+@pytest.mark.parametrize(
+    "env",
+    [
+        {sandbox.CHAT_NETWORK_VAR: "own-chat-net"},
+        {sandbox.CHAT_PROXY_URL_VAR: "http://own-proxy:8888"},
+    ],
+)
+def test_chat_cli_provider_with_own_chat_egress_skips_chat_proxy(monkeypatch, env):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: pytest.fail("must not ensure a proxy"))
+    monkeypatch.setattr(llm_cli, "_run", lambda *a: {"status": "done", "text": "ok", "tokens": {}})
+    assert llm_cli.complete("copilot", "m", "s", "u", 10, chat=True) == ("ok", {})
+
+
 def test_relay_verify_ensures_proxy_before_sandbox_shell(tmp_path, monkeypatch):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
     monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
@@ -515,6 +634,19 @@ def test_relay_verify_ensures_proxy_before_sandbox_shell(tmp_path, monkeypatch):
     )
     assert commands.run_verify("echo hi", tmp_path, 5) == "ok"
     assert calls == [egress.AGENT_PROFILE]
+
+
+def test_relay_verify_skips_proxy_check_with_own_network(tmp_path, monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(registry.RUNTIME_VAR, "docker")
+    monkeypatch.setenv(sandbox.NETWORK_VAR, "none")
+    monkeypatch.setattr(egress, "ensure_running", lambda profile: pytest.fail("must not ensure the proxy"))
+    monkeypatch.setattr(
+        sandbox,
+        "run_shell",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="ok\n", stderr=""),
+    )
+    assert commands.run_verify("echo hi", tmp_path, 5) == "ok"
 
 
 def test_relay_verify_proxy_failure_is_environment_before_sandbox_shell(tmp_path, monkeypatch):
