@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
@@ -23,7 +24,7 @@ import pytest
 from helpers import http_error
 from test_apicommit import FakeGitHub
 
-from fabrikant import apicommit, chat, config, ghapp, gitops, pushpolicy, specs
+from fabrikant import apicommit, branchprotection, chat, config, ghapp, gitops, pushpolicy, specs
 from fabrikant.decisions import api as decision_api
 from fabrikant.decisions import git_push, owner, service, staleness, store
 from fabrikant.decisions.model import Actor, RequestConflict, RequestForbidden, RequestInvalid, StaleCheckFailed
@@ -584,6 +585,169 @@ def test_host_lookups_are_cached_per_reconcile_poll(host, projects_dir, monkeypa
     assert staleness.reconcile_pending() == []
     assert asked == ["feat"]  # two requests on one branch: one lookup per poll
     assert {service.get(first).status, service.get(second.id).status} == {S.PENDING}
+
+
+# ── the project's own token file, outside a run ─────────────────────────────
+
+
+PROJECT_TOKEN = "project-token"
+
+
+@pytest.fixture
+def remote_tokens(tmp_path, monkeypatch, host, projects_dir) -> list[tuple[str, str]]:
+    """Project ``dp`` whose token is only in its ``github_env_file``; records (git command, token) of every remote
+    git command."""
+    for name in gitops.GH_TOKEN_ENV.values():
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(gitops.ENV_FILE_VAR, str(tmp_path / "no-global-tokens.env"))
+    env_file = tmp_path / "project.env"
+    env_file.write_text(f"{gitops.GH_TOKEN_ENV['dev']}={PROJECT_TOKEN}\n")
+    _spec(projects_dir, host[0], rules=f"{gitops.SPEC_ENV_FILE_KEY}: {env_file}\n{RULES}")
+    seen: list[tuple[str, str]] = []
+    real = gitops._git_remote
+
+    def recording(repo_root, *args, **kwargs):
+        seen.append((args[0], gitops._gh_token_safe()))
+        return real(repo_root, *args, **kwargs)
+
+    monkeypatch.setattr(gitops, "_git_remote", recording)
+    return seen
+
+
+def _only_project_token(seen: list[tuple[str, str]]) -> bool:
+    return bool(seen) and {token for _cmd, token in seen} == {PROJECT_TOKEN}
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_checks_and_approval_ask_the_remote_with_the_projects_token(remote_tokens):
+    """The server checks and applies requests outside a run: the project's token file must count there too."""
+    request_id = run_loop("dp", "s")["approval"]["decision_request"]
+    assert gitops._gh_token_safe() == ""  # outside the run there is no token
+
+    remote_tokens.clear()
+    assert staleness.reconcile_pending() == []
+    assert _only_project_token(remote_tokens)
+
+    remote_tokens.clear()
+    req = service.get(request_id)
+    service.create(
+        "git_push", dict(req.subject), actor=Actor.agent("run:x"), project="dp", run_id=req.run_id, blocks=False
+    )
+    assert _only_project_token(remote_tokens)
+
+    remote_tokens.clear()
+    done = service.respond(request_id, "approve", actor=OPERATOR, wake=lambda _req: None)
+    assert done.status is S.APPLIED and _only_project_token(remote_tokens)
+    assert gitops._gh_token_safe() == ""  # and it does not leak out of the request
+
+
+@pytest.fixture
+def host_api_tokens(remote_tokens, projects_dir, monkeypatch) -> Iterator[list[tuple[str, str]]]:
+    """``remote_tokens`` for a project with a repository on the host; records (lookup, token) of every host question
+    about protected branches."""
+    spec = projects_dir / "dp.fabrikant.yaml"
+    spec.write_text(spec.read_text() + "github: o/r\n")
+    asked: list[tuple[str, str]] = []
+
+    def default_branch(self, ref):
+        asked.append(("default_branch", self._token()))
+        return "release"
+
+    def branch_rules(self, ref, branch):
+        asked.append(("branch_rules", self._token()))
+        return frozenset()
+
+    monkeypatch.setattr(GitHubProvider, "default_branch", default_branch)
+    monkeypatch.setattr(GitHubProvider, "branch_rules", branch_rules)
+    branchprotection.clear_cache()
+    yield asked
+    branchprotection.clear_cache()
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_protected_branches_are_asked_with_the_projects_token(host_api_tokens, monkeypatch):
+    req = service.get(run_loop("dp", "s")["approval"]["decision_request"])
+    both = [("default_branch", PROJECT_TOKEN), ("branch_rules", PROJECT_TOKEN)]
+
+    def create():
+        return service.create(
+            "git_push",
+            dict(req.subject),
+            actor=Actor.agent("run:x"),
+            project="dp",
+            run_id=req.run_id,
+            blocks=False,
+        )
+
+    branchprotection.clear_cache()
+    host_api_tokens.clear()
+    create()
+    assert host_api_tokens == both
+
+    branchprotection.clear_cache()
+    host_api_tokens.clear()
+    assert service.respond(req.id, "approve", actor=OPERATOR, wake=lambda _req: None).status is S.APPLIED
+    assert host_api_tokens == both
+
+    branchprotection.clear_cache()
+    monkeypatch.setattr(GitHubProvider, "default_branch", lambda self, ref: "feat" if self._token() else "")
+    with pytest.raises(RequestInvalid, match="protected branch"):  # known only from the host
+        create()
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_projects_on_one_repository_do_not_share_a_remote_answer(host, projects_dir, monkeypatch):
+    for name in ("dp", "other"):
+        _spec(projects_dir, host[0], name=name)
+    reqs = [service.get(run_loop(name, "s")["approval"]["decision_request"]) for name in ("dp", "other")]
+    asked: list[str] = []
+
+    def remote_head(self, branch):
+        asked.append(self.name)
+        if self.name == "dp":
+            raise GitError("bad token file", "")
+        return None
+
+    monkeypatch.setattr(git_push.Project, "remote_head", remote_head)
+    with staleness.host_lookups():
+        with pytest.raises(GitError, match="bad token file"):
+            git_push.GitPush().stale_reason(reqs[0])
+        assert git_push.GitPush().stale_reason(reqs[1]) == ""
+    assert asked == ["dp", "other"]
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_approval_reads_the_current_policy_inside_a_reconcile_poll(host, projects_dir):
+    _spec(projects_dir, host[0])
+    request_id = run_loop("dp", "s")["approval"]["decision_request"]
+    kind = git_push.GitPush()
+    with staleness.host_lookups():
+        assert kind.stale_reason(service.get(request_id)) == ""  # the poll has read the project
+        _spec(projects_dir, host[0], rules=RULES.replace("secrets/", "app.py"))
+        with pytest.raises(GitError, match="app.py"):
+            kind.apply(_approve_only(request_id))
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_recovery_asks_the_remote_with_the_projects_token(remote_tokens):
+    request_id = run_loop("dp", "s")["approval"]["decision_request"]
+    git_push.GitPush().apply(_approve_only(request_id))  # pushed, then the process died
+    remote_tokens.clear()
+
+    service.recover(wake=lambda _req: None)
+
+    assert service.get(request_id).status is S.APPLIED and _only_project_token(remote_tokens)
+
+
+@pytest.mark.usefixtures("runs_dir")
+def test_review_and_file_view_fetch_with_the_projects_token(remote_tokens, monkeypatch):
+    req = service.get(run_loop("dp", "s")["approval"]["decision_request"])
+    monkeypatch.setattr(git_push.Project, "has_object", lambda self, sha: False)  # the base must be fetched
+
+    for view in (lambda: git_push.GitPush().review(req), lambda: git_push.GitPush().file_view(req, "app.py")):
+        remote_tokens.clear()
+        assert view()
+        assert _only_project_token(remote_tokens)
 
 
 @pytest.mark.usefixtures("runs_dir")
