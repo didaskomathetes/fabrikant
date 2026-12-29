@@ -960,6 +960,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
             _scope_note(project_name, loop_name, loop, held_scope)
             + ([_t("engine.spec_snapshot_restored")] if restored_snapshot else []),
             snapshot=snapshot,
+            restored_snapshot=restored_snapshot,
         )
 
 
@@ -1149,16 +1150,19 @@ def _run_loop(
     notes: list[str],
     *,
     snapshot: dict | None = None,
+    restored_snapshot: bool = False,
 ) -> dict:
     """Body of :func:`run_loop` with an already resolved spec snapshot (``snapshot``: the per-run spec
     snapshot stored atomically with a fresh run's record by :func:`_init_record`,
-    :mod:`fabrikant.spec_snapshot`)."""
+    :mod:`fabrikant.spec_snapshot`; ``restored_snapshot``: the resume runs that stored snapshot)."""
     project_name = start.project_name
     loop_name = start.loop_name
     run_dir = runs_dir_for(project_name)
     if start.run_id and (existing := _existing_run_result(project_name, start.run_id)) is not None:
         return existing
-    record, run_id, start_i = _init_record(spec, loop, start, run_dir, spec_snapshot=snapshot)
+    record, run_id, start_i = _init_record(
+        spec, loop, start, run_dir, spec_snapshot=snapshot, restored_snapshot=restored_snapshot
+    )
     if not start.resume_id:
         from .runs import CLAIM_KEY_VAR, dedupe_key
 
