@@ -2205,10 +2205,11 @@ def test_agent_timeout_while_working_is_outcome(monkeypatch):
 
 
 def test_agent_timeout_without_progress_is_transient(monkeypatch):
-    """Session without progress until the end (hanging session) → transient."""
+    """Session without progress until the end (hanging session) → transient, status timeout (#384)."""
     idle = {"status": "running", "text": "", "tokens": {}, "cost": 0, "tools": []}
     res, _ = _run(monkeypatch, [idle])
     assert res["failure_kind"] == "transient"
+    assert res["status"] == "timeout"
 
 
 def test_agent_timeout_with_backend_error_is_transient(monkeypatch):

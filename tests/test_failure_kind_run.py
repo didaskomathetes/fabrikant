@@ -77,6 +77,35 @@ def test_step_timeout_is_unknown(runs_dir, projects_dir):
     assert rec["failure_kind"] == "unknown"
 
 
+def test_agent_timeout_keeps_timeout_status_and_retry_policy_retries_it(runs_dir, projects_dir, monkeypatch):
+    """An agent timeout result keeps status timeout and its transient class is retried by retry.on (#384)."""
+    from fabrikant import engine
+    from fabrikant.retry_chains import ChainState, ChainStore
+
+    name = "fk_agent_timeout"
+    (projects_dir / f"{name}.fabrikant.yaml").write_text(
+        f"name: {name}\nroot: /tmp\ngithub: owner/repo\nloops:\n  t:\n"
+        "    triggers:\n      - {type: on_issue}\n"
+        "    retry:\n      max: 1\n      backoff: [5m]\n      on: [transient]\n"
+        "    steps:\n"
+        "      - type: agent\n        name: a\n        backend: opencode\n        model: m\n        prompt: p\n"
+    )
+    timeout_result = {
+        "ok": False,
+        "summary": "agent timeout after 1800s (session ses_fake)",
+        "failure_kind": "transient",
+        "status": "timeout",
+    }
+    monkeypatch.setattr(engine, "_dispatch_step", lambda ctx, step, emit: dict(timeout_result))
+    rec = fabrikant.run_loop(name, "t", trigger="on_issue:#42")
+    assert rec["status"] == "fail"
+    assert rec["steps"][0]["status"] == "timeout"
+    assert rec["steps"][0]["failure_kind"] == "transient"
+    assert rec["failure_kind"] == "transient"
+    chain = ChainStore().get(name, "t", "issue:owner/repo#42")
+    assert chain is not None and chain.state is ChainState.PENDING
+
+
 def test_new_run_record_carries_trigger_key(runs_dir, projects_dir):
     """ADR 0036: new run records carry the canonical chain key (``trigger_key``)."""
     spec = (
