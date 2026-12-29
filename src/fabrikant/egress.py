@@ -497,7 +497,10 @@ def proxy_tunnel_hint(host: str = "", *, kubernetes: bool = False) -> str:
     ``helm upgrade``; elsewhere it names no chart value."""
     host = host.strip().lower()
     text = t("egress.proxy_tunnel_host", host=host) if host else t("egress.proxy_tunnel")
-    private = t("egress.proxy_tunnel_private_kubernetes" if kubernetes else "egress.proxy_tunnel_private")
+    if kubernetes:
+        private = t("egress.proxy_tunnel_private_kubernetes")
+    else:
+        private = t("egress.proxy_tunnel_private")
     return f"{text} {private}"
 
 
