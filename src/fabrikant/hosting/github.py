@@ -514,6 +514,27 @@ def _status_from(pr: dict) -> MergeQueueStatus:
     return MergeQueueStatus(entry=entry, merged=merged, removed_reason=reason)
 
 
+# Marker in ``branch_rules`` when a branch has classic branch protection (readable only with
+# `administration: read`, unlike rulesets).
+CLASSIC_PROTECTION_RULE = "branch_protection"
+# Fields of a classic branch-protection payload (a 200 response is not a bare unrelated object).
+_CLASSIC_PROTECTION_FIELDS = frozenset(
+    {
+        "url",
+        "required_status_checks",
+        "enforce_admins",
+        "required_pull_request_reviews",
+        "restrictions",
+        "required_linear_history",
+        "allow_force_pushes",
+        "allow_deletions",
+        "block_creations",
+        "required_conversation_resolution",
+        "lock_branch",
+        "allow_fork_syncing",
+        "required_signatures",
+    }
+)
 # What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
 PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
 PUSH_PERMISSIONS_NO_WORKFLOWS = {"contents": "write", "metadata": "read"}
@@ -582,6 +603,8 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
         # Configured required contexts per (repo, base branch): a step holds one provider and polls
         # `required_checks` for up to its checks timeout, but the names rarely change during one step.
         self._configured_required_cache: dict[tuple[str, str], tuple[frozenset[str], bool | None]] = {}
+        # Installation permission for classic branch protection (None: not probed yet).
+        self._classic_admin_permission: bool | None = None
 
     def has_credentials(self) -> bool:
         return bool(gitops._gh_token_safe(self._role))
@@ -910,11 +933,59 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
         return str((self._api("GET", f"/repos/{ref}") or {}).get("default_branch") or "")
 
     def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
-        # Readable with the `metadata: read` permission (rulesets only; classic branch protection needs
-        # `administration: read`, which the builder app does not have).
-        return frozenset(
-            str(r.get("type")) for r in self._branch_rules(ref, branch) if isinstance(r, dict) and r.get("type")
-        )
+        # Rulesets are readable with `metadata: read`; classic branch protection needs `administration: read`,
+        # so it is read only when the token may read it and silently skipped otherwise.
+        rules = {str(r.get("type")) for r in self._branch_rules(ref, branch) if isinstance(r, dict) and r.get("type")}
+        if self._has_classic_protection(ref, branch):
+            rules.add(CLASSIC_PROTECTION_RULE)
+        return frozenset(rules)
+
+    def _installation_has_classic_protection_permission(self) -> bool:
+        """Whether the role's App installation has ``administration: read`` (or the token is not an app token).
+
+        Probes the installation metadata once; if the identity cannot be read or the answer is malformed, the
+        direct protection read still decides (a 403 stays silent)."""
+        if self._classic_admin_permission is not None:
+            return self._classic_admin_permission
+        allowed = True
+        token = self._token()
+        identity = _ROLE_APP_IDENTITY.get(self._role)
+        if token.startswith("ghs_") and identity:
+            from .. import ghapp
+
+            try:
+                app = ghapp.AppIdentity.from_env(identity)
+                jwt = ghapp.make_jwt(app.app_id, app.key_file)
+                res = _app_jwt_api("GET", f"{self.API}/app/installations/{app.installation_id}", jwt, None)
+                permissions = res.get("permissions") if isinstance(res, dict) else None
+                if isinstance(permissions, dict):
+                    allowed = permissions.get("administration") in ("read", "write")
+            except Exception:  # noqa: BLE001 — permission detection is best effort; the read itself stays silent on 403
+                allowed = True
+        self._classic_admin_permission = allowed
+        return allowed
+
+    def _has_classic_protection(self, ref: str, branch: str) -> bool:
+        """Whether classic branch protection applies to ``branch`` and the token may read it.
+
+        A missing ``administration: read`` permission (403) or no protection at all (404) is a silent
+        ``False``. Other failures propagate, so a flaky API fails the protected-branch check closed."""
+        if not self._installation_has_classic_protection_permission():
+            return False
+        quoted = urllib.parse.quote(branch, safe="")
+        try:
+            payload = self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")
+        except HostingRefused as e:
+            if e.status == HTTPStatus.FORBIDDEN:
+                return False
+            raise
+        except urllib.error.HTTPError as e:
+            if e.code == HTTPStatus.NOT_FOUND:
+                return False
+            raise
+        if not isinstance(payload, dict):
+            return False
+        return not payload or bool(payload.keys() & _CLASSIC_PROTECTION_FIELDS)
 
     def compare(self, ref, base, head):
         res = self._api(

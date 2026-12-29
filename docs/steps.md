@@ -548,7 +548,10 @@ root); a glob that can never match a repository path fails validation.
   `initial_vars` and so picks the branch within the template ([security](security.md)).
 - **Protected branches** are never pushed: `protected_branches` (project key, names or globs) ∪ the repository's
   default branch (asked from the code host) ∪ `main`/`master` ∪ branches GitHub rulesets restrict
-  (`pull_request` or `update` rules). The step-level `protected` key is deprecated and has no effect.
+  (`pull_request` or `update` rules) ∪ classically protected branches when the installation has
+  `administration: read` (read best effort; without the permission they are silently skipped, and the trade-off is
+  that `administration: read` is a broad permission for a read-only check). The step-level `protected` key is
+  deprecated and has no effect.
 - **The net patch decides:** the paths of the run's own change count, not those of the single commits. The own
   change is the diff to the head from the push base merged with every published commit the pending commits merge in
   — so `main` merged into a PR branch (a `pr-conflict` loop) is not the run's change, but a conflict resolution or
