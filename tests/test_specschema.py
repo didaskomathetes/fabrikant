@@ -191,6 +191,16 @@ def test_valid_step_types(step):
     assert validate_spec(_with_step(step)) == []
 
 
+def test_trigger_degraded_reminder_is_a_duration():
+    spec = _valid_spec()
+    spec["trigger_degraded_reminder"] = "7d"
+    assert validate_spec(spec) == []
+    for invalid in ("7 days", "1mo", "0", 90):
+        spec["trigger_degraded_reminder"] = invalid
+        errs = validate_spec(spec)
+        assert any("trigger_degraded_reminder" in e for e in errs), invalid
+
+
 def test_restart_on_lost_sandbox_is_a_boolean():
     assert validate_spec(_with_step({"type": "agent", "prompt": "p", "restart_on_lost_sandbox": True})) == []
     errs = validate_spec(_with_step({"type": "agent", "prompt": "p", "restart_on_lost_sandbox": "yes"}))

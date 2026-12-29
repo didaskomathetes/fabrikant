@@ -465,3 +465,150 @@ def test_cmd_list_text_shows_degraded_project(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "degraded" in out
     assert "on_issue o/r HTTP 401" in out
+
+
+def test_parse_reminder_units_and_invalid(caplog):
+    """The opt-in reminder parses durations like retry; off/invalid/overflowing warns."""
+    from datetime import timedelta
+
+    assert trigger_health.parse_reminder(None) is None
+    assert trigger_health.parse_reminder("") is None
+    assert trigger_health.parse_reminder("7d") == timedelta(days=7)
+    assert trigger_health.parse_reminder("12h") == timedelta(hours=12)
+    assert trigger_health.parse_reminder("30m") == timedelta(minutes=30)
+    assert trigger_health.parse_reminder("45s") == timedelta(seconds=45)
+    for invalid in ("0", "bogus", "-5d", "1.5w", 90, True, "1000000000d"):
+        assert trigger_health.parse_reminder(invalid) is None
+    assert "trigger_degraded_reminder" in caplog.text
+
+
+def _write_reminder_state(repo: str = "o/r", reminder_age_days: int = 10, alert_age_days: int = 1):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    alert = (now - timedelta(days=alert_age_days)).isoformat(timespec="seconds")
+    reminded = (now - timedelta(days=reminder_age_days)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": trigger_health.DegradedTrigger(
+                    project="p", loop="l", trigger="on_issue", repo=repo, status=401, since=reminded, updated_at=alert
+                ).to_dict(),
+                trigger_health.REPO_ALERTS_KEY: {repo: alert},
+                trigger_health.REPO_REMINDERS_KEY: {repo: reminded},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_reminder_repeats_after_interval_and_not_before(monkeypatch, tmp_path):
+    """Configured reminder fires once per interval during an ongoing outage; off by default."""
+    from datetime import timedelta
+
+    _write_reminder_state(reminder_age_days=10)
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401) is False  # off by default
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is True
+    # Just reminded: not due again immediately.
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is False
+
+
+def test_reminder_not_due_within_interval_and_initial_alert_sets_clock(monkeypatch, tmp_path):
+    from datetime import timedelta
+
+    # A fresh outage alerts once; the reminder is not due immediately afterwards.
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is True
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is False
+
+
+def test_reminder_missing_or_corrupt_timestamp_starts_now(monkeypatch, tmp_path):
+    """Old state without a reminder clock (or a corrupt one) does not remind immediately."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "p/l/on_issue": trigger_health.DegradedTrigger(
+                    project="p", loop="l", trigger="on_issue", repo="o/r", status=401, since=now, updated_at=now
+                ).to_dict(),
+                trigger_health.REPO_ALERTS_KEY: {"o/r": now},
+                trigger_health.REPO_REMINDERS_KEY: {"o/r": "not-a-date"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is False
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    repaired = raw[trigger_health.REPO_REMINDERS_KEY]["o/r"]
+    assert repaired != "not-a-date"
+    assert datetime.now(UTC) - datetime.fromisoformat(repaired) < timedelta(minutes=1)
+
+    # A naive timestamp older than the interval is still accepted and reminds.
+    old = (datetime.now(UTC) - timedelta(days=8)).replace(tzinfo=None).isoformat(timespec="seconds")
+    raw[trigger_health.REPO_REMINDERS_KEY]["o/r"] = old
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert trigger_health.record_failure("p", "l", "on_issue", "o/r", 401, reminder=timedelta(days=7)) is True
+
+
+def test_reminder_state_cleared_on_recovery_and_pruned_with_alert(monkeypatch, tmp_path):
+    from datetime import UTC, datetime, timedelta
+
+    trigger_health.record_failure("p", "l", "on_issue", "o/r", 401)
+    raw = json.loads(trigger_health.state_path().read_text(encoding="utf-8"))
+    assert "o/r" in raw[trigger_health.REPO_REMINDERS_KEY]
+    assert trigger_health.record_success("p", "l", "on_issue") is True
+    raw = json.loads(trigger_health.state_path().read_text(encoding="utf-8"))
+    assert "o/r" not in raw.get(trigger_health.REPO_REMINDERS_KEY, {}) and "o/r" not in raw.get(
+        trigger_health.REPO_ALERTS_KEY, {}
+    )
+
+    # Stale alert prunes its reminder with it; reminders are not listed as outage entries.
+    stale = (datetime.now(UTC) - timedelta(days=31)).isoformat(timespec="seconds")
+    path = trigger_health.state_path()
+    path.write_text(
+        json.dumps(
+            {
+                trigger_health.REPO_ALERTS_KEY: {"o/stale": stale},
+                trigger_health.REPO_REMINDERS_KEY: {"o/stale": stale, "o/orphan": stale},
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = trigger_health._load()
+    assert loaded[trigger_health.REPO_ALERTS_KEY] == {}
+    assert loaded[trigger_health.REPO_REMINDERS_KEY] == {}
+
+
+def test_scheduler_reminder_repeats_notification(monkeypatch):
+    """Spec `trigger_degraded_reminder` repeats the alert for a long outage."""
+    import json as _json
+    from datetime import UTC, datetime, timedelta
+
+    posts: list[str] = []
+    monkeypatch.setattr(notify, "_http_post", lambda url, payload: (posts.append(url) or 200, "ok"))
+    spec = {
+        "github": "o/r",
+        "notify": {"slack": "https://hooks.example/x"},
+        "trigger_degraded_reminder": "7d",
+    }
+    provider = _FakeProvider(_auth_error(401))
+    _check(monkeypatch, provider, spec)
+    assert len(posts) == 1
+    _check(monkeypatch, provider, spec)
+    assert len(posts) == 1
+
+    # Age the reminder clock by 8 days: the next failed poll reminds again.
+    path = trigger_health.state_path()
+    raw = _json.loads(path.read_text(encoding="utf-8"))
+    old = (datetime.now(UTC) - timedelta(days=8)).isoformat(timespec="seconds")
+    raw[trigger_health.REPO_REMINDERS_KEY]["o/r"] = old
+    path.write_text(_json.dumps(raw), encoding="utf-8")
+    _check(monkeypatch, provider, spec)
+    assert len(posts) == 2
+    _check(monkeypatch, provider, spec)
+    assert len(posts) == 2
