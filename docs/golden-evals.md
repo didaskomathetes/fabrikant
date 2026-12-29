@@ -73,7 +73,10 @@ re-captured since).
 
 The eval re-executes the loop (all steps, side effects included — like replay)
 and prints a report: changed `spec_hash`, status/verdict deviations per step,
-vacuous-duration flags and `diffs`. An **environment mismatch** (different
+vacuous-duration flags and `diffs`. A timed-out step of the evaluated run also
+shows its recorded `timeout_reason` (`deadline` or `idle`) and, for `idle`, the
+nodeids of the tests still running (information only; the comparison and result
+do not change). An **environment mismatch** (different
 sandbox configuration than the baseline) is refused before execution, never
 reported as "no regression".
 
