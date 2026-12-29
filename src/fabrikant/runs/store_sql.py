@@ -1104,6 +1104,39 @@ class SqlRunStore(BaseRunStore):
             conn.execute(delete(branch_artifacts).where(where))
 
     # ------------------------------------------------------------ Run log (ADR 0083, database adapter)
+    @staticmethod
+    def _runlog_payload(seed: bytes | None, data: bytes, created: bool, max_bytes: int) -> bytes:
+        """Bytes to append: the capped seed plus ``data`` only on the head-creating append."""
+        if not created or not seed:
+            return data
+        return seed[:max_bytes] + data
+
+    @staticmethod
+    def _runlog_coalesce_tail(conn: Connection, run_id: str, seq: int, chunk_bytes: int, payload: bytes) -> int:
+        """Merge the payload's prefix into the tail chunk while it has room; returns bytes taken."""
+        tail = (
+            conn.execute(
+                select(run_log_chunks.c.data)
+                .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+                .with_for_update()
+            )
+            .scalars()
+            .first()
+        )
+        if tail is None:
+            return 0
+        tail_data = bytes(tail)
+        room = chunk_bytes - len(tail_data)
+        if room <= 0:
+            return 0
+        take = min(room, len(payload))
+        conn.execute(
+            update(run_log_chunks)
+            .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
+            .values(data=tail_data + payload[:take])
+        )
+        return take
+
     def runlog_append(
         self,
         project: str,
@@ -1145,33 +1178,12 @@ class SqlRunStore(BaseRunStore):
             if head["project"] != project:
                 raise RunStoreError(f"run {run_id} logged under project {head['project']!r}, not {project!r}")
             seq, size = int(head["next_seq"]), int(head["size"])
-            payload = (seed[:max_bytes] if seed else b"") + data if created else data
+            payload = self._runlog_payload(seed, data, created, max_bytes)
             if size + len(payload) > max_bytes:
                 raise RunLogTooLargeError(size + len(payload), max_bytes)
             if not payload:
                 return size
-            pos = 0
-            if seq > 0:  # coalesce into the tail chunk under the head lock
-                tail = (
-                    conn.execute(
-                        select(run_log_chunks.c.data)
-                        .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
-                        .with_for_update()
-                    )
-                    .scalars()
-                    .first()
-                )
-                if tail is not None:
-                    tail_data = bytes(tail)
-                    room = chunk_bytes - len(tail_data)
-                    if room > 0:
-                        take = min(room, len(payload))
-                        conn.execute(
-                            update(run_log_chunks)
-                            .where(run_log_chunks.c.run_id == run_id, run_log_chunks.c.seq == seq - 1)
-                            .values(data=tail_data + payload[:take])
-                        )
-                        pos = take
+            pos = self._runlog_coalesce_tail(conn, run_id, seq, chunk_bytes, payload) if seq > 0 else 0
             rows = []
             while pos < len(payload):
                 piece = payload[pos : pos + chunk_bytes]

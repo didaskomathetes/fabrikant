@@ -55,8 +55,9 @@ All notable changes to fabrikant are documented here. The format follows
   legacy log files at the `file` store location (`FABRIKANT_RUN_LOG_DIR`, or the runs directory by default) while
   no database log exists, so pre-upgrade logs stay readable from the API, UI and live stream. The first append
   seeds the database log from the legacy file once, before the new bytes (concurrent first appends seed exactly
-  once, capped at 64 MiB); once a database log exists it is authoritative and the file is no longer consulted.
-  This supersedes the 0.4.0 warning that existing file logs are not migrated or shown (#533).
+  once, capped at 64 MiB); an over-cap file keeps its leading bytes up to the cap even when the new append is
+  rejected; once a database log exists it is authoritative and the file is no longer consulted. This supersedes
+  the 0.4.0 warning that existing file logs are not migrated or shown (#533).
 
 ### Breaking changes
 

@@ -8,6 +8,8 @@ streaming and ``get_run_log`` read through the port, so they are exercised again
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from helpers import put_run
 
@@ -276,6 +278,23 @@ def test_database_store_fallback_honours_the_log_dir(tmp_path, monkeypatch):
     assert runlog.configured_store().read_text(PROJECT, RID) == "in dir\n"
 
 
+def test_unreadable_legacy_file_refuses_to_seed_and_keeps_the_head_absent(runs_dir, monkeypatch):
+    from fabrikant.runstore import sql_store
+
+    path = runs_dir / PROJECT / f"{RID}.log"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"legacy\n")
+
+    def fail_open(self: Path, *args: object, **kwargs: object) -> object:
+        raise OSError("I/O error")
+
+    monkeypatch.setattr(Path, "open", fail_open)
+    store = runlog.DatabaseRunLogStore()
+    with pytest.raises(runlog.RunLogError, match="unreadable"):
+        store.append(PROJECT, RID, b"new\n")
+    assert not sql_store().runlog_exists(None, RID)
+
+
 def test_first_append_seeds_legacy_file_once(runs_dir):
     legacy = runlog.FileRunLogStore()
     legacy.append_text(PROJECT, RID, "old\n")
@@ -324,25 +343,33 @@ def test_concurrent_first_appends_seed_the_legacy_file_exactly_once(runs_dir):
 
 
 def test_seeding_an_over_cap_legacy_file_keeps_leading_bytes(runs_dir, monkeypatch):
+    from fabrikant.runstore import sql_store
+
     monkeypatch.setattr(runlog, "MAX_BYTES", 10)
     path = runs_dir / PROJECT / f"{RID}.log"
     path.parent.mkdir(parents=True)
     path.write_bytes(b"0123456789ABCDEF")
     store = runlog.DatabaseRunLogStore()
-    assert store.append(PROJECT, RID, b"") == 10
+    with pytest.raises(runlog.RunLogTooLarge):
+        store.append(PROJECT, RID, b"x\n")
+    # The capped seed was committed on its own; only the new data was rejected.
+    assert sql_store().runlog_exists(None, RID)
+    path.unlink()  # the database log is authoritative now, not the legacy fallback
     assert store.read_from(PROJECT, RID) == b"0123456789"
     with pytest.raises(runlog.RunLogTooLarge):
-        store.append(PROJECT, RID, b"x")
+        store.append(PROJECT, RID, b"y")
     assert store.read_from(PROJECT, RID) == b"0123456789"
 
 
-def test_seed_plus_append_beyond_cap_lands_nothing(runs_dir, monkeypatch):
+def test_seed_plus_append_beyond_cap_rejects_only_the_append(runs_dir, monkeypatch):
+    from fabrikant.runstore import sql_store
+
     monkeypatch.setattr(runlog, "MAX_BYTES", 5)
     runlog.FileRunLogStore().append_text(PROJECT, RID, "abc")
     store = runlog.DatabaseRunLogStore()
     with pytest.raises(runlog.RunLogTooLarge):
         store.append(PROJECT, RID, b"def")
-    # The head was rolled back, so the legacy file is still the fallback.
+    assert sql_store().runlog_exists(None, RID)  # the seed committed before the rejected append
     assert store.read_text(PROJECT, RID) == "abc"
     assert store.append(PROJECT, RID, b"de") == 5
     assert store.read_text(PROJECT, RID) == "abcde"

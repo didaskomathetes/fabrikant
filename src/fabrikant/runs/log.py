@@ -184,8 +184,18 @@ class DatabaseRunLogStore(RunLogStore):
         return sql_store()
 
     def _legacy_bytes(self, project: str, run_id: str) -> bytes:
-        """Leading bytes (up to the cap) of the run's legacy log file, if any."""
-        return self._legacy.read_from(project, run_id, 0, limit=MAX_BYTES)
+        """Leading bytes (up to the cap) of the run's legacy log file, if any.
+
+        Seeding is irreversible once the database head exists, so an existing but unreadable file is
+        an error rather than silently treated as absent."""
+        path = self._legacy.find_path(project, run_id)
+        if path is None:
+            return b""
+        try:
+            with path.open("rb") as fh:
+                return fh.read(MAX_BYTES)
+        except OSError as e:
+            raise RunLogError(t("runlog.legacy_unreadable", path=path, error=e)) from e
 
     def append(self, project: str, run_id: str, data: bytes) -> int:
         _check_writable(project, run_id)
@@ -198,7 +208,10 @@ class DatabaseRunLogStore(RunLogStore):
         # The cap and the chunk coalescing happen inside the append transaction, under the head lock
         # (ADR 0083): a separate size read here would race concurrent appends past the cap.
         try:
-            return sql.runlog_append(project, run_id, data, chunk_bytes=CHUNK_BYTES, max_bytes=MAX_BYTES, seed=seed)
+            if seed:
+                # Commit the (capped) seed on its own: an over-cap append must not roll it back.
+                sql.runlog_append(project, run_id, b"", chunk_bytes=CHUNK_BYTES, max_bytes=MAX_BYTES, seed=seed)
+            return sql.runlog_append(project, run_id, data, chunk_bytes=CHUNK_BYTES, max_bytes=MAX_BYTES)
         except RunLogTooLargeError as e:
             raise RunLogTooLarge(t("runlog.too_large", run_id=run_id, size=e.size, limit=e.limit)) from e
 
