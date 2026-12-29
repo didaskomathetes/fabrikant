@@ -37,7 +37,8 @@ params:
   review_context: []  # extra_context of the review step (pr_review: review and fix prompt)
   human_label: needs human  # do not (re)pick up escalated issues (ADR 0059)
   skip_blocked: true  # wait for unresolved "blocked by" dependencies (ADR 0031); GitLab has none: set false
-# Default retry policy (ADR 0036 amendment 2026-12-24): a loop or project `retry:` block replaces it.
+# Default retry policy (ADR 0036 amendment 2026-12-24), used only with `template_retry: true` in the project (default
+# from 0.6.0); a loop or project `retry:` block replaces it.
 default_retry:
   max: 3
   backoff: [5m, 30m, 2h]

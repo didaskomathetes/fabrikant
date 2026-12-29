@@ -155,11 +155,11 @@ def cmd_validate(args):
 
 
 def _warn_connection_refs(name: str, spec: dict) -> None:
-    """Unknown ``connection:`` names as a warning (connections are host state, ADR 0052)."""
+    """Unknown ``connection:`` names and unused claude_code secrets as warnings (connections are host state, ADR 0052)."""
     from .. import connections
 
     try:
-        problems = connections.unknown_references(spec)
+        problems = connections.unknown_references(spec) + connections.unused_claude_secrets(spec)
     except Exception as e:  # DB not reachable or similar: validate should not fail because of that
         print(t("cli.connections_unchecked", name=name, error=e))
         return

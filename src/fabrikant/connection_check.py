@@ -18,11 +18,11 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from http import HTTPStatus
 
-from . import httpsafe, llm, sandbox, secrets
+from . import config, httpsafe, llm, sandbox, secrets
 from .backends._oneshot import OneShotCliBackend
 from .backends.opencode_cli import CHAT_COMPLETIONS_SUFFIX, provider_base_url
 from .backends.registry import create_backend
-from .connections import DRIVER_HTTP, Connection, ConnectionKind
+from .connections import CLAUDE_CODE_DRIVER, DRIVER_HTTP, Connection, ConnectionKind, claude_connection_subject
 from .execution.registry import runtime_for
 from .i18n import t
 
@@ -132,16 +132,24 @@ def _check_agent(conn: Connection) -> _Outcome:
     """Ask the backend for its health → a short note; raises if it is unhealthy. A backend that cannot
     see its CLI (sandbox image) passes unverified, and a one-shot CLI does not test the connection's
     secret in ``health()``, so a pass with one stays unverified too."""
+    # Such a secret is left out here as in a run; validate() has logged the warning already.
+    unused = conn.driver == CLAUDE_CODE_DRIVER and bool(conn.secret.strip()) and conn.auth_mode is None
     step = {
         "backend": conn.driver,
         "username": conn.username,
-        "password": conn.secret,
+        "password": "" if unused else conn.secret,
         "auth_mode": conn.auth_mode.value if conn.auth_mode is not None else "",
     }
     backend = create_backend(conn.driver, step, conn.endpoint, conn.model, AGENT_STALE_AFTER_S)
     if not backend.health():
         raise RuntimeError(backend.diagnose() or t("connection_check.backend_unhealthy", backend=conn.driver))
     verified = getattr(backend, "health_verified", lambda: True)()
+    if unused:
+        subject = claude_connection_subject(conn.name)
+        return _Outcome(
+            t("connections.claude_code_secret_unused", subject=subject, release=config.NEXT_DEFAULTS_RELEASE),
+            verified=False,
+        )
     secret_unchecked = isinstance(backend, OneShotCliBackend) and bool(conn.secret.strip())
     if secret_unchecked and not verified:
         return _Outcome(t("connection_check.backend_unverified_secret", backend=conn.driver), verified=False)
@@ -165,7 +173,7 @@ def check_connection(conn: Connection) -> CheckResult:
     try:
         if conn.secret_unreadable:
             raise RuntimeError(t("connections.connection_secret_cannot_be_decrypted", v1=conn.name))
-        conn.validate()
+        conn.validate(require_auth_mode=False)
         outcome = _check_agent(conn) if conn.kind is ConnectionKind.AGENT else _check_llm(conn)
         detail, ok, verified = outcome.detail, True, outcome.verified
     except Exception as e:  # noqa: BLE001 - every failure of a driver is a test result
