@@ -75,6 +75,7 @@ from ..hosting import Provider, get_provider
 from ..hosting.base import HostingNotSupported, HostingRefused, Issue
 from ..i18n import t
 from ..runmodel import FailureKind, register_created_issues
+from .issue_lookup import IssueLookup
 from .pr import normalize_labels, parse_labels
 
 ACTIONS = ("create", "create_from_file", "edit", "label", "close", "list", "block")
@@ -382,16 +383,17 @@ def _marked_body(body: str, parent: str, entry_index: int) -> str:
 def _find_existing(repo: str, parent: int, provider: Provider) -> dict[int, Issue]:
     """Issues already created for this parent from a file, keyed by entry index."""
     found: dict[int, Issue] = {}
-    for page in range(1, _MARKER_LIST_MAX_PAGES + 1):
-        items = provider.list_issues(repo, state="all", sort="updated", direction="desc", page=page, per_page=_PER_PAGE)
-        for item in items:
-            if item.is_pr:
-                continue
-            for match in _MARKER_RE.finditer(item.body or ""):
-                if int(match.group(1)) == parent:
-                    found.setdefault(int(match.group(2)), item)
-        if len(items) < _PER_PAGE:
-            break
+    candidates = IssueLookup(
+        provider,
+        repo,
+        state="all",
+        per_page=_PER_PAGE,
+        max_pages=_MARKER_LIST_MAX_PAGES,
+    )
+    for item in candidates:
+        for match in _MARKER_RE.finditer(item.body or ""):
+            if int(match.group(1)) == parent:
+                found.setdefault(int(match.group(2)), item)
     return found
 
 
