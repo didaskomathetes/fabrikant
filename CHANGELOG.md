@@ -6,6 +6,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
+
 ### Breaking changes
 
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM

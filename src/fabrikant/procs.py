@@ -67,6 +67,31 @@ def kill_all() -> int:
 _CANCEL_POLL_S = 0.2
 
 
+class IdleTimeoutExpired(subprocess.TimeoutExpired):
+    """A shell execution ended by its ``stale_after`` idle rule (issue #675)."""
+
+    timeout_reason = "idle"
+    progress_sample: dict[str, object] | None = None
+
+
+def _timeout_expired(argv, timeout, reason: str, *, output=None, stderr=None) -> subprocess.TimeoutExpired:
+    exc = subprocess.TimeoutExpired(argv, timeout, output=output, stderr=stderr)
+    exc.timeout_reason = reason  # type: ignore[attr-defined]
+    return exc
+
+
+def terminate_group(proc: subprocess.Popen, grace: float) -> None:
+    """SIGTERM the process group, wait up to ``grace`` seconds, then SIGKILL it."""
+    with contextlib.suppress(OSError):
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    deadline = time.monotonic() + max(0.0, grace)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            break
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    kill_group(proc)
+
+
 @overload
 def run_group(
     argv: Sequence[str],
@@ -74,6 +99,7 @@ def run_group(
     timeout: float,
     cancel: Callable[[], bool] | None = None,
     text: Literal[True] = True,
+    stale_grace: float = 5.0,
     **kwargs,
 ) -> subprocess.CompletedProcess[str]: ...
 
@@ -85,6 +111,7 @@ def run_group(
     timeout: float,
     cancel: Callable[[], bool] | None = None,
     text: Literal[False],
+    stale_grace: float = 5.0,
     **kwargs,
 ) -> subprocess.CompletedProcess[bytes]: ...
 
@@ -96,6 +123,7 @@ def run_group(
     cancel: Callable[[], bool] | None = None,
     text: bool = True,
     activity=None,
+    stale_grace: float = 5.0,
     **kwargs,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     """Like `subprocess.run(argv, capture_output=True, text=text, timeout=timeout)`, but in
@@ -122,7 +150,7 @@ def run_group(
         try:
             if activity is not None:
                 activity.started(proc.pid)
-                out, err = _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text)
+                out, err = _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text, stale_grace)
             else:
                 out, err = _run_with_communicate(proc, deadline, cancel)
         except BaseException as exc:
@@ -150,7 +178,7 @@ def _run_with_communicate(proc: subprocess.Popen, deadline: float | None, cancel
             if cancel is not None and cancel():
                 raise RunCanceled() from exc
             if deadline is not None and time.monotonic() >= deadline:
-                raise
+                raise _timeout_expired(proc.args, None, "deadline", output=exc.output, stderr=exc.stderr) from exc
 
 
 def _collect_failed(proc: subprocess.Popen, exc: BaseException) -> None:
@@ -172,7 +200,7 @@ _PUMP_POLL_S = 0.05
 _READER_JOIN_S = 0.5
 
 
-def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text):
+def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text, stale_grace=5.0):
     """Stream the pipes while the process runs, feeding ``activity`` and preserving partial output."""
     chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
     stop_readers = threading.Event()
@@ -192,10 +220,12 @@ def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text):
         # waits for background children that inherited the pipes, like communicate().
         while any(reader.is_alive() for reader in readers):
             _check_cancel_or_deadline(argv, timeout, deadline, cancel)
+            _check_stale(proc, argv, timeout, activity, stale_grace)
             for reader in readers:
                 reader.join(timeout=_PUMP_POLL_S)
         while proc.poll() is None:
             _check_cancel_or_deadline(argv, timeout, deadline, cancel)
+            _check_stale(proc, argv, timeout, activity, stale_grace)
             time.sleep(_PUMP_POLL_S)
     except BaseException as exc:
         kill_group(proc)
@@ -210,7 +240,20 @@ def _check_cancel_or_deadline(argv, timeout, deadline: float | None, cancel) -> 
     if cancel is not None and cancel():
         raise RunCanceled()
     if deadline is not None and time.monotonic() >= deadline:
-        raise subprocess.TimeoutExpired(argv, timeout)
+        raise _timeout_expired(argv, timeout, "deadline")
+
+
+def _check_stale(proc, argv, timeout, activity, stale_grace: float) -> None:
+    """End the process group when the activity sampler reports an idle timeout (issue #675)."""
+    due = getattr(activity, "stale_due", None)
+    if not callable(due) or not due():
+        return
+    sample = getattr(activity, "last_sample", None)
+    sample = sample() if callable(sample) else None
+    terminate_group(proc, stale_grace)
+    exc = IdleTimeoutExpired(argv, timeout)
+    exc.progress_sample = cast("dict[str, object] | None", sample)
+    raise exc
 
 
 def _pump_stream(stream, key: str, chunks: dict[str, list[bytes]], activity, stop_readers: threading.Event) -> None:

@@ -555,6 +555,9 @@ class StepProgressSampler:
         cpu_source: CpuSource | None = None,
         report_source: ReportLogSource | None = None,
         report_log: ReportLogSource | None = None,
+        stale_after: float | None = None,
+        idle_cpu_threshold: float = 0.0,
+        on_cpu_unknown: Callable[[], None] | None = None,
     ):
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("step progress interval must be a finite number > 0")
@@ -573,6 +576,12 @@ class StepProgressSampler:
         self._last_output_at: float | None = None
         self._last_cpu: float | None = None
         self._last_cpu_at: float | None = None
+        self._stale_after = stale_after
+        self._idle_cpu_threshold = idle_cpu_threshold
+        self._on_cpu_unknown = on_cpu_unknown
+        self._cpu_unknown_reported = False
+        self._last_active_at = self._clock()
+        self._last_sample: dict[str, Any] | None = None
 
     def set_cpu_source(self, source: CpuSource | None) -> None:
         """Use ``source`` for CPU samples (the runner selects host process tree or cgroup)."""
@@ -602,6 +611,7 @@ class StepProgressSampler:
             else:
                 self._stdout_bytes += nbytes
             self._last_output_at = now
+            self._last_active_at = now
 
     def _snapshot(self) -> tuple[int, int, float | None, float | None, float | None]:
         with self._lock:
@@ -641,13 +651,53 @@ class StepProgressSampler:
             "cpu_known": cpu is not None,
         }
         attributes.update(self._report_attributes())
+        self._update_idle_state(now, attributes)
         # Check and emit under the lock shared with stop(): a sample whose CPU read outlived
         # stop()'s join must not emit after the step has ended.
         with self._emit_lock:
+            self._last_sample = dict(attributes)
             if self._stop.is_set():
                 return attributes
             self._emit_safely(attributes)
         return attributes
+
+    def _update_idle_state(self, now: float, attributes: dict[str, Any]) -> None:
+        """Track the idle window: silent output and CPU rate at/below threshold continuously."""
+        if self._stale_after is None:
+            return
+        cpu_known = bool(attributes.get("cpu_known"))
+        if not cpu_known:
+            report = False
+            with self._lock:
+                if not self._cpu_unknown_reported:
+                    self._cpu_unknown_reported = True
+                    report = True
+            if report and self._on_cpu_unknown is not None:
+                self._on_cpu_unknown()
+            return
+        rate = attributes.get("cpu_rate")
+        if rate is not None and rate > self._idle_cpu_threshold:
+            with self._lock:
+                self._last_active_at = now
+
+    def stale_due(self, now: float | None = None) -> bool:
+        """Whether the step has been output-silent and CPU-idle for at least ``stale_after`` seconds."""
+        if self._stale_after is None:
+            return False
+        current = self._clock() if now is None else now
+        with self._lock:
+            sample = self._last_sample
+            if sample is None or not sample.get("cpu_known"):
+                return False
+            age = sample.get("last_output_age_s")
+            if age is not None and age < self._stale_after:
+                return False
+            return current - self._last_active_at >= self._stale_after
+
+    def last_sample(self) -> dict[str, Any] | None:
+        """The most recent progress sample (including running test nodeids), if any."""
+        with self._emit_lock:
+            return dict(self._last_sample) if self._last_sample is not None else None
 
     def _emit_safely(self, attributes: dict[str, Any]) -> None:
         try:
@@ -675,6 +725,7 @@ class StepProgressSampler:
         }
         final.update(self._report_attributes())
         with self._emit_lock:
+            self._last_sample = dict(final)
             self._emit_safely(final)
 
     def _report_attributes(self) -> dict[str, Any]:

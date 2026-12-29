@@ -33,6 +33,8 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LOG_FORMAT` | `json` | Format of the process log on stderr: `json` (one event per line) or `text` |
 | `FABRIKANT_KILL_SWITCH` | `off` | Orchestrator kill-switch on the error rate of the alert tail: `off`, `pause` (new runs held back until it re-arms) or `stop` (held back until restart) |
 | `FABRIKANT_STEP_PROGRESS_INTERVAL` | `0` | Seconds between shell-step progress samples (output activity bytes/age and CPU rate, issue #673); `0` disables sampling |
+| `FABRIKANT_STEP_IDLE_CPU_THRESHOLD` | `0.05` | CPU-seconds per wall second at or below which a shell step with `stale_after` counts as near idle (issue #675) |
+| `FABRIKANT_STEP_IDLE_GRACE` | `5` | Seconds between SIGTERM and SIGKILL when a shell step's `stale_after` idle rule ends it (issue #675) |
 | `FABRIKANT_TRIGGERS` | `active` | Server-wide trigger switch: `active` or `paused` (no trigger fires or polls and queued trigger runs are discarded; manual runs stay allowed) — useful for migrations and restores next to another instance |
 
 ### Server, authentication and API

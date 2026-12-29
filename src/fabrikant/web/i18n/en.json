@@ -640,5 +640,7 @@
   "flow.externalTitle": "{item} from outside",
   "detail.viewMode": "View",
   "flow.allLoops": "all loops",
-  "flow.overview": "Back to the overview of all loops"
+  "flow.overview": "Back to the overview of all loops",
+  "run.timeoutReason.deadline": "deadline",
+  "run.timeoutReason.idle": "idle (stalled)"
 }

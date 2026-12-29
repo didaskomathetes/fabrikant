@@ -14,7 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..i18n import t
 
@@ -96,6 +96,13 @@ class MemoryStatus(StrEnum):
     ACTIVE = "active"
     SUPERSEDED = "superseded"
     EXPIRED = "expired"
+
+
+class TimeoutReason(StrEnum):
+    """Why a step timed out (#675): its deadline was reached or the idle rule ended it."""
+
+    DEADLINE = "deadline"
+    IDLE = "idle"
 
 
 class FailureKind(StrEnum):
@@ -266,6 +273,8 @@ class Step:
     review: ReviewResult | None = None
     verify: tuple[VerifyCheck, ...] = ()
     failure_kind: FailureKind | None = None  # set only on fail/timeout/error
+    timeout_reason: TimeoutReason | None = None  # only on timeout (#675)
+    progress: dict[str, Any] = field(default_factory=dict)  # last progress sample of an idle timeout (#675)
     retry_after: str = ""  # ISO timestamp (UTC), only for transient
     retry_blocked: bool = False  # known class but automatic retries are explicitly blocked
     verdict: str = ""  # domain result of the step (e.g. audit `fail`), independent of the step status

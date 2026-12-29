@@ -312,6 +312,37 @@ KILL_SWITCH_ENV = "FABRIKANT_KILL_SWITCH"
 # Shell-step progress sampling (fabrikant.step_progress, #673): seconds between samples; 0 = disabled (default).
 STEP_PROGRESS_INTERVAL_ENV = "FABRIKANT_STEP_PROGRESS_INTERVAL"
 DEFAULT_STEP_PROGRESS_INTERVAL_S = 0.0
+# Shell-step idle timeout (fabrikant.step_progress, #675): CPU rate at or below this many CPU-seconds per
+# wall second counts as near idle; the SIGTERM grace period before the process group is killed.
+STEP_IDLE_CPU_THRESHOLD_ENV = "FABRIKANT_STEP_IDLE_CPU_THRESHOLD"
+DEFAULT_STEP_IDLE_CPU_THRESHOLD = 0.05
+STEP_IDLE_GRACE_ENV = "FABRIKANT_STEP_IDLE_GRACE"
+DEFAULT_STEP_IDLE_GRACE_S = 5.0
+
+
+def _configured_nonnegative_float(env: str, default: float, *, environ: Mapping[str, str] | None = None) -> float:
+    """Parse an optional finite non-negative configuration float, warning and falling back on invalid values."""
+    raw = (os.environ if environ is None else environ).get(env, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        _logger.warning("%s", t("config.number_invalid", env=env, value=raw))
+        return default
+    return value
+
+
+def configured_step_idle_cpu_threshold(environ: Mapping[str, str] | None = None) -> float:
+    """CPU rate (CPU-seconds per wall second) at or below which a shell step counts as near idle (#675)."""
+    return _configured_nonnegative_float(STEP_IDLE_CPU_THRESHOLD_ENV, DEFAULT_STEP_IDLE_CPU_THRESHOLD, environ=environ)
+
+
+def configured_step_idle_grace(environ: Mapping[str, str] | None = None) -> float:
+    """Seconds between SIGTERM and SIGKILL when a shell step is ended by its idle rule (#675)."""
+    return _configured_nonnegative_float(STEP_IDLE_GRACE_ENV, DEFAULT_STEP_IDLE_GRACE_S, environ=environ)
 
 
 def configured_step_progress_interval(environ: Mapping[str, str] | None = None) -> float:
@@ -668,6 +699,18 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "Seconds between shell-step progress samples (output activity bytes/age and CPU rate, issue #673); "
         "`0` disables sampling",
         "`0`",
+    ),
+    EnvVar(
+        "FABRIKANT_STEP_IDLE_CPU_THRESHOLD",
+        _G,
+        "CPU-seconds per wall second at or below which a shell step with `stale_after` counts as near idle (issue #675)",
+        "`0.05`",
+    ),
+    EnvVar(
+        "FABRIKANT_STEP_IDLE_GRACE",
+        _G,
+        "Seconds between SIGTERM and SIGKILL when a shell step's `stale_after` idle rule ends it (issue #675)",
+        "`5`",
     ),
     EnvVar(
         "FABRIKANT_TRIGGERS",

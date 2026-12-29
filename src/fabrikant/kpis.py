@@ -368,8 +368,23 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
             attempts[akey] = attempts.get(akey, 0) + 1
             tokens[(*akey, "in")] = tokens.get((*akey, "in"), 0) + step.usage.prompt_tokens
             tokens[(*akey, "out")] = tokens.get((*akey, "out"), 0) + step.usage.completion_tokens
+    timeouts: dict[tuple[str, str, str, str], int] = {}
+    for run in runs:
+        for step in run.steps:
+            if step.type != "shell" or step.status is not StepStatus.TIMEOUT:
+                continue
+            reason = step.timeout_reason.value if step.timeout_reason is not None else "deadline"
+            tkey = (run.project, run.loop, step.name, reason)
+            timeouts[tkey] = timeouts.get(tkey, 0) + 1
     return [
         hist.render(),
+        metrics.render_samples(
+            "fabrikant_shell_step_timeouts_total",
+            "Shell-step timeouts by reason (deadline or idle)",
+            "counter",
+            ["project", "loop", "step", "reason"],
+            sorted(timeouts.items()),
+        ),
         metrics.render_samples(
             "fabrikant_agent_sessions_total",
             "Stored agent steps (sessions) by result",

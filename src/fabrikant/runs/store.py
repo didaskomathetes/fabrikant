@@ -74,6 +74,7 @@ from .model import (
     RunStatus,
     Step,
     StepStatus,
+    TimeoutReason,
     Usage,
     VerifyCheck,
 )
@@ -239,6 +240,14 @@ def _failure_kind(d: Mapping[str, Any], failed: bool) -> FailureKind | None:
     return parse_kind(d.get("failure_kind")) if failed else None
 
 
+def _timeout_reason(d: Mapping[str, Any]) -> TimeoutReason | None:
+    """Valid ``timeout_reason`` or ``None`` (records without the field stay valid)."""
+    try:
+        return TimeoutReason(d.get("timeout_reason"))
+    except ValueError:
+        return None
+
+
 def _total_usage(base: Usage | None, extras: Sequence[Step]) -> Usage | None:
     """Usage of a step including its extra visible executions, each counted once.
 
@@ -284,6 +293,8 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
             for c in _dicts(d.get("verify"))
         ),
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
+        timeout_reason=_timeout_reason(d),
+        progress=dict(d["progress"]) if isinstance(d.get("progress"), dict) else {},
         retry_after=_text(d.get("retry_after")),
         retry_blocked=d.get("retry_blocked") is True,
         verdict=_text(d.get("verdict")),

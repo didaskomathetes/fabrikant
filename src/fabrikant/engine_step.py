@@ -208,6 +208,12 @@ def _step_fail(rn: Any, step: dict, step_record: dict, res: dict, dur: float) ->
         rn.emit("  " + "\n  ".join(failure_excerpt(out).render().splitlines()))
 
 
+def timeout_reason_of(exc: subprocess.TimeoutExpired) -> str:
+    """``deadline`` for the normal timeout, ``idle`` for the ``stale_after`` rule (#675)."""
+    reason = getattr(exc, "timeout_reason", "deadline")
+    return reason if reason in ("deadline", "idle") else "deadline"
+
+
 def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpired, ctx: Mapping[str, object]) -> dict:
     """Failed step result of a step that hit its ``timeout`` (ADR 0101, proposed).
 
@@ -215,7 +221,24 @@ def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpir
     a timeout does not invent a class of its own. The output read before the kill and the executed
     command go with it, redacted like a normal shell failure's output and command: a gate-fix round
     (ADR 0097) needs both for its prompt."""
-    summary = _t("engine.step_timeout", sname=sname, timeout=step.get("timeout", "?"))
+    if timeout_reason_of(exc) == "idle":
+        sample = getattr(exc, "progress_sample", None) or {}
+        running = sample.get("running_nodeids") or []
+        if running:
+            summary = _t(
+                "engine.step_idle_timeout_tests",
+                sname=sname,
+                stale_after=step.get("stale_after", "?"),
+                tests=", ".join(str(n) for n in running),
+            )
+        else:
+            summary = _t(
+                "engine.step_idle_timeout",
+                sname=sname,
+                stale_after=step.get("stale_after", "?"),
+            )
+    else:
+        summary = _t("engine.step_timeout", sname=sname, timeout=step.get("timeout", "?"))
     eng = _eng()
     partial = eng._as_text(exc.output).rstrip()
     stderr = eng._as_text(exc.stderr).strip()
@@ -265,6 +288,7 @@ def _step_canceled(
     step_record.pop("failure_kind", None)
     step_record.pop("retry_after", None)
     step_record.pop("retry_blocked", None)
+    step_record.pop("timeout_reason", None)
     if partial:
         step_record["output"] = cap_output(partial)
         rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
@@ -383,13 +407,18 @@ def _handle_step_timeout(
     eng = _eng()
     dur = round(time.time() - t0, 2)
     res = eng._timeout_failure_result(step, sname, exc, rn.ctx)
+    reason = timeout_reason_of(exc)
     step_record.update(
         status="timeout",
         duration_s=dur,
         summary=res["summary"],
         output=res["output"],
+        timeout_reason=reason,
         **Failure(parse_kind(step.get("failure_kind"))).fields(),
     )
+    sample = getattr(exc, "progress_sample", None)
+    if sample:
+        step_record["progress"] = sample
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="timeout", duration_s=dur)
     rn.emit(res["summary"], Level.WARNING)
     # An `outcome` gate that opts into `fix_round` gets its fix rounds like any other outcome
@@ -689,4 +718,5 @@ __all__ = [
     "_stored_base_record",
     "_timeout_failure_result",
     "_with_connection",
+    "timeout_reason_of",
 ]
