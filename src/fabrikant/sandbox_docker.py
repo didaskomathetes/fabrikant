@@ -30,12 +30,12 @@ import contextlib
 import os
 import subprocess
 from collections.abc import Mapping
-from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from typing import TYPE_CHECKING
 
 from .i18n import t
+from .quantities import cpu_cores
 from .sandbox_config import (
     DOCKER_GH_DIR,
     IN_BUNDLE,
@@ -72,9 +72,8 @@ def _runtime() -> SandboxRuntime:
 
 def _docker_cpus(cpus: str) -> str:
     """Docker ``--cpus`` value: ``500m`` is Kubernetes syntax and rejected by Docker, so convert it to cores."""
-    if cpus.endswith("m"):
-        return str(Decimal(cpus[:-1]) / Decimal(1000))
-    return cpus
+    cores = cpu_cores(cpus) if cpus.endswith("m") else None
+    return cpus if cores is None else f"{cores:f}"
 
 
 def render_docker_cmd(

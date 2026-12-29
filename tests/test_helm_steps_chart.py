@@ -164,6 +164,11 @@ def test_optional_limit_range_caps_the_namespace(needs_helm):
     assert limit_range["spec"]["limits"] == [{"type": "Container", "max": {"cpu": "2", "memory": "4Gi"}}]
 
 
+def test_a_limit_range_without_any_maximum_is_refused(needs_helm, tmp_path):
+    result = _render_raw({"limitRange": {"enabled": True, "max": {"cpu": "", "memory": ""}}}, tmp_path)
+    assert result.returncode != 0 and "limitRange.max.cpu or limitRange.max.memory" in result.stderr
+
+
 def test_image_digest_wins_over_the_tag(needs_helm):
     objects = _render("--set", "image.digest=sha256:abc", "--set", "image.tag=x")
     pod = _by_name(objects, "Pod")["steps-fabrikant-steps-netcheck"]["spec"]

@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import re
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -45,6 +44,7 @@ from ..hosting import HostingConfigError, registered_providers, repo_host
 from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
 from ..hosting.select import HOSTING_KEY, resolve_kind
 from ..i18n import t as _t
+from ..quantities import cpu_cores, memory_bytes
 from ..runs import LOCK_KEY_SEP
 from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
     RESTART_ON_LOST_SANDBOX_KEY,
@@ -936,38 +936,26 @@ def _validate_spec_hosting(spec: dict) -> list[str]:
     return []
 
 
-_MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])([ib])?)?", re.IGNORECASE)
-_CPU_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(m?)")
-
-
 def _memory_bytes(size: str) -> Decimal | None:
-    """A memory quantity in bytes; None: another format.
-
-    Binary forms are 1024-based: ``*i`` suffixes (``4Gi``) and Docker-style lowercase bare suffixes
-    (``4g``, what :func:`fabrikant.k8s.manifests.quantity` rewrites to ``4Gi``). A bare uppercase
-    suffix (``500M``, ``2G``) is Kubernetes decimal SI, 1000-based — the two must not be conflated,
-    or a decimal request would be compared as if it were larger than it is."""
-    m = _MEMORY_RE.fullmatch(size)
-    if not m:
-        return None
-    value, suffix, marker = Decimal(m[1]), m[2], m[3]
-    if suffix is None:
-        return value
-    power = " kmgt".index(suffix.lower())
-    base = 1000 if marker is None and suffix.isupper() else 1024
-    return value * base**power
+    """A memory quantity in bytes; None: another format (:func:`fabrikant.quantities.memory_bytes`)."""
+    return memory_bytes(size)
 
 
 def _cpu_cores(cpus: str) -> Decimal | None:
-    """A CPU quantity (``2``, ``0.5``, ``500m``) in cores; None: another format."""
-    m = _CPU_RE.fullmatch(cpus)
-    return Decimal(m[1]) / (1000 if m[2] else 1) if m else None
+    """A CPU quantity in cores; None: another format (:func:`fabrikant.quantities.cpu_cores`)."""
+    return cpu_cores(cpus)
 
 
 def _sandbox_memory_warnings(spec: dict) -> list[str]:
-    """A memory limit below the ``/work`` tmpfs size: it works until the work tree outgrows the limit."""
-    memory = sandbox.SandboxOverrides.from_spec(spec).memory
-    work_size = sandbox.SandboxConfig.from_env().work_size
+    """A memory limit below the ``/work`` tmpfs size: it works until the work tree outgrows the limit.
+
+    Only for the Docker runtime: on Kubernetes ``/work`` is on disk. This runs for every loaded project, also a
+    broken one, so it reads only its own two values and never raises."""
+    block = spec.get(sandbox.SANDBOX_SPEC_KEY)
+    memory = str(block.get("memory") or "") if isinstance(block, dict) else ""
+    if not memory or configured_runtime() == KUBERNETES_RUNTIME:
+        return []
+    work_size = os.environ.get(sandbox.WORK_SIZE_VAR) or sandbox.DEFAULT_WORK_SIZE
     limit_bytes, work_bytes = _memory_bytes(memory), _memory_bytes(work_size)
     if limit_bytes is None or work_bytes is None or limit_bytes >= work_bytes:
         return []

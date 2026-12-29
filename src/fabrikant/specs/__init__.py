@@ -17,13 +17,7 @@ import types
 from typing import Any
 
 from .core import (
-    _CPU_RE as _CPU_RE,
-)
-from .core import (
     _IMAGE_STEP_TYPES as _IMAGE_STEP_TYPES,
-)
-from .core import (
-    _MEMORY_RE as _MEMORY_RE,
 )
 from .core import (
     _STEP_PUSH_GATE_KEYS as _STEP_PUSH_GATE_KEYS,

@@ -12,7 +12,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from fabrikant import sandbox, specs
+from fabrikant import quantities, sandbox, specs
 from fabrikant.hosting import spec_context
 
 _SCHEMA = json.loads((Path(sandbox.__file__).parent / "fabrikant-spec.schema.json").read_text(encoding="utf-8"))
@@ -291,6 +291,31 @@ def test_memory_below_the_work_tmpfs_is_a_warning(monkeypatch, tmp_path, memory,
     assert [f"'{memory}'" in w and "/work" in w for w in specs.identity_warnings(spec)] == [True] * warned
     with spec_context(spec):
         assert sandbox.SandboxConfig.for_run().memory == memory
+
+
+def test_no_memory_warning_on_kubernetes(monkeypatch, tmp_path):
+    """There ``/work`` is on disk and does not count against the limit."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    assert not [w for w in specs.identity_warnings(_spec_with_sandbox({"memory": "1g"}, tmp_path)) if "/work" in w]
+
+
+@pytest.mark.parametrize("block", [None, {"memory": "8g"}, {"memory": "lots"}, "junk"])
+def test_warnings_survive_a_bad_sandbox_environment(monkeypatch, tmp_path, block):
+    """They run for all projects on load: one unrelated bad value must not break every project."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX_PIDS_LIMIT", "lots")
+    spec = _spec_with_sandbox({}, tmp_path)
+    spec["sandbox"] = block
+    assert not [w for w in specs.identity_warnings(spec) if "/work" in w]
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [("4g", 4 * 1024**3), ("2GB", 2 * 1024**3), ("1 GiB", 1024**3), (".5g", 1024**3 // 2), ("500M", 500 * 1000**2)]
+    + [("1e9", 10**9), ("1024b", 1024), ("7", 7), ("lots", None), ("", None)],
+)
+def test_memory_and_kubernetes_quantities_agree(size, expected):
+    assert quantities.memory_bytes(size) == expected
+    assert quantities.memory_bytes(quantities.kubernetes_memory(size)) == expected
 
 
 def test_a_limit_override_leaves_the_requests_alone():

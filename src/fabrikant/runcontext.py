@@ -16,7 +16,7 @@ from contextvars import ContextVar
 # NOTE: ContextVars are per-thread. ``engine.run_loop`` binds it inside the worker thread that executes
 # the run, so steps see it; any code that hands step work to *another* thread must propagate it
 # (``contextvars.copy_context().run``) or pass ``spec=`` explicitly.
-_spec: ContextVar[dict | None] = ContextVar("fabrikant_hosting_spec", default=None)
+_spec: ContextVar[dict | None] = ContextVar("fabrikant_run_spec", default=None)
 
 
 @contextmanager

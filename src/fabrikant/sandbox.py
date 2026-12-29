@@ -33,7 +33,6 @@ from .gitops.env import hardened_git_env
 from .i18n import t
 from .sandbox_config import (
     _CONTAINER_PREFIX,
-    _CPU_LIMIT_RE,
     _ENTRYPOINT_GIT,
     _FORBIDDEN_MODES,
     _FORCE_ADD,
@@ -43,7 +42,6 @@ from .sandbox_config import (
     _GIT_QUIET_CONFIG,
     _IMAGE_NAME_NOT_CONFIGURED,
     _LIST_CARRY,
-    _MEMORY_LIMIT_RE,
     _REF_PREFIX,
     _REMOTE_REFS,
     _SLUG_RE,
@@ -249,7 +247,6 @@ __all__ = [
     "WORK_DIR",
     "WORK_SIZE_VAR",
     "_CONTAINER_PREFIX",
-    "_CPU_LIMIT_RE",
     "_DOCKER_CLI_ENV_NAMES",
     "_DOCKER_CLI_ENV_PREFIXES",
     "_ENTRYPOINT_GIT",
@@ -264,7 +261,6 @@ __all__ = [
     "_IDENT_DATE_RE",
     "_IDENT_KINDS",
     "_LIST_CARRY",
-    "_MEMORY_LIMIT_RE",
     "_MERGE_STATE_FILES",
     "_REF_PREFIX",
     "_REMOTE_REFS",

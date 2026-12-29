@@ -152,6 +152,10 @@ A spec's `sandbox:` block sets the resources of all its isolated steps:
 | `memory`, `cpus` | `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS` | limits |
 | `memory_request`, `cpu_request` | `128Mi`, `100m` | Kubernetes requests: what the scheduler reserves on a node (the Docker runtime ignores them) |
 
+Sizes are written as Docker or Kubernetes write them: `memory` as `8g`, `1.5g`, `512m` or `2Gi`, `cpus` as `2`, `0.5` or
+`500m`. Any other value is a spec error. With the Docker runtime `/work` is a tmpfs that counts against the memory limit,
+so `fabrikant validate` warns about a `memory` below `FABRIKANT_SANDBOX_WORK_SIZE`.
+
 With the small default requests, a node that already runs several agents still looks almost empty to the scheduler.
 Requests close to the real use make it count them. A request must not exceed its limit; validation rejects that. A
 pod whose request fits on no node stays pending and fails after `FABRIKANT_K8S_STARTUP_TIMEOUT`.

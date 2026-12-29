@@ -35,6 +35,7 @@ from typing import Any
 from . import config, egress
 from .config import HARNESS_DIR, HARNESS_LOCAL_FILE
 from .i18n import t
+from .quantities import cpu_cores, memory_bytes
 from .runcontext import current_spec
 
 
@@ -199,12 +200,6 @@ SANDBOX_ENV_OVERRIDES: dict[str, str] = {
 }
 
 _TRUTHY = ("1", "true", "yes", "on")
-
-# Resource limit formats, as in the schema: whatever Docker or Kubernetes accepts, so only values no runtime can use fail.
-_MEMORY_LIMIT_RE = re.compile(
-    r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][0-9]+| ?(?:[kKmMgGtTpPeE](?:[iI]?[bB]?)|[bB]))?", re.ASCII
-)
-_CPU_LIMIT_RE = re.compile(r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)m?", re.ASCII)
 
 
 class SandboxError(RuntimeError):
@@ -524,9 +519,9 @@ class SandboxOverrides:
             return cls()
         memory = str(raw.get("memory") or "").strip()
         cpus = str(raw.get("cpus") or "").strip()
-        if memory and not _MEMORY_LIMIT_RE.fullmatch(memory):
+        if memory and memory_bytes(memory) is None:
             raise ValueError(t("sandbox.invalid_resource_limit", key="memory", value=memory))
-        if cpus and not _CPU_LIMIT_RE.fullmatch(cpus):
+        if cpus and cpu_cores(cpus) is None:
             raise ValueError(t("sandbox.invalid_resource_limit", key="cpus", value=cpus))
         return cls(
             image=str(raw.get("image") or "").strip(),

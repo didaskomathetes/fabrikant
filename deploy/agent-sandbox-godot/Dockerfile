@@ -60,7 +60,7 @@ RUN apt-get update \
 RUN set -eu; \
     case "${TARGETARCH:-amd64}" in \
         amd64) arch=x86_64; sha="${GODOT_ZIP_SHA256}" ;; \
-        arm64) arch=arm64; sha="${GODOT_ARM64_ZIP_SHA256:-${GODOT_ZIP_SHA256}}"; \
+        arm64) arch=arm64; sha="${GODOT_ARM64_ZIP_SHA256}"; \
             [ -n "${GODOT_ARM64_ZIP_SHA256}" ] || { echo "set GODOT_ARM64_ZIP_SHA256 for arm64" >&2; exit 1; } ;; \
         *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \

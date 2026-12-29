@@ -69,7 +69,8 @@ while [ ! -e "/tmp/.X11-unix/X$DISPLAY_NUM" ] && [ "$i" -lt 50 ]; do i=$((i + 1)
 [ -e "/tmp/.X11-unix/X$DISPLAY_NUM" ] || fail "Xvfb did not create its display socket (see $RUN_DIR/xvfb.log)"
 
 # 2) godot-ai HTTP MCP server — binds :HTTP_PORT (streamable HTTP) + :WS_PORT (editor WS).
-"$GODOT_PY" -m godot_ai --transport streamable-http --host 127.0.0.1 --port "$HTTP_PORT" --ws-port "$WS_PORT" \
+#    It has no option for the host; FastMCP reads it from the environment.
+FASTMCP_HOST=127.0.0.1 "$GODOT_PY" -m godot_ai --transport streamable-http --port "$HTTP_PORT" --ws-port "$WS_PORT" \
     >"$RUN_DIR/server.log" 2>&1 &
 SERVER_PID=$!
 i=0
@@ -102,7 +103,7 @@ while [ "$i" -lt $((EDITOR_LIVENESS * 2)) ]; do
         tail -20 "$RUN_DIR/editor.log" >&2 || true
         fail "Godot editor exited early (see $RUN_DIR/editor.log)"
     fi
-    grep -qiE 'MCP (server )?(ready|connected|listening|started)' "$RUN_DIR/editor.log" 2>/dev/null && break
+    grep -qF 'MCP | authenticated with server' "$RUN_DIR/editor.log" 2>/dev/null && break
     i=$((i + 1))
     sleep 0.5
 done
