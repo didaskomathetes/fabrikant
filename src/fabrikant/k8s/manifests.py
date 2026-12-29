@@ -32,7 +32,7 @@ from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
 from ..i18n import t
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
-from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label
+from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label, step_label
 from .settings import (
     RUN_JOB_IMAGE_VAR,
     K8sSettings,
@@ -51,6 +51,7 @@ LABEL_INSTALLATION = f"{PREFIX}installation"
 LABEL_COMPONENT = f"{PREFIX}component"  # selected by the NetworkPolicies of the chart
 LABEL_SESSION = f"{PREFIX}session"
 LABEL_RUN_ID = f"{PREFIX}run-id"
+LABEL_STEP = f"{PREFIX}step"
 LABEL_RUN_DISPATCH = f"{PREFIX}run-dispatch"
 COMPONENT = "sandbox"
 #: Chat execution pods (ADR 0078 "Chat copilot"): their own NetworkPolicy, only the chat egress proxy.
@@ -157,13 +158,17 @@ def component(profile: str) -> str:
     return CHAT_COMPONENT if check_profile(profile) == sandbox.EGRESS_CHAT else COMPONENT
 
 
-def labels(settings: K8sSettings, session_id: str | None = None, profile: str = "", run_id: str = "") -> dict[str, str]:
+def labels(
+    settings: K8sSettings, session_id: str | None = None, profile: str = "", run_id: str = "", step_name: str = ""
+) -> dict[str, str]:
     """Labels of execution pods; with ``session_id`` those of one execution, with ``run_id`` the run's pods."""
     out = {LABEL_INSTALLATION: settings.installation, LABEL_COMPONENT: component(profile)}
     if session_id is not None:
         out[LABEL_SESSION] = session_label(session_id)
     if run_id:
         out[LABEL_RUN_ID] = run_label(run_id)
+    if step_name:
+        out[LABEL_STEP] = step_label(step_name)
     return out
 
 
@@ -492,7 +497,7 @@ def execution_pod(settings: K8sSettings, req: PodRequest) -> dict[str, Any]:
         "kind": "Pod",
         "metadata": {
             "name": pod_name(req.session_id),
-            "labels": labels(settings, req.session_id, req.profile, run_id=req.run_id),
+            "labels": labels(settings, req.session_id, req.profile, run_id=req.run_id, step_name=req.step_name),
         },
         "spec": spec,
     }

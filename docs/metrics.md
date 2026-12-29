@@ -67,6 +67,22 @@ so the orchestrator samples its shell steps, but the gauges live in the memory o
 `/api/metrics` renders the server process's registry, and `RunLogSink` only persists `log` events, so
 in this execution mode the live per-step gauges are not exposed by the server.
 
+## Step pod resource usage (preview, issue #681)
+
+Optional and off by default: with the steps chart's `metrics.enabled=true` and
+`FABRIKANT_K8S_POD_METRICS=true`, the Kubernetes runtime samples each step pod's CPU and memory from
+`pods.metrics.k8s.io` every 15 seconds and stores peak and average values next to `step_usage` (missing
+samples stay unknown, never zero). CPU seconds are an estimate: the first sample stands for one interval
+at most, so they are too low when the metrics API delivers its first values late. A step that ends before
+the first sample has no values. Fix rounds of a gate count towards the gate's step.
+
+The stored values are exported from `/api/metrics` and summarized in `/api/kpis`:
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_step_cpu_seconds` | gauge | `project`, `loop`, `step`, `step_type` | sampled CPU seconds of stored sandbox steps |
+| `fabrikant_step_memory_peak_bytes` | gauge | `project`, `loop`, `step`, `step_type` | highest sampled memory over the stored runs (a maximum, not a sum) |
+
 ## Fix rounds
 
 Derived from stored extra step records by their stable `kind` (ADR 0097, ADR 0039): one round per

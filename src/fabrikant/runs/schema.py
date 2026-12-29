@@ -54,6 +54,7 @@ from __future__ import annotations
 from enum import StrEnum
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Column,
@@ -230,12 +231,22 @@ def _usage_columns() -> list[Column]:
     ]
 
 
+_RESOURCE_COLUMNS = (
+    Column("cpu_seconds", Float),
+    Column("cpu_peak_cores", Float),
+    Column("memory_avg_bytes", Float),
+    Column("memory_peak_bytes", BigInteger),
+    Column("memory_samples", Integer),
+)
+
+
 step_usage = Table(
     "step_usage",
     metadata,
     Column("run_id", Text, primary_key=True),
     Column("step_idx", Integer, primary_key=True),
     *_usage_columns(),
+    *_RESOURCE_COLUMNS,
     _step_fk(),
 )
 

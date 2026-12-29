@@ -12,6 +12,7 @@ nothing until the stream pauses.
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import selectors
 import ssl
@@ -36,10 +37,13 @@ from ..i18n import t
 from .manifests import CONTAINER
 from .settings import K8sSettings
 
+log = logging.getLogger(__name__)
+
 UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 keeps base64 chunks joinable
 _STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the status summary
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
+METRICS_TIMEOUT_S = 5  # one usage sample; a hanging metrics API must not pile up
 API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
 DIAGNOSE_CONNECT_TIMEOUT_S = 5.0  # server start: fail before the startup probe gives up
 DIAGNOSE_READ_TIMEOUT_S = 5.0
@@ -54,6 +58,7 @@ STDERR_LIMIT = 64 * 1024  # what a helper exec (upload, read) may write to stder
 STATUS_LIMIT = 64 * 1024  # the exec status document
 HTTP_GONE = 410
 HTTP_NOT_FOUND = 404
+HTTP_FORBIDDEN = 403
 # Statuses of an API server that is (temporarily) not reachable; 0 = no HTTP response at all.
 UNAVAILABLE_STATUSES = frozenset({0, 502, 503, 504})
 _DATA_OPCODES = (ABNF.OPCODE_BINARY, ABNF.OPCODE_TEXT)
@@ -459,6 +464,7 @@ class Cluster:
     ) -> None:
         self._api = api
         self._batch_api = batch
+        self._metrics_denied = False  # the missing grant is reported once
         self.namespace = namespace
         self.endpoint = endpoint or _api_endpoint(api)
 
@@ -513,6 +519,31 @@ class Cluster:
         for name in names:
             self.delete_pod(name)
         return len(names)
+
+    def pod_metrics(self, name: str) -> dict[str, Any] | None:
+        """Current usage of pod ``name`` from ``pods.metrics.k8s.io`` (``None`` when unavailable/forbidden).
+
+        Not through :meth:`_mapped`: a failed sample is unknown usage, never an error of the step."""
+        api = client.CustomObjectsApi(self._api.api_client)
+        try:
+            data = api.get_namespaced_custom_object(
+                "metrics.k8s.io",
+                "v1beta1",
+                self.namespace,
+                "pods",
+                name,
+                _request_timeout=METRICS_TIMEOUT_S,
+            )
+        except ApiException as e:
+            if e.status == HTTP_FORBIDDEN and not self._metrics_denied:
+                self._metrics_denied = True
+                log.warning(t("k8s.cluster.pod_metrics_forbidden", namespace=self.namespace))
+            log.debug("no usage sample of pod %s: HTTP %s", name, e.status)
+            return None
+        except Exception:  # noqa: BLE001 - outage = unknown
+            log.debug("no usage sample of pod %s", name, exc_info=True)
+            return None
+        return dict(data) if isinstance(data, dict) else None
 
     def read_configmap(self, name: str) -> dict[str, str]:
         """The data of ConfigMap ``name`` (empty when it has none).

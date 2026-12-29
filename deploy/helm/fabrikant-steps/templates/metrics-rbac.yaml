@@ -1,0 +1,31 @@
+{{- if and .Values.metrics.enabled .Values.executor.serviceAccounts }}
+# Opt-in read grant for step-pod CPU/memory usage (issue #681, ADR 0088): get/list on pods.metrics.k8s.io
+# only, for the same account that creates the execution pods. Off by default.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "steps.fullname" . }}-metrics
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["metrics.k8s.io"]
+    resources: [pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "steps.fullname" . }}-metrics
+  labels:
+    {{- include "steps.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "steps.fullname" . }}-metrics
+subjects:
+  {{- range .Values.executor.serviceAccounts }}
+  - kind: ServiceAccount
+    name: {{ required "executor.serviceAccounts[].name is required" .name }}
+    namespace: {{ required "executor.serviceAccounts[].namespace is required" .namespace }}
+  {{- end }}
+{{- end }}

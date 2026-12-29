@@ -65,10 +65,21 @@ class KpiSummary(TypedDict):
     rounds_by_step: dict[str, int]
     round_duration_s: dict[str, float | int | None]
     round_duration_s_by_step: dict[str, dict[str, float | int | None]]
+    step_cpu_seconds: dict[str, float | int | None]
+    step_memory_peak_bytes: dict[str, float | int | None]
 
 
 def _rate(part: int, whole: int) -> float | None:
     return round(part / whole, RATE_DIGITS) if whole else None
+
+
+def _peak_stats(values: list[int]) -> dict[str, float | int | None]:
+    """Count/avg/max summary of peaks (a sum of peaks means nothing)."""
+    return {
+        "count": len(values),
+        "avg": round(sum(values) / len(values)) if values else None,
+        "max": max(values) if values else None,
+    }
 
 
 def _duration_stats(values: list[float]) -> dict[str, float | int | None]:
@@ -135,6 +146,8 @@ class KpiTotals:
     rounds_by_step: dict[str, int] = field(default_factory=dict)
     round_durations: list[float] = field(default_factory=list)
     round_durations_by_step: dict[str, list[float]] = field(default_factory=dict)
+    cpu_seconds: list[float] = field(default_factory=list)
+    memory_peak_bytes: list[int] = field(default_factory=list)
 
     def merge(self, other: KpiTotals) -> None:
         """Add another total."""
@@ -150,6 +163,8 @@ class KpiTotals:
         self.defects_escaped += other.defects_escaped
         self.rounds += other.rounds
         self.round_durations += other.round_durations
+        self.cpu_seconds += other.cpu_seconds
+        self.memory_peak_bytes += other.memory_peak_bytes
         for step, count in other.rounds_by_step.items():
             self.rounds_by_step[step] = self.rounds_by_step.get(step, 0) + count
         for step, durations in other.round_durations_by_step.items():
@@ -164,6 +179,12 @@ class KpiTotals:
         self.rounds_by_step[step.name] = self.rounds_by_step.get(step.name, 0) + rounds
         self.round_durations += durations
         self.round_durations_by_step.setdefault(step.name, []).extend(durations)
+
+    def add_run_resources(self, run: Run) -> None:
+        """Add the sampled CPU/memory usage of the run's steps (unknown values do not count)."""
+        used = [step.resources for step in run.steps if step.resources is not None]
+        self.cpu_seconds += [r.cpu_seconds for r in used if r.cpu_seconds is not None]
+        self.memory_peak_bytes += [r.memory_peak_bytes for r in used if r.memory_peak_bytes is not None]
 
     def add_run_rounds(self, run: Run) -> None:
         """Accumulate the fix rounds and round durations of every stored step of one run."""
@@ -226,6 +247,8 @@ class KpiTotals:
             "round_duration_s_by_step": {
                 step: _duration_stats(values) for step, values in sorted(self.round_durations_by_step.items())
             },
+            "step_cpu_seconds": _duration_stats(self.cpu_seconds),
+            "step_memory_peak_bytes": _peak_stats(self.memory_peak_bytes),
         }
 
 
@@ -249,6 +272,7 @@ def loop_kpis(runs: Iterable[Run]) -> KpiTotals:
             out.runtimes.append(runtime)
         out.cost.merge(run_cost(run).totals)
         out.add_run_rounds(run)
+        out.add_run_resources(run)
         if any(s.review is not None for s in run.steps):
             out.reviewed_runs += 1
             out.vetoed_runs += is_vetoed(run)
@@ -364,6 +388,37 @@ def _shell_step_timeout_reasons(step: Step) -> list[str]:
     return reasons
 
 
+def _resource_families(runs: Iterable[Run]) -> list[str]:
+    """Sampled CPU seconds (sum) and peak memory (maximum) of the stored steps."""
+    cpu: dict[tuple[str, str, str, str], float] = {}
+    memory: dict[tuple[str, str, str, str], int] = {}
+    for run in runs:
+        for step in run.steps:
+            if (used := step.resources) is None:
+                continue
+            key = (run.project, run.loop, step.name, step.type)
+            if used.cpu_seconds is not None:
+                cpu[key] = cpu.get(key, 0.0) + used.cpu_seconds
+            if used.memory_peak_bytes is not None:
+                memory[key] = max(memory.get(key, 0), used.memory_peak_bytes)
+    return [
+        metrics.render_samples(
+            "fabrikant_step_cpu_seconds",
+            "CPU seconds used by stored sandbox steps",
+            "gauge",
+            ["project", "loop", "step", "step_type"],
+            sorted(cpu.items()),
+        ),
+        metrics.render_samples(
+            "fabrikant_step_memory_peak_bytes",
+            "Highest sampled memory of a stored sandbox step in bytes",
+            "gauge",
+            ["project", "loop", "step", "step_type"],
+            sorted(memory.items()),
+        ),
+    ]
+
+
 def _profiling_families(runs: Iterable[Run]) -> list[str]:
     """Per-step duration histogram + agent-backend gauges, derived from the stored runs.
 
@@ -460,6 +515,7 @@ def render_prometheus(runs: Iterable[Run]) -> str:
         samples = [(key, v) for key, t in totals.items() if (v := value(t)) is not None]
         blocks.append(metrics.render_samples(name, help_text, "gauge", ["project", "loop"], samples))
     blocks += _profiling_families(runs)
+    blocks += _resource_families(runs)
     blocks += _round_families(totals)
     return "\n".join(blocks)
 

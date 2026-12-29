@@ -21,6 +21,7 @@ _NAME_HASH_LEN = 10
 _LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
 _RUN_LABEL_PREFIX = "run-"
 _RUN_DISPATCH_LABEL_PREFIX = "dispatch-"
+_STEP_LABEL_PREFIX = "step-"
 _RUN_LABEL_HASH_LEN = 16
 _TUPLE_FIELDS = ("cmd", "env_keys", "helper_paths")
 
@@ -37,6 +38,7 @@ class PodRequest:
     in_bundle: str  # host path of the exchange's input bundle
     out_dir: str  # host directory the result bundle is written to
     run_id: str = ""  # run id; labelled on the pod when known (cluster cleanup checks)
+    step_name: str = ""  # step name; labelled on the pod when known (usage join)
     helper_paths: tuple[str, ...] = ()  # host directories or files, made available at the same path
     memory: str = ""
     cpus: str = ""
@@ -111,3 +113,8 @@ def run_label(run_id: str) -> str:
 def dispatch_label(dispatch_id: str) -> str:
     """Label value carrying the dispatch token of a resume; unsafe or overlong tokens become a hash."""
     return _label_value(dispatch_id, _RUN_DISPATCH_LABEL_PREFIX)
+
+
+def step_label(step_name: str) -> str:
+    """Label value carrying the step name; unsafe or overlong names become a hash."""
+    return _label_value(step_name, _STEP_LABEL_PREFIX)
