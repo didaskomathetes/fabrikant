@@ -274,7 +274,7 @@ from .steps import (
 )
 from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
-from .steps.extra_context import effective_step, render_extra_context, with_human_decision
+from .steps.extra_context import effective_step, render_extra_context, with_human_decision, with_run_note
 from .steps.notify import alert_summary
 from .steps.pr_review import PENDING_FIX_CTX
 
@@ -605,6 +605,7 @@ __all__ = [
     "wait_for_lease_release",
     "with_default_repo",
     "with_human_decision",
+    "with_run_note",
 ]
 
 
@@ -855,6 +856,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     claim_held: bool = False,
     nested_under: str = "",
     claim: bool | None = None,
+    operator_note: str | None = None,
 ) -> dict:
     """Runs a loop (synchronously). Returns the run record.
 
@@ -886,6 +888,8 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
     nested_under: parent run id for the deliberate nested ``alert_route`` hotfix start
     (ADR 0045); marks the run as not taking a slot of its own. Refused unless that
     parent run is currently executing in this process (:func:`_is_executing_run`).
+    operator_note: prompt/operator note when it differs from the display ``note``
+    (e.g. scheduler/relay labels); ``None`` uses ``note``.
 
     Local runs go through the launcher as a serialized :class:`RunRequest` (ADR 0057/0075);
     the in-process runner re-enters the core body below."""
@@ -907,6 +911,8 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
             "lease_token": lease_token,
             "record_claimed": record_claimed,
         }
+        if operator_note is not None:
+            request["operator_note"] = operator_note
         return _dispatch_run_request(
             project_name,
             loop_name,
@@ -956,6 +962,7 @@ def run_loop(  # nosec B107 # empty default: no lease token, not a password
             record_claimed=lease.adopted or record_claimed,
             claim_held=claim_held,
             nested_under=nested_under,
+            operator_note=operator_note,
         )
         return _run_loop(
             spec,
@@ -1032,7 +1039,14 @@ def _execute_run(
     project_name = start.project_name
     loop_name = start.loop_name
     try:
-        _build_ctx(rn, loop_name, start.note, bool(start.resume_id), start.initial_vars)
+        _build_ctx(
+            rn,
+            loop_name,
+            start.note,
+            bool(start.resume_id),
+            start.initial_vars,
+            operator_note=start.operator_note,
+        )
         _grant_human_answer(rn)
         _grant_earlier_rejection(rn)
         # One push branch per run (ADR proposal 0078): bound now, from the start variables, before any step ran — never

@@ -81,6 +81,8 @@ class RunEndpointsMixin(HandlerBase):
         initial_vars: dict[str, str] | None,
         trigger: str,
         actor: str | None = None,
+        *,
+        operator_note: str | None = None,
     ) -> RunStartResult:
         """Start a run with initial variables (the only internal start function).
 
@@ -95,7 +97,14 @@ class RunEndpointsMixin(HandlerBase):
         # over trigger runs (ADR 0015).
         try:
             queued = start_priority_run(
-                name, lname, trigger, run_id=run_id, note=note, initial_vars=initial_vars, actor=actor
+                name,
+                lname,
+                trigger,
+                run_id=run_id,
+                note=note,
+                operator_note=operator_note,
+                initial_vars=initial_vars,
+                actor=actor,
             )
         except RuntimeError as e:
             # 5xx with a clear message so clients react deterministically.
@@ -238,6 +247,10 @@ class RunEndpointsMixin(HandlerBase):
             self._json({"error": t("api.project_loop_required")}, 400)
             return
         note = payload.get("note", "")
+        operator_note = payload.get("operator_note")
+        if operator_note is not None and not isinstance(operator_note, str):
+            self._json({"error": _t("runrequest.invalid_field", field="operator_note")}, 400)
+            return
         # Optional initial variables (K=V), e.g. issue_number for
         # issue-driven loops — manual runs otherwise have no
         # issue context (the on_issue trigger provides the variables).
@@ -260,7 +273,9 @@ class RunEndpointsMixin(HandlerBase):
             self._json({"error": blocked}, 409)
             return
 
-        self._json(*self._start_run(name, lname, note, initial_vars, "manual", actor=self._actor))
+        self._json(
+            *self._start_run(name, lname, note, initial_vars, "manual", actor=self._actor, operator_note=operator_note)
+        )
 
     def _post_onetime(self) -> None:
         """POST /api/schedule/onetime"""

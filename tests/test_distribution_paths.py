@@ -96,6 +96,17 @@ def test_dockerfile_build_stage_copies_hatch_hook_and_scripts():
     assert build_stage.index("COPY scripts ./scripts") < build_stage.index("python -m build --wheel")
 
 
+def test_server_image_installs_oidc_extra_and_docs_name_it():
+    root = Path(__file__).resolve().parent.parent
+    dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+    assert "[k8s,postgres,oidc]" in dockerfile
+    auth_doc = (root / "docs" / "auth.md").read_text(encoding="utf-8")
+    assert "The chart needs an image with the `fabrikant[oidc]` extra" not in auth_doc
+    assert "pip install 'fabrikant[oidc]'" in auth_doc
+    values = (root / "deploy" / "helm" / "fabrikant" / "values.yaml").read_text(encoding="utf-8")
+    assert "image with the `oidc` extra" not in values
+
+
 def test_cwd_with_fabrikant_env_is_the_home(tmp_path):
     work = tmp_path / "work"
     work.mkdir()

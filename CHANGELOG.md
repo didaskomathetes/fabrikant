@@ -8,6 +8,21 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
+  rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
+  `{note}` itself; `extra_context: false` does not suppress it (#597).
+
+- CI check for dead code paths and Markdown links in accepted, non-superseded ADRs (`scripts/check-adr-links.py`,
+  run as an ADR invariant in `tests/test_adr_index.py`); existing dead references on main are listed in
+  `scripts/check-adr-links-baseline.txt`, so only new ones fail (#490).
+- Trigger health: the project spec can set `trigger_degraded_reminder` (e.g. `7d`, `12h`, `30m`) to repeat the
+  `trigger_degraded` alert after that interval while a long outage continues; off by default, so existing setups
+  keep alerting once per outage (#488).
+- Every new run records the resolved base sandbox image reference it started with in the run record (`sandbox_image`,
+  digest-pinned when the deployment mapping is; empty when the sandbox is off or for older runs; per-step `image:`
+  overrides remain in `sandbox.step_images`), stores it in the SQL run store (migration 0034), shows the effective
+  step images in the run details and the API, and a golden eval refuses a baseline vs. eval image difference as an
+  environment mismatch (exit 2) instead of comparing it like-for-like (#415).
 - The `fabrikant` Helm chart mounts extra key and env files into the server and dispatcher pods (and passes
   them to the run Job pods) with `extraVolumes` and `extraVolumeMounts` (#358); both default to empty, so the
   rendered manifests are unchanged, and the chart README documents mounting a GitHub App private key and a
@@ -47,6 +62,7 @@ All notable changes to fabrikant are documented here. The format follows
   `FABRIKANT_MEMORY_GATEWAY_URL`. The credential is excluded from agent processes, sandbox environments and session
   files. The manual cluster check is documented in `docs/memory.md`.
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
+- The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
 
 ### Changed
@@ -139,6 +155,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Alert deduplication and `issue` step `create_from_file` now share one issue lookup that pages through the
+  hosting provider, skips pull requests and can be limited to issues by a given author; behaviour and page limits
+  are unchanged (#1165).
 - `pr_review` with a GitHub App reviewer now recognises its own pull requests and the reviews it already posted:
   an App reviewing its own PR posts a `COMMENT` review instead of `APPROVE`/`REQUEST_CHANGES`, and a repeated
   review for the same run and head SHA is skipped (previously `GET /user` failed for installation tokens and both
@@ -173,6 +192,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
+  `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
+  `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably
+  with `FABRIKANT_AUTH=none`) and no chat network of your own is set (`FABRIKANT_CHAT_SANDBOX_NETWORK`), instead of
+  failing in the sandbox with `network not found` (#440).
+- `fabrikant egress start` now explains how to use an existing egress or sandbox network whose subnet differs: the error names the network's subnet, the expected subnet and the profile's `FABRIKANT_*_SUBNET` variable with the value to set, while still offering `docker network rm` as the alternative (and warning that another instance may be using the network); a wrong `internal` flag or a network without a subnet never suggests the variable.
 - Resuming a paused run whose record predates spec snapshots matches the paused step by name in the current spec instead of skipping by index: removing an earlier step no longer skips the paused step and later steps, and an unnamed paused step in a changed spec, or a removed or duplicated paused step, fails with a conflict message naming the step and loop (#67).
 - `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
   applies or recovers them. Without a global token the stale check failed with "could not read Username" and an

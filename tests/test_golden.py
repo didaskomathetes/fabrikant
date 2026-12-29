@@ -382,9 +382,65 @@ def test_run_eval_uses_eval_trigger_and_compares(projects_dir, runs_dir, monkeyp
     assert calls[0]["trigger"] == replay.TRIGGER_EVAL
     assert calls[0]["replay_of"] == "orig-1"
     assert calls[0]["note"] == "eval of orig-1"
+    assert calls[0]["operator_note"] == ""  # eval label never reaches prompts; original had no note
     assert record["id"] == "eval-1"
     assert diffs == []  # identical stable surface
     assert baseline["id"] == "orig-1"
+
+
+def test_run_eval_delivers_original_operator_note_not_eval_label(projects_dir, runs_dir, monkeypatch):
+    _write_spec(projects_dir, "p", loops={"l": {"steps": [{"type": "shell", "cmd": "true"}]}})
+    orig = _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        steps=_STEPS,
+        vars={"issue_number": "7", "note": "ONLY slice 2"},
+    )
+    g = golden.capture_golden("p", "l", "orig-1", record=orig)
+    golden.save_golden("p", "l", g)
+    calls = []
+
+    def _fake_run_loop(*a, **k):
+        calls.append(k)
+        return _fake_eval_record(orig)
+
+    monkeypatch.setattr(replay, "run_loop", _fake_run_loop)
+    golden.run_eval("p", "l", "l", actor="t")
+    assert calls[0]["note"] == "eval of orig-1"
+    assert calls[0]["operator_note"] == "ONLY slice 2"
+    assert "eval of" not in calls[0]["operator_note"]
+
+
+def test_run_eval_refuses_sandbox_image_change_as_environment_mismatch(projects_dir, runs_dir, monkeypatch):
+    _clear_sandbox_env(monkeypatch)
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "docker")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:old")
+    _write_spec_with_sandbox(projects_dir)
+    orig = _write_run(
+        runs_dir,
+        "p",
+        "orig-1",
+        status="pass",
+        loop="l",
+        steps=_STEPS[:1],
+        sandbox={
+            "enabled": True,
+            "runtime": "docker",
+            "image": "node@sha256:old",
+            "step_images": ["node@sha256:old"],
+        },
+        sandbox_image="node@sha256:old",
+    )
+    golden.save_golden("p", "l", golden.capture_golden("p", "l", "orig-1", record=orig))
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_NODE", "node@sha256:new")
+    monkeypatch.setattr(replay, "run_loop", lambda *a, **k: pytest.fail("must not run on image mismatch"))
+    with pytest.raises(golden.GoldenError) as e:
+        golden.run_eval("p", "l")
+    assert "node@sha256:old" in str(e.value) and "node@sha256:new" in str(e.value)
 
 
 def test_run_eval_detects_regression(projects_dir, runs_dir, monkeypatch):

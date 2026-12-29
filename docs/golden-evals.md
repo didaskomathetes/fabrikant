@@ -24,7 +24,11 @@ ADR 0065 (harness) + ADR 0068 (run-store mark + `eval --golden`).
   this field (configuration unknown), eval and replay refuse too; pass
   `--allow-unknown-environment` to run anyway (prints a warning; the eval report
   states the comparison is not environment-checked). Re-capture the golden from
-  a run that recorded its sandbox configuration.
+  a run that recorded its sandbox configuration. Runs also record the resolved
+  base `sandbox_image` reference in the record details (per-step `image:`
+  overrides are in `sandbox.step_images`); a changed image is part of the sandbox
+  configuration, so eval and replay refuse it as an environment mismatch (exit
+  `2`) before execution instead of comparing it like-for-like.
 - **Eval** = a real re-execution of the loop with the pinned inputs of the
   baseline run (via replay, ADR 0061). `diffs == []` → no regression. A changed
   `spec_hash` is *expected* (that is exactly when you eval) and not an error —

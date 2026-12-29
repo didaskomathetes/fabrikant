@@ -35,6 +35,10 @@ def test_minimal_record_gets_documented_defaults():
 
 
 def test_directory_name_wins_over_record_project():
+    assert parse_run({"id": "r1", "status": "running", "sandbox_image": "node@sha256:aaa"}, "p").sandbox_image == (
+        "node@sha256:aaa"
+    )
+    assert parse_run({"id": "r1", "status": "running", "sandbox_image": 7}, "p").sandbox_image == ""
     assert parse_run(_rec(project="other"), "p").project == "p"
     assert parse_run(_rec(project="other")).project == "other"
 

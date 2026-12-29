@@ -27,8 +27,8 @@ def hook(fabrikant_home, monkeypatch):  # noqa: F811
     )
     started = []
 
-    def fake_start(self, name, lname, note, initial_vars, trigger, actor=None):
-        started.append((name, lname, initial_vars, trigger))
+    def fake_start(self, name, lname, note, initial_vars, trigger, actor=None, *, operator_note=None):
+        started.append((name, lname, initial_vars, trigger, operator_note))
         return {"started": True, "run_id": "rid"}, 200
 
     monkeypatch.setattr(server.FabrikantHandler, "_start_run", fake_start)
@@ -54,7 +54,7 @@ BODY = json.dumps({"issue": {"title": "Hi", "number": 7}}).encode()
 def test_valid_signature_starts_run_with_mapped_vars(fabrikant_url, hook):  # noqa: F811
     status, data, _ = _post(f"{fabrikant_url}/api/webhook/uitest/t", BODY, _signed(BODY))
     assert status == 200 and data["run_id"] == "rid"
-    assert hook == [("uitest", "t", {"title": "Hi", "n": "7"}, "on_webhook")]
+    assert hook == [("uitest", "t", {"title": "Hi", "n": "7"}, "on_webhook", "")]
 
 
 @pytest.mark.parametrize("headers", [{}, {webhook.SIGNATURE_HEADER: "sha256=deadbeef"}, {webhook.SIGNATURE_HEADER: ""}])

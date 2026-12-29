@@ -865,6 +865,7 @@
   "spec/trigger-type/on_slack/token_env": {"constraint": true, "required": true},
   "spec/trigger-type/on_webhook": {},
   "spec/trigger-type/on_webhook/secret_env": {"constraint": true, "required": true},
+  "spec/trigger_degraded_reminder": {},
   "spec/vars": {"types": ["object"]},
   "spec/vars/^[A-Za-z_][A-Za-z0-9_]*$": {},
   "template/bugfix-hitm": {},

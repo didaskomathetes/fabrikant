@@ -592,7 +592,9 @@ def _run_fix_session(ctx: dict, agent_step: dict, prompt: str, emit) -> dict:
     backend = eng.agent_backend_name(agent_step)
     if not backend:
         return eng.failed(_t("gate_fix.no_backend", agent=agent_step.get("name", "")), FailureKind.ENVIRONMENT)
-    prompt = eng.with_human_decision(prompt + eng.render_extra_context(ctx, agent_step, emit), ctx)
+    prompt = eng.with_human_decision(
+        eng.with_run_note(prompt + eng.render_extra_context(ctx, agent_step, emit), ctx), ctx
+    )
     with sandbox.step_image_context(agent_step):
         return eng._step_agent_backend(ctx, agent_step, emit, backend, prompt)
 
