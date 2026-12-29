@@ -337,11 +337,17 @@ def test_apply_defaults_requests_to_overridden_limits_only():
     assert (untouched.memory_request, untouched.cpu_request) == ("", "")
 
 
+def test_apply_does_not_reject_deployment_memory_below_work_size():
+    out = sandbox.SandboxOverrides().apply(sandbox.SandboxConfig(memory="1g", work_size="2g"))
+    assert out.memory == "1g"
+
+
 def test_validate_rejects_overrides_above_machine_capacity(monkeypatch, tmp_path):
     from decimal import Decimal
 
     from fabrikant.capacity import MachineCapacity
 
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setattr(
         "fabrikant.specs.validation.runtime_machine_capacity",
         lambda: MachineCapacity(memory_bytes=Decimal(2 * 1024**3), cpus=Decimal(2)),
@@ -355,7 +361,22 @@ def test_validate_rejects_overrides_above_machine_capacity(monkeypatch, tmp_path
 
 
 def test_validate_skips_machine_capacity_when_unknown(monkeypatch, tmp_path):
+    monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     monkeypatch.setattr("fabrikant.specs.validation.runtime_machine_capacity", lambda: None)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "128Mi")
+    specs._validate_spec(_spec_with_sandbox({"memory": "9999g", "cpus": "999"}, tmp_path))
+
+
+def test_validate_skips_machine_capacity_with_sandbox_off(monkeypatch, tmp_path):
+    from decimal import Decimal
+
+    from fabrikant.capacity import MachineCapacity
+
+    monkeypatch.delenv("FABRIKANT_SANDBOX", raising=False)
+    monkeypatch.setattr(
+        "fabrikant.specs.validation.runtime_machine_capacity",
+        lambda: MachineCapacity(memory_bytes=Decimal(1), cpus=Decimal(0)),
+    )
     monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", "128Mi")
     specs._validate_spec(_spec_with_sandbox({"memory": "9999g", "cpus": "999"}, tmp_path))
 

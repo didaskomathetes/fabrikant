@@ -967,8 +967,8 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
     """A Kubernetes request above its limit: the API server refuses such a pod.
 
     The limit is the spec's own, else the deployment's when this process runs its steps on Kubernetes.
-    On Kubernetes an omitted request still gets the manifest default, so a limit lowered below that
-    default is refused too. Values in a format the parsers do not know are left to the schema
+    An overridden limit without an explicit request is also the request; fields without an override
+    keep the manifest defaults. Values in a format the parsers do not know are left to the schema
     (requests) and the runtime (limits)."""
     overrides = sandbox.SandboxOverrides.from_spec(spec)
     memory, cpus = overrides.memory, overrides.cpus
@@ -1006,7 +1006,9 @@ def _validate_sandbox_requests(spec: dict) -> list[str]:
             errs.append(
                 _t("specs.sandbox_memory_below_work_size", memory=overrides.memory, work_size=work_size),
             )
-    capacity = runtime_machine_capacity() if (overrides.memory or overrides.cpus) else None
+    capacity = (
+        runtime_machine_capacity() if sandbox.sandbox_enabled() and (overrides.memory or overrides.cpus) else None
+    )
     if capacity is not None:
         if overrides.memory and capacity.memory_bytes is not None:
             limit_bytes = _memory_bytes(overrides.memory)

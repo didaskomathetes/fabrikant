@@ -23,7 +23,8 @@ Amendment 2026-12-20: merges in the result are preserved as `MERGE_HEAD` for the
 Clarified 2026-12-24: after an agent timeout the sandbox still hands over its result, and the container is stopped before
 the host reads it, as after a normal end (ADR 0082, #1077).
 Addition 2026-12-28 to the same amendment: `sandbox.cpu_request` and `sandbox.memory_request` set the Kubernetes requests
-of the project's sandbox pods; the limits are unchanged.
+of the project's sandbox pods; the limits are unchanged. Amended 2026-12-29: without an explicit request, an overridden
+limit (`cpus`/`memory`) is also the request; fields without an override keep `100m`/`128Mi` (#414).
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -305,7 +306,9 @@ operator-configured names (`FABRIKANT_SANDBOX_IMAGE_<NAME>`) as `sandbox.image`.
 ### Addition 2026-12-28: Kubernetes requests (`cpu_request`, `memory_request`)
 
 **Decision:** the `sandbox:` block of a project spec may also set the Kubernetes requests of its sandbox pods:
-`cpu_request` and `memory_request`. Without them the pods keep the previous requests (`100m`, `128Mi`).
+`cpu_request` and `memory_request`. Without an explicit request, an overridden limit (`cpus`/`memory`) is also the
+request so the scheduler reserves what the project asks for; fields without an override keep the previous requests
+(`100m`, `128Mi`).
 
 - **Why:** the scheduler places pods by their requests, not by their limits or real use. With the small fixed
   requests, a node that already runs several agents still looks almost empty, so more pods land on it than it has

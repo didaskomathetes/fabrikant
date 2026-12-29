@@ -68,12 +68,8 @@ def host_capacity() -> MachineCapacity:
             memory = Decimal(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
         except (AttributeError, OSError, ValueError):
             memory = None
-    try:
-        affinity = os.sched_getaffinity(0)
-        cpus = Decimal(len(affinity)) if affinity else None
-    except (AttributeError, OSError):
-        count = os.cpu_count()
-        cpus = Decimal(count) if count else None
+    count = os.cpu_count()
+    cpus = Decimal(count) if count else None
     return MachineCapacity(memory_bytes=memory, cpus=cpus)
 
 

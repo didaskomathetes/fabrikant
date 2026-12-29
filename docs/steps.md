@@ -150,7 +150,7 @@ A spec's `sandbox:` block sets the resources of all its isolated steps:
 | Key | Default | Meaning |
 |---|---|---|
 | `memory`, `cpus` | `FABRIKANT_SANDBOX_MEMORY`, `FABRIKANT_SANDBOX_CPUS` | limits |
-| `memory_request`, `cpu_request` | `128Mi`, `100m` | Kubernetes requests: what the scheduler reserves on a node (the Docker runtime ignores them) |
+| `memory_request`, `cpu_request` | the overridden `memory`/`cpus`, else `128Mi`, `100m` | Kubernetes requests: what the scheduler reserves on a node; an overridden limit is also its request unless set explicitly (the Docker runtime ignores them) |
 
 With the small default requests, a node that already runs several agents still looks almost empty to the scheduler.
 Requests close to the real use make it count them. A request must not exceed its limit; validation rejects that. A

@@ -564,11 +564,12 @@ class SandboxOverrides:
                     t(_s()._IMAGE_NAME_NOT_CONFIGURED, name=self.image, env_var=_s().image_name_env_var(self.image))
                 )
         memory = self.memory or cfg.memory
-        limit_bytes, work_bytes = _memory_size_bytes(memory), _memory_size_bytes(cfg.work_size)
-        if limit_bytes is not None and work_bytes is not None and limit_bytes < work_bytes:
-            raise ValueError(
-                t("sandbox.memory_below_work_size", memory=memory, work_size=cfg.work_size),
-            )
+        if self.memory:
+            limit_bytes, work_bytes = _memory_size_bytes(self.memory), _memory_size_bytes(cfg.work_size)
+            if limit_bytes is not None and work_bytes is not None and limit_bytes < work_bytes:
+                raise ValueError(
+                    t("sandbox.memory_below_work_size", memory=self.memory, work_size=cfg.work_size),
+                )
         return replace(
             cfg,
             image=image or cfg.image,
