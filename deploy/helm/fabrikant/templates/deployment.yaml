@@ -176,6 +176,9 @@ spec:
               mountPath: /etc/fabrikant/db-ca
               readOnly: true
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: data
           persistentVolumeClaim:
@@ -189,6 +192,9 @@ spec:
             secretName: {{ .Values.database.tls.caSecret }}
             items:
               - {key: {{ .Values.database.tls.caKey }}, path: ca.crt}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
