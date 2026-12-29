@@ -29,6 +29,7 @@ from fabrikant.copilot import fncall, mcp_http, tools
 from fabrikant.copilot import scope as copilot_scope
 from fabrikant.decisions import service as decisions
 from fabrikant.execution import registry as execution_registry
+from fabrikant.i18n import t
 from fabrikant.secrets import MASKED_VALUE
 
 SECRET = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
@@ -495,20 +496,32 @@ def test_cli_provider_is_refused_without_the_sandbox(cli_provider, project, monk
 
 
 @pytest.mark.parametrize(
-    ("env", "missing"),
+    ("env", "reason", "args"),
     [
-        ({}, mcp_http.LISTEN_VAR),
-        ({mcp_http.LISTEN_VAR: "127.0.0.1:8766"}, "FABRIKANT_CHAT_MCP_URL"),
-        ({"FABRIKANT_SANDBOX_RUNTIME": "kubernetes-nope"}, "kubernetes-nope"),
+        (
+            {"FABRIKANT_CHAT_MCP_URL": "http://host.docker.internal:8766"},
+            "copilot.cli_needs_listener",
+            {"var": mcp_http.LISTEN_VAR},
+        ),
+        (
+            {"FABRIKANT_SANDBOX_RUNTIME": "kubernetes", mcp_http.LISTEN_VAR: "127.0.0.1:8766"},
+            "copilot.cli_needs_mcp_url",
+            {"var": "FABRIKANT_CHAT_MCP_URL"},
+        ),
+        (
+            {"FABRIKANT_SANDBOX_RUNTIME": "kubernetes-nope"},
+            "copilot.cli_runtime_unsupported",
+            {"runtime": "kubernetes-nope"},
+        ),
     ],
 )
-def test_cli_provider_with_tools_needs_the_listener_and_its_url(cli_provider, project, monkeypatch, env, missing):
+def test_cli_provider_with_tools_needs_the_listener_and_its_url(cli_provider, project, monkeypatch, env, reason, args):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
     for key, value in env.items():
         monkeypatch.setenv(key, value)
     monkeypatch.setattr(llm_cli, "complete", lambda *a, **k: pytest.fail("must not run"))
 
-    assert missing in chat._chat("hi", tool_user=OPERATOR)
+    assert t(reason, **args) in chat._chat("hi", tool_user=OPERATOR)
 
 
 def test_cli_provider_without_a_login_names_the_chat_egress_fix(cli_provider, project, monkeypatch):
@@ -529,6 +542,15 @@ def test_cli_provider_chat_egress_check_is_docker_only(monkeypatch):
     monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
     monkeypatch.setenv(execution_registry.RUNTIME_VAR, execution_registry.KUBERNETES_RUNTIME)
     assert mcp_http.cli_unavailable_reason(with_tools=False) == ""
+
+
+def test_cli_provider_runs_on_the_operators_own_chat_network(monkeypatch):
+    monkeypatch.setenv(sandbox.ENABLE_VAR, "1")
+    monkeypatch.setenv(sandbox.CHAT_NETWORK_VAR, "own-chat-net")
+    monkeypatch.setenv(sandbox.CHAT_PROXY_URL_VAR, "http://own-proxy:8888")
+    assert mcp_http.cli_unavailable_reason(with_tools=False) == ""
+    needs_listener = t("copilot.cli_needs_listener", var=mcp_http.LISTEN_VAR)  # tools still need the endpoint
+    assert mcp_http.cli_unavailable_reason(with_tools=True) == needs_listener
 
 
 def test_cli_provider_without_a_login_runs_sandboxed_without_tools(cli_provider, project, monkeypatch):

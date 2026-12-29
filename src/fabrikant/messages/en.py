@@ -1508,7 +1508,7 @@ MESSAGES: dict[str, str] = {
     "copilot.cli_needs_sandbox": "the sandbox is off ({var}=1 is not set)",
     "copilot.cli_runtime_unsupported": "the sandbox runtime '{runtime}' has no chat egress profile (docker and kubernetes have)",
     "copilot.cli_needs_mcp_url": "{var} is not set (the server's URL as the sandbox reaches it)",
-    "copilot.cli_needs_chat_egress": "the chat egress profile is not deployed: sign in (FABRIKANT_AUTH=local or oidc), set {listen_var} and {url_var}, then run `fabrikant egress start`",
+    "copilot.cli_needs_chat_egress": "the chat egress profile is not deployed: turn authentication on (FABRIKANT_AUTH=local or oidc), set {listen_var} and {url_var}, then run `fabrikant egress start`",
     "copilot.deadline": "the chat request's time is used up",
     "copilot.no_function_calling": "LLM provider {name} refused function calling (HTTP {status}); answering without tools",
     "llm.chat_turn_http_only": "provider {name} is a CLI provider: function calling needs an HTTP provider",
