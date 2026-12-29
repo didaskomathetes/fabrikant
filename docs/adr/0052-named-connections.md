@@ -175,9 +175,10 @@ the connection. The same holds for a step's own `password`. In 0.6.0 both become
 
 **Consequences.**
 
-- Behaviour changes for an existing `claude_code` connection that already has a secret: until now the secret was
-  ignored. From now on its steps fail as `environment` until an admin sets the mode or removes the secret; then they
-  log in and are billed with it. The release notes must say so.
+- Behaviour changes in two minor versions for an existing `claude_code` connection that already has a secret but no
+  mode. In 0.5.0 the secret stays ignored, as until now, and a warning names the connection. From 0.6.0 on its steps
+  fail as `environment` until an admin sets the mode or removes the secret. Once the mode is set, its steps log in and
+  are billed with the secret. The release notes of both versions must say so.
 - A connection without a secret behaves as before.
 - In dispatcher mode the run Job needs `FABRIKANT_SECRET_KEY` (`dispatcher.runJobSecretKeys`), as for every stored
   connection secret.
