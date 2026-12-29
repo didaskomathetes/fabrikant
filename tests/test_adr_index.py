@@ -98,3 +98,4 @@ def test_accepted_adrs_have_no_new_dead_paths_or_links():
     """Accepted, non-superseded ADRs reference existing paths/links (baseline: known dead refs on main)."""
     mod = load_script("check-adr-links.py", "check_adr_links_index")
     assert mod.new_dead_references(ROOT) == []
+    assert mod.load_baseline(mod.DEFAULT_BASELINE) <= {reference.key() for reference in mod.dead_references(ROOT)}

@@ -30,6 +30,7 @@ def _adr(root: Path, name: str, text: str) -> Path:
 
 def test_repository_has_no_new_dead_references(mod):
     assert mod.new_dead_references(ROOT) == []
+    assert mod.load_baseline(mod.DEFAULT_BASELINE) <= {reference.key() for reference in mod.dead_references(ROOT)}
 
 
 @pytest.mark.parametrize(
@@ -39,6 +40,7 @@ def test_repository_has_no_new_dead_references(mod):
         ("- Status: accepted; references fixed", "accepted; references fixed", True),
         ("Status: Accepted", "Accepted", True),
         ("Status: Accepted; superseded by ADR 0002", "Accepted; superseded by ADR 0002", False),
+        ("**Status:** Accepted; superseded in part by ADR 0002", "Accepted; superseded in part by ADR 0002", True),
         ("**Status:** Proposed (2026-12-12)", "Proposed (2026-12-12)", False),
         ("**Status:** Retired (2026-12-10)", "Retired (2026-12-10)", False),
         ("**Status:** Under revision", "Under revision", False),
@@ -49,6 +51,21 @@ def test_status_parsing_and_enforcement(mod, line, status, enforced):
     text = f"# ADR 0001: x\n\n{line}\n"
     assert mod.adr_status(text) == status
     assert mod.is_enforced(text) is enforced
+
+
+def test_wrapped_status_is_joined_and_checked(mod):
+    wrapped = "# ADR 0001: x\n**Status:** Accepted (2026-12-12);\nsuperseded by ADR 0002\n**Decided by:** someone\n"
+    assert mod.adr_status(wrapped) == "Accepted (2026-12-12); superseded by ADR 0002"
+    assert mod.is_enforced(wrapped) is False
+
+    partial = wrapped.replace("superseded by ADR 0002", "superseded in part by ADR 0002")
+    assert mod.is_enforced(partial) is True
+
+
+def test_status_stops_at_blank_line(mod):
+    text = "# ADR 0001: x\n**Status:** Accepted\n\nBody mentions superseded by ADR 0002.\n"
+    assert mod.adr_status(text) == "Accepted"
+    assert mod.is_enforced(text) is True
 
 
 def test_missing_status_is_not_enforced(mod):
@@ -82,6 +99,38 @@ def test_dead_paths_and_links_in_accepted_adrs(mod, tmp_path):
         mod.DeadReference("docs/adr/0002-bad.md", 4, "path", "docs/gone.md"),
         mod.DeadReference("docs/adr/0002-bad.md", 4, "link", "../gone.md"),
     ]
+
+
+def test_wrapped_code_spans_and_links_are_scanned_as_blocks(mod, tmp_path):
+    root = _repo(tmp_path)
+    _adr(
+        root,
+        "0001-wrapped.md",
+        "# ADR 0001\nStatus: Accepted\n\n"
+        "A wrapped span `starts here\n"
+        "and ends here` then `src/gone.py`.\n"
+        "\n"
+        "A [wrapped\n"
+        "link](../gone.md).\n",
+    )
+    assert mod.dead_references(root) == [
+        mod.DeadReference("docs/adr/0001-wrapped.md", 5, "path", "src/gone.py"),
+        mod.DeadReference("docs/adr/0001-wrapped.md", 7, "link", "../gone.md"),
+    ]
+
+
+def test_placeholders_and_globs_are_not_dead(mod, tmp_path):
+    root = _repo(tmp_path)
+    (root / "src" / "pkg").mkdir(parents=True)
+    (root / "src" / "pkg" / "pr_review_one.py").write_text("")
+    _adr(
+        root,
+        "0001-patterns.md",
+        "# ADR 0001\nStatus: Accepted\n\n"
+        "`scripts/…`, `scripts/...`, `docs/adr/NNN-…md`, `src/pkg/<name>.py`,\n"
+        "`src/pkg/pr_review*.py`, and `src/pkg/missing*.py`.\n",
+    )
+    assert [reference.target for reference in mod.dead_references(root)] == ["src/pkg/missing*.py"]
 
 
 def test_only_accepted_non_superseded_adrs_are_checked(mod, tmp_path):
