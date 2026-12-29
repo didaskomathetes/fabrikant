@@ -437,6 +437,107 @@ def test_eval_report_regression():
     assert "REGRESSION" in out
 
 
+def test_eval_report_idle_timeout_names_reason_and_hanging_tests():
+    rec = {
+        "id": "e",
+        "status": "fail",
+        "steps": [
+            {"name": "tests", "status": "timeout", "timeout_reason": "idle"},
+            {
+                "name": "quality",
+                "status": "timeout",
+                "timeout_reason": "idle",
+                "progress": {"running_nodeids": ["tests/test_a.py::test_one", "tests/test_b.py::test_two"]},
+            },
+        ],
+    }
+    from fabrikant.i18n import t
+
+    out = golden.eval_report(_golden_with({"status": "pass", "steps": []}), {"id": "o"}, rec, [])
+    assert t("golden.timeout_step", index=0, name="tests", reason="idle") in out
+    assert t("golden.timeout_running_tests", tests="tests/test_a.py::test_one, tests/test_b.py::test_two") in out
+    assert t("golden.timeout_step", index=1, name="quality", reason="idle") in out
+    assert "no regression" in out  # report info never changes the comparison result
+
+
+def test_eval_report_deadline_timeout_shows_reason_only():
+    rec = {
+        "id": "e",
+        "status": "fail",
+        "steps": [
+            {
+                "name": "slow",
+                "status": "timeout",
+                "timeout_reason": "deadline",
+                "progress": {"running_nodeids": ["tests/test_a.py::test_one"]},
+            }
+        ],
+    }
+    from fabrikant.i18n import t
+
+    out = golden.eval_report(_golden_with({"status": "fail", "steps": []}), {"id": "o"}, rec, [])
+    assert t("golden.timeout_step", index=0, name="slow", reason="deadline") in out
+    assert "tests/test_a.py::test_one" not in out
+
+
+def test_eval_report_timeout_without_reason_is_unchanged():
+    rec = {
+        "id": "e",
+        "status": "fail",
+        "steps": [
+            {"name": "old", "status": "timeout"},
+            {"name": "weird", "status": "timeout", "timeout_reason": "bogus"},
+        ],
+    }
+    assert golden._timeout_lines(rec) == []
+
+
+def test_timeout_lines_fallback_and_malformed_progress():
+    rec = {
+        "steps": [
+            "not-a-step",
+            {"name": "passing", "status": "pass", "timeout_reason": "idle"},
+            {
+                "name": "legacy",
+                "status": "timeout",
+                "timeout_reason": "idle",
+                "progress": {"running_tests": ["tests/a.py::test_a", 42]},
+            },
+            {"name": "empty", "status": "timeout", "timeout_reason": "idle", "progress": {}},
+            {"name": "bad", "status": "timeout", "timeout_reason": "idle", "progress": "nope"},
+            {"name": "notlist", "status": "timeout", "timeout_reason": "idle", "progress": {"running_nodeids": "x"}},
+        ],
+    }
+    from fabrikant.i18n import t
+
+    lines = golden._timeout_lines(rec)
+    assert any("legacy" in line and "idle" in line for line in lines)
+    assert t("golden.timeout_running_tests", tests="tests/a.py::test_a") in lines
+    assert not any("42" in line for line in lines)
+    assert sum("tests/a.py::test_a" in line for line in lines) == 1
+
+
+def test_eval_report_timeout_translated(monkeypatch):
+    from fabrikant.i18n import t
+
+    monkeypatch.setenv("FABRIKANT_LANG", "en")
+    rec = {
+        "id": "e",
+        "status": "fail",
+        "steps": [
+            {
+                "name": "tests",
+                "status": "timeout",
+                "timeout_reason": "idle",
+                "progress": {"running_nodeids": ["tests/a.py::test_a"]},
+            }
+        ],
+    }
+    out = golden.eval_report(_golden_with({"status": "fail", "steps": []}), {"id": "o"}, rec, [])
+    assert t("golden.timeout_step", index=0, name="tests", reason="idle") in out
+    assert t("golden.timeout_running_tests", tests="tests/a.py::test_a") in out
+
+
 # ------------------------------------------------------------------ CLI
 def test_cmd_golden_capture(projects_dir, runs_dir, capsys):
     _write_spec(projects_dir, "p")

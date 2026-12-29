@@ -12,6 +12,17 @@ All notable changes to fabrikant are documented here. The format follows
   them to the run Job pods) with `extraVolumes` and `extraVolumeMounts` (#358); both default to empty, so the
   rendered manifests are unchanged, and the chart README documents mounting a GitHub App private key and a
   project `github_env_file`.
+- Hosting port: `Issue.author` carries the login of the issue writer on GitHub and GitLab, and
+  `Provider.authenticated_login` reports the provider's own login also for a GitHub App installation token when
+  the token came from the role's configured App (otherwise unknown); unknown logins never compare equal
+  (`same_login` / `Issue.is_authored_by`) and an App bot keeps its `[bot]` marker, so it never equals a user of
+  the same name.
+- Egress tunnel failures the proxy filter let through (e.g. `500 Unable to connect`) get their own hint naming the
+  possible causes (host down, name does not resolve, private address); for the agent proxy on Kubernetes a private
+  address points at `egressProxy.privateHosts` (with its CIDR and port), outside Kubernetes and for the chat proxy no
+  chart value is named (#1162). A bare `ERR_PROXY_TUNNEL` or another status gets a neutral hint pointing at the proxy
+  log; only `403 Filtered` / `Proxying refused` keep the allowlist hint.
+
 - `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
 - The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
   `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).
@@ -36,6 +47,7 @@ All notable changes to fabrikant are documented here. The format follows
   `FABRIKANT_MEMORY_GATEWAY_URL`. The credential is excluded from agent processes, sandbox environments and session
   files. The manual cluster check is documented in `docs/memory.md`.
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
+- The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
 
 ### Breaking changes
 
@@ -117,6 +129,14 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- `pr_review` with a GitHub App reviewer now recognises its own pull requests and the reviews it already posted:
+  an App reviewing its own PR posts a `COMMENT` review instead of `APPROVE`/`REQUEST_CHANGES`, and a repeated
+  review for the same run and head SHA is skipped (previously `GET /user` failed for installation tokens and both
+  checks stayed inactive).
+- The agent sandbox image is based on Node 26 instead of Node 24. The Node 26 image no longer contains `yarn` and
+  `corepack`; `npm` and `npx` stay. If a lint or test command of a target repository calls `yarn` or `corepack`,
+  install them in your own image on top. The change applies once you rebuild the sandbox image, and images built on
+  top of it, such as the Godot image, need a rebuild too.
 - Agent sandbox image: claude-code 2.1.353, codex 0.179.0 and copilot 1.0.129. codex now skips a repository's
   `.codex/config.toml` and its MCP servers, because no folder is trusted in the container.
 - Five defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
@@ -143,6 +163,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Resuming a paused run whose record predates spec snapshots matches the paused step by name in the current spec instead of skipping by index: removing an earlier step no longer skips the paused step and later steps, and an unnamed paused step in a changed spec, or a removed or duplicated paused step, fails with a conflict message naming the step and loop (#67).
+- `git_push` decision requests use the project's own token file (`github_env_file`) when the server checks, shows,
+  applies or recovers them. Without a global token the stale check failed with "could not read Username" and an
+  approval was refused. For a project with its own token file, a global `GITHUB_TOKEN` no longer counts for these
+  requests, as in runs and trigger polls: the file must contain a valid `GITHUB_TOKEN` (#1047).
 - Rebuilt commits of a shallow sandbox exchange keep their original author, committer, email addresses
   and dates instead of the sandbox identity and the current time (#1114).
 - `pr_review` fix rounds on another `fix_backend` no longer inherit the builder's model or variant. Without

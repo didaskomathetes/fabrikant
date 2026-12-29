@@ -429,8 +429,11 @@ files the spec lists under the optional top-level key `snapshot_files` (paths re
 for a neighbour file a named script loads). Nothing else is stored and the spec directory is never walked, so
 a `.env` or key file next to a script stays out. A run orchestrator in a Kubernetes Job reads the spec from
 there instead of the server's spec directory, and a resumed run always continues with its snapshot, never with
-a meanwhile-changed spec. A named file that cannot be part of the snapshot is refused at load/`fabrikant
-validate` time with an error naming the file and the step, instead of failing in a pod: a missing
+a meanwhile-changed spec.
+A record paused before snapshots existed resumes against the current spec, anchoring the paused step by its explicit
+name (an unnamed paused step in a changed spec, or a removed or ambiguous paused step, fails with a conflict
+message instead of skipping steps). A named file that
+cannot be part of the snapshot is refused at load/`fabrikant validate` time with an error naming the file and the step, instead of failing in a pod: a missing
 `prompt_file` or `snapshot_files` entry (in any loop — the spec is invalid until it exists next to the spec or
 via the installation/package fallbacks for prompts), an absolute `prompt_file` outside the spec directory (and
 the installation/package fallbacks), a `..` reference, a symlink (also one leaving the spec directory), or a
@@ -504,12 +507,16 @@ such permission: that only the workflow in the spec is started is enforced by fa
 installation limits which repositories it reaches.
 
 **Tokens per project** (GitHub-specific implementation detail, no ADR): `github_env_file: <path>` in a spec
-replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts and their subprocesses (shell
-steps, agent `gh`) read `GITHUB_TOKEN`/`GITHUB_REVIEWER_TOKEN` only from this file; global `GITHUB_TOKEN` env
+replaces `FABRIKANT_ENV_FILE` for that project: runs, trigger polls, retry attempts, the server's handling of
+`git_push` decision requests, and their subprocesses (shell steps, agent `gh`) read `GITHUB_TOKEN`/`GITHUB_REVIEWER_TOKEN` only from this file; global `GITHUB_TOKEN` env
 values don't apply there (shell steps get `GH_TOKEN`/`GITHUB_TOKEN` = the project's builder token; subprocesses
 recognize the override via `FABRIKANT_PROJECT_ENV_FILE`). Use it for a different app installation (other org) or
 a PAT as reviewer. Refresh via cron with an env override, e.g.
 `FABRIKANT_ENV_FILE=<path> BUILDER_INSTALLATION_ID=<id> scripts/gh-token-refresh.py`.
+With `github_env_file`, `Provider.authenticated_login` reports an unknown login (`""`) for an installation token
+(`ghs_…`) from that file, even if it renews the same configured App for another installation: the provider cannot
+prove which App minted it. Set `FABRIKANT_REVIEWER_LOGIN` (for example `<app-slug>[bot]`) for `escalation-check`
+there.
 
 **Signed commits:** `commit_via: api` in a spec (default `git`) doesn't push with `git push` but rebuilds the
 local commits through the Git Data API (`src/fabrikant/apicommit.py`). GitHub signs them itself for the builder

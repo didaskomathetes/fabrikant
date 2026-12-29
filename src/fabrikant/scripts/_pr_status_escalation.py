@@ -63,6 +63,8 @@ ESCALATE, CONTINUE = "escalate", "continue"
 def _verdicts(reviews: list[dict], reviewer: str, since: str = "") -> list[tuple[str, str]]:
     """All (verdict, sha) from marker reviews of the reviewer account, chronological; with `since`
     (see budget_start) only reviews after it. Time from gh JSON (`submittedAt`) or REST."""
+    if not reviewer:
+        return []
     out = []
     for r in reviews:
         m = REVIEW_MARKER_RE.search(r.get("body") or "")
@@ -338,6 +340,8 @@ def _escalation_check_merge_request(
         return {"action": CONTINUE, "reason": f"Label '{human_label}' already set"}
     notes = _all_pr_comments(provider, repo, num)
     reviewer = normalize_login(os.environ.get(REVIEWER_LOGIN_ENV, "").strip() or provider.authenticated_login())
+    if not reviewer:
+        raise RuntimeError(f"escalation-check: reviewer login unknown; set {REVIEWER_LOGIN_ENV}")
     result = escalation_decision(
         notes,
         _pr_commit_dicts(provider, repo, num),

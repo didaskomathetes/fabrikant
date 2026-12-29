@@ -160,10 +160,11 @@ def _step_event_result(res: dict, stored_base: dict | None, dur: float) -> tuple
     return event_res, dur
 
 
-def _set_step_record(record: dict, i: int, new: dict) -> dict:
-    """Set the step record at position i-1 (replace or append)."""
-    if i - 1 < len(record["steps"]):
-        record["steps"][i - 1] = new
+def _set_step_record(record: dict, i: int, new: dict, *, offset: int = 0) -> dict:
+    """Set the step record at position i-1 plus ``offset`` (replace or append)."""
+    slot = i - 1 + offset
+    if slot < len(record["steps"]):
+        record["steps"][slot] = new
     else:
         record["steps"].append(new)
     return new
@@ -308,9 +309,10 @@ def _prepare_step_record(rn: Any, step: dict, i: int, sname: str) -> tuple[dict,
     record = rn.record
     # On resume: reuse the waiting placeholder, do not duplicate. Name/type
     # from the current spec — it may have changed during the pause (PR #302).
-    reused_waiting = i - 1 < len(record["steps"]) and record["steps"][i - 1].get("status") == "waiting"
+    slot = i - 1 + getattr(rn, "step_offset", 0)
+    reused_waiting = slot < len(record["steps"]) and record["steps"][slot].get("status") == "waiting"
     if reused_waiting:
-        step_record = record["steps"][i - 1]
+        step_record = record["steps"][slot]
     else:
         step_record = {}
         record["steps"].append(step_record)
@@ -511,6 +513,7 @@ def _skip_remaining(rn: Any, loop: dict, done_i: int) -> None:
                 "status": STEP_SKIPPED,
                 "summary": _t("engine.skipped_ended_the_run", by=by),
             },
+            offset=getattr(rn, "step_offset", 0),
         )
         rn.log.event("step_done", step_name=name, step_type=step["type"], status=STEP_SKIPPED)
     if done_i < len(loop["steps"]):

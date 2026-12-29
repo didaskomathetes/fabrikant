@@ -45,6 +45,8 @@ VACUOUS_DURATION_MIN_S = 1.0
 # Step statuses whose outcome is volatile (infrastructure flakes): a baseline
 # containing them would pin noise, not behavior.
 VOLATILE_STEP_STATUSES = frozenset({StepStatus.TIMEOUT, StepStatus.ERROR})
+# Structured timeout reasons recorded on a step since #675; other values are ignored.
+_TIMEOUT_REASONS = frozenset({"deadline", "idle"})
 
 # Project names end up in a file name -> a single safe path segment only.
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -387,8 +389,35 @@ def compare_golden(golden: dict, record: dict, baseline: dict | None = None) -> 
     return diffs
 
 
+def _timeout_lines(record: dict) -> list[str]:
+    """Informational lines for timed-out eval steps with a recorded structured timeout reason (#1160)."""
+    lines: list[str] = []
+    for index, step in enumerate(record.get("steps") or []):
+        if not isinstance(step, dict) or step.get("status") != StepStatus.TIMEOUT.value:
+            continue
+        reason = step.get("timeout_reason")
+        if reason not in _TIMEOUT_REASONS:
+            continue
+        name = str(step.get("name", ""))
+        lines.append(t("golden.timeout_step", index=index, name=name, reason=reason))
+        if reason != "idle":
+            continue
+        progress = step.get("progress")
+        raw = progress.get("running_nodeids") if isinstance(progress, dict) else None
+        if not isinstance(raw, list):
+            raw = progress.get("running_tests") if isinstance(progress, dict) else None
+        nodeids = [nodeid for nodeid in raw if isinstance(nodeid, str)] if isinstance(raw, list) else []
+        if nodeids:
+            lines.append(t("golden.timeout_running_tests", tests=", ".join(nodeids)))
+    return lines
+
+
 def eval_report(golden: dict, baseline: dict, record: dict, diffs: list[str]) -> str:
-    """Human-readable eval report: baseline vs. eval spec hash, status, diffs."""
+    """Human-readable eval report: baseline vs. eval spec hash, status, diffs.
+
+    Timed-out eval steps with a recorded ``timeout_reason`` (and, for ``idle``, the still-running
+    test nodeids from ``progress``) are listed as information only (#1160); they do not change
+    the comparison or its pass/fail result."""
     gspec = str(golden.get("spec_hash", ""))[:12]
     espec = str(record.get("spec_hash", ""))[:12]
     lines = [
@@ -396,6 +425,7 @@ def eval_report(golden: dict, baseline: dict, record: dict, diffs: list[str]) ->
         f"→ eval {record.get('id')} (spec {espec})",
         f"  status: baseline {baseline.get('status', '?')} → eval {record.get('status', '?')}",
     ]
+    lines.extend(f"  {line}" for line in _timeout_lines(record))
     if (
         sandbox.SandboxEnvironment.from_dict(golden.get("sandbox")) is None
         or sandbox.SandboxEnvironment.from_dict(baseline.get("sandbox")) is None
