@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- CI check for dead code paths and Markdown links in accepted, non-superseded ADRs (`scripts/check-adr-links.py`,
+  run as an ADR invariant in `tests/test_adr_index.py`); existing dead references on main are listed in
+  `scripts/check-adr-links-baseline.txt`, so only new ones fail (#490).
 - Every new run records the resolved base sandbox image reference it started with in the run record (`sandbox_image`,
   digest-pinned when the deployment mapping is; empty when the sandbox is off or for older runs; per-step `image:`
   overrides remain in `sandbox.step_images`), stores it in the SQL run store (migration 0034), shows the effective

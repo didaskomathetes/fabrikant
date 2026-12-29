@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from helpers import load_script
+
 ROOT = Path(__file__).resolve().parent.parent
 ADR_DIR = ROOT / "docs" / "adr"
 _FILE_RE = re.compile(r"^(\d{4})-[a-z0-9-]+\.md$")
@@ -90,3 +92,9 @@ def test_adr_references_point_to_existing_adrs():
                     nums = [m.group(1), *filter(None, m.group(2).split("/"))]
                     bad += [f"{f.relative_to(ROOT)}:{i}: ADR {n}" for n in nums if n not in existing]
     assert not bad, "reference to non-existing ADR:\n" + "\n".join(bad)
+
+
+def test_accepted_adrs_have_no_new_dead_paths_or_links():
+    """Accepted, non-superseded ADRs reference existing paths/links (baseline: known dead refs on main)."""
+    mod = load_script("check-adr-links.py", "check_adr_links_index")
+    assert mod.new_dead_references(ROOT) == []

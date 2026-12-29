@@ -1,0 +1,16 @@
+# Known dead references in accepted, non-superseded ADRs on main (issue #490).
+# Format: <adr path>: <path or link target>
+# Only new dead references fail `scripts/check-adr-links.py`; historical ADRs are not checked.
+docs/adr/0005-opencode-dual-version.md: docs/spike-opencode.md
+docs/adr/0009-run-id-response.md: src/fabrikant/server.py
+docs/adr/0011-approval-request-protocol.md: docs/adr/NNN-…md
+docs/adr/0037-relay-tasks.md: src/fabrikant/retry.py
+docs/adr/0038-run-live-stream-sse.md: src/fabrikant/server.py
+docs/adr/0039-pr-review-convergence.md: src/fabrikant/steps/pr_review*.py
+docs/adr/0047-spec-sources-vars-templates.md: scripts/…
+docs/adr/0047-spec-sources-vars-templates.md: scripts/x
+docs/adr/0085-specs-as-database-versions.md: scripts/…
+docs/adr/0090-agent-ready-project-setup.md: src/fabrikant/presets/<name>.preset.yaml
+docs/adr/0090-agent-ready-project-setup.md: docs/setup-for-agents.md
+docs/adr/0103-explicit-step-helpers.md: scripts/...
+docs/adr/0107-packaged-helper-scripts.md: scripts/...
