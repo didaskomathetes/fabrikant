@@ -36,10 +36,12 @@ def test_all_used_keys_exist_and_no_unused_keys():
     from pathlib import Path
 
     src = Path(i18n.__file__).parent
+    # Packaged helper scripts also use the catalog and live under the repository's scripts/ in a checkout.
+    roots = [src, src.parents[1] / "scripts"]
     used = set()
     constants: list[tuple[str, str]] = []
     texts = []
-    for f in src.rglob("*.py"):
+    for f in (f for root in roots if root.is_dir() for f in root.rglob("*.py")):
         if "messages" in f.parts:
             continue
         text = f.read_text(encoding="utf-8")
