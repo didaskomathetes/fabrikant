@@ -1227,3 +1227,21 @@ def test_extra_volumes_and_mounts_render_into_server_dispatcher_and_run_job_env(
     assert json.loads(env["FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS"]) == [
         {"name": "github-app-key", "mountPath": "/etc/fabrikant/github-app", "readOnly": True}
     ]
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        'extraVolumes=[{"name": "data", "emptyDir": {}}]',
+        'extraVolumes=[{"name": "tmp", "emptyDir": {}}]',
+        'extraVolumes=[{"name": "db-ca", "emptyDir": {}}]',
+        'extraVolumeMounts=[{"name": "tmp", "mountPath": "/tmp/extra"}]',
+        'extraVolumeMounts=[{"name": "key", "mountPath": "relative"}]',
+        'extraVolumeMounts=[{"name": "key", "mountPath": "/"}]',
+        'extraVolumeMounts=[{"name": "key", "mountPath": "/etc/../key"}]',
+    ],
+)
+def test_extra_volumes_and_mounts_reject_reserved_or_invalid_values(needs_helm, setting: str):
+    result = _helm("template", "fabrikant", str(CHART), "--set-json", setting)
+    assert result.returncode != 0
+    assert "values don't meet the specifications of the schema" in result.stderr

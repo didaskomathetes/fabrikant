@@ -10,7 +10,7 @@ import re
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 from urllib.parse import urlsplit
 
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
@@ -78,8 +78,12 @@ RUN_JOB_AFFINITY_VAR = "FABRIKANT_K8S_RUN_JOB_AFFINITY"
 RUN_JOB_EXTRA_VOLUMES_VAR = "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUMES"
 #: JSON list of Kubernetes volumeMount specs of the run Job container (names must match `extraVolumes`).
 RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR = "FABRIKANT_K8S_RUN_JOB_EXTRA_VOLUME_MOUNTS"
+#: Name of the data PersistentVolumeClaim volume of a run Job pod (mounted when configured).
+RUN_JOB_DATA_VOLUME = "data"
+#: Name of the database CA Secret volume of a run Job pod.
+RUN_JOB_CA_VOLUME = "db-ca"
 #: Volume names the chart already sets for the run Job pod (an extra volume must not shadow them).
-RESERVED_RUN_JOB_VOLUMES = ("data", "db-ca")
+RESERVED_RUN_JOB_VOLUMES = (RUN_JOB_DATA_VOLUME, RUN_JOB_CA_VOLUME)
 #: Variables of the server the client process needs to reach the cluster (``PATH``: kubeconfig credential
 #: plugins). Never taken from the execution environment (:class:`ClientProcessEnv`).
 CLIENT_ENV_NAMES = ("HOME", "KUBECONFIG", "KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT", "PATH")
@@ -101,6 +105,8 @@ ISOLATION_REQUIRED = "required"
 ISOLATION_OFF = "off"
 API_REQUIRED_VALUES = {"": True, "true": True, "false": False}
 ISOLATION_MODES = (ISOLATION_REQUIRED, ISOLATION_OFF)
+PULL_POLICY_VALUES = {"": DEFAULT_PULL_POLICY, **{policy: policy for policy in PULL_POLICIES}}
+ISOLATION_VALUES = {"": ISOLATION_REQUIRED, **{mode: mode for mode in ISOLATION_MODES}}
 _LABEL_VALUE_RE = re.compile(r"^[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$")
 #: A namespace name: a DNS-1123 label (lowercase), as the Kubernetes API server requires it.
 _NAMESPACE_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
@@ -234,30 +240,14 @@ class K8sSettings:
             raise SettingsError(t("k8s.settings.installation_missing", var=INSTALLATION_VAR))
         if not _LABEL_VALUE_RE.match(installation):
             raise SettingsError(_invalid_value(INSTALLATION_VAR, installation))
-        pull_policy = env.get(PULL_POLICY_VAR, "").strip() or DEFAULT_PULL_POLICY
-        if pull_policy not in PULL_POLICIES:
-            raise SettingsError(_invalid_value(PULL_POLICY_VAR, pull_policy))
-        isolation = env.get(ISOLATION_VAR, "").strip().lower() or ISOLATION_REQUIRED
-        if isolation not in ISOLATION_MODES:
-            raise SettingsError(_invalid_value(ISOLATION_VAR, isolation))
-        api_required = env.get(API_REQUIRED_VAR, "").strip().lower()
-        if api_required not in API_REQUIRED_VALUES:
-            raise SettingsError(_invalid_value(API_REQUIRED_VAR, api_required))
-        pod_metrics = env.get(POD_METRICS_VAR, "").strip().lower()
-        if pod_metrics not in POD_METRICS_VALUES:
-            raise SettingsError(_invalid_value(POD_METRICS_VAR, pod_metrics))
+        pull_policy = _choice_setting(env, PULL_POLICY_VAR, PULL_POLICY_VALUES)
+        isolation = _choice_setting(env, ISOLATION_VAR, ISOLATION_VALUES, lower=True)
+        api_required = _choice_setting(env, API_REQUIRED_VAR, API_REQUIRED_VALUES, lower=True)
+        pod_metrics = _choice_setting(env, POD_METRICS_VAR, POD_METRICS_VALUES, lower=True)
         proxy_url, gate_image = env.get(PROXY_URL_VAR, "").strip(), env.get(GATE_IMAGE_VAR, "").strip()
-        if isolation == ISOLATION_REQUIRED:
-            for var, value in ((PROXY_URL_VAR, proxy_url), (GATE_IMAGE_VAR, gate_image)):
-                if not value:
-                    raise SettingsError(t("k8s.settings.isolation_needs", var=var, isolation_var=ISOLATION_VAR))
-            proxy_address(proxy_url)  # validates the form
+        _check_isolation_settings(isolation, proxy_url, gate_image)
         chat_proxy_url = _url_setting(env, CHAT_PROXY_URL_VAR)
-        try:
-            memory_gateway_url = _url_setting(env, MEMORY_GATEWAY_URL_VAR)
-        except SettingsError:
-            log.warning(t("k8s.settings.memory_gateway_invalid", var=MEMORY_GATEWAY_URL_VAR))
-            memory_gateway_url = ""
+        memory_gateway_url = _memory_gateway_url(env)
         pull_secrets = tuple(
             item.strip() for item in env.get(RUN_JOB_IMAGE_PULL_SECRETS_VAR, "").split(",") if item.strip()
         )
@@ -270,11 +260,7 @@ class K8sSettings:
         run_job_volume = _run_job_volume(env.get(RUN_JOB_VOLUME_VAR, "").strip())
         run_job_affinity = _run_job_affinity(env.get(RUN_JOB_AFFINITY_VAR, "").strip())
         run_job_extra_volumes = _extra_volumes(env.get(RUN_JOB_EXTRA_VOLUMES_VAR, "").strip())
-        available_volumes = {volume["name"] for volume in run_job_extra_volumes}
-        if run_job_volume is not None:
-            available_volumes.add("data")
-        if run_job_ca is not None:
-            available_volumes.add("db-ca")
+        available_volumes = _run_job_volume_names(run_job_extra_volumes, run_job_volume, run_job_ca)
         run_job_extra_volume_mounts = _extra_volume_mounts(
             env.get(RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR, "").strip(), available_volumes
         )
@@ -301,8 +287,8 @@ class K8sSettings:
             run_job_extra_volume_mounts=run_job_extra_volume_mounts,
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
-            api_required=API_REQUIRED_VALUES[api_required],
-            pod_metrics=POD_METRICS_VALUES[pod_metrics],
+            api_required=api_required,
+            pod_metrics=pod_metrics,
             proxy_url=proxy_url,
             startup_timeout=_positive_int(env, STARTUP_TIMEOUT_VAR, DEFAULT_STARTUP_TIMEOUT_S),
             max_seconds=_positive_int(env, MAX_SECONDS_VAR, DEFAULT_MAX_SECONDS),
@@ -411,6 +397,44 @@ def _with_host(url: str, ip: str, port: int) -> str:
     literal = f"[{ip}]" if ":" in str(ip) else str(ip)
     parts = urlsplit(url)
     return parts._replace(netloc=f"{literal}:{port}").geturl()
+
+
+_T = TypeVar("_T")
+
+
+def _choice_setting(env: Mapping[str, str], var: str, values: Mapping[str, _T], *, lower: bool = False) -> _T:
+    """Read ``env[var]`` (stripped, lowercased when ``lower``) and map it through ``values``.
+
+    Raises:
+        SettingsError: the value is not a key of ``values``."""
+    raw = env.get(var, "").strip()
+    if lower:
+        raw = raw.lower()
+    if raw not in values:
+        raise SettingsError(_invalid_value(var, raw))
+    return values[raw]
+
+
+def _check_isolation_settings(isolation: str, proxy_url: str, gate_image: str) -> None:
+    """With network isolation required, the proxy and gate image must be set and the proxy URL valid.
+
+    Raises:
+        SettingsError: a required isolation setting is missing or the proxy URL is invalid."""
+    if isolation != ISOLATION_REQUIRED:
+        return
+    for var, value in ((PROXY_URL_VAR, proxy_url), (GATE_IMAGE_VAR, gate_image)):
+        if not value:
+            raise SettingsError(t("k8s.settings.isolation_needs", var=var, isolation_var=ISOLATION_VAR))
+    proxy_address(proxy_url)  # validates the form
+
+
+def _memory_gateway_url(env: Mapping[str, str]) -> str:
+    """The memory gateway URL; an invalid value is logged and ignored (memory reads are optional)."""
+    try:
+        return _url_setting(env, MEMORY_GATEWAY_URL_VAR)
+    except SettingsError:
+        log.warning(t("k8s.settings.memory_gateway_invalid", var=MEMORY_GATEWAY_URL_VAR))
+        return ""
 
 
 def _url_setting(env: Mapping[str, str], var: str) -> str:
@@ -594,6 +618,18 @@ def _extra_volumes(raw: str) -> tuple[dict[str, Any], ...]:
         seen.add(name)
         volumes.append(volume)
     return tuple(volumes)
+
+
+def _run_job_volume_names(
+    extra_volumes: tuple[dict[str, Any], ...], volume: RunJobVolume | None, ca: CaCertRef | None
+) -> set[str]:
+    """Names of the volumes in the run Job pod: the extra volumes plus ``data``/``db-ca`` when mounted."""
+    names = {item["name"] for item in extra_volumes}
+    if volume is not None:
+        names.add(RUN_JOB_DATA_VOLUME)
+    if ca is not None:
+        names.add(RUN_JOB_CA_VOLUME)
+    return names
 
 
 def _extra_volume_mounts(raw: str, available_volumes: set[str]) -> tuple[dict[str, Any], ...]:

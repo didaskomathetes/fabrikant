@@ -34,6 +34,8 @@ from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
 from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label, step_label
 from .settings import (
+    RUN_JOB_CA_VOLUME,
+    RUN_JOB_DATA_VOLUME,
     RUN_JOB_IMAGE_VAR,
     K8sSettings,
     SecretEnvRef,
@@ -64,9 +66,6 @@ RUN_JOB_COMMAND = ["fabrikant"]
 RUN_JOB_ARGS = ["run-job"]
 #: Mount point of the database CA Secret of a run Job pod (mirrors the chart's ``PGSSLROOTCERT`` path).
 RUN_JOB_CA_DIR = "/etc/fabrikant/db-ca"
-RUN_JOB_CA_VOLUME = "db-ca"
-#: Name of the data PersistentVolumeClaim volume of a run Job pod (mounted when configured).
-RUN_JOB_DATA_VOLUME = "data"
 #: Topology key of the run Job pod affinity: nodes are identified by hostname.
 RUN_JOB_AFFINITY_TOPOLOGY_KEY = "kubernetes.io/hostname"
 

@@ -510,7 +510,7 @@ def test_invalid_extra_volumes_are_refused(raw):
         '[{"name": "key", "mountPath": "/"}]',
         '[{"name": "key", "mountPath": "/etc/../key"}]',
         '[{"name": "key", "mountPath": "/etc/key", "readOnly": "yes"}]',
-        '[{"name": "key", "mountPath": "/etc/key"}]',
+        '[{"name": "other", "mountPath": "/etc/key"}]',
         '[{"name": "data", "mountPath": "/data"}]',
         '[{"name": "db-ca", "mountPath": "/etc/fabrikant/db-ca"}]',
     ],
@@ -522,6 +522,7 @@ def test_invalid_extra_volume_mounts_are_refused(raw):
                 "FABRIKANT_K8S_NAMESPACE": "ns",
                 "FABRIKANT_K8S_INSTALLATION": "inst",
                 "FABRIKANT_K8S_NETWORK_ISOLATION": "off",
+                RUN_JOB_EXTRA_VOLUMES_VAR: json.dumps([{"name": "key", "secret": {"secretName": "s"}}]),
                 RUN_JOB_EXTRA_VOLUME_MOUNTS_VAR: raw,
             }
         )

@@ -132,8 +132,9 @@ they reach the run Job pods, while the key file itself comes from the mounted vo
 
 GitHub App installation tokens expire after an hour. Both the builder and reviewer apps need the scheduled
 `token-refresh` loop (or `scripts/gh-token-refresh.py` from cron, with `--role reviewer` for the reviewer app),
-which rewrites the token file and its `<KEY>_EXPIRES_AT` entries; the token file must therefore be writable by
-the pod (for example on the data volume or an `emptyDir`), not mounted read-only from a Secret. A token file
+which rewrites the token file and its `<KEY>_EXPIRES_AT` entries; the token file must therefore be writable and
+shared by the server, dispatcher and run Job pods: keep it on the data volume (e.g.
+`/data/.config/fabrikant/fabrikant.env`). Do not use an `emptyDir`: each pod gets its own. A token file
 mounted from a Secret suits only long-lived tokens such as a PAT. Mount a project's `github_env_file` from a
 Secret the same way only for such long-lived tokens, and point the spec at the mounted path.
 
