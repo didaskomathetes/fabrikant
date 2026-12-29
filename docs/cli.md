@@ -33,9 +33,9 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `serve [--port <PORT>] [--host <HOST>]` | Start engine + UI |
 | `mcp [--read-only] [--allow-approvals] [--allow-spec-write]` | MCP server (stdio): runs, specs, approvals for MCP-capable agents |
 | `memory-gateway serve` | Start the memory gateway service (configured by environment variables) |
-| `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
+| `requests list\|show\|approve\|reject\|answer [<id>] [--note <NOTE>] [--yes] [--response <RESPONSE>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | decision requests (ADR proposal 0078): list \| show <id> (prints the diff) \| approve <id> [--note] \| reject <id> --note (gives up a human_input question) \| answer <id> --response TEXT [--note] (human_input) |
 | `memory list\|show [<id>] [--status <STATUS>] [--project <PROJECT>] [--kind <KIND>]` | project memory (ADR 0079): list [--project --status --kind] \| show <id> (every version). Memories are proposed as memory_change requests and decided with `fabrikant requests` |
-| `approve <run_id> [--project <PROJECT>] [--note <NOTE>] [--wait] [--timeout <SECONDS>]` | Approve the gate of a needs_approval run (records the decision; the server resumes it) |
+| `approve <run_id> [--project <PROJECT>] [--note <NOTE>] [--yes] [--wait] [--timeout <SECONDS>]` | Approve the gate of a needs_approval run (records the decision; the server resumes it) |
 | `reject <run_id> [--project <PROJECT>] [--note <NOTE>] [--wait] [--timeout <SECONDS>]` | Reject the gate of a needs_approval run with --note (ends it) |
 | `cancel <run_id> [--project <PROJECT>] [--note <NOTE>]` | Record a cancel request for a run (the running server acts on it) |
 | `migrate-runs [--dry-run] [--db-url <DB_URL>] [--sessionlog <PATH>]` | Move run JSON files and the session log into the SQL run store (idempotent, ADR 0034) |
@@ -88,10 +88,12 @@ Global options, written before the command: `--profile <homelab|cloud>` (Deploym
 | `mcp` | `--allow-approvals` | No effect any more (agents never decide run gates, ADR 0078); accepted for old launch configurations |
 | `mcp` | `--allow-spec-write` | Let the client ask for spec changes: create_decision_request with kind spec_change (opt-in; a human decides in the approvals inbox) |
 | `requests` | `--note <NOTE>` | the decision's note (required to reject; it reaches the waiting run) |
+| `requests` | `--yes` | Skip the confirmation prompt for irreversible approvals |
 | `requests` | `--response <RESPONSE>` | answer: the answer to a human_input request (one of its choices or a text); an escalation's answer is quoted as a comment on its PR or issue (public on a public repository), the --note stays internal |
 | `requests` | `--status <STATUS>` | list: comma-separated statuses (open, approved, rejected, applied, failed, stale, withdrawn, all) |
 | `memory` | `--status <STATUS>` | list: active (default), expired or all |
 | `approve` | `--note <NOTE>` | Optional note to the approval (reaches the resumed run) |
+| `approve` | `--yes` | Skip the confirmation prompt for irreversible approvals |
 | `approve` | `--wait` | Follow the run until it finishes (the server executes it) |
 | `approve` | `--timeout <SECONDS>` | Maximum seconds to wait with --wait (default: no limit) |
 | `reject` | `--note <NOTE>` | Why the run is rejected (required; reaches the next attempt) |

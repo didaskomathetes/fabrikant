@@ -68,6 +68,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Approving an irreversible merge in the inbox UI, with `fabrikant approve` or with `fabrikant requests approve` now
+  asks for explicit confirmation naming the merge action and head commit; the confirmation is skipped by `--yes`
+  (`-y`) and when stdin is not a terminal, so scripts keep working. In the inbox, reject comes before approve and no
+  longer asks for confirmation, approve and reject are visually distinct, and a note that sounds like a rejection
+  warns before approving. Requests already open at the upgrade are recognised only when their merge step is named
+  `pr_merge` (#661).
 - The trace view groups each step's prompt, tool calls and messages into a collapsible step header (name, type,
   round, status, duration); the running step is open, review rounds show their round, and clicking a step in the
   overview or log step bar jumps to its trace header (#260).

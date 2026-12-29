@@ -82,8 +82,11 @@ _TEXT_FIELDS = {
     "pr": URL_MAX_CHARS,
     "pr_title": SHORT_MAX_CHARS,
     "head_sha": SHORT_MAX_CHARS,
+    "merge_action": TEXT_MAX_CHARS,
 }
-FIELDS = frozenset({*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier", "head_checks"})
+FIELDS = frozenset(
+    {*_TEXT_FIELDS, "gate", "step_index", "when", "values", "permissions", "tier", "head_checks", "irreversible"}
+)
 REQUIRED = ("run_id", "loop", "step")
 
 
@@ -274,6 +277,13 @@ def gate_label(gate: str) -> str:
     return labels.get(gate, gate)
 
 
+def _irreversible(value: object) -> bool:
+    """The optional ``irreversible`` marker; anything but a boolean is refused."""
+    if value is not None and not isinstance(value, bool):
+        raise _invalid("irreversible")
+    return value is True
+
+
 class StepRun(Kind):
     """A run gate: approve and the run continues, reject (with a note) and it ends."""
 
@@ -307,6 +317,8 @@ class StepRun(Kind):
                 stored[key] = mapping
         if snapshot := _head_checks(subject.get("head_checks")):
             stored["head_checks"] = snapshot
+        if _irreversible(subject.get("irreversible")):
+            stored["irreversible"] = True
         # Decision 3: a secret-shaped value is refused, not masked (masking would hide part of what is approved).
         text = "\n".join(str(v) for k, v in stored.items() if k in _TEXT_FIELDS) + "\n" + "\n".join(permissions)
         text += "\n" + "\n".join(c["name"] for c in (stored.get("head_checks") or {}).get("checks") or [])
