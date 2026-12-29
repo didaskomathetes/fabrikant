@@ -118,7 +118,7 @@ needs `FABRIKANT_SANDBOX=1` and a runtime with a chat egress profile; for tools 
 On Docker `fabrikant egress start` creates the chat network and proxy only when `FABRIKANT_CHAT_MCP_URL` is set
 (which needs authentication), so without that profile a CLI provider is refused with a message naming the setup:
 turn authentication on (`FABRIKANT_AUTH=local` or `oidc`), set `FABRIKANT_CHAT_MCP_LISTEN` and
-`FABRIKANT_CHAT_MCP_URL`, then run `fabrikant egress start`. A chat network of your own
+`FABRIKANT_CHAT_MCP_URL`, then run `fabrikant egress start` and restart the server. A chat network of your own
 (`FABRIKANT_CHAT_SANDBOX_NETWORK`, with `FABRIKANT_CHAT_EGRESS_PROXY_URL`) needs none of this for a chat without tools.
 
 **The MCP listener.** `FABRIKANT_CHAT_MCP_LISTEN=host:port` starts a listener of its own that serves only
