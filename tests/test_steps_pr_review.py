@@ -1246,8 +1246,8 @@ def test_own_pr_gets_comment_event(monkeypatch, tmp_path):
     assert calls["reviews"][0][1]["event"] == "COMMENT"
 
 
-def _gitlab_review_provider(monkeypatch, *, notes=None):
-    """A GitLab provider over a fake API: reviewer/user/author are the same account."""
+def _gitlab_review_provider(monkeypatch, *, notes=None, login="author", author="author"):
+    """A GitLab provider over a fake API: reviewer/user/author are the same account by default."""
     from fabrikant.hosting.gitlab import GitLabProvider
 
     state = {"posts": [], "notes": list(notes or [])}
@@ -1255,14 +1255,14 @@ def _gitlab_review_provider(monkeypatch, *, notes=None):
     def _request(self, method, path, payload=None, *, raw=False):
         path_only = path.split("?", 1)[0]
         if path_only.endswith("/user"):
-            return {"username": "author"}
+            return {"username": login}
         if path_only.endswith("/merge_requests/7/notes"):
             if method == "POST":
                 state["posts"].append((path_only, payload))
                 return {}
             return state["notes"]
         if path_only.endswith("/merge_requests/7"):
-            return {"iid": 7, "author": {"username": "author"}, "sha": "a" * 40}
+            return {"iid": 7, "author": {"username": author}, "sha": "a" * 40}
         state["posts"].append((path_only, payload))
         return {}
 
@@ -1307,6 +1307,44 @@ def test_gitlab_idempotency_skips_a_marked_note_for_the_same_sha(monkeypatch):
     )
     assert result["posted"] is False and result["verdict"] == "approved"
     assert state["posts"] == []
+
+
+def test_gitlab_app_reviewer_bot_login_down_ranks_own_mr_and_matches_idempotency(monkeypatch):
+    """A GitHub App reviewer login keeps its ``[bot]`` form and matches host authors (own PR, prior review)."""
+    sha = "a" * 40
+    note = {
+        "body": f"<!-- fabrikant-review verdict=approved sha={sha} -->",
+        "author": {"username": "fab[bot]"},
+    }
+    provider, state = _gitlab_review_provider(monkeypatch, notes=[note], login="fab[bot]", author="fab[bot]")
+    pr = provider.get_pr("o/r", 7)
+    result = pr_review._post_verdict(
+        provider,
+        provider,
+        "o/r",
+        7,
+        {"verdict": "changes_requested", "findings": [], "summary": "problem"},
+        sha,
+        "",
+        pr,
+    )
+    assert result["posted"] is False and result["verdict"] == "approved"
+    assert state["posts"] == []
+
+    provider, state = _gitlab_review_provider(monkeypatch, login="fab[bot]", author="fab[bot]")
+    pr = provider.get_pr("o/r", 7)
+    result = pr_review._post_verdict(
+        provider,
+        provider,
+        "o/r",
+        7,
+        {"verdict": "approved", "findings": [], "summary": "ok"},
+        sha,
+        "",
+        pr,
+    )
+    assert result == {"posted": True, "event": "COMMENT", "inline": 0}
+    assert [path.rsplit("/", 1)[-1] for path, _ in state["posts"]] == ["notes"]
 
 
 def test_gitlab_pr_review_reads_with_builder_and_posts_with_reviewer_token(monkeypatch, tmp_path):

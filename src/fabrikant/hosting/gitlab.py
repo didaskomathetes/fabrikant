@@ -583,8 +583,13 @@ class GitLabProvider(Provider):
         raw = self._request("GET", path) or {}
         return [str(p) for p in raw.get("parent_ids") or []]
 
-    def authenticated_login(self):
-        return str((self._request("GET", "/user") or {}).get("username", ""))
+    def authenticated_login(self) -> str:
+        """Login of the token's account; ``""`` when it cannot be determined."""
+        try:
+            res = self._request("GET", "/user")
+        except Exception:  # noqa: BLE001 - any failure to determine the login is unknown
+            return ""
+        return str(res.get("username") or "").strip() if isinstance(res, dict) else ""
 
     def default_branch(self, ref: str) -> str:
         """The repository's default branch, a protected branch of every project."""

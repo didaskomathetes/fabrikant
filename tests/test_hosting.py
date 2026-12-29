@@ -2706,13 +2706,25 @@ def test_issue_author_read_from_github_and_gitlab_payloads():
 def test_same_login_normalizes_and_never_matches_unknown():
     from fabrikant.hosting import normalize_login, same_login
 
-    assert same_login("app/Fab[bot]", "fab")
+    assert same_login("app/Fab", "fab[bot]")
+    assert same_login("app/Fab[bot]", "Fab[bot]")
     assert same_login("Alice", "alice")
-    assert normalize_login("app/Fab[bot]") == "fab"
-    for first, second in (("", ""), (" ", "app/"), ("", "alice"), ("alice", ""), ("alice", "bob")):
+    assert normalize_login("app/Fab") == normalize_login("fab[bot]") == "fab[bot]"
+    # A user and an App bot with the same name are different accounts.
+    assert normalize_login("fab") == "fab" and not same_login("fab", "fab[bot]")
+    for first, second in (
+        ("", ""),
+        (" ", "app/"),
+        ("[bot]", "[bot]"),
+        ("app/", "app/"),
+        ("", "alice"),
+        ("alice", ""),
+        ("alice", "bob"),
+    ):
         assert not same_login(first, second)
     issue = Issue(1, "t", "", "open", [], "", author="fab[bot]")
-    assert issue.is_authored_by("fab") is True
+    assert issue.is_authored_by("app/Fab") is True
+    assert issue.is_authored_by("fab") is False
     assert Issue(1, "t", "", "open", [], "").is_authored_by("") is False
 
 
@@ -2805,3 +2817,85 @@ def test_github_authenticated_login_app_unknown_is_empty(monkeypatch, tmp_path):
 
 def _raise_runtime():
     raise RuntimeError("refused")
+
+
+def test_github_app_login_unknown_when_token_not_from_configured_app(monkeypatch, tmp_path):
+    """A project token file or an unrelated env token never borrows the configured App's login."""
+    from fabrikant import ghapp, gitops
+
+    key = tmp_path / "key.pem"
+    key.write_text("key")
+    monkeypatch.setenv("BUILDER_APP_ID", "1")
+    monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(key))
+    monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+
+    calls = []
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key_path: "jwt")
+    monkeypatch.setattr(github_mod, "_app_jwt_api", lambda *a: calls.append(a) or {"slug": "fab"})
+
+    # project token file wins over the global file -> identity unknown
+    monkeypatch.setattr(gitops, "token_env_file", lambda: tmp_path / "global.env")
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_project")
+    with gitops.project_github({"github_env_file": str(tmp_path / "project.env")}):
+        assert GitHubProvider().authenticated_login() == ""
+
+    # unrelated env token while no configured App token file exists -> unknown
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_other")
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_other")
+    assert GitHubProvider().authenticated_login() == ""
+
+    # env token differs from the role's refreshed token file -> unknown
+    env_file = tmp_path / "global.env"
+    env_file.write_text("GITHUB_TOKEN=ghs_configured\n")
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_other")
+    assert GitHubProvider().authenticated_login() == ""
+
+    # token matches the role's refreshed token file -> the configured App's login
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_configured")
+    assert GitHubProvider().authenticated_login() == "fab[bot]"
+    assert len(calls) == 1
+
+
+def test_github_authenticated_login_failures_are_unknown(monkeypatch, tmp_path):
+    """Signing timeout and non-JSON / network answers all end as unknown, never an exception."""
+    import subprocess
+
+    from fabrikant import ghapp
+
+    key = tmp_path / "key.pem"
+    key.write_text("key")
+    monkeypatch.setenv("BUILDER_APP_ID", "1")
+    monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(key))
+    monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_install")
+
+    def timeout(app_id, key_path):
+        raise subprocess.TimeoutExpired(["openssl"], 30)
+
+    monkeypatch.setattr(ghapp, "make_jwt", timeout)
+    assert GitHubProvider().authenticated_login() == ""
+
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key_path: "jwt")
+
+    def not_json(*a):
+        raise ValueError("not json")
+
+    monkeypatch.setattr(github_mod, "_app_jwt_api", not_json)
+    assert GitHubProvider().authenticated_login() == ""
+
+    monkeypatch.setattr(github_mod, "_app_jwt_api", lambda *a: ["not", "a", "dict"])
+    assert GitHubProvider().authenticated_login() == ""
+
+    # user-token path: API failure -> unknown
+    monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghp_user")
+    monkeypatch.setattr(GitHubProvider, "_api", lambda self, *a: (_ for _ in ()).throw(ValueError("bad")))
+    assert GitHubProvider().authenticated_login() == ""
+
+
+def test_gitlab_authenticated_login_failure_is_unknown(monkeypatch):
+    monkeypatch.setattr(GitLabProvider, "_request", lambda self, *a, **k: (_ for _ in ()).throw(ValueError("not json")))
+    assert GitLabProvider().authenticated_login() == ""

@@ -123,9 +123,17 @@ class Issue:
 
 
 def normalize_login(login: str) -> str:
-    """Comparable form of a login: case-insensitive, with GitHub's ``app/`` prefix and ``[bot]`` suffix removed."""
+    """Comparable form of a login: case-insensitive, keeping the ``[bot]`` marker.
+
+    GitHub reports an App as ``app/<slug>`` in some payloads and ``<slug>[bot]`` in others; both normalize to
+    ``<slug>[bot]``. A user and an App bot with the same name stay different accounts (``alice`` ≠ ``alice[bot]``).
+    """
     name = (login or "").strip().casefold()
-    return name.removeprefix("app/").removesuffix("[bot]")
+    is_bot = name.startswith("app/") or name.endswith("[bot]")
+    name = name.removeprefix("app/").removesuffix("[bot]").strip()
+    if not name:
+        return ""
+    return f"{name}[bot]" if is_bot else name
 
 
 def same_login(first: str, second: str) -> bool:

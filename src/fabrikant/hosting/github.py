@@ -872,23 +872,42 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
         return _parse_list(items, _review_from)
 
     def authenticated_login(self) -> str:
-        """Login of the provider's account; an installation token asks ``GET /app`` (JWT) for the app's bot login."""
-        if self._token().startswith("ghs_"):
-            return self._app_bot_login()
-        return str((self._api("GET", "/user") or {}).get("login", "") or "")
+        """Login of the account the credentials belong to; ``""`` when it cannot be determined.
+
+        A user token asks ``GET /user``; a GitHub App installation token (``ghs_``) uses the role's configured App
+        identity (``GET /app`` with its JWT). The App login is only reported when the token in use is the role's
+        refreshed token file value, not a project token-file override or an unrelated environment token.
+        """
+        try:
+            if self._token().startswith("ghs_"):
+                return self._app_bot_login()
+            res = self._api("GET", "/user")
+        except Exception:  # noqa: BLE001 - any failure to determine the login is unknown, never guessed
+            return ""
+        return str(res.get("login") or "").strip() if isinstance(res, dict) else ""
 
     def _app_bot_login(self) -> str:
-        """``<slug>[bot]`` of the role's configured GitHub App, or ``""`` when it cannot be determined."""
+        """``<slug>[bot]`` of the role's configured GitHub App when it minted the token in use, else ``""``."""
+        import os
+
         from .. import ghapp
 
         identity = _ROLE_APP_IDENTITY.get(self._role)
-        if not identity:
+        env_key = gitops.GH_TOKEN_ENV.get(self._role)
+        if not identity or not env_key or gitops._current().env_file:
+            return ""
+        file_token = gitops.token_from_env_file(gitops.token_env_file(), env_key)
+        if not file_token:
+            # Without the role's refreshed token file an environment token proves no App identity.
+            if os.environ.get(env_key, "").strip():
+                return ""
+        elif self._token() != file_token:
             return ""
         try:
             app = ghapp.AppIdentity.from_env(identity)
             jwt = ghapp.make_jwt(app.app_id, app.key_file)
             res = _app_jwt_api("GET", f"{self.API}/app", jwt, None)
-        except (LookupError, OSError, RuntimeError, urllib.error.HTTPError, HostingError):
+        except Exception:  # noqa: BLE001 - including signing timeout and non-JSON answers: unknown
             return ""
         slug = str(res.get("slug") or "").strip() if isinstance(res, dict) else ""
         return f"{slug}[bot]" if slug else ""

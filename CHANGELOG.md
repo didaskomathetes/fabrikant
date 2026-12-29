@@ -9,8 +9,10 @@ All notable changes to fabrikant are documented here. The format follows
 ### Added
 
 - Hosting port: `Issue.author` carries the login of the issue writer on GitHub and GitLab, and
-  `Provider.authenticated_login` reports the provider's own login also for a GitHub App installation token;
-  unknown logins never compare equal (`same_login` / `Issue.is_authored_by`).
+  `Provider.authenticated_login` reports the provider's own login also for a GitHub App installation token when
+  the token came from the role's configured App (otherwise unknown); unknown logins never compare equal
+  (`same_login` / `Issue.is_authored_by`) and an App bot keeps its `[bot]` marker, so it never equals a user of
+  the same name.
 
 - `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
 - The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
