@@ -132,6 +132,12 @@ def test_trigger_start_persist_false_does_not_write_record(dispatcher_env, runs_
     assert runs.get_run("r1", "p") is None
 
 
+def test_trigger_start_dispatcher_records_note_origin(dispatcher_env, runs_dir):
+    engine.start_run("p", "l", "cron", run_id="r1", note="MCP NOTE", note_origin="mcp", actor="mcp")
+    rec = stored_run("r1", "p")
+    assert rec["note_origin"] == "mcp" and rec["note"] == "MCP NOTE"
+
+
 def test_requeue_queued_runs_is_noop_in_dispatcher_mode(dispatcher_env, runs_dir, monkeypatch):
     put_run("p", {"id": "r1", "project": "p", "loop": "l", "trigger": "manual", "status": "queued"})
     monkeypatch.setattr(engine, "run_loop", lambda *a, **k: pytest.fail("must not execute"))
@@ -208,6 +214,25 @@ def test_request_for_passes_queue_metadata_and_sanitizes_fields():
         {"id": "r2", "project": "p", "loop": "l", "attempt": True, "vars": "not-a-dict"}, _claim()
     )
     assert bad.attempt == 0 and bad.initial_vars == {} and bad.trigger == "manual"
+
+
+def test_request_for_carries_recorded_and_legacy_mcp_note_origin():
+    dispatcher = dispatch.Dispatcher(_Launcher())
+    req = dispatcher._request_for(
+        {"id": "r1", "project": "p", "loop": "l", "note": "n", "note_origin": "mcp", "trigger": "approve"},
+        _claim(),
+    )
+    assert req.note_origin == "mcp"
+    legacy = dispatcher._request_for(
+        {"id": "r2", "project": "p", "loop": "l", "note": "n", "trigger": "mcp", "started_by": "mcp"},
+        _claim(),
+    )
+    assert legacy.note_origin == "mcp"
+    operator = dispatcher._request_for(
+        {"id": "r3", "project": "p", "loop": "l", "note": "n", "trigger": "manual", "started_by": "anna"},
+        _claim(),
+    )
+    assert operator.note_origin == "operator"
 
 
 def test_request_for_decodes_queued_operator_note_and_strips_reserved_key():

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 
+from .context import note_origin_for_record
 from .engine import run_loop
 from .i18n import t
 from .runmodel import TERMINAL_RUN_STATUSES
@@ -41,6 +42,7 @@ _DERIVED_KEYS = frozenset(
         "loop",
         "trigger",
         "note",
+        "note_origin",
         "run_id",
         "fabrikant_home",
         "fabrikant_scripts",
@@ -137,6 +139,7 @@ def replay_run(
         trigger=trigger,
         note=f"{trigger} of {run_id}",
         operator_note=_original_operator_note(orig),
+        note_origin=note_origin_for_record(orig),
         initial_vars=_pinned_vars(orig, spec) or None,
         actor=actor,
         held_scope=held_scope,

@@ -76,6 +76,43 @@ def untrusted_blocks(items: list[tuple[str, str]]) -> str:
     return f"\n\n{UNTRUSTED_NOTICE}\n{blocks}"
 
 
+#: Record field recording who supplied the run note: :data:`NOTE_ORIGIN_MCP` (an agent actor, untrusted) or
+#: :data:`NOTE_ORIGIN_OPERATOR` (an operator/API/CLI/scheduler/chat, trusted operator instructions).
+NOTE_ORIGIN_FIELD = "note_origin"
+NOTE_ORIGIN_MCP = "mcp"
+NOTE_ORIGIN_OPERATOR = "operator"
+#: Engine-only context key carrying whether the run note is untrusted (never a start variable).
+NOTE_UNTRUSTED_CTX = "_note_untrusted"
+NOTE_RESERVED_VARS = frozenset({NOTE_ORIGIN_FIELD, NOTE_UNTRUSTED_CTX})
+
+
+def _is_mcp_actor(actor: object) -> bool:
+    """Whether ``actor`` names an MCP caller (``mcp`` or ``mcp:<user>``)."""
+    return isinstance(actor, str) and (actor == "mcp" or actor.startswith("mcp:"))
+
+
+def note_origin_for(trigger: object, actor: object, explicit: str = "") -> str:
+    """Origin of a run note: an explicit recorded origin, otherwise inferred from ``trigger``/``actor``."""
+    if explicit:
+        return NOTE_ORIGIN_MCP if explicit == NOTE_ORIGIN_MCP else NOTE_ORIGIN_OPERATOR
+    if trigger == "mcp" or _is_mcp_actor(actor):
+        return NOTE_ORIGIN_MCP
+    return NOTE_ORIGIN_OPERATOR
+
+
+def note_origin_for_record(record: Mapping[str, object]) -> str:
+    """Recorded origin of a run record's note; legacy records without one fall back to MCP detection."""
+    origin = record.get(NOTE_ORIGIN_FIELD)
+    if isinstance(origin, str) and origin:
+        return NOTE_ORIGIN_MCP if origin == NOTE_ORIGIN_MCP else NOTE_ORIGIN_OPERATOR
+    return note_origin_for(record.get("trigger"), record.get("started_by"))
+
+
+def note_is_untrusted(ctx: Mapping[str, object]) -> bool:
+    """Whether the run note in ``ctx`` carries the untrusted-data marking."""
+    return ctx.get(NOTE_UNTRUSTED_CTX) is True
+
+
 def step_workdir(ctx: Mapping[str, object], step: Mapping[str, object]) -> str:
     """Working directory of a step: ``step.workdir`` (template) overrides ``ctx['workdir']``."""
     return _substitute(str(step.get("workdir") or ctx.get("workdir") or "."), ctx)

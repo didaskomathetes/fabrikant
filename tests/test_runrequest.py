@@ -27,6 +27,7 @@ def _request(**overrides) -> RunRequest:
         "replay_of": "orig",
         "spec_snapshot": "abc123",
         "note": "n",
+        "note_origin": "mcp",
         "actor": "ann",
         "resume_id": "r0",
         "dispatch_id": "d1",
@@ -59,7 +60,10 @@ def test_defaults_and_optional_fields_omitted_in_input():
     assert request.retry_of == ""
     assert request.replay_of == ""
     assert request.spec_snapshot == ""
+    assert request.note_origin == ""
     assert request.actor is None
+    # Empty note_origin stays omitted from the serialized form (legacy manifests unchanged).
+    assert "note_origin" not in json.loads(request.to_json())
 
 
 @pytest.mark.parametrize(
@@ -78,6 +82,7 @@ def test_defaults_and_optional_fields_omitted_in_input():
         (lambda d: d.update(retry_of=1), "invalid field 'retry_of'"),
         (lambda d: d.update(actor=1), "invalid field 'actor'"),
         (lambda d: d.update(operator_note=1), "invalid field 'operator_note'"),
+        (lambda d: d.update(note_origin=1), "invalid field 'note_origin'"),
         (lambda d: d.update(dispatch_id=1), "invalid field 'dispatch_id'"),
         (lambda d: d.update(record_claimed=1), "invalid field 'record_claimed'"),
         (lambda d: d.update(claim_held=1), "invalid field 'claim_held'"),
@@ -118,6 +123,7 @@ def test_rejects_non_dict_initial_vars_at_construction():
         ({"replay_of": 1}, "invalid field 'replay_of'"),
         ({"spec_snapshot": 1}, "invalid field 'spec_snapshot'"),
         ({"note": 1}, "invalid field 'note'"),
+        ({"note_origin": 1}, "invalid field 'note_origin'"),
         ({"chain_key": 1}, "invalid field 'chain_key'"),
         ({"actor": 1}, "invalid field 'actor'"),
         ({"operator_note": 1}, "invalid field 'operator_note'"),

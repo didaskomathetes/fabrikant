@@ -476,6 +476,8 @@ def run_request(request: RunRequest) -> dict[str, Any]:
         kwargs["nested_under"] = request.nested_under
     if request.operator_note is not None:
         kwargs["operator_note"] = request.operator_note
+    if request.note_origin:
+        kwargs["note_origin"] = request.note_origin
     engine._enter_launcher_runner()
     try:
         return engine.run_loop(request.project, request.loop, **kwargs)
