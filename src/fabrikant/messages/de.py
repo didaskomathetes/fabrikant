@@ -1314,6 +1314,7 @@ MESSAGES: dict[str, str] = {
     "runartifacts.store_error": "Fehler im Run-Artefakt-Store: {error}",
     "runlog.invalid_ids": "Run-Log: ungültiges Projekt oder ungültige Run-ID ({project!r}, {run_id!r})",
     "runlog.too_large": "Run-Log von {run_id} würde auf {size} Bytes wachsen, über dem Limit von {limit} Bytes",
+    "runlog.legacy_unreadable": "Legacy-Run-Log {path} ist nicht lesbar: {error}",
     "runlog.unknown_store": "{var}={value!r} ist kein Run-Log-Store (bekannt: {known})",
     "runartifacts.path_escape": "Run-Artefakte: der Pfad von ({project!r}, {run_id!r}, {kind}) verlässt das Store-Verzeichnis {root}",
     "runartifacts.too_large": "Run-Artefakt mit {size} Bytes überschreitet das Limit von {limit} Bytes",

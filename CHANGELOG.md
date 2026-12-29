@@ -65,6 +65,16 @@ All notable changes to fabrikant are documented here. The format follows
 - The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
 
+### Changed
+
+- Run logs under the `database` store (`FABRIKANT_RUN_LOG_STORE=database`, the default on Kubernetes) fall back to
+  legacy log files at the `file` store location (`FABRIKANT_RUN_LOG_DIR`, or the runs directory by default) while
+  no database log exists, so pre-upgrade logs stay readable from the API, UI and live stream. The first append
+  seeds the database log from the legacy file once, before the new bytes (concurrent first appends seed exactly
+  once, capped at 64 MiB); an over-cap file keeps its leading bytes up to the cap even when the new append is
+  rejected; once a database log exists it is authoritative and the file is no longer consulted. This supersedes
+  the 0.4.0 warning that existing file logs are not migrated or shown (#533).
+
 ### Breaking changes
 
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM

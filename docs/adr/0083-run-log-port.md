@@ -1,6 +1,6 @@
 # ADR 0083: Run Log Port — File and Database Adapters
 
-**Status:** Accepted (2026-12-14; amends ADR 0034 decision 7 and ADR 0038 decision 1; stage 2 of epic #114, ADR 0075)
+**Status:** Accepted (2026-12-14; amends ADR 0034 decision 7 and ADR 0038 decision 1; stage 2 of epic #114, ADR 0075); amended 2026-12-29 (#533): the database adapter falls back to legacy file logs and seeds from them on first append
 **Affects:** ADR 0034 (decision 7: run logs remain files), ADR 0038 (live streaming reads through the port),
 ADR 0075 (stage 2 run-log port; open question 4 on size limits answered by the cap below).
 
@@ -54,8 +54,10 @@ Rules for every adapter:
 ## Consequences
 
 - ADR 0034 decision 7 is amended (below): run logs may live in the store; the file remains the default
-  outside Kubernetes. Switching the setting does not migrate existing logs — a run's log is written and
-  read by one installation's one setting, and runs are short-lived.
+  outside Kubernetes. *(Amended 2026-12-29, #533: switching the setting does not run a bulk migration, but
+  where the legacy file is reachable the `database` adapter reads it while no database log exists and the
+  first append seeds the database with the file's leading bytes up to the cap, once; a database log is
+  authoritative once it exists.)*
 - The engine's `emit`, the chat/CLI rejection notes, `GET /api/run/<id>/log`, the SSE stream and the
   notify log tail all go through the port; one contract test suite covers both adapters (SQLite locally,
   PostgreSQL in CI).

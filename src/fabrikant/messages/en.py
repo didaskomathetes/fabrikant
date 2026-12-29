@@ -1314,6 +1314,7 @@ MESSAGES: dict[str, str] = {
     "runartifacts.store_error": "run artifact store error: {error}",
     "runlog.invalid_ids": "run log: invalid project or run id ({project!r}, {run_id!r})",
     "runlog.too_large": "run log of {run_id} would grow to {size} bytes, above the limit of {limit} bytes",
+    "runlog.legacy_unreadable": "legacy run log {path} is unreadable: {error}",
     "runlog.unknown_store": "{var}={value!r} is not a run log store (known: {known})",
     "runartifacts.path_escape": "run artifacts: the path of ({project!r}, {run_id!r}, {kind}) leaves the store root {root}",
     "runartifacts.too_large": "run artifact of {size} bytes exceeds the limit of {limit} bytes",
