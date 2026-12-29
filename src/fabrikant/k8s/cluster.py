@@ -58,6 +58,7 @@ STDERR_LIMIT = 64 * 1024  # what a helper exec (upload, read) may write to stder
 STATUS_LIMIT = 64 * 1024  # the exec status document
 HTTP_GONE = 410
 HTTP_NOT_FOUND = 404
+HTTP_FORBIDDEN = 403
 # Statuses of an API server that is (temporarily) not reachable; 0 = no HTTP response at all.
 UNAVAILABLE_STATUSES = frozenset({0, 502, 503, 504})
 _DATA_OPCODES = (ABNF.OPCODE_BINARY, ABNF.OPCODE_TEXT)
@@ -520,10 +521,10 @@ class Cluster:
         return len(names)
 
     def pod_metrics(self, name: str) -> dict[str, Any] | None:
-        """Current usage of pod ``name`` from ``pods.metrics.k8s.io`` (``None`` when unavailable/forbidden)."""
-        from kubernetes import client as k8s_client
+        """Current usage of pod ``name`` from ``pods.metrics.k8s.io`` (``None`` when unavailable/forbidden).
 
-        api = k8s_client.CustomObjectsApi(self._api.api_client)
+        Not through :meth:`_mapped`: a failed sample is unknown usage, never an error of the step."""
+        api = client.CustomObjectsApi(self._api.api_client)
         try:
             data = api.get_namespaced_custom_object(
                 "metrics.k8s.io",
@@ -534,11 +535,13 @@ class Cluster:
                 _request_timeout=METRICS_TIMEOUT_S,
             )
         except ApiException as e:
-            if e.status == 403 and not self._metrics_denied:
+            if e.status == HTTP_FORBIDDEN and not self._metrics_denied:
                 self._metrics_denied = True
                 log.warning(t("k8s.cluster.pod_metrics_forbidden", namespace=self.namespace))
+            log.debug("no usage sample of pod %s: HTTP %s", name, e.status)
             return None
-        except Exception:  # noqa: BLE001 - absent metrics-server or outage = unknown
+        except Exception:  # noqa: BLE001 - outage = unknown
+            log.debug("no usage sample of pod %s", name, exc_info=True)
             return None
         return dict(data) if isinstance(data, dict) else None
 

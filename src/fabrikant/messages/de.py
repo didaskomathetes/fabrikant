@@ -1189,7 +1189,7 @@ MESSAGES: dict[str, str] = {
     "k8s.settings.memory_gateway_invalid": "Kubernetes-Sandbox-Runtime: ungültiger Wert in {var} (erwartet http://host:port); es geht ohne Memory weiter",
     "k8s.settings.unknown_profile": "Kubernetes-Sandbox-Runtime: unbekanntes Egress-Profil {profile!r}",
     "k8s.settings.run_job_image_missing": "Kubernetes-Run-Job: {var} ist nicht gesetzt",
-    "k8s.runtime.pod_metrics_unavailable": "CPU und Speicher der Step-Pods bleiben unbekannt, kein Cluster-Client: {error}",
+    "k8s.runtime.pod_metrics_unavailable": "CPU und Speicher der Step-Pods bleiben unbekannt, die Messung konnte nicht starten: {error}",
     "k8s.runtime.isolation_off": "Kubernetes-Sandbox-Runtime: Netzwerk-Isolation ist aus ({var}=off): Ausführungs-Pods werden nicht geprüft und können das Netz direkt erreichen",
     "server.sandbox_runtime_problem": "[fabrikant] Sandbox-Runtime {name}: {problem}",
     "launcher.registry.unknown_substrate": "run-launcher: unbekanntes Substrat '{name}' (verfügbar: {available})",

@@ -47,7 +47,7 @@ GATE_IMAGE_VAR = "FABRIKANT_K8S_GATE_IMAGE"
 API_REQUIRED_VAR = "FABRIKANT_K8S_API_REQUIRED"
 #: Read step-pod CPU/memory from ``pods.metrics.k8s.io`` (needs the steps chart's metrics grant; off by default).
 POD_METRICS_VAR = "FABRIKANT_K8S_POD_METRICS"
-POD_METRICS_VALUES = {"true": True, "false": False}
+POD_METRICS_VALUES = {"": False, "true": True, "false": False}
 #: The chat egress proxy (ADR 0078 "Chat copilot"): chat execution pods use it instead of the step proxy.
 CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
 #: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
@@ -233,7 +233,7 @@ class K8sSettings:
         if api_required not in API_REQUIRED_VALUES:
             raise SettingsError(_invalid_value(API_REQUIRED_VAR, api_required))
         pod_metrics = env.get(POD_METRICS_VAR, "").strip().lower()
-        if pod_metrics and pod_metrics not in POD_METRICS_VALUES:
+        if pod_metrics not in POD_METRICS_VALUES:
             raise SettingsError(_invalid_value(POD_METRICS_VAR, pod_metrics))
         proxy_url, gate_image = env.get(PROXY_URL_VAR, "").strip(), env.get(GATE_IMAGE_VAR, "").strip()
         if isolation == ISOLATION_REQUIRED:
@@ -280,7 +280,7 @@ class K8sSettings:
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             api_required=API_REQUIRED_VALUES[api_required],
-            pod_metrics=bool(pod_metrics and POD_METRICS_VALUES[pod_metrics]),
+            pod_metrics=POD_METRICS_VALUES[pod_metrics],
             proxy_url=proxy_url,
             startup_timeout=_positive_int(env, STARTUP_TIMEOUT_VAR, DEFAULT_STARTUP_TIMEOUT_S),
             max_seconds=_positive_int(env, MAX_SECONDS_VAR, DEFAULT_MAX_SECONDS),
