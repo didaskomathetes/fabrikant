@@ -110,6 +110,19 @@ def test_escalation_check_ignores_markers_of_other_accounts(mod, gitlab, capsys)
     assert json.loads(capsys.readouterr().out)["action"] == "continue" and not gitlab.written
 
 
+def test_escalation_check_fails_when_reviewer_login_unknown(mod, gitlab, monkeypatch):
+    _stalled(gitlab)
+    monkeypatch.setattr(gitlab, "authenticated_login", lambda: "")
+
+    with pytest.raises(RuntimeError, match="reviewer login unknown"):
+        mod.escalation_check(REPO, 7, stall_rounds=2, max_rounds=0, apply=False)
+    assert not gitlab.written
+
+    # The explicit override still works when the provider cannot determine its login.
+    monkeypatch.setenv(mod.REVIEWER_LOGIN_ENV, REVIEWER)
+    assert mod.escalation_check(REPO, 7, stall_rounds=2, max_rounds=0, apply=False)["kind"] == "stalled"
+
+
 def test_escalation_check_counts_from_the_last_escalation(mod, gitlab):
     _stalled(gitlab)
     gitlab.notes.append(_note("<!-- fabrikant-escalate kind=stalled -->", at="2026-12-01T12:00:00.000+01:00"))

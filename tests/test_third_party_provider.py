@@ -258,3 +258,9 @@ def test_pr_step_without_labels_needs_no_label_operation(provider):
     with spec_context(SPEC):
         result = _step_pr({}, {"repo": "o/r", "head": "work", "base": "main"})
     assert result["ok"], result
+
+
+def test_old_provider_issue_has_unknown_author(provider):
+    issue = provider.create_issue("o/r", "hello")
+    assert issue.author == ""
+    assert issue.is_authored_by("") is False

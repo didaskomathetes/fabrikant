@@ -247,7 +247,11 @@ def _review_body(verdict: dict, overflow: list[dict]) -> str:
 
 
 def _reviewer_login(provider: Provider) -> str:
-    """Login of the reviewer account; ``""`` if the host does not report one (no own-PR downgrade)."""
+    """Login of the reviewer account; ``""`` if the host does not report one (no own-PR downgrade).
+
+    A GitHub App reviewer is reported as ``<slug>[bot]``, the same form the host uses for pull-request and review
+    authors, so own-PR detection and review idempotency match App reviewers too. Unknown stays ``""``.
+    """
     try:
         return str(provider.authenticated_login() or "").strip()
     except Exception:  # noqa: BLE001 - a host without authenticated_login is not an own-PR signal

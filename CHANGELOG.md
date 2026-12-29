@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Hosting port: `Issue.author` carries the login of the issue writer on GitHub and GitLab, and
+  `Provider.authenticated_login` reports the provider's own login also for a GitHub App installation token when
+  the token came from the role's configured App (otherwise unknown); unknown logins never compare equal
+  (`same_login` / `Issue.is_authored_by`) and an App bot keeps its `[bot]` marker, so it never equals a user of
+  the same name.
 - Egress tunnel failures the proxy filter let through (e.g. `500 Unable to connect`) get their own hint naming the
   possible causes (host down, name does not resolve, private address); for the agent proxy on Kubernetes a private
   address points at `egressProxy.privateHosts` (with its CIDR and port), outside Kubernetes and for the chat proxy no
@@ -120,6 +125,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- `pr_review` with a GitHub App reviewer now recognises its own pull requests and the reviews it already posted:
+  an App reviewing its own PR posts a `COMMENT` review instead of `APPROVE`/`REQUEST_CHANGES`, and a repeated
+  review for the same run and head SHA is skipped (previously `GET /user` failed for installation tokens and both
+  checks stayed inactive).
 - The agent sandbox image is based on Node 26 instead of Node 24. The Node 26 image no longer contains `yarn` and
   `corepack`; `npm` and `npx` stay. If a lint or test command of a target repository calls `yarn` or `corepack`,
   install them in your own image on top. The change applies once you rebuild the sandbox image, and images built on
