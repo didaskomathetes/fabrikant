@@ -2770,8 +2770,13 @@ def test_github_authenticated_login_with_user_token(monkeypatch):
 
 
 def test_github_authenticated_login_with_app_installation_token(monkeypatch, tmp_path):
-    from fabrikant import ghapp
+    from fabrikant import ghapp, gitops
 
+    for name in ("GITHUB_TOKEN", "FABRIKANT_ENV_FILE", "FABRIKANT_PROJECT_ENV_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / "fabrikant.env"
+    env_file.write_text("GITHUB_TOKEN=ghs_install\n")
+    monkeypatch.setattr(gitops, "token_env_file", lambda: env_file)
     key = tmp_path / "key.pem"
     key.write_text("key")
     monkeypatch.setenv("BUILDER_APP_ID", "1")
@@ -2794,21 +2799,33 @@ def test_github_authenticated_login_with_app_installation_token(monkeypatch, tmp
 
 
 def test_github_authenticated_login_app_unknown_is_empty(monkeypatch, tmp_path):
-    from fabrikant import ghapp
+    from fabrikant import ghapp, gitops
 
+    for name in ("GITHUB_TOKEN", "FABRIKANT_ENV_FILE", "FABRIKANT_PROJECT_ENV_FILE"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_install")
-    # unknown role / missing config -> unknown, never guessed
+    # unknown role -> unknown, never guessed
     assert GitHubProvider(role="other").authenticated_login() == ""
+    # missing config -> unknown, never guessed (even with a matching refreshed token file)
+    env_file = tmp_path / "fabrikant.env"
+    env_file.write_text("GITHUB_TOKEN=ghs_install\n")
+    monkeypatch.setattr(gitops, "token_env_file", lambda: env_file)
     for key in ("BUILDER_APP_ID", "BUILDER_APP_KEY_FILE", "BUILDER_INSTALLATION_ID"):
         monkeypatch.delenv(key, raising=False)
     assert GitHubProvider().authenticated_login() == ""
-    # configured but the host refuses /app or reports no slug -> unknown
+    # configured, but missing refreshed token file -> unknown even with the role's environment token
     key = tmp_path / "key.pem"
     key.write_text("key")
     monkeypatch.setenv("BUILDER_APP_ID", "1")
     monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(key))
     monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
     monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key_path: "jwt")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghs_install")
+    monkeypatch.setattr(gitops, "token_env_file", lambda: tmp_path / "missing.env")
+    assert GitHubProvider().authenticated_login() == ""
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    # configured but the host refuses /app or reports no slug -> unknown
+    monkeypatch.setattr(gitops, "token_env_file", lambda: env_file)
     monkeypatch.setattr(github_mod, "_app_jwt_api", lambda *a: {"slug": ""})
     assert GitHubProvider().authenticated_login() == ""
     monkeypatch.setattr(github_mod, "_app_jwt_api", lambda *a: _raise_runtime())
@@ -2830,6 +2847,7 @@ def test_github_app_login_unknown_when_token_not_from_configured_app(monkeypatch
     monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
+    monkeypatch.delenv("FABRIKANT_PROJECT_ENV_FILE", raising=False)
 
     calls = []
     monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key_path: "jwt")
@@ -2862,15 +2880,18 @@ def test_github_authenticated_login_failures_are_unknown(monkeypatch, tmp_path):
     """Signing timeout and non-JSON / network answers all end as unknown, never an exception."""
     import subprocess
 
-    from fabrikant import ghapp
+    from fabrikant import ghapp, gitops
 
+    for name in ("GITHUB_TOKEN", "FABRIKANT_ENV_FILE", "FABRIKANT_PROJECT_ENV_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / "fabrikant.env"
+    env_file.write_text("GITHUB_TOKEN=ghs_install\n")
+    monkeypatch.setattr(gitops, "token_env_file", lambda: env_file)
     key = tmp_path / "key.pem"
     key.write_text("key")
     monkeypatch.setenv("BUILDER_APP_ID", "1")
     monkeypatch.setenv("BUILDER_APP_KEY_FILE", str(key))
     monkeypatch.setenv("BUILDER_INSTALLATION_ID", "2")
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    monkeypatch.delenv("FABRIKANT_ENV_FILE", raising=False)
     monkeypatch.setattr(GitHubProvider, "_token", lambda self: "ghs_install")
 
     def timeout(app_id, key_path):

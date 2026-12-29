@@ -1368,6 +1368,17 @@ def test_escalation_decision_stalled(mod, reviews, commits, kind):
     assert result["action"] == ("escalate" if kind else "continue")
 
 
+def test_escalation_decision_unknown_reviewer_matches_no_marker(mod):
+    # An unknown reviewer must not match markers whose author is also unknown.
+    reviews = [
+        {"body": _marker("changes_requested", C1)},
+        {"body": _marker("changes_requested", C2)},
+    ]
+    commits = [_commit(C1), _commit(C2, merge=True)]
+    assert mod._verdicts(reviews, "") == []
+    assert mod.escalation_decision(reviews, commits, reviewer="", head=C2)["action"] == "continue"
+
+
 def test_escalation_decision_stall_rounds_and_exhausted(mod):
     fix = "fabrikant: address review comments (PR #7)"
     commits = [_commit(C1), _commit(C2, message=fix), _commit(C3, message=fix)]

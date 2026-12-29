@@ -119,6 +119,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- `pr_review` with a GitHub App reviewer now recognises its own pull requests and the reviews it already posted:
+  an App reviewing its own PR posts a `COMMENT` review instead of `APPROVE`/`REQUEST_CHANGES`, and a repeated
+  review for the same run and head SHA is skipped (previously `GET /user` failed for installation tokens and both
+  checks stayed inactive).
 - Five defaults change in 0.6.0. Until then the old behaviour stays, a warning names the setting, and setting it
   chooses either behaviour now:
   - `pr_merge`: when a commit marks a breaking change and the pull request text does not, `breaking_mismatch: ask`

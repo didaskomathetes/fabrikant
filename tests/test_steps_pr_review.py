@@ -1347,6 +1347,83 @@ def test_gitlab_app_reviewer_bot_login_down_ranks_own_mr_and_matches_idempotency
     assert [path.rsplit("/", 1)[-1] for path, _ in state["posts"]] == ["notes"]
 
 
+def test_github_app_reviewer_bot_login_down_ranks_own_pr_and_matches_idempotency(monkeypatch, tmp_path):
+    """The GitHub App reviewer login resolves to ``<slug>[bot]`` and drives own-PR and idempotency checks."""
+    from fabrikant import ghapp, gitops
+    from fabrikant.hosting import github as github_mod
+    from fabrikant.hosting.github import GitHubProvider
+
+    sha = "a" * 40
+    key = tmp_path / "key.pem"
+    key.write_text("key")
+    for prefix in ("BUILDER", "REVIEWER"):
+        monkeypatch.setenv(f"{prefix}_APP_ID", "1")
+        monkeypatch.setenv(f"{prefix}_APP_KEY_FILE", str(key))
+        monkeypatch.setenv(f"{prefix}_INSTALLATION_ID", "2")
+    for name in ("GITHUB_TOKEN", "GITHUB_REVIEWER_TOKEN", "FABRIKANT_ENV_FILE", "FABRIKANT_PROJECT_ENV_FILE"):
+        monkeypatch.delenv(name, raising=False)
+    env_file = tmp_path / "fabrikant.env"
+    env_file.write_text("GITHUB_TOKEN=ghs_builder\nGITHUB_REVIEWER_TOKEN=ghs_reviewer\n")
+    monkeypatch.setattr(gitops, "token_env_file", lambda: env_file)
+    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key_path: "jwt")
+    monkeypatch.setattr(github_mod, "_app_jwt_api", lambda *a: {"slug": "fabrikant-reviewer"})
+
+    state: dict[str, list] = {"reviews": [], "posts": []}
+
+    def _api(self, method, path, payload=None):
+        if path.endswith("/pulls/7/reviews"):
+            if method == "POST":
+                state["posts"].append((self._role, payload))
+                return {}
+            return state["reviews"]
+        if path.endswith("/pulls/7"):
+            return {"number": 7, "head": {"sha": sha}, "user": {"login": "fabrikant-reviewer[bot]"}}
+        raise AssertionError(f"unexpected {method} {path}")
+
+    monkeypatch.setattr(GitHubProvider, "_api", _api)
+    reviewer = GitHubProvider(role="reviewer")
+    dev = GitHubProvider(role="dev")
+    assert reviewer.authenticated_login() == "fabrikant-reviewer[bot]"
+
+    # The App reviews its own PR → COMMENT instead of APPROVE.
+    pr = dev.get_pr("o/r", 7)
+    result = pr_review._post_verdict(
+        reviewer,
+        dev,
+        "o/r",
+        7,
+        {"verdict": "approved", "findings": [], "summary": "ok"},
+        sha,
+        "",
+        pr,
+    )
+    assert result == {"posted": True, "event": "COMMENT", "inline": 0}
+    assert [role for role, _ in state["posts"]] == ["reviewer"]
+    assert state["posts"][0][1]["event"] == "COMMENT"
+
+    # Its existing review for this run and SHA is not posted again.
+    state["posts"].clear()
+    state["reviews"] = [
+        {
+            "user": {"login": "fabrikant-reviewer[bot]"},
+            "body": f"<!-- fabrikant-review verdict=approved sha={sha} run=r1 -->",
+        }
+    ]
+    result = pr_review._post_verdict(
+        reviewer,
+        dev,
+        "o/r",
+        7,
+        {"verdict": "changes_requested", "findings": [], "summary": "problem"},
+        sha,
+        "",
+        pr,
+        run_id="r1",
+    )
+    assert result["posted"] is False and result["verdict"] == "approved"
+    assert state["posts"] == []
+
+
 def test_gitlab_pr_review_reads_with_builder_and_posts_with_reviewer_token(monkeypatch, tmp_path):
     from fabrikant.hosting import gitlab as gitlab_mod
     from fabrikant.hosting import spec_context

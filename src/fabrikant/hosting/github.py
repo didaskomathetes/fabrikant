@@ -888,8 +888,6 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
 
     def _app_bot_login(self) -> str:
         """``<slug>[bot]`` of the role's configured GitHub App when it minted the token in use, else ``""``."""
-        import os
-
         from .. import ghapp
 
         identity = _ROLE_APP_IDENTITY.get(self._role)
@@ -897,11 +895,7 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
         if not identity or not env_key or gitops._current().env_file:
             return ""
         file_token = gitops.token_from_env_file(gitops.token_env_file(), env_key)
-        if not file_token:
-            # Without the role's refreshed token file an environment token proves no App identity.
-            if os.environ.get(env_key, "").strip():
-                return ""
-        elif self._token() != file_token:
+        if not file_token or self._token() != file_token:
             return ""
         try:
             app = ghapp.AppIdentity.from_env(identity)
