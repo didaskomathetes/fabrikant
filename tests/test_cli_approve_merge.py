@@ -186,3 +186,30 @@ def test_cli_approve_non_merge_does_not_prompt(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda _prompt: pytest.fail("non-merge approval needs no prompt"))
     cli.cmd_approve(_args())
     assert seen == ["True"]
+
+
+def test_cli_requests_approve_merge_asks_and_declines(monkeypatch, capsys):
+    req = _pending_merge()
+    responded: list[tuple] = []
+    monkeypatch.setattr(cli.decision_service, "get", lambda _id: req)
+    monkeypatch.setattr(cli.decision_service, "respond", lambda *a, **k: responded.append((a, k)) or req)
+    monkeypatch.setattr(cli.sys, "stdin", _Stdin(True))
+    monkeypatch.setattr("builtins.input", lambda prompt: print(prompt, end="") or "")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["requests", "approve", req.id])
+    assert exc.value.code == 1 and responded == []
+    out = capsys.readouterr().out
+    assert "Merge PR #7 into main (squash)" in out and "a" * 40 in out and "[y/N]" in out
+
+
+@pytest.mark.parametrize("flag", ["--yes", "-y"])
+def test_cli_requests_approve_merge_skips_prompt_with_yes(flag, monkeypatch):
+    req = _pending_merge()
+    responded: list[tuple] = []
+    monkeypatch.setattr(cli.decision_service, "get", lambda _id: req)
+    monkeypatch.setattr(cli.decision_service, "respond", lambda *a, **k: responded.append((a, k)) or req)
+    monkeypatch.setattr(cli.decision_service, "status_label", lambda _req: "applied")
+    monkeypatch.setattr(cli.sys, "stdin", _Stdin(True))
+    monkeypatch.setattr("builtins.input", lambda _prompt: pytest.fail("must not prompt with --yes"))
+    cli.main(["requests", "approve", req.id, flag])
+    assert len(responded) == 1

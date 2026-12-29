@@ -489,7 +489,6 @@
   "inbox.confirmApprove": "{id} freigeben? Der Patch wird als Push-Identität gepusht.",
   "inbox.confirmIrreversible": "Unwiderrufliche Aktion freigeben?\n{action}\nHead: {head}\nDas kann nicht rückgängig gemacht werden. Fortfahren?",
   "inbox.noteSoundsRejection": "Ihre Notiz klingt wie eine Ablehnung. Trotzdem freigeben?",
-  "inbox.confirmReject": "{id} ablehnen?",
   "inbox.kind.human_input": "Frage",
   "inbox.answer": "Antwort",
   "inbox.answerLabel": "Antwort (freier Text, oder oben eine Auswahl wählen)",

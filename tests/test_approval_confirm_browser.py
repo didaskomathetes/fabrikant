@@ -108,7 +108,8 @@ def test_approval_note_that_sounds_like_a_rejection_warns_first(page, fabrikant_
 
     page.click("#inbox [data-act=dr-approve]")
     page.wait_for_selector("#inbox .drdecision")
-    assert len(dialogs) == 2 and store.decision_store().require(request_id).status is DecisionStatus.APPLIED
+    assert len(dialogs) == 3 and dialogs[1] == dialogs[0]
+    assert store.decision_store().require(request_id).status is DecisionStatus.APPLIED
     assert page.evaluate("i18n.catalogs.de['inbox.noteSoundsRejection']") != page.evaluate(
         "i18n.catalogs.en['inbox.noteSoundsRejection']"
     )

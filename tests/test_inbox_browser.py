@@ -287,11 +287,13 @@ def test_reject_a_run_gate_from_its_page(page, fabrikant_url, two_projects):
     page.wait_for_function("document.querySelector('#inbox .proposal-err').textContent.length > 0")
     assert stored_run(RUN_ID_APPROVAL, "uitest")["status"] == "needs_approval"
     page.fill("#dr-note", "wrong PR, start over")
-    page.once("dialog", lambda d: d.accept())
+    dialogs: list[str] = []
+    page.on("dialog", lambda d: (dialogs.append(d.message), d.accept()))
     page.click("#inbox [data-act=inbox-reject]")
     page.wait_for_selector("#inbox .inboxfilters")
     page.wait_for_function(f"!document.querySelector(\"#inbox .inboxrow[data-id='run:{RUN_ID_APPROVAL}']\")")
     final = stored_run(RUN_ID_APPROVAL, "uitest")
+    assert dialogs == []
     assert final["status"] == "rejected" and final["vars"]["decision_note"] == "wrong PR, start over"
 
 

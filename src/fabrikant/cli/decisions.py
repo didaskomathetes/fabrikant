@@ -174,6 +174,10 @@ def _request_response(args) -> tuple[str | None, bool]:
 def _respond_to_request(args, actor: Actor) -> None:
     """Record the decision of a request and print its resulting status."""
     response, give_up = _request_response(args)
+    if args.action == "approve":
+        pending = decision_service.get(args.id)
+        if not _confirm_approve(args, _irreversible_context({}, pending)):
+            sys.exit(1)
     req = decision_service.respond(args.id, response, args.note, actor=actor, give_up=give_up, wake=_cli_wake)
     status = decision_service.status_label(req)
     print(t("cli.request_decided", id=req.id, status=status, result=req.result or ""))

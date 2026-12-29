@@ -23,14 +23,18 @@ def _english(monkeypatch):
 class _Host:
     """A code host whose PR has one head and whose required checks answer is fixed (or raises)."""
 
-    def __init__(self, checks=None, *, error=None, head=HEAD):
+    def __init__(self, checks=None, *, error=None, head=HEAD, base="main", pr_error=None):
         self.checks = checks
         self.error = error
         self.head = head
+        self.base = base
+        self.pr_error = pr_error
         self.calls = 0
 
     def get_pr(self, repo, number):
-        return PullRequest(number, "t", "", "open", [], "", "feat", self.head, "main")
+        if self.pr_error is not None:
+            raise self.pr_error
+        return PullRequest(number, "t", "", "open", [], "", "feat", self.head, self.base)
 
     def required_checks(self, repo, number):
         self.calls += 1
@@ -147,6 +151,24 @@ def test_a_merge_gate_marks_irreversible_and_names_the_merge_action(project, mon
     _rec2, req2 = _run("merge_self", pr_number="8")
     assert req2.subject["irreversible"] is True
     assert req2.subject["merge_action"] == "Merge PR #8 into main (squash)"
+
+
+def test_a_merge_gate_names_the_prs_real_base_from_the_host(project, monkeypatch):
+    monkeypatch.setattr(engine, "_step_human_gate", _critical)
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",)), base="release/1.0"))
+    _rec, req = _run("critical", pr_number="7")
+    assert req.subject["merge_action"] == "Merge PR #7 into release/1.0 (squash)"
+
+    _rec2, req2 = _run("merge_self", pr_number="8")
+    assert req2.subject["merge_action"] == "Merge PR #8 into release/1.0 (squash)"
+
+
+def test_a_merge_gate_omits_the_base_when_the_host_cannot_report_it(project, monkeypatch):
+    monkeypatch.setattr(engine, "_step_human_gate", _critical)
+    _install(monkeypatch, _Host(RequiredChecks(head_sha=HEAD, passed=("build",)), pr_error=RuntimeError("502")))
+    _rec, req = _run("critical", pr_number="7", pr_head_sha=HEAD)
+    assert req.subject["merge_action"] == "Merge PR #7 (squash)"
+    assert "main" not in req.subject["merge_action"]
 
 
 def test_merge_step_helper_handles_named_steps_and_missing_loops():

@@ -218,6 +218,34 @@ def _gate_head_checks(rn: _Run, approval: ApprovalRequest, *, step_index: int | 
         return {"head_sha": head, "unavailable": True}
 
 
+def _gate_merge_base(rn: _Run, merge: Mapping[str, Any], number: str) -> str:
+    """The PR's base branch for the merge-action text, read from the host when the gate opens.
+
+    The host's ``PullRequest.base_ref`` is authoritative (a hotfix or stacked PR targets a branch other than
+    ``main``). Only when it cannot be read do we fall back to an explicit step/run-context ``base``, and never to a
+    guessed default: naming the wrong branch in a confirmation is worse than naming none."""
+    if number.isdigit():
+        loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
+        repo = _gate_repo(rn.spec, loop_name)
+        if repo:
+            try:
+                base = str(hosting.get_provider(repo, spec=rn.spec).get_pr(repo, int(number)).base_ref or "").strip()
+                if base:
+                    return base
+            except cancellation.RunCanceled:
+                raise
+            except hosting.HostingNotSupported:
+                pass
+            except Exception as e:  # noqa: BLE001 — a failed base read falls back to the configured base, never a guess
+                rn.emit(_t("engine.gate_merge_base_read_failed", repo=repo, number=number, error=e), Level.WARNING)
+    from .steps import registry
+
+    base = registry._substitute(str(merge.get("base") or ""), rn.ctx).strip()
+    if not base or base.startswith("{"):
+        base = str(rn.ctx.get("base") or "").strip()
+    return base
+
+
 def _gate_merge_fields(rn: _Run, approval: ApprovalRequest, *, step_index: int | None) -> dict[str, Any]:
     """Subject fields of a gate before ``pr_merge``: marked irreversible and naming the merge action."""
     loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
@@ -227,13 +255,16 @@ def _gate_merge_fields(rn: _Run, approval: ApprovalRequest, *, step_index: int |
     from .steps import registry
 
     number = _eng()._gate_pr_number(rn.ctx, approval.pr) or registry._resolved_pr_number(dict(merge), rn.ctx)
-    base = registry._resolved_base(dict(merge), rn.ctx)
+    base = _gate_merge_base(rn, merge, number)
     method = str(merge.get("method") or "squash").strip().lower() or "squash"
-    action = (
-        _t("approval.merge_action", number=number, base=base, method=method)
-        if number
-        else _t("approval.merge_action_no_number", base=base, method=method)
-    )
+    if number and base:
+        action = _t("approval.merge_action", number=number, base=base, method=method)
+    elif number:
+        action = _t("approval.merge_action_no_base", number=number, method=method)
+    elif base:
+        action = _t("approval.merge_action_no_number", base=base, method=method)
+    else:
+        action = _t("approval.merge_action_no_number_no_base", method=method)
     return {"irreversible": True, "merge_action": action}
 
 

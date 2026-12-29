@@ -165,6 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("action", choices=["list", "show", "approve", "reject", "answer"])
     p.add_argument("id", nargs="?", default="")
     p.add_argument("--note", default=None, help=t("cli.help.requests_note"))
+    p.add_argument("--yes", "-y", action="store_true", help=t("cli.help.approve_yes"))
     p.add_argument("--response", default=None, help=t("cli.help.requests_response"))
     p.add_argument("--status", default=None, help=t("cli.help.requests_status"))
     p.add_argument("--project", default=None)

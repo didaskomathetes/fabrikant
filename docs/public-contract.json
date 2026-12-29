@@ -103,6 +103,8 @@
   "cli/requests/--project": {"types": ["value"]},
   "cli/requests/--response": {"types": ["value"]},
   "cli/requests/--status": {"types": ["value"]},
+  "cli/requests/--yes": {"types": ["switch"]},
+  "cli/requests/-y": {"types": ["switch"]},
   "cli/requests/<action>": {"required": true, "values": ["answer", "approve", "list", "reject", "show"]},
   "cli/requests/<id>": {},
   "cli/resume": {},
