@@ -10,7 +10,9 @@ base instead of continued — unless another worktree has it checked out, which 
 starts at `origin/<base>` (fetched first) if `base` is set,
 else at the workdir's HEAD (the project branch). A checkpoint the engine recovered (ADR 0082) is the start point of
 the first work branch instead — rebased onto `origin/<base>` for a new branch with `base` — unless the remote branch
-diverged from it; that step consumes it and turns the checkpoint's snapshot commit back into uncommitted changes.
+diverged from it. When a moved base rewrote the checkpoint commits, the branch merges the remote work branch so the
+push stays a fast-forward. That step consumes the checkpoint and turns its snapshot commit back into uncommitted
+changes.
 
 `push` goes, depending on the project (`commit_via`), via `git push` or as
 GitHub-signed API commits (`apicommit`). The push policy applies (ADR proposal 0078, `pushpolicy.evaluate`): only to
@@ -44,6 +46,7 @@ from ..gitops.auth import origin_url, remote_env
 from ..gitops.env import hardened_git_env
 from ..i18n import t
 from ..pushpolicy import LOCAL_IDENTITY, PushNeedsDecision, PushRefused
+from ..pushpolicy import git as policy_git
 from ..runmodel import DecisionStatus, FailureKind
 from ..secrets import _redact
 from ..validation import validate_branch_name
@@ -145,20 +148,49 @@ def _is_ancestor(base: Path, ancestor: str, descendant: str) -> bool:
     return _run_git(base, ("merge-base", "--is-ancestor", ancestor, descendant)).returncode == 0
 
 
-def _checkpoint_start(base: Path, recovered: dict[str, str], origin_sha: str | None) -> str | None:
-    """The recovered checkpoint commit a work branch starts at; ``None``: none, or the remote branch diverged.
+REMOTE_MERGE_MESSAGE = "Merge remote work branch"  # merges the remote into a rebased checkpoint start
+
+
+def _checkpoint_start(base: Path, recovered: dict[str, str], origin_sha: str | None) -> tuple[str | None, bool]:
+    """``(start commit, whether it must merge the remote work branch)`` for a recovered checkpoint; ``(None, False)``:
+    none, or the remote branch diverged.
 
     The checkpoint wins over a fresh base and over a local branch — and over the remote work branch while that branch
     is an ancestor of the checkpoint (it carries the pushed work plus the unpushed rounds). A diverged remote branch
     wins: the checkpoint is stale. The recovery rebase rewrote the checkpoint's SHAs, so a pushed remote branch is an
     ancestor of the checkpoint's ORIGINAL tip (:data:`~fabrikant.checkpoint.CHECKPOINT_SOURCE_VAR`), not of the rebased
-    one — comparing against the rebase result would discard the unpushed rounds."""
+    one — comparing against the rebase result would discard the unpushed rounds. When the base moved, the rebased
+    checkpoint no longer descends from the remote branch: merge the remote into it, so the later push is a
+    fast-forward and the remote commits stay unchanged."""
     sha = _resolve_ref(base, recovered[checkpoint.CHECKPOINT_VAR]) if checkpoint.CHECKPOINT_VAR in recovered else None
     if not sha:
-        return None
+        return None, False
+    if not origin_sha:
+        return sha, False
     source = recovered.get(checkpoint.CHECKPOINT_SOURCE_VAR)
     source_sha = _resolve_ref(base, source) if source else None
-    return sha if not origin_sha or _is_ancestor(base, origin_sha, source_sha or sha) else None
+    if not _is_ancestor(base, origin_sha, source_sha or sha):
+        return None, False
+    return sha, not _is_ancestor(base, origin_sha, sha)
+
+
+def _merge_remote(base: Path, sha: str, origin_sha: str) -> str:
+    """A merge commit of the recovered checkpoint ``sha`` and the remote work branch ``origin_sha``.
+
+    ``sha``'s tree wins (it already carries the replayed remote commits on the new base plus the unpushed work), so
+    the remote stays an ancestor and the push is a fast-forward without rewriting or dropping either side."""
+    return policy_git(
+        base,
+        "commit-tree",
+        f"{sha}^{{tree}}",
+        "-p",
+        sha,
+        "-p",
+        origin_sha,
+        "-m",
+        REMOTE_MERGE_MESSAGE,
+        env=LOCAL_IDENTITY,
+    ).strip()
 
 
 def _checkpoint_on_base(ctx: dict, base: Path, sha: str, recovered: dict[str, str], name: str) -> tuple[str, str]:
@@ -302,9 +334,18 @@ def _setup_git_branch(ctx: dict, base: Path, step: dict, summary_parts: list[str
     # Durable checkpoint (engine-recovered, ADR 0082): the first work-branch checkout consumes it, so a later
     # git step with `branch:` never resets to it again.
     recovered = {} if step.get("detach") else checkpoint.consume(ctx)
-    checkpoint_sha = _checkpoint_start(base, recovered, origin_sha)
+    checkpoint_sha, merge_remote = _checkpoint_start(base, recovered, origin_sha)
+    restored_snapshot = False
     if checkpoint_sha:
         start_point = checkpoint_sha
+        if merge_remote and origin_sha:
+            # A moved base rewrote the checkpoint's commits: the remote branch must stay an ancestor. A snapshot
+            # commit is turned back into uncommitted changes first, so the merge carries only real commits.
+            snapshot_parent = checkpoint.snapshot_parent(base, checkpoint_sha)
+            start_point = _merge_remote(base, snapshot_parent or checkpoint_sha, origin_sha)
+            if snapshot_parent:
+                checkpoint.unsnapshot(base)
+                restored_snapshot = True
     if step.get("detach"):
         # Read-only checkout (review, scan, probe): the commit of the branch on origin, no local branch. A
         # branch can be checked out in one worktree only, so `-B` fails while another run (e.g. one paused at
@@ -335,7 +376,7 @@ def _setup_git_branch(ctx: dict, base: Path, step: dict, summary_parts: list[str
     if note:
         summary_parts.append(note)
     _git(ctx, base, "checkout", *options, "-B", branch, start_point)
-    if note == CHECKPOINT_SUMMARY and checkpoint.unsnapshot(base):
+    if note == CHECKPOINT_SUMMARY and (restored_snapshot or checkpoint.unsnapshot(base)):
         # The checkpoint's snapshot commit becomes uncommitted changes again: only the run's real commits
         # stay on the branch, the commit step commits the rest as usual.
         summary_parts.append(CHECKPOINT_UNCOMMITTED_SUMMARY)

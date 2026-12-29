@@ -774,8 +774,8 @@ def test_git_step_keeps_a_diverged_remote_branch(tmp_path):
 
 def test_git_step_checkpoint_wins_over_a_pushed_ancestor_after_the_rebase(tmp_path, store):
     """The recovery rebase rewrote the checkpoint's SHAs: the pushed remote work branch is an ancestor of the
-    checkpoint's ORIGINAL tip (``checkpoint_source``), not of the rebased one — the checkpoint still wins over it (it
-    carries the pushed work plus the unpushed rounds)."""
+    checkpoint's ORIGINAL tip (``checkpoint_source``), not of the rebased one. The checkpoint still wins (it carries
+    the pushed work plus the unpushed rounds), and the branch merges the remote so the push is a fast-forward."""
     origin = _repo(tmp_path / "origin")
     old_wt = _clone(origin, tmp_path / "old-wt")
     _sh(old_wt, "checkout", "-q", "-b", "work")
@@ -790,14 +790,72 @@ def test_git_step_checkpoint_wins_over_a_pushed_ancestor_after_the_rebase(tmp_pa
     fresh = _clone(origin, tmp_path / "fresh")  # the retry stands on the new main
 
     rec = checkpoint.recover(fresh, PROJECT, _found(store))
-
     assert rec.sha != rec.source_tip  # the rebase rewrote the SHAs
     res = git_step._step_git(_git_ctx(fresh, **rec.ctx_vars()), {"type": "git", "branch": "work"})
 
-    assert res["ok"]
-    assert _sh(fresh, "rev-parse", "HEAD") == rec.sha  # the checkpoint wins over the pushed branch
+    assert res["ok"] and git_step.CHECKPOINT_SUMMARY in res["summary"]
     assert _sh(fresh, "rev-parse", "--abbrev-ref", "HEAD") == "work"
-    assert _sh(fresh, "rev-parse", "origin/work") == pushed_sha  # its ancestor the checkpoint still carries
+    assert _is_ancestor(fresh, pushed_sha, _sh(fresh, "rev-parse", "HEAD"))  # fast-forward from the remote
+    assert _sh(fresh, "rev-parse", "origin/work") == pushed_sha  # remote commits untouched
+    assert (fresh / "file.txt").read_text() == "unpushed work\n"  # unpushed work kept
+    assert (fresh / "other.txt").read_text() == "from main\n"  # moved base kept
+    _sh(fresh, "push", "-q", "origin", "work")  # no non-fast-forward rejection
+    assert _sh(fresh, "rev-parse", "origin/work") == _sh(fresh, "rev-parse", "HEAD")
+
+
+def test_git_step_checkpoint_fast_forwards_when_remote_equals_the_original_tip(tmp_path, store):
+    """The remote branch already at the checkpoint's original tip and a moved base: the recovered work stays, the
+    remote stays an ancestor and the push is a fast-forward."""
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _sh(old_wt, "checkout", "-q", "-b", "work")
+    _write(old_wt, "file.txt", "pushed work\n")
+    tip = _commit(old_wt, "pushed")
+    _save(old_wt, store)
+    _sh(old_wt, "push", "-q", "origin", "work")
+    _write(origin, "other.txt", "from main\n")
+    _commit(origin, "main moved")
+    fresh = _clone(origin, tmp_path / "fresh")
+
+    rec = checkpoint.recover(fresh, PROJECT, _found(store))
+    res = git_step._step_git(_git_ctx(fresh, **rec.ctx_vars()), {"type": "git", "branch": "work"})
+
+    assert res["ok"]
+    assert _is_ancestor(fresh, tip, _sh(fresh, "rev-parse", "HEAD"))
+    assert _sh(fresh, "rev-parse", "origin/work") == tip
+    assert (fresh / "file.txt").read_text() == "pushed work\n"
+    assert (fresh / "other.txt").read_text() == "from main\n"
+    _sh(fresh, "push", "-q", "origin", "work")
+
+
+def test_git_step_checkpoint_with_snapshot_and_pushed_remote(tmp_path, store):
+    """An uncommitted checkpoint on top of pushed work: the snapshot becomes uncommitted changes again on a branch
+    that fast-forwards the remote, never reaching the remote as a commit."""
+    origin = _repo(tmp_path / "origin")
+    old_wt = _clone(origin, tmp_path / "old-wt")
+    _sh(old_wt, "checkout", "-q", "-b", "work")
+    _write(old_wt, "file.txt", "pushed work\n")
+    pushed = _commit(old_wt, "pushed")
+    _sh(old_wt, "push", "-q", "origin", "work")
+    _write(old_wt, "dirty.txt", "in flight\n")
+    _save(old_wt, store)
+    _write(origin, "other.txt", "from main\n")
+    _commit(origin, "main moved")
+    fresh = _clone(origin, tmp_path / "fresh")
+
+    rec = checkpoint.recover(fresh, PROJECT, _found(store))
+    res = git_step._step_git(
+        _git_ctx(fresh, **rec.ctx_vars()), {"type": "git", "branch": "work", "commit": {"message": "ship it"}}
+    )
+
+    assert res["ok"] and git_step.CHECKPOINT_UNCOMMITTED_SUMMARY in res["summary"]
+    assert _is_ancestor(fresh, pushed, _sh(fresh, "rev-parse", "HEAD"))
+    assert _sh(fresh, "log", "-1", "--format=%s", "HEAD") == "ship it"
+    assert checkpoint.SNAPSHOT_MESSAGE not in _sh(fresh, "log", "--format=%s")
+    assert _sh(fresh, "show", "work:dirty.txt") == "in flight"
+    assert (fresh / "other.txt").read_text() == "from main\n"
+    assert _sh(fresh, "rev-parse", "origin/work") == pushed
+    _sh(fresh, "push", "-q", "origin", "work")
 
 
 # ── the run-artifact port ─────────────────────────────────────────────────────
