@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- CI check for dead code paths and Markdown links in accepted, non-superseded ADRs (`scripts/check-adr-links.py`,
+  run as an ADR invariant in `tests/test_adr_index.py`); existing dead references on main are listed in
+  `scripts/check-adr-links-baseline.txt`, so only new ones fail (#490).
 - Trigger health: the project spec can set `trigger_degraded_reminder` (e.g. `7d`, `12h`, `30m`) to repeat the
   `trigger_degraded` alert after that interval while a long outage continues; off by default, so existing setups
   keep alerting once per outage (#488).
