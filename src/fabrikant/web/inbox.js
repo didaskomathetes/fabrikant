@@ -324,8 +324,8 @@ function runDecisionHtml(rec) {
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
       <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea></div>` : "";
   const buttons = decide
-    ? `<button class="run" data-act="inbox-approve" data-decision="${esc(rec.id)}">${esc(t("history.approve"))}</button>
-       <button class="ghost" data-act="inbox-reject" data-decision="${esc(rec.id)}">${esc(t("history.reject"))}</button>` : "";
+    ? `<button type="button" class="decision-reject" data-act="inbox-reject" data-decision="${esc(rec.id)}">${esc(t("history.reject"))}</button>
+       <button type="button" class="decision-approve" data-act="inbox-approve" data-decision="${esc(rec.id)}">${esc(t("history.approve"))}</button>` : "";
   const waits = pending && waitsOn
     ? `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: waitsOn }))}">${esc(t("run.decideInInbox"))} →</a></div>` : "";
   return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
@@ -369,8 +369,8 @@ function requestDecisionHtml(d) {
       <label for="dr-note">${esc(t("inbox.noteLabel"))}</label>
       <textarea id="dr-note" rows="3" placeholder="${esc(t("inbox.notePlaceholder"))}"></textarea>
       <div class="propactions">
-        <button class="run" data-act="dr-approve" data-decision="${esc(d.id)}"${d.stale_reason ? " disabled" : ""}>${esc(t("history.approve"))}</button>
-        <button class="ghost" data-act="dr-reject" data-decision="${esc(d.id)}">${esc(t("history.reject"))}</button>
+        <button type="button" class="decision-reject" data-act="dr-reject" data-decision="${esc(d.id)}">${esc(t("history.reject"))}</button>
+        <button type="button" class="decision-approve" data-act="dr-approve" data-decision="${esc(d.id)}"${d.stale_reason ? " disabled" : ""}>${esc(t("history.approve"))}</button>
       </div></div>` : "";
   // Decided, but its run still waits (the wake was dropped: loop disabled, worker not started): wake it.
   const resume = d.run_waits && canDecideApprovals() ? `<div class="propactions drresume">
@@ -646,6 +646,24 @@ async function sendDecision(key, { act, choice = "", push = false }, send) {
   }
 }
 
+// Advisory guards for approvals (issue #661). The UI mirrors fabrikant.approval_guard (CLI/tests).
+const REJECTION_NOTE_RE = /\b(?:reject(?:ed|ing|ion)?|ab(?:ge)?lehn\w*|don'?t\s+merge|do\s+not\s+merge|not\s+merge|nicht\s+mergen|nicht\s+zusammenführ\w*)\b/i;
+function soundsLikeRejection(note) {
+  return REJECTION_NOTE_RE.test(String(note || ""));
+}
+function isIrreversibleDecision(d) {
+  return d?.irreversible === true || d?.step === "pr_merge";
+}
+function irreversibleConfirm(d) {
+  const action = d?.merge_action || d?.what || d?.step || "";
+  return t("inbox.confirmIrreversible", { action, head: d?.head_sha || "-" });
+}
+function confirmRepetition(note, approve) {
+  if (!approve) return true;
+  if (soundsLikeRejection(note) && !confirm(t("inbox.noteSoundsRejection"))) return false;
+  return true;
+}
+
 // Answer a decision request: reject needs a note (the server checks it too), approve may carry one.
 async function respondRequest(approve) {
   const d = inbox.detail;
@@ -658,9 +676,14 @@ async function respondRequest(approve) {
     return;
   }
   const giveUp = !approve && d.kind === HUMAN_INPUT;
-  const question = giveUp ? t("inbox.confirmGiveUp", { id: d.id })
-    : approve ? t("inbox.confirmApprove", { id: d.id }) : t("inbox.confirmReject", { id: d.id });
-  if (!confirm(question)) return;
+  if (giveUp && !confirm(t("inbox.confirmGiveUp", { id: d.id }))) return;
+  if (approve && !confirmRepetition(note, true)) return;
+  if (approve) {
+    const rv = d.review || {};
+    const question = isIrreversibleDecision(rv)
+      ? irreversibleConfirm(rv) : t("inbox.confirmApprove", { id: d.id });
+    if (!confirm(question)) return;
+  }
   // Give up is an explicit action: a human_input response is always an answer (the text "reject" too).
   const act = { act: approve ? "dr-approve" : "dr-reject", push: approve && d.kind === "git_push" };
   await sendResponse(d, act, giveUp ? { action: "give_up", note } : { response: approve ? "approve" : "reject", note });
@@ -709,7 +732,13 @@ async function inboxDecide(ok) {
     $("#dr-note")?.focus();
     return;
   }
-  if (!confirm(t("history.confirm", { runId: d.id, action: t(ok ? "history.approve" : "history.reject") }))) return;
+  if (ok) {
+    const approval = { ...(d.approval || {}), step: d.approval?.step || d.waiting_step || "" };
+    if (!confirmRepetition(note, true)) return;
+    const question = isIrreversibleDecision(approval)
+      ? irreversibleConfirm(approval) : t("history.confirm", { runId: d.id, action: t("history.approve") });
+    if (!confirm(question)) return;
+  }
   let sent = false;
   await sendDecision(d.id, { act: ok ? "inbox-approve" : "inbox-reject" }, async () => {
     try {
@@ -768,6 +797,11 @@ async function resumeDecidedRun(project, runId) {
   }
   if (location.hash.startsWith("#/requests")) renderInboxDetail();
   void refresh();
+}
+
+// Plain Enter in a note/answer textarea inserts a newline; it never submits a decision (explicit click only).
+function onInboxKeydown(e) {
+  if (e.key === "Enter" && e.target.matches("textarea") && (e.ctrlKey || e.metaKey)) e.preventDefault();
 }
 
 function onInboxChange(e) {
