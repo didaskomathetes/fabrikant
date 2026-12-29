@@ -274,7 +274,7 @@ from .steps import (
 )
 from .steps import registry as step_registry
 from .steps.agent import _step_agent_backend
-from .steps.extra_context import effective_step, render_extra_context, with_human_decision
+from .steps.extra_context import effective_step, render_extra_context, with_human_decision, with_run_note
 from .steps.notify import alert_summary
 from .steps.pr_review import PENDING_FIX_CTX
 
@@ -605,6 +605,7 @@ __all__ = [
     "wait_for_lease_release",
     "with_default_repo",
     "with_human_decision",
+    "with_run_note",
 ]
 
 

@@ -495,6 +495,8 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     assert base is not None  # nosec B101 # internal invariant, not input validation
     # Freshly derived values (base keys, env, workdir, branch, head) deliberately win over resume vars.
     ctx: dict = _resume_vars(rn) if resume else {}
+    if resume and (stored_note := rn.record.get("note")):
+        note = str(stored_note)  # the original run-start note survives a resume
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(_base_ctx(rn, loop_name, note, base))
     ctx.update(_spec_env_vars(spec))

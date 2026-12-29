@@ -28,7 +28,7 @@ from ..review_worktree import discarding_changes
 from ..runmodel import AcceptanceStatus, FailureKind
 from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
-from .extra_context import render_extra_context, with_human_decision
+from .extra_context import render_extra_context, with_human_decision, with_run_note
 
 _REVIEW_TEMPLATE = (
     "You are an independent reviewer with a fresh context. You were NOT part of the work below.\n"
@@ -202,10 +202,12 @@ def _step_review(ctx: dict, step: dict, emit) -> dict:
         pf = resolve_relative(step["prompt_file"], ctx.get("spec_path"))
         if not pf.is_file():
             return failed(_t("steps.review.review_step_prompt_file_missing", pf=pf), FailureKind.ENVIRONMENT)
-        prompt = _substitute(pf.read_text(encoding="utf-8").strip(), ctx)
+        template = pf.read_text(encoding="utf-8").strip()
+        prompt = _substitute(template, ctx)
     else:
-        prompt = _REVIEW_TEMPLATE.replace("{target}", target)
-    prompt = with_human_decision(prompt + render_extra_context(ctx, step, emit), ctx)
+        template = _REVIEW_TEMPLATE
+        prompt = template.replace("{target}", target).replace("{note}", str(ctx.get("note") or ""))
+    prompt = with_human_decision(with_run_note(prompt + render_extra_context(ctx, step, emit), ctx, template), ctx)
     backend = _resolve_backend(step)
     res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
     if not res.get("ok"):

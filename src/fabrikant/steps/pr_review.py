@@ -120,7 +120,7 @@ from ..spec_sources import resolve_relative
 from ..steprecords import EXTRA_RECORDS_KEY
 from .agent import _step_agent_backend
 from .escalation import GRANT_ROUNDS_CTX, escalation_label
-from .extra_context import render_extra_context, with_human_decision
+from .extra_context import render_extra_context, with_human_decision, with_run_note
 from .git import STAGE_ALL, _git, request_push_decision
 from .pr_merge import APPROVED_HEAD_CTX, APPROVED_HEAD_NUMBER_CTX, VERIFIED_HEAD_CTX
 from .pr_review_fix import (
@@ -389,6 +389,7 @@ __all__ = [
     "t",
     "time",
     "with_human_decision",
+    "with_run_note",
 ]
 
 

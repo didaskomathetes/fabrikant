@@ -138,7 +138,7 @@ from .agent_session import (
     _validate_agent_backend_config,
     _wait_in_attempt,
 )
-from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision
+from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision, with_run_note
 from .shell import RUN_ID_ENV, _step_shell, run_id_env
 
 __all__ = [
@@ -291,6 +291,7 @@ __all__ = [
     "validate_branch_name",
     "_wait_in_attempt",
     "with_human_decision",
+    "with_run_note",
 ]
 
 
@@ -319,7 +320,10 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
         return failed(_t("steps.agent.agent_step_prompt_or_prompt"), FailureKind.ENVIRONMENT)
     if missing := unresolved_issue_vars_failure(prompt, ctx, step):
         return missing
-    prompt = with_human_decision(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx)
+    template = prompt
+    prompt = with_human_decision(
+        with_run_note(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx, template), ctx
+    )
     workdir = step_workdir(ctx, step)
     with_memory = _memory_offered(ctx, step)
     if with_memory:

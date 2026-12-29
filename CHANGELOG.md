@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
+  rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
+  `{note}` itself; `extra_context: false` does not suppress it (#597).
+
 - Every new run records the resolved base sandbox image reference it started with in the run record (`sandbox_image`,
   digest-pinned when the deployment mapping is; empty when the sandbox is off or for older runs; per-step `image:`
   overrides remain in `sandbox.step_images`), stores it in the SQL run store (migration 0034), shows the effective

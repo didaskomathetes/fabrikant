@@ -369,12 +369,15 @@ def _fix_round(
     When ``extra_name`` is given, the session is recorded as a visible extra record (agent output,
     changed files captured before and after the session, usage, duration and commit/push outcome)."""
     flist = _pr()._format_findings(findings) or NO_FINDINGS_FOR_PROMPT
+    template = _pr()._FIX_TEMPLATE
     prompt = (
-        _pr()._FIX_TEMPLATE.replace("{findings}", flist).replace("{diff}", _pr()._cap(diff))
+        template.replace("{findings}", flist)
+        .replace("{diff}", _pr()._cap(diff))
+        .replace("{note}", str(ctx.get("note") or ""))
         + _pr()._requirements(ctx)
         + _pr().render_extra_context(ctx, step, emit)
     )
-    prompt = _pr().with_human_decision(prompt, ctx)
+    prompt = _pr().with_human_decision(_pr().with_run_note(prompt, ctx, template), ctx)
     try:
         fix_step = _pr()._fix_step(ctx, step)
     except connections.InvalidConnection as e:
