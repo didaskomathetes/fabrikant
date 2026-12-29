@@ -55,6 +55,7 @@ _RECORD_NAME_TEMPLATES: Mapping[RecordKind, str] = {
     RecordKind.CHECK: CHECK_RECORD_NAME,
 }
 RUNNING_STEP_CTX = "_running_step"  # engine-internal ctx: the :class:`RunningStep` of the current handler call
+LIVE_EXTRAS_CTX = "_live_extras"  # engine-internal ctx: live publisher for a step's extra records while it runs
 _FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
 _TIMEOUT_REASON_VALUES = frozenset(r.value for r in TimeoutReason)
 

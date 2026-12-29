@@ -230,12 +230,13 @@ function formatRunCost(cost) {
 }
 
 const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶" };
-const CHAIN_EXTRA_RE = /^(.*?) · (?:round|fix|retry|check) (\d+)$/;
+const CHAIN_EXTRA_RE = /^(.*?) · (round|fix|retry|check) (\d+)$/;
 
-// A repeated step's extra record name ("review · round 2", "gate · retry 1"): base name and iteration.
+// A repeated step's extra record name ("review · round 2", "gate · retry 1"): base name, kind and iteration.
+// A fix check is not a round of its step (n = 0) and never advances the round badge.
 function splitChainExtraName(name) {
   const m = CHAIN_EXTRA_RE.exec(typeof name === "string" ? name : "");
-  return m ? { base: m[1], n: Number(m[2]) } : null;
+  return m ? { base: m[1], kind: m[2], n: m[2] === "check" ? 0 : Number(m[3]) } : null;
 }
 
 // Effective status like steprecords.effective_status: a same-type extra record (gate retry) decides the

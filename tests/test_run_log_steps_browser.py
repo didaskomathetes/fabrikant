@@ -173,3 +173,157 @@ def test_step_bar_shows_planned_chain_pending_repeated_and_running(page):
     page.locator(".logchip", has_text="all").click()
     assert page.evaluate("() => v.filter") is None
     assert page.locator(".logseg:visible").count() == 6
+
+
+def test_step_bar_check_does_not_advance_review_round(page):
+    """A fix check is grouped with its repeated step but is not a review round."""
+    page.evaluate("() => openRunPanel('uitest / two', 'running')")
+    page.evaluate(
+        """() => {
+            runPanelRec = {
+                id: 'r-check', project: 'uitest', loop: 'two', status: 'running',
+                chain: [{name: 'review', type: 'pr_review', repeat: true}],
+                steps: [{
+                    name: 'review', type: 'pr_review', status: 'pass',
+                    extra_records: [
+                        {name: 'review · fix 1', type: 'agent', status: 'pass'},
+                        {name: 'review · check 1', type: 'shell', status: 'pass'},
+                        {name: 'review · round 2', type: 'agent', status: 'pass'},
+                    ],
+                }],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+        }"""
+    )
+    page.evaluate(
+        "(t) => v.append(t)",
+        "[00:00:00] ▶ review [pr_review]\n"
+        "[00:00:01] ✔ review (1s) ok\n"
+        "[00:00:02] ▶ review · round 2 [agent]\n"
+        "[00:00:03] ✔ review · round 2 (1s) ok\n"
+        "[00:00:04] ▶ review · fix 2 [agent]\n"
+        "[00:00:05] ✔ review · fix 2 (1s) fixed\n"
+        "[00:00:06] ▶ review · check 1 [shell]\n"
+        "[00:00:07] ✔ review · check 1 (1s) ok\n",
+    )
+    chips = page.evaluate(
+        """() => [...document.querySelectorAll('.logchip:not([data-seg="all"])')].map((el) => ({
+            name: [...el.childNodes]
+                .filter((n) => n.nodeType === Node.TEXT_NODE)
+                .map((n) => n.textContent)
+                .join('')
+                .trim(),
+            segs: el.dataset.segs || '',
+            round: el.querySelector('.chainround')?.textContent || '',
+        }))"""
+    )
+    assert len(chips) == 1
+    assert chips[0]["name"] == "review"
+    assert chips[0]["segs"] == "1,2,3,4"
+    assert chips[0]["round"] == "round 2"
+    # A check suffix never advances the planned chain round, even above the review round count.
+    assert page.evaluate("() => splitChainExtraName('review · check 3')") == {
+        "base": "review",
+        "kind": "check",
+        "n": 0,
+    }
+    resolved = page.evaluate(
+        """() => {
+            const [entry] = resolveRunChain({
+                chain: [{name: 'review', type: 'pr_review', repeat: true}],
+                steps: [{
+                    name: 'review', type: 'pr_review', status: 'pass',
+                    extra_records: [{name: 'review · check 3', type: 'shell', status: 'pass'}],
+                }],
+            });
+            return {round: entry.round, state: entry.state};
+        }"""
+    )
+    assert resolved == {"round": 1, "state": "pass"}
+
+
+def test_step_bar_failed_review_stays_failed_after_passing_extras(page):
+    """The base review's failure decides the chip when its extending segments come first in the log."""
+    page.evaluate("() => openRunPanel('uitest / two', 'running')")
+    page.evaluate(
+        """() => {
+            runPanelRec = {
+                id: 'r-fail', project: 'uitest', loop: 'two', status: 'fail',
+                chain: [{name: 'review', type: 'pr_review', repeat: true}],
+                steps: [{
+                    name: 'review', type: 'pr_review', status: 'fail',
+                    extra_records: [
+                        {name: 'review · fix 1', type: 'agent', status: 'pass'},
+                        {name: 'review · round 2', type: 'agent', status: 'pass'},
+                    ],
+                }],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+        }"""
+    )
+    page.evaluate(
+        "(t) => v.append(t)",
+        "[00:00:00] ▶ review [pr_review]\n"
+        "[00:00:01] ▶ review · fix 1 [agent]\n"
+        "[00:00:02] ✔ review · fix 1 (1s) fixed\n"
+        "[00:00:03] ▶ review · round 2 [agent]\n"
+        "[00:00:04] ✔ review · round 2 (1s) ok\n"
+        "[00:00:05] ✖ review failed (exit ?) — changes_requested\n",
+    )
+    segs = page.evaluate("() => v.segs.filter((s) => !s.prelude).map((s) => [s.name, s.state])")
+    assert segs == [
+        ["review", "fail"],
+        ["review · fix 1", "pass"],
+        ["review · round 2", "pass"],
+    ]
+    assert "review failed" in page.evaluate("() => v.segs[1].pre.textContent")
+    assert "review failed" not in page.evaluate("() => v.segs[3].pre.textContent")
+    chip = page.evaluate(
+        """() => {
+            const el = document.querySelector('.logchip:not([data-seg="all"])');
+            return {cls: el.className, round: el.querySelector('.chainround')?.textContent || ''};
+        }"""
+    )
+    assert "fail" in chip["cls"].split()
+    assert "pass" not in chip["cls"].split()
+    assert chip["round"] == "round 2"
+
+
+def test_step_bar_running_repeated_step_is_one_chip_with_current_round(page):
+    page.evaluate("() => openRunPanel('uitest / two', 'running')")
+    page.evaluate(
+        """() => {
+            runPanelRec = {
+                id: 'r-running', project: 'uitest', loop: 'two', status: 'running',
+                chain: [{name: 'review', type: 'pr_review', repeat: true}],
+                steps: [{
+                    name: 'review', type: 'pr_review', status: 'running',
+                    extra_records: [
+                        {name: 'review · fix 1', type: 'agent', status: 'pass'},
+                        {name: 'review · round 2', type: 'agent', status: 'running'},
+                    ],
+                }],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+        }"""
+    )
+    page.evaluate(
+        "(t) => v.append(t)",
+        "[00:00:00] ▶ review [pr_review]\n"
+        "[00:00:01] ▶ review · fix 1 [agent]\n"
+        "[00:00:02] ✔ review · fix 1 (1s) fixed\n"
+        "[00:00:03] ▶ review · round 2 [agent]\n",
+    )
+    chips = page.evaluate(
+        """() => [...document.querySelectorAll('.logchip:not([data-seg="all"])')].map((el) => ({
+            cls: el.className,
+            segs: el.dataset.segs || '',
+            round: el.querySelector('.chainround')?.textContent || '',
+            icon: el.querySelector('.rsicon').textContent,
+        }))"""
+    )
+    assert len(chips) == 1
+    assert "running" in chips[0]["cls"].split()
+    assert chips[0]["icon"] == "▶"
+    assert chips[0]["segs"] == "1,2,3"
+    assert chips[0]["round"] == "round 2"

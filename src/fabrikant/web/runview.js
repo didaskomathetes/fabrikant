@@ -75,17 +75,26 @@ class RunLogView {
     for (const line of lines) this.addLine(line + "\n");
     this.render();
   }
+  endSegment(rest) {
+    let match = null;
+    for (const seg of this.segs) {
+      if (!seg.name || seg.prelude || !rest.startsWith(seg.name)) continue;
+      const next = rest.charAt(seg.name.length);
+      if (next && next !== " " && next !== "(") continue;
+      if (!match || seg.name.length >= match.name.length) match = seg;
+    }
+    return match;
+  }
   addLine(line) {
     const body = line.replace(/\n$/, "");
     const start = LOG_STEP_START.exec(body);
     if (start) this.addSegment(start[1], start[2], "running");
-    const seg = this.current;
+    const end = start ? null : LOG_STEP_END.exec(body);
+    const target = end ? this.endSegment(body.slice(end[0].length)) : null;
+    const seg = target || this.current;
     seg.pre.appendChild(document.createTextNode(line));
     seg.empty = false;
-    if (!start && !seg.prelude && seg.state === "running") {
-      const end = LOG_STEP_END.exec(body);
-      if (end && body.slice(end[0].length).startsWith(seg.name)) seg.state = end[1] === "✔" ? "pass" : "fail";
-    }
+    if (target && target.state === "running") target.state = end[1] === "✔" ? "pass" : "fail";
     if (LOG_RUN_END.test(body)) this.finish();
   }
   // Run finished: a still "running" step (abort/timeout without ✔/✖) is no longer active.
@@ -122,11 +131,14 @@ class RunLogView {
     const suffix = splitChainExtraName(seg.name);
     return item.repeat && !!suffix && suffix.base === item.name;
   }
-  groupState(segs) {
+  groupState(segs, item) {
     for (let i = segs.length - 1; i >= 0; i -= 1) {
       if (segs[i].state === "running") return "running";
     }
-    return segs.length ? segs[segs.length - 1].state || "pending" : "pending";
+    if (!segs.length) return "pending";
+    const own = item && item.type ? segs.filter((s) => s.type === item.type) : [];
+    const last = own.length ? own[own.length - 1] : segs[segs.length - 1];
+    return last.state || "pending";
   }
   segChip(s, i) {
     const state = s.state || "pending";
@@ -188,7 +200,7 @@ class RunLogView {
         continue;
       }
       const segs = idxs.map((i) => this.segs[i]);
-      const state = this.groupState(segs);
+      const state = this.groupState(segs, item);
       const latest = segs[segs.length - 1];
       chips.push({
         name: item.name,

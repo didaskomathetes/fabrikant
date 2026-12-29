@@ -34,7 +34,7 @@ CHANGES = json.dumps(
 )
 
 
-def _write_spec(projects_dir, tmp_path, name, max_rounds=2):
+def _write_spec(projects_dir, tmp_path, name, max_rounds=2, fix_checks=None):
     root = tmp_path / f"root-{name}"
     root.mkdir(parents=True, exist_ok=True)
     lines = [
@@ -48,6 +48,10 @@ def _write_spec(projects_dir, tmp_path, name, max_rounds=2):
         "        repo: o/r",
         "        model: review-model",
         f"        max_rounds: {max_rounds}",
+    ]
+    if fix_checks:
+        lines.append(f"        fix_checks: {json.dumps(fix_checks)}")
+    lines += [
         "      - name: merge",
         "        type: pr_merge",
         "        repo: o/r",
@@ -282,3 +286,51 @@ def test_pr_review_exhausted_rounds_fail_after_recording_every_round(runs_dir, p
     assert len(calls["pushes"]) == 1 and calls["reviews"][-1][1]["event"] == "REQUEST_CHANGES"
     assert len(calls["reviews"]) == 2
     assert parse_run(rec, "p").steps[0].usage.total_tokens == 3
+
+
+def test_pr_review_publishes_running_extras_while_it_runs(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """The overview and step bar see the active review/fix/check round as running in the stored record."""
+    from fabrikant.runstore import STORE
+
+    _patch_externals(monkeypatch, verdicts=[CHANGES, APPROVED], clean_first_status=False)
+    _write_spec(projects_dir, tmp_path, "review_live", max_rounds=1, fix_checks=["true"])
+    agent = pr_review._step_agent_backend
+    shell = pr_review._step_shell
+    snapshots = []
+
+    def extras_of(ctx):
+        stored = STORE.get_record(ctx["run_id"], ctx["project"])
+        step = stored["steps"][0]
+        assert step["status"] == "running"
+        names = [(e["name"], e["status"]) for e in step.get("extra_records", [])]
+        assert len(names) == len(set(names)), names
+        return names
+
+    def spy_agent(ctx, step, emit, backend, prompt):
+        snapshots.append(("agent", step.get("name"), extras_of(ctx)))
+        return agent(ctx, step, emit, backend, prompt)
+
+    def spy_shell(ctx, step, emit):
+        snapshots.append(("shell", step.get("cmd"), extras_of(ctx)))
+        return shell(ctx, step, emit)
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", spy_agent)
+    monkeypatch.setattr(pr_review, "_step_shell", spy_shell)
+    rec = run_loop("review_live", "review", trigger="on_pr:#7", initial_vars=_initial_vars())
+    assert rec["status"] == "pass"
+    assert snapshots == [
+        ("agent", "review", []),
+        ("agent", "review · fix 1", [("review · fix 1", "running")]),
+        ("shell", "true", [("review · fix 1", "pass"), ("review · check 1", "running")]),
+        (
+            "agent",
+            "review · round 2",
+            [("review · fix 1", "pass"), ("review · check 1", "pass"), ("review · round 2", "running")],
+        ),
+    ]
+    step = rec["steps"][0]
+    assert [(e["name"], e["status"]) for e in step["extra_records"]] == [
+        ("review · fix 1", "pass"),
+        ("review · check 1", "pass"),
+        ("review · round 2", "pass"),
+    ]

@@ -2502,6 +2502,125 @@ def test_record_fix_keeps_the_stable_kind():
     assert extras[0].output == "done" and extras[0].summary == "fixed"
 
 
+class _FakeLive:
+    def __init__(self):
+        self.published = []
+
+    def publish(self, extras):
+        self.published.append([(e.name, e.status) for e in extras])
+
+
+def test_live_extra_helpers_publish_placeholders_replacements_and_drop():
+    from fabrikant.steprecords import LIVE_EXTRAS_CTX, ExtraRecord, RecordKind
+
+    live = _FakeLive()
+    ctx = {LIVE_EXTRAS_CTX: live}
+    idx = pr_review._add_running_extra(ctx, "review · fix 1", "agent", RecordKind.FIX)
+    assert idx == 0
+    assert live.published == [[("review · fix 1", "running")]]
+    done = ExtraRecord.from_result("review · fix 1", "agent", {"ok": True}, 1.0, kind=RecordKind.FIX)
+    pr_review._replace_extra(ctx, idx, done)
+    assert live.published[-1] == [("review · fix 1", "pass")]
+    # A replacement beyond the list appends; dropping beyond the list is a no-op.
+    replacement = ExtraRecord.from_result("review · check 1", "shell", {"ok": True}, 1.0, kind=RecordKind.CHECK)
+    pr_review._replace_extra(ctx, 5, replacement)
+    assert live.published[-1] == [("review · fix 1", "pass"), ("review · check 1", "pass")]
+    count = len(live.published)
+    pr_review._drop_extra(ctx, 5)
+    assert len(live.published) == count
+    pr_review._drop_extra(ctx, 0)
+    assert live.published[-1] == [("review · check 1", "pass")]
+    # Outside the engine no live publisher is present: publishing is a no-op.
+    pr_review._publish_extras({})
+
+
+def test_fix_check_exception_drops_running_placeholder(monkeypatch, tmp_path):
+    from fabrikant.steprecords import LIVE_EXTRAS_CTX
+
+    live = _FakeLive()
+    ctx = {**_ctx(tmp_path), LIVE_EXTRAS_CTX: live}
+
+    def boom(*_args):
+        raise RuntimeError("shell failed")
+
+    monkeypatch.setattr(pr_review, "_step_shell", boom)
+    with pytest.raises(RuntimeError, match="shell failed"):
+        pr_review._run_fix_checks(ctx, {"name": "review", "fix_checks": ["lint"]}, lambda _m: None)
+    assert pr_review._extras(ctx) == []
+    assert live.published == [[("review · check 1", "running")], []]
+
+
+def test_fix_round_exception_drops_running_placeholder(monkeypatch, tmp_path):
+    from fabrikant.steprecords import LIVE_EXTRAS_CTX
+    from fabrikant.steps import pr_review_fix
+
+    live = _FakeLive()
+    ctx = {**_ctx(tmp_path), LIVE_EXTRAS_CTX: live}
+    monkeypatch.setattr(pr_review, "_fix_step", lambda ctx, step: {"backend": "b"})
+    monkeypatch.setattr(pr_review_fix, "_snapshot_files", lambda ctx, base: {})
+    monkeypatch.setattr(pr_review, "_git", lambda *a, **k: "")
+
+    def boom(*_args):
+        raise RuntimeError("agent failed")
+
+    monkeypatch.setattr(pr_review, "_step_agent_backend", boom)
+    with pytest.raises(RuntimeError, match="agent failed"):
+        pr_review_fix._fix_round([], "", ctx, {}, lambda _m: None, extra_name="review · fix 1")
+    assert pr_review._extras(ctx) == []
+    assert live.published == [[("review · fix 1", "running")], []]
+
+
+def test_later_review_round_exception_drops_running_placeholder(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from fabrikant.steprecords import LIVE_EXTRAS_CTX
+    from fabrikant.steps import pr_review_loop
+
+    live = _FakeLive()
+    ctx = {**_ctx(tmp_path), LIVE_EXTRAS_CTX: live}
+    provider = cast(
+        Any,
+        SimpleNamespace(
+            get_pr=lambda _repo, _n: SimpleNamespace(head_ref="feature/x", head_sha="sha"),
+            pr_diff=lambda _repo, _n: "diff",
+        ),
+    )
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("review failed")
+
+    monkeypatch.setattr(pr_review, "_review_diff", boom)
+    with pytest.raises(RuntimeError, match="review failed"):
+        pr_review_loop._review_round(
+            1,
+            1,
+            pr_review_loop._LoopState(),
+            ctx,
+            {"name": "review"},
+            lambda _m: None,
+            provider,
+            "o/r",
+            7,
+        )
+    assert pr_review._extras(ctx) == []
+    assert live.published == [[("review · round 2", "running")], []]
+    # The first review round has no extra placeholder: an exception publishes nothing.
+    first_ctx = {**_ctx(tmp_path), LIVE_EXTRAS_CTX: _FakeLive()}
+    with pytest.raises(RuntimeError, match="review failed"):
+        pr_review_loop._review_round(
+            0,
+            1,
+            pr_review_loop._LoopState(),
+            first_ctx,
+            {"name": "review"},
+            lambda _m: None,
+            provider,
+            "o/r",
+            7,
+        )
+    assert first_ctx[LIVE_EXTRAS_CTX].published == [] and first_ctx.get(pr_review._EXTRAS_CTX, []) == []
+
+
 # ---------------------------------------------------------------- escalate_on_fix_failure
 def _escalation_api(monkeypatch, labels=()):
     """Wrap the faked GitHub API to record escalation comments/labels and serve PR labels."""

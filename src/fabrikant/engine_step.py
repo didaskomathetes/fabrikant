@@ -8,6 +8,7 @@ keep reaching the moved code.
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import time
 import traceback
@@ -28,6 +29,7 @@ from .step_progress import CURRENT_STEP_CTX
 from .step_resources import StepResources, StepUsage, collect_usage, current_usage
 from .steprecords import (
     EXTRA_RECORDS_KEY,
+    LIVE_EXTRAS_CTX,
     RUNNING_STEP_CTX,
     ExtraRecord,
     RunningStep,
@@ -60,10 +62,20 @@ def _eng() -> Any:
     return engine
 
 
-def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
-    """Emit and log one extra visible execution as its own step block in the run trace."""
+def _persist_steps(rn: Any) -> None:
+    """Best-effort store update of the current step records (live progress in the overview)."""
+    with contextlib.suppress(RunStoreError):
+        _eng().STORE.update_fields(rn.project, rn.run_id, {"steps": rn.record["steps"]})
+
+
+def _log_extra_start(rn: Any, extra: ExtraRecord) -> None:
+    """Emit and log the start of one extra visible execution."""
     rn.emit(f"▶ {extra.name} [{extra.type}]")
     rn.log.event("step_start", step_name=extra.name, step_type=extra.type)
+
+
+def _log_extra_done(rn: Any, extra: ExtraRecord) -> None:
+    """Emit and log the end of one extra visible execution."""
     rn.emit(f"{'✔' if extra.status == 'pass' else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
     data = {"usage": extra.usage} if extra.usage else {}
     rn.log.event(
@@ -76,12 +88,74 @@ def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
     )
 
 
+def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
+    """Emit and log one extra visible execution as its own step block in the run trace."""
+    _log_extra_start(rn, extra)
+    _log_extra_done(rn, extra)
+
+
+class _LiveExtras:
+    """Publishes a step's extra records while it runs: syncs the record, logs transitions once, persists."""
+
+    def __init__(self, rn: Any, step_record: dict) -> None:
+        self.rn = rn
+        self.step_record = step_record
+        self.existing = list(step_record.get(EXTRA_RECORDS_KEY) or [])
+        self._started: set[tuple[str, str]] = set()
+        self._done: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _key(extra: ExtraRecord) -> tuple[str, str]:
+        return (extra.name, extra.type)
+
+    def _start(self, extra: ExtraRecord) -> None:
+        key = self._key(extra)
+        if key in self._started:
+            return
+        self._started.add(key)
+        _log_extra_start(self.rn, extra)
+
+    def _finish(self, extra: ExtraRecord) -> None:
+        key = self._key(extra)
+        if key in self._done:
+            return
+        self._done.add(key)
+        _log_extra_done(self.rn, extra)
+
+    def publish(self, extras: list[ExtraRecord]) -> None:
+        """Sync ``extras`` into the step record after stored ones, log transitions and persist."""
+        self.step_record[EXTRA_RECORDS_KEY] = [*self.existing, *(extra.to_dict() for extra in extras)]
+        for extra in extras:
+            self._start(extra)
+            if extra.status != StepStatus.RUNNING.value:
+                self._finish(extra)
+        _persist_steps(self.rn)
+
+    def log(self, extra: ExtraRecord) -> None:
+        """Log a returned extra record once, without repeating transitions already published live."""
+        self._start(extra)
+        if extra.status != StepStatus.RUNNING.value:
+            self._finish(extra)
+
+
+def _upsert_extra(step_record: dict, extra: ExtraRecord) -> None:
+    """Store ``extra`` by name/type, replacing a record already published live in the same slot."""
+    records = step_record.setdefault(EXTRA_RECORDS_KEY, [])
+    data = extra.to_dict()
+    for i, item in enumerate(records):
+        if isinstance(item, Mapping) and item.get("name") == extra.name and item.get("type") == extra.type:
+            records[i] = data
+            return
+    records.append(data)
+
+
 def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
-    """Move a step result's declared extra records into ``step_record`` (append-only).
+    """Move a step result's declared extra records into ``step_record`` (upsert by name/type).
 
     Generic ADR 0097 mechanism: the handler returns records in execution order under ``extra_records``;
-    the engine appends them (never overwriting stored ones, e.g. after a resume). Logging is deferred
-    to :func:`_log_extra_records` after the base record's trace block (or before pausing)."""
+    the engine upserts them so live-published records are replaced rather than duplicated, while stored
+    records of an earlier invocation (e.g. after a resume) stay. Logging is deferred to
+    :func:`_log_extra_records` (or routed through the live publisher) after the base record's block."""
     raw = res.pop(EXTRA_RECORDS_KEY, None)
     records: list[ExtraRecord] = []
     if not isinstance(raw, list):
@@ -89,14 +163,18 @@ def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
     for item in raw:
         if isinstance(item, Mapping):
             extra = ExtraRecord.from_dict(item)
-            append_extra(step_record, extra)
+            _upsert_extra(step_record, extra)
             records.append(extra)
     return records
 
 
 def _log_extra_records(rn: Any, records: list[ExtraRecord]) -> None:
+    live = rn.ctx.get(LIVE_EXTRAS_CTX)
     for extra in records:
-        _eng()._log_extra_record(rn, extra)
+        if live is not None:
+            live.log(extra)
+        else:
+            _eng()._log_extra_record(rn, extra)
 
 
 def _stored_base_record(step_record: dict, reused_waiting: bool) -> dict | None:
@@ -136,6 +214,7 @@ def _dispatch_step_with_extras(rn: Any, eff: dict, step_record: dict) -> dict:
     rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
     rn.ctx[RUNNING_STEP_CTX] = RunningStep.last_of(rn.record["steps"], save_output)
     rn.ctx[CURRENT_STEP_CTX] = str(step_record.get("name") or "")
+    rn.ctx[LIVE_EXTRAS_CTX] = _LiveExtras(rn, step_record)
     try:
         return _eng()._dispatch_step(rn.ctx, eff, rn.emit)
     finally:
@@ -465,6 +544,7 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
     rn.emit(f"▶ {sname} [{step['type']}]")
     rn.log.event("step_start", step_name=sname, step_type=step["type"])
     step_record, stored_base = _prepare_step_record(rn, step, i, sname)
+    _persist_steps(rn)
     with collect_usage(sname, StepResources.from_dict(step_record.get("resources"))) as usage:
         t0 = time.time()
         eff = step
@@ -491,6 +571,8 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
             return _handle_step_error(rn, step, step_record, sname, e, t0)
         finally:
             _store_step_usage(step_record, usage)
+            _persist_steps(rn)
+            rn.ctx.pop(LIVE_EXTRAS_CTX, None)
 
 
 def _store_step_usage(step_record: dict, usage: StepUsage) -> None:

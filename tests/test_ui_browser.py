@@ -533,8 +533,10 @@ def test_run_overview_shows_planned_chain_from_snapshot(page, fabrikant_home):
                     "summary": "ok",
                     "extra_records": [
                         {"name": "review · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "review · check 1", "type": "shell", "status": "pass"},
                         {"name": "review · round 2", "type": "agent", "status": "pass"},
                         {"name": "review · fix 2", "type": "agent", "status": "pass"},
+                        {"name": "review · check 4", "type": "shell", "status": "pass"},
                         {"name": "review · round 3", "type": "agent", "status": "pass"},
                     ],
                 },
@@ -590,6 +592,71 @@ def test_run_overview_shows_planned_chain_from_snapshot(page, fabrikant_home):
     assert "running" in by_name["active"]["cls"].split()
     assert "pending" in by_name["later"]["cls"].split() and by_name["later"]["icon"] == "○"
     assert by_name["later"]["trace"] == ""
+    assert page.eval_on_selector("#runlog .chainstep.running", "el => getComputedStyle(el).animationName") != "none"
+
+
+def test_run_overview_live_repeated_step_shows_current_round_running(page, fabrikant_home):
+    """A running repeated step is one chain element marked running with its live round (not a check)."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    run_id = "20260105T000000Z-uitest-live-round"
+    spec = {
+        "name": "uitest",
+        "loops": {
+            "lint": {
+                "steps": [
+                    {"name": "review", "type": "pr_review", "max_rounds": 3},
+                    {"name": "later", "type": "shell"},
+                ]
+            }
+        },
+    }
+    put_run(
+        "uitest",
+        {
+            "id": run_id,
+            "project": "uitest",
+            "loop": "lint",
+            "status": "running",
+            "trigger": "manual",
+            "started": "2026-01-05T00:00:00Z",
+            "steps": [
+                {
+                    "name": "review",
+                    "type": "pr_review",
+                    "status": "running",
+                    "extra_records": [
+                        {"name": "review · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "review · check 1", "type": "shell", "status": "pass"},
+                        {"name": "review · round 2", "type": "agent", "status": "running"},
+                    ],
+                }
+            ],
+        },
+    )
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .runchain .chainstep")
+    steps = page.evaluate(
+        """() => [...document.querySelectorAll('#runlog .runchain .chainstep')].map((el) => ({
+            name: el.querySelector('.rsname').textContent,
+            cls: el.className,
+            icon: el.querySelector('.rsicon').textContent,
+            round: el.querySelector('.chainround')?.textContent || '',
+            trace: el.dataset.traceStep || '',
+        }))"""
+    )
+    assert [s["name"] for s in steps] == ["review", "later"]
+    review, later = steps
+    assert {"running", "repeat"} <= set(review["cls"].split())
+    assert review["icon"] == "▶"
+    assert review["round"] == "Runde 2"
+    assert review["trace"] == "review · round 2"
+    assert "pending" in later["cls"].split() and later["icon"] == "○"
     assert page.eval_on_selector("#runlog .chainstep.running", "el => getComputedStyle(el).animationName") != "none"
 
 

@@ -1,0 +1,154 @@
+"""Live step and extra-record persistence: running records reach the store while the run is active."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from fabrikant import engine, engine_step
+from fabrikant.runstore import STORE, RunStoreError
+from fabrikant.steprecords import EXTRA_RECORDS_KEY, LIVE_EXTRAS_CTX, ExtraRecord, RecordKind
+
+
+def _write_two_step_spec(projects_dir, tmp_path):
+    root = tmp_path / "root"
+    root.mkdir()
+    (projects_dir / "live.fabrikant.yaml").write_text(
+        "\n".join(
+            [
+                "name: live",
+                f"root: {root}",
+                "loops:",
+                "  two:",
+                "    steps:",
+                '      - {name: first, type: shell, cmd: "echo one"}',
+                '      - {name: second, type: shell, cmd: "echo two"}',
+            ]
+        )
+        + "\n"
+    )
+
+
+def test_running_and_finished_steps_are_stored_during_a_run(runs_dir, projects_dir, tmp_path, monkeypatch):
+    """The overview sees the active step as running and earlier steps as done before the run ends."""
+    _write_two_step_spec(projects_dir, tmp_path)
+    snapshots = []
+    dispatch = engine._dispatch_step
+
+    def spy(ctx, step, emit):
+        stored = STORE.get_record("live-run-1", "live")
+        snapshots.append((step["name"], [(s["name"], s["status"]) for s in stored["steps"]]))
+        return dispatch(ctx, step, emit)
+
+    monkeypatch.setattr(engine, "_dispatch_step", spy)
+    rec = engine.run_loop("live", "two", run_id="live-run-1")
+    assert rec["status"] == "pass"
+    assert snapshots == [
+        ("first", [("first", "running")]),
+        ("second", [("first", "pass"), ("second", "running")]),
+    ]
+    stored = STORE.get_record("live-run-1", "live")
+    assert [(s["name"], s["status"]) for s in stored["steps"]] == [("first", "pass"), ("second", "pass")]
+
+
+def test_persist_steps_swallows_store_errors(monkeypatch):
+    calls = []
+
+    def fail(project, run_id, fields):
+        calls.append((project, run_id, fields))
+        raise RunStoreError("store down")
+
+    monkeypatch.setattr(engine, "STORE", SimpleNamespace(update_fields=fail))
+    rn = SimpleNamespace(project="p", run_id="r", record={"steps": [{"name": "s", "status": "running"}]})
+    engine_step._persist_steps(rn)
+    assert calls == [("p", "r", {"steps": [{"name": "s", "status": "running"}]})]
+
+
+class _FakeLog:
+    def __init__(self):
+        self.events = []
+
+    def event(self, kind, **fields):
+        self.events.append((kind, fields))
+
+
+def _fake_run(record):
+    return SimpleNamespace(
+        project="p",
+        run_id="r",
+        record=record,
+        emit=lambda _message: None,
+        log=_FakeLog(),
+    )
+
+
+def test_live_extras_publishes_placeholders_and_logs_transitions_once(monkeypatch):
+    persisted = []
+    monkeypatch.setattr(engine_step, "_persist_steps", lambda rn: persisted.append(rn.record["steps"][0]))
+    stored = {"name": "stored", "type": "agent", "status": "pass"}
+    step_record = {"name": "review", EXTRA_RECORDS_KEY: [stored]}
+    rn = _fake_run({"steps": [step_record]})
+    live = engine_step._LiveExtras(rn, step_record)
+    running = ExtraRecord(name="review · fix 1", type="agent", status="running", duration_s=0.0, kind=RecordKind.FIX)
+    done = ExtraRecord(
+        name="review · fix 1", type="agent", status="pass", duration_s=1.0, summary="ok", kind=RecordKind.FIX
+    )
+
+    live.publish([running])
+    assert [(e["name"], e["status"]) for e in step_record[EXTRA_RECORDS_KEY]] == [
+        ("stored", "pass"),
+        ("review · fix 1", "running"),
+    ]
+    assert [kind for kind, _ in rn.log.events] == ["step_start"]
+    assert persisted == [step_record]
+
+    live.publish([done])
+    assert [(e["name"], e["status"]) for e in step_record[EXTRA_RECORDS_KEY]] == [
+        ("stored", "pass"),
+        ("review · fix 1", "pass"),
+    ]
+    assert [kind for kind, _ in rn.log.events] == ["step_start", "step_done"]
+
+    # The engine logs returned extras through the publisher: already published transitions are not repeated.
+    live.log(done)
+    assert [kind for kind, _ in rn.log.events] == ["step_start", "step_done"]
+
+    # Extras that were never published live get both transition events here.
+    other = ExtraRecord(name="review · check 1", type="shell", status="pass", duration_s=0.5, kind=RecordKind.CHECK)
+    live.log(other)
+    assert [kind for kind, _ in rn.log.events] == ["step_start", "step_done", "step_start", "step_done"]
+
+
+def test_log_extra_records_routes_through_live_publisher_when_present(monkeypatch):
+    live = SimpleNamespace(logged=[], log=lambda extra: live.logged.append(extra))
+    logged = []
+    monkeypatch.setattr(engine, "_log_extra_record", lambda _rn, extra: logged.append(extra))
+    extra = ExtraRecord(name="review · fix 1", type="agent", status="pass", duration_s=1.0, kind=RecordKind.FIX)
+    rn = SimpleNamespace(ctx={LIVE_EXTRAS_CTX: live})
+    engine_step._log_extra_records(rn, [extra])
+    assert live.logged == [extra] and logged == []
+    rn.ctx = {}
+    engine_step._log_extra_records(rn, [extra])
+    assert logged == [extra]
+
+
+def test_apply_extra_records_upserts_live_published_slot_and_appends_new_ones():
+    step_record = {
+        EXTRA_RECORDS_KEY: [
+            {"name": "stored", "type": "agent", "status": "pass"},
+            {"name": "review · fix 1", "type": "agent", "status": "running", "kind": "fix"},
+        ]
+    }
+    res = {
+        EXTRA_RECORDS_KEY: [
+            {"name": "review · fix 1", "type": "agent", "status": "pass", "kind": "fix"},
+            {"name": "review · check 1", "type": "shell", "status": "pass", "kind": "check"},
+        ]
+    }
+    extras = engine_step._apply_extra_records(step_record, res)
+    assert EXTRA_RECORDS_KEY not in res
+    assert [(e.name, e.status) for e in extras] == [("review · fix 1", "pass"), ("review · check 1", "pass")]
+    assert [(e["name"], e["status"]) for e in step_record[EXTRA_RECORDS_KEY]] == [
+        ("stored", "pass"),
+        ("review · fix 1", "pass"),
+        ("review · check 1", "pass"),
+    ]
