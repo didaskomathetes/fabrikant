@@ -529,43 +529,46 @@ def test_github_adapter_skips_classic_protection_silently_without_permission_or_
     assert GitHubProvider().branch_rules("o/r", "main") == frozenset({"pull_request"})
 
 
-@pytest.mark.parametrize("administration, expected", [("read", True), ("write", True), (None, False)])
-def test_github_adapter_detects_the_installation_permission(monkeypatch, administration, expected):
-    from fabrikant import ghapp
-
+def test_github_adapter_reads_classic_protection_with_a_project_token_file(monkeypatch, tmp_path):
+    env_file = tmp_path / "project.env"
+    env_file.write_text("GITHUB_TOKEN=ghs_project\n")
     calls = []
 
     def api(method, url, token, payload=None, accept=None):
-        calls.append(url)
+        calls.append((url, token))
         if url.endswith("/rules/branches/main"):
             return [{"type": "pull_request"}]
         if url.endswith("/branches/main/protection"):
-            return {"enforce_admins": {"enabled": True}}
+            return {"required_pull_request_reviews": {"required_approving_review_count": 1}}
         raise AssertionError(url)
 
-    permissions = {"metadata": "read"}
-    if administration:
-        permissions["administration"] = administration
+    monkeypatch.setattr(gitops, "_gh_api", api)
+    with gitops.project_github({"github_env_file": str(env_file)}):
+        rules = GitHubProvider().branch_rules("o/r", "main")
+    assert rules == frozenset({"pull_request", "branch_protection"})
+    assert ("https://api.github.com/repos/o/r/branches/main/protection", "ghs_project") in calls
 
-    class Identity:
-        app_id, key_file, installation_id = "1", Path("k"), "7"
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"allow_force_pushes": {"enabled": False}},
+        {"allow_deletions": {"enabled": False}, "enforce_admins": {"enabled": True}},
+        {"required_conversation_resolution": {"enabled": True}},
+        {"block_creations": {"enabled": True}},
+    ],
+)
+def test_github_adapter_ignores_classic_protection_that_does_not_block_pushes(monkeypatch, payload):
+    def api(method, url, token, payload_in=None, accept=None):
+        if url.endswith("/rules/branches/main"):
+            return []
+        if url.endswith("/branches/main/protection"):
+            return payload
+        raise AssertionError(url)
 
     monkeypatch.setattr(gitops, "_gh_api", api)
-    monkeypatch.setattr(gitops, "_gh_token", lambda role: "ghs_x")
-    monkeypatch.setattr(ghapp.AppIdentity, "from_env", lambda name: Identity())
-    monkeypatch.setattr(ghapp, "make_jwt", lambda app_id, key: "jwt")
-
-    def app_api(method, url, jwt, payload):
-        calls.append(url)
-        return {"permissions": permissions}
-
-    monkeypatch.setattr("fabrikant.hosting.github._app_jwt_api", app_api)
-    gh = GitHubProvider()
-    assert gh.branch_rules("o/r", "main") == (
-        frozenset({"pull_request", "branch_protection"}) if expected else frozenset({"pull_request"})
-    )
-    assert calls.count("https://api.github.com/app/installations/7") == 1
-    assert ("https://api.github.com/repos/o/r/branches/main/protection" in calls) is expected
+    monkeypatch.setattr(gitops, "_gh_token", lambda role: "t")
+    assert GitHubProvider().branch_rules("o/r", "main") == frozenset()
 
 
 def test_github_adapter_ignores_unrelated_protection_payload(monkeypatch):

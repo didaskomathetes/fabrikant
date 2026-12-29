@@ -480,10 +480,13 @@ runs. The script also writes `<KEY>_EXPIRES_AT`: a sandboxed step with `github_i
 when its token expires within 5 minutes, or, for a token that is not in the token file and so is never refreshed in the
 sandbox, within the step's `timeout` plus 5 minutes.
 
-**Classic branch protection:** the protected-branch check reads classic branch protection only when the builder
-app's installation has `administration: read`; without it that source is silently skipped (rulesets, the default
-branch and `protected_branches` still apply). `administration: read` is a broad permission for a read-only check, so
-grant it only when classic protection is relied on.
+**Classic branch protection:** the protected-branch check reads classic branch protection with the token in use (the
+builder role token, or the project's `github_env_file` token). It counts protections that can refuse a normal push:
+required pull request reviews, restricted pushers, locked branch, required status checks, signed commits or linear
+history. A missing `administration: read` permission (403) or no protection (404) is silently skipped, so rulesets,
+the default branch and `protected_branches` still apply. Classic rules that only forbid force pushes or deletions, or
+only require conversation resolution, do not block normal pushes and are not counted. `administration: read` is a
+broad permission for a read-only check, so grant it only when classic protection is relied on.
 
 **Push identity for protected paths (ADR proposal 0078):** the builder app deliberately has no `workflows`
 permission: a pushed workflow runs with the repository's CI credentials before anyone reviewed it. A project with a

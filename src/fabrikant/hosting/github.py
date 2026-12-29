@@ -440,6 +440,14 @@ def _conversation_resolution(raw: Any) -> bool:
     return raw is True or (isinstance(raw, dict) and raw.get("enabled") is True)
 
 
+def _classic_protection_enabled(raw: Any) -> bool:
+    """Whether a classic branch-protection field is enabled (empty/null values are off)."""
+    if isinstance(raw, dict):
+        enabled = raw.get("enabled")
+        return enabled is True if enabled is not None else bool(raw)
+    return raw is True
+
+
 def _requirements_from_protection(payload: Any) -> tuple[set[str], bool]:
     """(required status-check contexts, required conversation resolution) of classic branch protection."""
     names: set[str] = set()
@@ -517,23 +525,16 @@ def _status_from(pr: dict) -> MergeQueueStatus:
 # Marker in ``branch_rules`` when a branch has classic branch protection (readable only with
 # `administration: read`, unlike rulesets).
 CLASSIC_PROTECTION_RULE = "branch_protection"
-# Fields of a classic branch-protection payload (a 200 response is not a bare unrelated object).
-_CLASSIC_PROTECTION_FIELDS = frozenset(
-    {
-        "url",
-        "required_status_checks",
-        "enforce_admins",
-        "required_pull_request_reviews",
-        "restrictions",
-        "required_linear_history",
-        "allow_force_pushes",
-        "allow_deletions",
-        "block_creations",
-        "required_conversation_resolution",
-        "lock_branch",
-        "allow_fork_syncing",
-        "required_signatures",
-    }
+# Classic branch-protection fields that can refuse an ordinary direct push. Permissions like
+# `allow_force_pushes`/`allow_deletions`, PR-only settings like `required_conversation_resolution`
+# and modifiers like `enforce_admins` do not block a normal push on their own.
+_CLASSIC_RESTRICTING_FIELDS = (
+    "required_status_checks",
+    "required_pull_request_reviews",
+    "restrictions",
+    "required_linear_history",
+    "lock_branch",
+    "required_signatures",
 )
 # What a push identity's token may do (ADR proposal 0078): write contents and workflow files of one repository.
 PUSH_PERMISSIONS = {"contents": "write", "workflows": "write", "metadata": "read"}
@@ -603,8 +604,6 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
         # Configured required contexts per (repo, base branch): a step holds one provider and polls
         # `required_checks` for up to its checks timeout, but the names rarely change during one step.
         self._configured_required_cache: dict[tuple[str, str], tuple[frozenset[str], bool | None]] = {}
-        # Installation permission for classic branch protection (None: not probed yet).
-        self._classic_admin_permission: bool | None = None
 
     def has_credentials(self) -> bool:
         return bool(gitops._gh_token_safe(self._role))
@@ -934,44 +933,18 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
 
     def branch_rules(self, ref: str, branch: str) -> frozenset[str]:
         # Rulesets are readable with `metadata: read`; classic branch protection needs `administration: read`,
-        # so it is read only when the token may read it and silently skipped otherwise.
+        # so the direct read uses the role's token and a 403 is silently skipped.
         rules = {str(r.get("type")) for r in self._branch_rules(ref, branch) if isinstance(r, dict) and r.get("type")}
         if self._has_classic_protection(ref, branch):
             rules.add(CLASSIC_PROTECTION_RULE)
         return frozenset(rules)
 
-    def _installation_has_classic_protection_permission(self) -> bool:
-        """Whether the role's App installation has ``administration: read`` (or the token is not an app token).
-
-        Probes the installation metadata once; if the identity cannot be read or the answer is malformed, the
-        direct protection read still decides (a 403 stays silent)."""
-        if self._classic_admin_permission is not None:
-            return self._classic_admin_permission
-        allowed = True
-        token = self._token()
-        identity = _ROLE_APP_IDENTITY.get(self._role)
-        if token.startswith("ghs_") and identity:
-            from .. import ghapp
-
-            try:
-                app = ghapp.AppIdentity.from_env(identity)
-                jwt = ghapp.make_jwt(app.app_id, app.key_file)
-                res = _app_jwt_api("GET", f"{self.API}/app/installations/{app.installation_id}", jwt, None)
-                permissions = res.get("permissions") if isinstance(res, dict) else None
-                if isinstance(permissions, dict):
-                    allowed = permissions.get("administration") in ("read", "write")
-            except Exception:  # noqa: BLE001 — permission detection is best effort; the read itself stays silent on 403
-                allowed = True
-        self._classic_admin_permission = allowed
-        return allowed
-
     def _has_classic_protection(self, ref: str, branch: str) -> bool:
-        """Whether classic branch protection applies to ``branch`` and the token may read it.
+        """Whether push-restricting classic branch protection applies to ``branch``.
 
-        A missing ``administration: read`` permission (403) or no protection at all (404) is a silent
-        ``False``. Other failures propagate, so a flaky API fails the protected-branch check closed."""
-        if not self._installation_has_classic_protection_permission():
-            return False
+        The direct read uses the token that will push: a missing ``administration: read`` permission (403) or no
+        protection at all (404) is a silent ``False``. Other failures propagate, so a flaky API fails the
+        protected-branch check closed."""
         quoted = urllib.parse.quote(branch, safe="")
         try:
             payload = self._api("GET", f"/repos/{ref}/branches/{quoted}/protection")
@@ -985,7 +958,9 @@ class GitHubProvider(Provider, SignedPush, CiRunner):
             raise
         if not isinstance(payload, dict):
             return False
-        return not payload or bool(payload.keys() & _CLASSIC_PROTECTION_FIELDS)
+        return not payload or any(
+            _classic_protection_enabled(payload.get(field)) for field in _CLASSIC_RESTRICTING_FIELDS
+        )
 
     def compare(self, ref, base, head):
         res = self._api(

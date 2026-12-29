@@ -8,8 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
-- Protected-branch resolution now includes classically protected GitHub branches when the installation has
-  `administration: read` (the read is best effort and silently skipped without the permission; `administration: read`
+- Protected-branch resolution now includes classically protected GitHub branches whose classic protection restricts
+  pushes (required pull request reviews, restricted pushers, locked branches, required checks, signed commits or
+  linear history) when the token in use may read it (best effort and a 403 is silently skipped; `administration: read`
   is a broad permission for a read-only check) (#350).
 - The `issue` step's `create` action accepts an optional `dedup_key` (substituted, empty/whitespace = off): an open issue in the same repository carrying that hidden key and written by the step's own login gets one comment with this run's title and body instead of a duplicate, and the emit variables name the existing issue; lookup/comment failures or an unknown own login fail the step without creating anything, and a truncated lookup creates the issue with a warning (#82).
 - Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix

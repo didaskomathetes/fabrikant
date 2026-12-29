@@ -9,7 +9,8 @@ the new kind `project_change`, for ADR 0090; amended 2026-12-17 by ADR 0099 (#60
 resume wake is deferred to the server's periodic requeue, never run synchronously in the CLI process — a rejected
 `step_run` gate still ends the run at once, in the CLI too, because ending runs no step; amended 2026-12-22:
 notification links use `FABRIKANT_PUBLIC_URL`, not the API's `FABRIKANT_URL`; amended 2026-12-23 (PR #1000):
-starting a CI run is a second effect capability, `CiRunner`; it runs in the approved step)
+starting a CI run is a second effect capability, `CiRunner`; it runs in the approved step; amended 2026-12-29
+(#350): classic branch protection is read best effort when the token in use has `administration: read`)
 **Relates to:** ADR 0010 (dynamic gates, identities), ADR 0017 (`approval_when`), ADR 0030 (roles, CSRF),
 ADR 0034 (run store), ADR 0047 (spec sources), ADR 0054 (per-run sandbox), ADR 0057 (launcher), ADR 0059
 (escalation), ADR 0064/0066 (spec proposals), ADR 0075 (Kubernetes), ADR 0076 (code-host ports), ADR 0079
@@ -231,9 +232,11 @@ flowchart LR
      agent outputs) never choose the branch, also not when a paused run resumes.
    - **Protected branches** are never pushed: the project's `protected_branches` (names or globs) ∪ the
      repository's default branch (asked from the code host, cached) ∪ `main`/`master` ∪ branches the host's
-     rulesets restrict (GitHub: readable with `metadata: read`; classic branch protection needs
-     `administration: read` and is not read). One resolver serves every push path; a host that cannot be asked
-     adds nothing, a host that fails to answer fails the check closed.
+     rulesets restrict (GitHub: readable with `metadata: read`) ∪ push-restricting classic branch protection
+     (GitHub: readable best effort with the token in use when it has `administration: read`, a broad permission for
+     a read-only check, silently skipped on 403; rules that only forbid force pushes or deletions do not count).
+     One resolver serves every push path; a host that cannot be asked adds nothing, a host that fails to answer
+     fails the check closed.
    - **Protected paths:** the project declares `protected_paths: [{paths: [<globs>], action: block | decide}]`,
      judged on the net patch (4): `block` refuses, `decide` turns the push into a `git_push` request (stage 1:
      the relay and `python -m fabrikant.push` refuse a `decide` push instead, see "Stages"), protected paths only

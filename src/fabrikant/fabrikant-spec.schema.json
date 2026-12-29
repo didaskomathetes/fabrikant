@@ -75,7 +75,7 @@
     "protected_branches": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
-      "description": "Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host), `main`, `master`, branches the host's rulesets restrict (GitHub) and, when the installation has `administration: read`, classically protected branches (GitHub; read best effort, silently skipped without the permission; the permission is broad for a read-only check). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests."
+      "description": "Branches fabrikant never pushes, as names or globs (`*` also crosses `/`), ADR proposal 0078. Added to the repository's default branch (asked from the code host), `main`, `master`, branches the host's rulesets restrict (GitHub) and branches with push-restricting classic GitHub protection (required pull request reviews, restricted pushers, locked branch, required checks, signed commits or linear history) when the token in use has `administration: read` (read best effort, 403 silently skipped; the permission is broad for a read-only check). Checked by every push: git step, pr_review fixer, `python -m fabrikant.push`, `git_push` requests."
     },
     "protected_paths": {
       "type": "array",
