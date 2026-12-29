@@ -34,6 +34,7 @@ from .failures import FailureKind, StepFailure
 from .i18n import t as _t
 from .observability import Level
 from .runmodel import DecisionStatus, RunStatus
+from .specs import with_default_repo
 from .steps.pr_merge import (
     APPROVED_HEAD_CTX,
     APPROVED_HEAD_NUMBER_CTX,
@@ -218,13 +219,15 @@ def _gate_head_checks(rn: _Run, approval: ApprovalRequest, *, step_index: int | 
         return {"head_sha": head, "unavailable": True}
 
 
-def _gate_merge_base(rn: _Run, number: str) -> str:
+def _gate_merge_base(rn: _Run, merge: Mapping[str, Any], number: str) -> str:
     """The PR's base branch for the merge-action text, read from the host when the gate opens; ``""`` when unknown.
 
-    ``pr_merge`` merges into the PR's own base, whatever ``base`` the step or the run context names: naming the wrong
-    branch in a confirmation is worse than naming none."""
+    ``pr_merge`` merges in the step's own ``repo`` (a trigger may watch another one) and into the PR's own base,
+    whatever ``base`` the step or the run context names: naming the wrong branch in a confirmation is worse than
+    naming none."""
     loop_name = str(rn.record.get("loop") or rn.ctx.get("loop") or "")
-    repo = _eng()._gate_repo(rn.spec, loop_name)
+    own = str(with_default_repo(dict(rn.spec), dict(merge)).get("repo") or "").strip()
+    repo = own or _eng()._gate_repo(rn.spec, loop_name)
     if not repo or not number:
         return ""
     try:
@@ -248,8 +251,8 @@ def _gate_merge_action(rn: _Run, approval: ApprovalRequest, merge: Mapping[str, 
         number = gate_number
     method = str(merge.get("method") or "squash").strip().lower() or "squash"
     if not number:
-        return _t("approval.merge_action_no_number", method=method)
-    if base := _gate_merge_base(rn, number):
+        action = _t("approval.merge_action_no_number", method=method)
+    elif base := _gate_merge_base(rn, merge, number):
         action = _t("approval.merge_action", number=number, base=base, method=method)
     else:
         action = _t("approval.merge_action_no_base", number=number, method=method)

@@ -187,7 +187,7 @@ def test_a_merge_gate_ignores_a_configured_base_when_the_host_read_fails(project
         ("12", "Merge PR #12 into main (squash) — the head shown belongs to PR #7"),
         ("7", "Merge PR #7 into main (squash)"),
         ("", "Merge PR #7 into main (squash)"),
-        (None, "Merge PR (squash)"),
+        (None, "Merge PR (squash) — the head shown belongs to PR #7"),
     ],
 )
 def test_a_merge_gate_names_the_pr_the_step_resolves(project, monkeypatch, dep_pr, action):
@@ -200,6 +200,19 @@ def test_a_merge_gate_names_the_pr_the_step_resolves(project, monkeypatch, dep_p
     approval: Any = SimpleNamespace(step="m", pr="")
     fields = engine_gates._gate_merge_fields(rn, approval, step_index=0)
     assert fields == {"irreversible": True, "merge_action": action}
+
+
+def test_a_merge_gate_reads_the_base_in_the_repo_of_the_merge_step(monkeypatch):
+    from fabrikant import engine_gates
+
+    hosts = {"o/tracker": _Host(base="main"), "o/r": _Host(base="release/1.0")}
+    monkeypatch.setattr(hosting, "get_provider", lambda repo, **_kw: hosts[repo])
+    merge = {"name": "m", "type": "pr_merge", "repo": "o/r"}
+    spec = {"loops": {"l": {"triggers": [{"type": "on_issue", "repo": "o/tracker"}], "steps": [merge]}}}
+    rn: Any = SimpleNamespace(ctx={"pr_number": "8"}, record={"loop": "l"}, spec=spec, emit=lambda *_a: None)
+    approval: Any = SimpleNamespace(step="m", pr="")
+    fields = engine_gates._gate_merge_fields(rn, approval, step_index=0)
+    assert fields["merge_action"] == "Merge PR #8 into release/1.0 (squash)"
 
 
 def test_merge_step_helper_handles_named_steps_and_missing_loops():

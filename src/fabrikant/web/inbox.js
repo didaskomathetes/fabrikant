@@ -647,7 +647,7 @@ async function sendDecision(key, { act, choice = "", push = false }, send) {
 }
 
 // Advisory guards for approvals (issue #661). The UI mirrors fabrikant.approval_guard (CLI/tests).
-const REJECTION_NOTE_RE = /\b(?:reject(?:s|ed|ing|ion)?|ab(?:ge)?lehn\w*|lehn(?:e|en|t)\b[^.!?\n]{0,60}\bab|(?:don['’]?t|do\s+not|not(?:\s+be)?)\s+(?:merged?|approved?)|nicht\s+(?:mergen|gemerged|gemergt|freigeb\w*|zusammenführ\w*))\b/i;
+const REJECTION_NOTE_RE = /\b(?:reject(?:s|ed|ing|ion)?|ab(?:ge)?lehn\w*|lehn(?:e|en|t)\b[^.!?\n]{0,60}\bab|(?:(?:don|can)['’]?t|do\s+not|(?:can)?not(?:\s+be)?|never)\s+(?:merged?|approved?)|nicht\s+(?:mergen|gemerged|gemergt|freige(?:ge)?b\w*|genehmig\w*|zusammenführ\w*))\b/i;
 function soundsLikeRejection(note) {
   return REJECTION_NOTE_RE.test(String(note || ""));
 }

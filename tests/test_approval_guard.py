@@ -21,6 +21,11 @@ REJECTING_NOTES = [
     "Bitte nicht mergen",
     "nicht gemergt",
     "nicht freigeben",
+    "nicht freigegeben",
+    "nicht genehmigt",
+    "can't merge",
+    "cannot be merged",
+    "never merge",
     "Ich lehne das ab",
     "Ablehnung wegen offener Fragen",
 ]

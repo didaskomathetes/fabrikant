@@ -16,8 +16,8 @@ IRREVERSIBLE_STEP = "pr_merge"
 #: Words that make an approval note sound like a rejection (English and German, case-insensitive).
 _REJECTION_RE = re.compile(
     r"\b(?:reject(?:s|ed|ing|ion)?|ab(?:ge)?lehn\w*|lehn(?:e|en|t)\b[^.!?\n]{0,60}\bab|"
-    r"(?:don['’]?t|do\s+not|not(?:\s+be)?)\s+(?:merged?|approved?)|"
-    r"nicht\s+(?:mergen|gemerged|gemergt|freigeb\w*|zusammenführ\w*))\b",
+    r"(?:(?:don|can)['’]?t|do\s+not|(?:can)?not(?:\s+be)?|never)\s+(?:merged?|approved?)|"
+    r"nicht\s+(?:mergen|gemerged|gemergt|freige(?:ge)?b\w*|genehmig\w*|zusammenführ\w*))\b",
     re.IGNORECASE,
 )
 
