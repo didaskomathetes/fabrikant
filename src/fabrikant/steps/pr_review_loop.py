@@ -197,7 +197,7 @@ def _review_diff(
     max_findings = max(1, int(step.get("max_findings", _pr().DEFAULT_MAX_FINDINGS)))
     template = _pr()._review_base_template(step, ctx, emit)
     prompt = (
-        template.replace("{target}", _pr()._cap(diff)).replace("{note}", str(ctx.get("note") or ""))
+        _pr()._substitute(template, {**_pr().prompt_values(ctx), "target": _pr()._cap(diff)})
         + _pr()._SCOPE_TEMPLATE.format(max_findings=max_findings)
         + (_pr()._PREVIOUS_TEMPLATE.format(findings=_pr()._format_findings(previous)) if previous else "")
         + _pr()._requirements(ctx)

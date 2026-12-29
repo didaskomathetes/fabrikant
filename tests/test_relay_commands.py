@@ -983,6 +983,7 @@ def test_start_run_posts_vars_and_bearer(monkeypatch):
         "project": "demo",
         "loop": LOOP_SESSION,
         "note": "relay #7 s1",
+        "operator_note": "",
         "vars": {"issue_number": "7"},
     }
 

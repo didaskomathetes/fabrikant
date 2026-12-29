@@ -20,6 +20,9 @@ from ..i18n import t
 SCHEMA_VERSION = 1
 #: Environment variable carrying one serialized request to ``fabrikant run-job``.
 RUN_REQUEST_ENV = "FABRIKANT_RUN_REQUEST"
+#: Reserved key in a queued record's ``queued_vars`` carrying a prompt ``operator_note`` that differs
+#: from the record's display ``note`` (e.g. scheduler/relay labels). Removed before trigger vars are used.
+QUEUED_OPERATOR_NOTE_KEY = "_fabrikant_operator_note"
 _REQUIRED = ("version", "project", "loop", "trigger", "run_id", "initial_vars", "attempt")
 _INVALID_FIELD = "runrequest.invalid_field"
 _FIELDS = (
@@ -33,6 +36,7 @@ _FIELDS = (
     "replay_of",
     "spec_snapshot",
     "note",
+    "operator_note",
     "actor",
     "resume_id",
     "dispatch_id",
@@ -82,6 +86,30 @@ def _require_variables(value: object) -> dict[Any, Any]:
     return value
 
 
+def encode_queued_vars(variables: dict[str, Any] | None, *, note: str, operator_note: str | None) -> dict[str, Any]:
+    """Queued trigger variables, transporting a distinct prompt ``operator_note`` in a reserved key."""
+    encoded = dict(variables or {})
+    encoded.pop(QUEUED_OPERATOR_NOTE_KEY, None)
+    if operator_note is not None and operator_note != note:
+        encoded[QUEUED_OPERATOR_NOTE_KEY] = operator_note
+    return encoded
+
+
+def decode_queued_vars(raw: object) -> tuple[dict[str, Any], str | None]:
+    """Split queued variables into trigger variables and an optional transported ``operator_note``."""
+    if not isinstance(raw, dict):
+        return {}, None
+    operator_note: str | None = None
+    variables: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key == QUEUED_OPERATOR_NOTE_KEY:
+            if isinstance(value, str):
+                operator_note = value
+            continue
+        variables[key] = value
+    return variables, operator_note
+
+
 @dataclass(frozen=True, slots=True)
 class RunRequest:
     """One run to execute; serializable with :meth:`to_json`/:meth:`from_json`."""
@@ -96,6 +124,8 @@ class RunRequest:
     replay_of: str = ""
     spec_snapshot: str = ""
     note: str = ""
+    # Prompt/operator note when it differs from the display ``note`` (e.g. engine-generated labels).
+    operator_note: str | None = None
     actor: str | None = None
     resume_id: str | None = None
     dispatch_id: str = ""  # unique token of one dispatch; a resume without one gets a fresh UUID
@@ -134,7 +164,7 @@ class RunRequest:
             "nested_under",
         ):
             _require_str(name, getattr(self, name))
-        for name in ("actor", "resume_id"):
+        for name in ("actor", "resume_id", "operator_note"):
             _require_optional_str(name, getattr(self, name))
         _require_bool("record_claimed", self.record_claimed)
         _require_bool("claim_held", self.claim_held)
@@ -162,6 +192,8 @@ class RunRequest:
             "chain_key": self.chain_key,
             "held_scope": self.held_scope,
         }
+        if self.operator_note is not None:
+            data["operator_note"] = self.operator_note
         if self.lease_token:
             data["lease_token"] = self.lease_token
         if self.record_claimed:
@@ -205,6 +237,7 @@ class RunRequest:
             replay_of=data.get("replay_of", ""),
             spec_snapshot=data.get("spec_snapshot", ""),
             note=data.get("note", ""),
+            operator_note=data.get("operator_note"),
             actor=data.get("actor"),
             resume_id=data.get("resume_id"),
             dispatch_id=data.get("dispatch_id", ""),

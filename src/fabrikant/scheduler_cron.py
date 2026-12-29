@@ -209,6 +209,7 @@ class CronMixin:
                     "once",
                     run_id=run_id,
                     note=f"one-time (scheduled {entry['at']})" + (f": {entry['note']}" if entry.get("note") else ""),
+                    operator_note=str(entry.get("note") or ""),
                     actor="scheduler",
                 )
                 _logger.info(_t("scheduler.fabrikant_one_time_started", name=name, lname=lname, run_id=run_id))

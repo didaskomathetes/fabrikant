@@ -371,9 +371,7 @@ def _fix_round(
     flist = _pr()._format_findings(findings) or NO_FINDINGS_FOR_PROMPT
     template = _pr()._FIX_TEMPLATE
     prompt = (
-        template.replace("{findings}", flist)
-        .replace("{diff}", _pr()._cap(diff))
-        .replace("{note}", str(ctx.get("note") or ""))
+        _pr()._substitute(template, {**_pr().prompt_values(ctx), "findings": flist, "diff": _pr()._cap(diff)})
         + _pr()._requirements(ctx)
         + _pr().render_extra_context(ctx, step, emit)
     )

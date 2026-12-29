@@ -33,6 +33,7 @@ from .gitops import WorktreeLease, lease_path, run_worktree_path, wait_for_lease
 from .i18n import t as _t
 from .observability import Level
 from .runmodel import RunStatus, StepStatus
+from .runrequest import QUEUED_OPERATOR_NOTE_KEY
 from .runstore import RunStoreError
 from .secrets import _runtime_secrets
 from .sessionlog import SessionLog
@@ -91,6 +92,7 @@ class RunStart:
     record_claimed: bool = False
     claim_held: bool = False
     nested_under: str = ""
+    operator_note: str | None = None
 
 
 @dataclass
@@ -137,6 +139,7 @@ def _caller_var_allowed(key: str) -> bool:
         and key not in checkpoint.ENGINE_ONLY_VARS
         and key != PENDING_FIX_CTX
         and key != connections.BUILDER_CONNECTION_VAR
+        and key != QUEUED_OPERATOR_NOTE_KEY
     )
 
 
@@ -487,7 +490,15 @@ def _set_branch_ctx(rn: _Run, base: Path, ctx: dict) -> None:
         rn.emit(f"workdir: {base}")
 
 
-def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: dict | None) -> dict:
+def _build_ctx(
+    rn: _Run,
+    loop_name: str,
+    note: str,
+    resume: bool,
+    initial_vars: dict | None,
+    *,
+    operator_note: str | None = None,
+) -> dict:
     """Build the variable context (worktree, resume vars, env, trigger vars)."""
     spec = rn.spec
     recovered = _prepare_base_dir(rn, loop_name, resume, initial_vars)
@@ -495,8 +506,14 @@ def _build_ctx(rn: _Run, loop_name: str, note: str, resume: bool, initial_vars: 
     assert base is not None  # nosec B101 # internal invariant, not input validation
     # Freshly derived values (base keys, env, workdir, branch, head) deliberately win over resume vars.
     ctx: dict = _resume_vars(rn) if resume else {}
-    if resume and (stored_note := rn.record.get("note")):
-        note = str(stored_note)  # the original run-start note survives a resume
+    if resume:
+        stored_vars = rn.record.get("vars") or {}
+        if isinstance(stored_vars, dict) and "note" in stored_vars:
+            note = str(stored_vars["note"] or "")
+        else:
+            note = str(rn.record.get("note") or "")
+    elif operator_note is not None:
+        note = operator_note
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(_base_ctx(rn, loop_name, note, base))
     ctx.update(_spec_env_vars(spec))

@@ -12,7 +12,13 @@ from ..failures import classify_exception, failed
 from ..i18n import t as _t
 from ..runmodel import FailureKind
 from ..tokens import TokenCounts
-from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision, with_run_note
+from .extra_context import (
+    prompt_values,
+    render_extra_context,
+    unresolved_issue_vars_failure,
+    with_human_decision,
+    with_run_note,
+)
 
 # finish_reason=length → one retry with max_tokens × factor. Reasoning models
 # (Qwen3, …) use the budget for thinking and otherwise return empty content.
@@ -116,7 +122,7 @@ def _resolve_provider(step: dict) -> dict:
 def _build_prompt(step: dict, ctx: dict) -> str:
     """Prompt with ctx substitution; ``untrusted`` variables are appended as marked
     data blocks (prompt-injection protection, guiding principle 7)."""
-    prompt = _substitute(step.get("prompt", ""), ctx)
+    prompt = _substitute(step.get("prompt", ""), prompt_values(ctx))
     untrusted = step.get("untrusted") or []
     prompt += untrusted_blocks([(v, str(ctx.get(v, ""))) for v in untrusted])
     return prompt

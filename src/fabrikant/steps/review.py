@@ -28,7 +28,7 @@ from ..review_worktree import discarding_changes
 from ..runmodel import AcceptanceStatus, FailureKind
 from ..spec_sources import resolve_relative
 from .agent import _step_agent_backend
-from .extra_context import render_extra_context, with_human_decision, with_run_note
+from .extra_context import prompt_values, render_extra_context, with_human_decision, with_run_note
 
 _REVIEW_TEMPLATE = (
     "You are an independent reviewer with a fresh context. You were NOT part of the work below.\n"
@@ -187,27 +187,33 @@ def _review_field(verdict: dict, model: str, **extra) -> dict:
     }
 
 
+def _review_prompt(ctx: dict, step: dict, emit) -> tuple[str, dict | None]:
+    """The review prompt and, on an invalid review target/file, the failed step result."""
+    raw_target = (step.get("target") or "").strip()
+    target = _substitute(raw_target, prompt_values(ctx)) if raw_target else (ctx.get("last_agent_output") or "").strip()
+    if not target:
+        return "", failed(_t("steps.review.review_step_nothing_to_review"), FailureKind.ENVIRONMENT)
+    if step.get("prompt_file"):
+        pf = resolve_relative(step["prompt_file"], ctx.get("spec_path"))
+        if not pf.is_file():
+            return "", failed(_t("steps.review.review_step_prompt_file_missing", pf=pf), FailureKind.ENVIRONMENT)
+        template = pf.read_text(encoding="utf-8").strip()
+    else:
+        template = _REVIEW_TEMPLATE
+    prompt = _substitute(template, {**prompt_values(ctx), "target": target})
+    note_template = template + raw_target if raw_target else template
+    prompt = with_human_decision(with_run_note(prompt + render_extra_context(ctx, step, emit), ctx, note_template), ctx)
+    return prompt, None
+
+
 def _step_review(ctx: dict, step: dict, emit) -> dict:
     """Cross-Model Cold Critic (ADR 0003)."""
     model = (step.get("model") or "").strip()
     if err := _check_cold_critic(model, ctx, "review-Step"):
         return err
-    target = (step.get("target") or "").strip()
-    if not target:
-        target = (ctx.get("last_agent_output") or "").strip()
-    if not target:
-        return failed(_t("steps.review.review_step_nothing_to_review"), FailureKind.ENVIRONMENT)
-    target = _substitute(target, ctx)
-    if step.get("prompt_file"):
-        pf = resolve_relative(step["prompt_file"], ctx.get("spec_path"))
-        if not pf.is_file():
-            return failed(_t("steps.review.review_step_prompt_file_missing", pf=pf), FailureKind.ENVIRONMENT)
-        template = pf.read_text(encoding="utf-8").strip()
-        prompt = _substitute(template, ctx)
-    else:
-        template = _REVIEW_TEMPLATE
-        prompt = template.replace("{target}", target).replace("{note}", str(ctx.get("note") or ""))
-    prompt = with_human_decision(with_run_note(prompt + render_extra_context(ctx, step, emit), ctx, template), ctx)
+    prompt, err = _review_prompt(ctx, step, emit)
+    if err is not None:
+        return err
     backend = _resolve_backend(step)
     res = discarding_changes(ctx, emit, lambda: _step_agent_backend(ctx, step, emit, backend, prompt))
     if not res.get("ok"):

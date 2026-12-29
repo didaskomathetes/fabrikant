@@ -138,7 +138,13 @@ from .agent_session import (
     _validate_agent_backend_config,
     _wait_in_attempt,
 )
-from .extra_context import render_extra_context, unresolved_issue_vars_failure, with_human_decision, with_run_note
+from .extra_context import (
+    prompt_values,
+    render_extra_context,
+    unresolved_issue_vars_failure,
+    with_human_decision,
+    with_run_note,
+)
 from .shell import RUN_ID_ENV, _step_shell, run_id_env
 
 __all__ = [
@@ -252,6 +258,7 @@ __all__ = [
     "_redact",
     "_refresh_identity_env",
     "_refresh_stale_partial",
+    "prompt_values",
     "render_extra_context",
     "_resolve_agent_stale_after",
     "resolve_relative",
@@ -322,7 +329,8 @@ def _step_agent(ctx: dict, step: dict, emit) -> dict:
         return missing
     template = prompt
     prompt = with_human_decision(
-        with_run_note(_substitute(prompt, ctx) + render_extra_context(ctx, step, emit), ctx, template), ctx
+        with_run_note(_substitute(prompt, prompt_values(ctx)) + render_extra_context(ctx, step, emit), ctx, template),
+        ctx,
     )
     workdir = step_workdir(ctx, step)
     with_memory = _memory_offered(ctx, step)

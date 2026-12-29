@@ -232,14 +232,32 @@ def unresolved_issue_vars_failure(template: str, ctx: dict, step: dict) -> dict 
 RUN_NOTE_HEADER = "\n\n## Operator instructions\n\n"
 
 
-def render_run_note(ctx: dict) -> str:
-    """The run-start note as a trusted operator-instructions section; empty for a missing/whitespace-only note.
+def run_note_text(ctx: dict) -> str:
+    """The operator note as prompt text: empty for a missing/whitespace-only note.
 
     Prompt-block tags in the note are neutralized so it cannot close or fake a block."""
     note = str(ctx.get("note") or "")
     if not note.strip():
         return ""
-    return RUN_NOTE_HEADER + neutralize_prompt_tags(note)
+    return neutralize_prompt_tags(note)
+
+
+def prompt_values(ctx: dict) -> dict:
+    """Substitution values for a prompt template: ``ctx`` with the neutralized operator note.
+
+    One helper for placeholder (``{note}``) and appended note delivery, so untrusted template
+    data can never re-expand the note and both paths carry the same neutralized text."""
+    values = dict(ctx)
+    values["note"] = run_note_text(ctx)
+    return values
+
+
+def render_run_note(ctx: dict) -> str:
+    """The run-start note as a trusted operator-instructions section; empty for a missing/whitespace-only note."""
+    note = run_note_text(ctx)
+    if not note:
+        return ""
+    return RUN_NOTE_HEADER + note
 
 
 def with_run_note(prompt: str, ctx: dict, template: str = "") -> str:

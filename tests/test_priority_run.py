@@ -98,6 +98,65 @@ def test_start_priority_run_busy_queues_with_priority(held, runs_dir, monkeypatc
     _wait_free("prio")
 
 
+def test_start_priority_run_busy_transports_distinct_operator_note(held, runs_dir, monkeypatch):
+    from fabrikant.runrequest import QUEUED_OPERATOR_NOTE_KEY
+
+    started = threading.Event()
+    finish = threading.Event()
+    calls = []
+
+    def fake_run_loop(*a, **k):
+        calls.append(k)
+        started.set()
+        finish.wait(5)
+
+    monkeypatch.setattr(engine, "run_loop", fake_run_loop)
+    assert (
+        engine.start_priority_run(
+            "prio", "l", "manual", run_id="r1", note="relay #7", operator_note="", initial_vars={"x": "y"}
+        )
+        is True
+    )
+    rec = runs.get_run("r1", "prio")
+    assert rec["note"] == "relay #7"  # display label unchanged
+    assert rec["queued_vars"] == {"x": "y", QUEUED_OPERATOR_NOTE_KEY: ""}
+    held.release()
+    assert started.wait(5)
+    assert calls[0]["note"] == "relay #7"
+    assert calls[0]["operator_note"] == ""
+    assert calls[0]["initial_vars"] == {"x": "y"}
+    finish.set()
+    _wait_free("prio")
+
+
+def test_requeue_queued_runs_decodes_operator_note(held, runs_dir, monkeypatch):
+    from fabrikant.runrequest import QUEUED_OPERATOR_NOTE_KEY
+
+    put_run(
+        "prio",
+        {
+            "id": "r1",
+            "project": "prio",
+            "loop": "l",
+            "trigger": "chat",
+            "note": "relay #7",
+            "status": "queued",
+            "queued_vars": {"k": "v", QUEUED_OPERATOR_NOTE_KEY: "user note"},
+            "started": "2026",
+        },
+    )
+    done = threading.Event()
+    calls = []
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: (calls.append(k), done.set()))
+    assert engine.requeue_queued_runs() == ["r1"]
+    held.release()
+    assert done.wait(5)
+    assert calls[0]["note"] == "relay #7"
+    assert calls[0]["operator_note"] == "user note"
+    assert calls[0]["initial_vars"] == {"k": "v"}
+    _wait_free("prio")
+
+
 def test_start_priority_run_failure_marks_queued_record_error(held, runs_dir, monkeypatch, caplog):
     """run_loop fails before writing (e.g. unknown loop) → queued record becomes error."""
 

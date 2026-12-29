@@ -178,18 +178,36 @@ def test_fire_onetimes_starts_run_and_removes(projects_dir, monkeypatch):
     schedule.add_onetime("p", "l", at, "important")
     started = []
 
-    def fake_start(name, lname, trigger, *, run_id, note="", initial_vars=None, actor=None):
-        started.append((name, lname, trigger, run_id, note, actor))
+    def fake_start(name, lname, trigger, *, run_id, note="", initial_vars=None, actor=None, operator_note=None):
+        started.append((name, lname, trigger, run_id, note, actor, operator_note))
         return True
 
     monkeypatch.setattr(scheduler_mod, "start_priority_run", fake_start)
     Scheduler()._fire_onetimes(NOW)
     assert len(started) == 1
-    name, lname, trigger, run_id, note, actor = started[0]
+    name, lname, trigger, run_id, note, actor, operator_note = started[0]
     assert (name, lname, trigger, actor) == ("p", "l", "once", "scheduler")
     assert run_id.endswith("-l")
     assert "15:05" not in note and "scheduled" in note and "important" in note
+    assert operator_note == "important"  # only the user's note reaches prompts, not the scheduler label
     assert schedule.list_onetimes() == []
+
+
+def test_fire_onetimes_without_user_note_has_no_operator_note(projects_dir, monkeypatch):
+    _write_project(projects_dir)
+    schedule.add_onetime("p", "l", NOW - timedelta(seconds=1))
+    started = []
+
+    def fake_start(name, lname, trigger, *, run_id, note="", initial_vars=None, actor=None, operator_note=None):
+        started.append((note, operator_note))
+        return True
+
+    monkeypatch.setattr(scheduler_mod, "start_priority_run", fake_start)
+    Scheduler()._fire_onetimes(NOW)
+    assert len(started) == 1
+    note, operator_note = started[0]
+    assert "scheduled" in note  # the generated label stays the display note
+    assert operator_note == ""  # no user note → no operator instructions in prompts
 
 
 def test_fire_onetimes_disabled_drops_without_start(projects_dir, monkeypatch):
