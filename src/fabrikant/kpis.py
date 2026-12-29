@@ -65,10 +65,22 @@ class KpiSummary(TypedDict):
     rounds_by_step: dict[str, int]
     round_duration_s: dict[str, float | int | None]
     round_duration_s_by_step: dict[str, dict[str, float | int | None]]
+    step_cpu_seconds: dict[str, float | int | None]
+    step_memory_peak_bytes: dict[str, float | int | None]
 
 
 def _rate(part: int, whole: int) -> float | None:
     return round(part / whole, RATE_DIGITS) if whole else None
+
+
+def _resource_stats(values: list[float]) -> dict[str, float | int | None]:
+    """Count/total/avg/max summary of sampled CPU seconds or memory bytes."""
+    return {
+        "count": len(values),
+        "total": round(sum(values), SECONDS_DIGITS),
+        "avg": round(sum(values) / len(values), SECONDS_DIGITS) if values else None,
+        "max": round(max(values), SECONDS_DIGITS) if values else None,
+    }
 
 
 def _duration_stats(values: list[float]) -> dict[str, float | int | None]:
@@ -135,6 +147,8 @@ class KpiTotals:
     rounds_by_step: dict[str, int] = field(default_factory=dict)
     round_durations: list[float] = field(default_factory=list)
     round_durations_by_step: dict[str, list[float]] = field(default_factory=dict)
+    cpu_seconds: list[float] = field(default_factory=list)
+    memory_peak_bytes: list[float] = field(default_factory=list)
 
     def merge(self, other: KpiTotals) -> None:
         """Add another total."""
@@ -150,6 +164,8 @@ class KpiTotals:
         self.defects_escaped += other.defects_escaped
         self.rounds += other.rounds
         self.round_durations += other.round_durations
+        self.cpu_seconds += other.cpu_seconds
+        self.memory_peak_bytes += other.memory_peak_bytes
         for step, count in other.rounds_by_step.items():
             self.rounds_by_step[step] = self.rounds_by_step.get(step, 0) + count
         for step, durations in other.round_durations_by_step.items():
@@ -226,6 +242,8 @@ class KpiTotals:
             "round_duration_s_by_step": {
                 step: _duration_stats(values) for step, values in sorted(self.round_durations_by_step.items())
             },
+            "step_cpu_seconds": _resource_stats(self.cpu_seconds),
+            "step_memory_peak_bytes": _resource_stats(self.memory_peak_bytes),
         }
 
 
@@ -249,6 +267,12 @@ def loop_kpis(runs: Iterable[Run]) -> KpiTotals:
             out.runtimes.append(runtime)
         out.cost.merge(run_cost(run).totals)
         out.add_run_rounds(run)
+        for step in run.steps:
+            if step.resources is not None:
+                if step.resources.cpu_seconds is not None:
+                    out.cpu_seconds.append(step.resources.cpu_seconds)
+                if step.resources.memory_peak_bytes is not None:
+                    out.memory_peak_bytes.append(step.resources.memory_peak_bytes)
         if any(s.review is not None for s in run.steps):
             out.reviewed_runs += 1
             out.vetoed_runs += is_vetoed(run)
@@ -391,10 +415,23 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
     sessions: dict[tuple[str, str, str, str, str], int] = {}
     attempts: dict[tuple[str, str, str, str], int] = {}
     tokens: dict[tuple[str, str, str, str, str], int] = {}
+    cpu: dict[tuple[str, str, str, str], float] = {}
+    memory: dict[tuple[str, str, str, str], float] = {}
     for run in runs:
         for step in run.steps:
             if step.duration_s is not None and math.isfinite(step.duration_s) and step.duration_s >= 0:
                 hist.observe(step.duration_s, project=run.project, loop=run.loop, step=step.name, step_type=step.type)
+            resources = step.resources
+            if resources is not None:
+                rkey = (run.project, run.loop, step.name, step.type)
+                if (
+                    resources.cpu_seconds is not None
+                    and math.isfinite(resources.cpu_seconds)
+                    and resources.cpu_seconds >= 0
+                ):
+                    cpu[rkey] = cpu.get(rkey, 0.0) + resources.cpu_seconds
+                if resources.memory_peak_bytes is not None and resources.memory_peak_bytes >= 0:
+                    memory[rkey] = max(memory.get(rkey, 0.0), resources.memory_peak_bytes)
             if step.usage is None:
                 continue
             backend = step.usage.provider or "unknown"
@@ -442,6 +479,20 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
             "gauge",
             ["project", "loop", "backend", "model", "direction"],
             sorted(tokens.items()),
+        ),
+        metrics.render_samples(
+            "fabrikant_step_cpu_seconds",
+            "CPU seconds used by stored sandbox steps",
+            "gauge",
+            ["project", "loop", "step", "step_type"],
+            sorted(cpu.items()),
+        ),
+        metrics.render_samples(
+            "fabrikant_step_memory_peak_bytes",
+            "Highest sampled memory of a stored sandbox step in bytes",
+            "gauge",
+            ["project", "loop", "step", "step_type"],
+            sorted(memory.items()),
         ),
     ]
 

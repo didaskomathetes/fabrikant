@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..i18n import t
+from ..step_resources import StepResources
 
 if TYPE_CHECKING:
     from ..steprecords import RecordKind
@@ -270,6 +271,7 @@ class Step:
     summary: str = ""
     output: str = ""
     usage: Usage | None = None
+    resources: StepResources | None = None
     review: ReviewResult | None = None
     verify: tuple[VerifyCheck, ...] = ()
     failure_kind: FailureKind | None = None  # set only on fail/timeout/error

@@ -71,7 +71,7 @@ from pathlib import Path
 from .. import cancellation, config, hosting, pushpolicy, sandbox, step_artifacts
 from ..agentenv import build_agent_env
 from ..context import _PLACEHOLDER_RE, _cap, _substitute, step_workdir
-from ..envvars import RUN_ID_ENV
+from ..envvars import RUN_ID_ENV, STEP_NAME_ENV
 from ..excerpt import cap_output, failure_reason
 from ..execution.port import ExecutionRequest
 from ..execution.registry import runtime_for
@@ -148,7 +148,11 @@ def run_id_env(ctx: dict) -> dict[str, str]:
     Shell steps and agent steps both carry it, so helpers they call (`pr-status.py post-review`)
     stamp their markers with this run's id — `review-check` matches by it."""
     run_id = str(ctx.get("run_id") or "").strip()
-    return {RUN_ID_ENV: run_id} if run_id else {}
+    env = {RUN_ID_ENV: run_id} if run_id else {}
+    step_name = str(ctx.get(CURRENT_STEP_CTX) or "").strip()
+    if step_name:
+        env[STEP_NAME_ENV] = step_name
+    return env
 
 
 def _build_env(ctx: dict, env_step: dict, identity_env: dict[str, str] | None, sandboxed: bool) -> dict[str, str]:

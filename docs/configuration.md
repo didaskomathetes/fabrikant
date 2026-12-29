@@ -134,6 +134,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_K8S_INSTALLATION` | — | Kubernetes runtime: label of this server's pods, unique among the servers sharing the namespace (required) |
 | `FABRIKANT_K8S_RUNTIME_CLASS` | none | Kubernetes runtime: `runtimeClassName` of the pods |
 | `FABRIKANT_K8S_API_REQUIRED` | `true` | Kubernetes runtime: `true` = the server exits at start when the Kubernetes API is unreachable, `false` = it logs a warning and starts |
+| `FABRIKANT_K8S_POD_METRICS` | `false` | Kubernetes runtime: sample step-pod CPU/memory from `pods.metrics.k8s.io` (needs the steps chart's `metrics.enabled=true` grant); off preserves the existing behaviour |
 | `FABRIKANT_K8S_PULL_POLICY` | `IfNotPresent` | Kubernetes runtime: image pull policy |
 | `FABRIKANT_K8S_RUN_JOB_IMAGE` | — | Kubernetes run job: image of the orchestrator container |
 | `FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT` | `default` | Kubernetes run job: ServiceAccount of the orchestrator pod |
@@ -194,6 +195,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | Variable | Meaning |
 |---|---|
 | `FABRIKANT_RUN_ID` | Id of the current run, set by fabrikant in every shell step's env and every one-shot CLI agent step's env on the host and in the sandbox/step pod (a step's own `env:` wins; the shared `opencode serve` backend gets it in the prompt instead); `pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608, #623) |
+| `FABRIKANT_STEP_NAME` | Name of the current step, set by fabrikant in every shell step's env and every execution pod (a step's own `env:` wins; used for step-pod resource metrics, #681) |
 | `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
 | `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
 | `FABRIKANT_NETCHECK_HTTPS_ONLY` | Isolation gate check pod: `1` also proves the proxy refuses CONNECT on port 80, set in its pod spec |

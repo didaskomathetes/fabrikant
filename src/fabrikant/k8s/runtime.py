@@ -12,14 +12,15 @@ import sys
 import threading
 import time
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .. import config, egress
-from ..envvars import RUN_ID_ENV
+from ..envvars import RUN_ID_ENV, STEP_NAME_ENV
 from ..execution import exchange
 from ..gitops import token_source
 from ..i18n import t
 from ..sandbox import EGRESS_AGENT, EGRESS_CHAT, STOP_AGENT_SCRIPT, SandboxError
+from ..step_resources import KubernetesPodMetricsSource, ResourceSampler, record_resources
 from . import cluster, manifests
 from .request import PodRequest, pod_name
 from .settings import (
@@ -68,12 +69,46 @@ class KubernetesRuntime:
     name = "kubernetes"
     isolated = True
 
-    def __init__(self, settings: K8sSettings | None = None) -> None:
+    def __init__(self, settings: K8sSettings | None = None, metrics_source: Any = None) -> None:
         try:
             self.settings = settings or K8sSettings.from_env()
         except SettingsError as e:
             raise SandboxError(str(e)) from e
         self._unreachable_at_start = False
+        self._metrics_source = metrics_source
+        self._samplers: dict[str, tuple[ResourceSampler, str, str]] = {}
+        self._samplers_lock = threading.Lock()
+
+    def _resource_source(self) -> Any:
+        if self._metrics_source is not None:
+            return self._metrics_source
+        if self.settings.pod_metrics:
+            try:
+                return KubernetesPodMetricsSource(runtime_api(self.settings))
+            except Exception as e:  # noqa: BLE001 - usage samples never fail an execution
+                log.warning(t("k8s.runtime.pod_metrics_unavailable", error=e))
+        return None
+
+    def _start_sampler(self, session_id: str, env: Mapping[str, str]) -> None:
+        source = self._resource_source()
+        if source is None:
+            return
+        run_id = str(env.get(RUN_ID_ENV) or "")
+        step_name = str(env.get(STEP_NAME_ENV) or "")
+        if not run_id or not step_name:
+            return
+        sampler = ResourceSampler(source, pod_name(session_id))
+        with self._samplers_lock:
+            self._samplers[session_id] = (sampler, run_id, step_name)
+        sampler.start()
+
+    def _stop_sampler(self, session_id: str) -> None:
+        with self._samplers_lock:
+            entry = self._samplers.pop(session_id, None)
+        if entry is None:
+            return
+        sampler, run_id, step_name = entry
+        record_resources(run_id, step_name, sampler.stop(), sampler.memory_samples)
 
     def start(self, request: ExecutionRequest) -> exchange.ExchangeExecution:
         if request.egress not in ("", EGRESS_AGENT, EGRESS_CHAT):
@@ -104,6 +139,7 @@ class KubernetesRuntime:
             in_bundle=str(exchange.in_bundle),
             out_dir=str(exchange.out_dir),
             run_id=str(env.get(RUN_ID_ENV) or ""),
+            step_name=str(env.get(STEP_NAME_ENV) or ""),
             helper_paths=tuple(dict.fromkeys(str(h) for h in helpers)),
             memory=cfg.memory,
             cpus=cfg.cpus,
@@ -117,6 +153,7 @@ class KubernetesRuntime:
             gh_token_file=gh_token_file,
             gh_token_key=gh_token_key,
         )
+        self._start_sampler(session_id, env)
         return [sys.executable, "-I", "-m", CLIENT_MODULE, req.to_json()]
 
     def process_env(self, env: Mapping[str, str]) -> dict[str, str]:
@@ -174,6 +211,7 @@ class KubernetesRuntime:
         return kube.pod_diagnostics(pod_name(session_id))
 
     def stop(self, session_id: str) -> None:
+        self._stop_sampler(session_id)
         selector = manifests.selector(self.settings, session_id)
         self._delete(selector)
         if STOP_RETRY_S:

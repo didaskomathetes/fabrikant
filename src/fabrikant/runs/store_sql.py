@@ -198,7 +198,7 @@ _STEP_FIELDS: Mapping[str, str] = {
     "retry_blocked": _BOOL,
     "verdict": _TEXT,
 }
-_STEP_NESTED = ("usage", "review", "verify", EXTRA_RECORDS_KEY)
+_STEP_NESTED = ("usage", "resources", "review", "verify", EXTRA_RECORDS_KEY)
 _STEP_JSON = ("progress",)
 # Columns of an extra step record (ADR 0097): its own scalar fields; usage is stored inline in the same row.
 _EXTRA_RECORD_FIELDS: Mapping[str, str] = {
@@ -219,6 +219,12 @@ _USAGE_FIELDS: Mapping[str, str] = {
     "cache_read_tokens": _INT,
     "cache_write_tokens": _INT,
     "billing": _TEXT,
+}
+_RESOURCE_FIELDS: Mapping[str, str] = {
+    "cpu_seconds": _NUM,
+    "cpu_peak_cores": _NUM,
+    "memory_avg_bytes": _NUM,
+    "memory_peak_bytes": _INT,
 }
 _REVIEW_FIELDS: Mapping[str, str] = {"verdict": _TEXT, "model": _TEXT, "summary": _TEXT, "round": _INT}
 _FINDING_FIELDS = ("severity", "text", "suggestion")  # model fields of a finding (rest: foreign LLM fields)
@@ -352,9 +358,18 @@ def _encode_step(rows: RecordRows, run_id: str, idx: int, step: Any) -> None:
         }
     )
     usage = _as_mapping(data.get("usage"), f"{where}.usage")
+    resources = _as_mapping(data.get("resources"), f"{where}.resources")
     if usage is not None:
         _reject_unknown(usage, tuple(_USAGE_FIELDS), f"{where}.usage")
-        rows.children[step_usage].append({**key, **_scalar_columns(usage, _USAGE_FIELDS, f"{where}.usage")})
+    if resources is not None:
+        _reject_unknown(resources, tuple(_RESOURCE_FIELDS), f"{where}.resources")
+    if usage is not None or resources is not None:
+        row = {**key}
+        if usage is not None:
+            row.update(_scalar_columns(usage, _USAGE_FIELDS, f"{where}.usage"))
+        if resources is not None:
+            row.update(_scalar_columns(resources, _RESOURCE_FIELDS, f"{where}.resources"))
+        rows.children[step_usage].append(row)
     review = _as_mapping(data.get("review"), f"{where}.review")
     if review is not None:
         _encode_review(rows, key, review, f"{where}.review")
@@ -543,7 +558,10 @@ class _Children:
         if row.get("progress"):
             out["progress"] = json.loads(row["progress"])
         if (usage := self.usage.get(key)) is not None:
-            out["usage"] = _present(usage, tuple(_USAGE_FIELDS))
+            if present := _present(usage, tuple(_USAGE_FIELDS)):
+                out["usage"] = present
+            if resources := _present(usage, tuple(_RESOURCE_FIELDS)):
+                out["resources"] = resources
         if (review := self.reviews.get(key)) is not None:
             out["review"] = _present(review, (*_REVIEW_FIELDS, "pr")) | {
                 "findings": [_present(f, _FINDING_FIELDS) for f in self.findings.get(key, [])]

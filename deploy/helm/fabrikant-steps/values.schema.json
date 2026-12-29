@@ -198,6 +198,14 @@
           }
         }
       }
+    },
+    "metrics": {
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Grant the executor service accounts get/list on pods.metrics.k8s.io; off by default."
+        }
+      }
     }
   }
 }

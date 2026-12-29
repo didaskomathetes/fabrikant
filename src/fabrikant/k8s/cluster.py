@@ -12,6 +12,7 @@ nothing until the stream pauses.
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import selectors
 import ssl
@@ -40,6 +41,8 @@ UPLOAD_CHUNK = 3 * 256 * 1024  # raw bytes per websocket frame; a multiple of 3 
 _STATE_MESSAGE_MAX_CHARS = 500  # bound per container-state message in the status summary
 READ_TIMEOUT_S = 1.0
 WATCH_WINDOW_S = 30
+log = logging.getLogger(__name__)
+
 API_TIMEOUT_S = 30  # one API request (not a watch or an exec stream)
 DIAGNOSE_CONNECT_TIMEOUT_S = 5.0  # server start: fail before the startup probe gives up
 DIAGNOSE_READ_TIMEOUT_S = 5.0
@@ -459,6 +462,7 @@ class Cluster:
     ) -> None:
         self._api = api
         self._batch_api = batch
+        self._metrics_denied = False  # the missing grant is reported once
         self.namespace = namespace
         self.endpoint = endpoint or _api_endpoint(api)
 
@@ -513,6 +517,29 @@ class Cluster:
         for name in names:
             self.delete_pod(name)
         return len(names)
+
+    def pod_metrics(self, name: str) -> dict[str, Any] | None:
+        """Current usage of pod ``name`` from ``pods.metrics.k8s.io`` (``None`` when unavailable/forbidden)."""
+        from kubernetes import client as k8s_client
+
+        api = k8s_client.CustomObjectsApi(self._api.api_client)
+        try:
+            data = api.get_namespaced_custom_object(
+                "metrics.k8s.io",
+                "v1beta1",
+                self.namespace,
+                "pods",
+                name,
+                _request_timeout=API_TIMEOUT_S,
+            )
+        except ApiException as e:
+            if e.status == 403 and not self._metrics_denied:
+                self._metrics_denied = True
+                log.warning(t("k8s.cluster.pod_metrics_forbidden", namespace=self.namespace))
+            return None
+        except Exception:  # noqa: BLE001 - absent metrics-server or outage = unknown
+            return None
+        return dict(data) if isinstance(data, dict) else None
 
     def read_configmap(self, name: str) -> dict[str, str]:
         """The data of ConfigMap ``name`` (empty when it has none).

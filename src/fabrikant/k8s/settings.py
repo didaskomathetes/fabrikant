@@ -45,6 +45,9 @@ PULL_POLICY_VAR = "FABRIKANT_K8S_PULL_POLICY"
 ISOLATION_VAR = "FABRIKANT_K8S_NETWORK_ISOLATION"
 GATE_IMAGE_VAR = "FABRIKANT_K8S_GATE_IMAGE"
 API_REQUIRED_VAR = "FABRIKANT_K8S_API_REQUIRED"
+#: Read step-pod CPU/memory from ``pods.metrics.k8s.io`` (needs the steps chart's metrics grant; off by default).
+POD_METRICS_VAR = "FABRIKANT_K8S_POD_METRICS"
+POD_METRICS_VALUES = {"true": True, "false": False}
 #: The chat egress proxy (ADR 0078 "Chat copilot"): chat execution pods use it instead of the step proxy.
 CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
 #: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
@@ -164,6 +167,7 @@ class K8sSettings:
     pull_policy: str = DEFAULT_PULL_POLICY
     isolation: str = ISOLATION_REQUIRED  # "off" only for clusters without a policy-enforcing network plugin
     api_required: bool = True  # an unreachable API ends the server start; False: only a warning
+    pod_metrics: bool = False  # sample step-pod CPU/memory (off by default: existing setups behave as before)
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
     chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
     chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
@@ -224,6 +228,9 @@ class K8sSettings:
         api_required = env.get(API_REQUIRED_VAR, "").strip().lower()
         if api_required not in API_REQUIRED_VALUES:
             raise SettingsError(t("k8s.settings.invalid_value", var=API_REQUIRED_VAR, value=api_required))
+        pod_metrics = env.get(POD_METRICS_VAR, "").strip().lower()
+        if pod_metrics and pod_metrics not in POD_METRICS_VALUES:
+            raise SettingsError(t("k8s.settings.invalid_value", var=POD_METRICS_VAR, value=pod_metrics))
         proxy_url, gate_image = env.get(PROXY_URL_VAR, "").strip(), env.get(GATE_IMAGE_VAR, "").strip()
         if isolation == ISOLATION_REQUIRED:
             for var, value in ((PROXY_URL_VAR, proxy_url), (GATE_IMAGE_VAR, gate_image)):
@@ -269,6 +276,7 @@ class K8sSettings:
             namespace=namespace,
             context=env.get(CONTEXT_VAR, "").strip(),
             api_required=API_REQUIRED_VALUES[api_required],
+            pod_metrics=bool(pod_metrics and POD_METRICS_VALUES[pod_metrics]),
             proxy_url=proxy_url,
             startup_timeout=_positive_int(env, STARTUP_TIMEOUT_VAR, DEFAULT_STARTUP_TIMEOUT_S),
             max_seconds=_positive_int(env, MAX_SECONDS_VAR, DEFAULT_MAX_SECONDS),

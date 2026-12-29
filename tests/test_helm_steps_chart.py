@@ -644,3 +644,21 @@ def test_memory_gateway_requires_server_url_and_token_secret(needs_helm):
             check=False,
         )
         assert result.returncode != 0 and message in result.stderr
+
+
+def test_metrics_grant_is_off_by_default(needs_helm):
+    objects = _render(*EXECUTOR)
+    assert not [o for o in objects if o["kind"] in ("Role", "RoleBinding") and "metrics" in o["metadata"]["name"]]
+
+
+def test_metrics_grant_adds_get_list_pods_metrics(needs_helm):
+    objects = _render(*EXECUTOR, "--set", "metrics.enabled=true")
+    role = _by_name(objects, "Role")["steps-fabrikant-steps-metrics"]
+    assert role["rules"] == [{"apiGroups": ["metrics.k8s.io"], "resources": ["pods"], "verbs": ["get", "list"]}]
+    binding = _by_name(objects, "RoleBinding")["steps-fabrikant-steps-metrics"]
+    assert binding["roleRef"]["name"] == "steps-fabrikant-steps-metrics"
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "fabrikant", "namespace": "srv"}]
+
+
+def test_metrics_grant_needs_an_executor_service_account(needs_helm):
+    assert not [o for o in _render("--set", "metrics.enabled=true") if o["metadata"]["name"].endswith("-metrics")]

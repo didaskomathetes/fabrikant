@@ -11,7 +11,7 @@ from __future__ import annotations
 import subprocess
 import time
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from .runmodel import StepStatus
 from .runstore import RunStoreError
 from .secrets import _redact
 from .step_progress import CURRENT_STEP_CTX
+from .step_resources import StepResources, peek_resources, take_resources
 from .steprecords import (
     EXTRA_RECORDS_KEY,
     RUNNING_STEP_CTX,
@@ -467,6 +468,8 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
         eff = eng.effective_step(rn.spec, eff)
         res, extra_records = _dispatch_and_collect(rn, eff, step_record)
         dur = round(time.time() - t0, 2)
+        if res.get("needs_approval"):  # a pause stores the record before the `finally` below
+            _attach_step_resources(rn, sname, step_record, peek_resources)
         waiting, res, extra_records, dur = _maybe_wait_for_approval(
             rn, eff, step, step_record, sname, res, extra_records, i, stored_base, t0, dur
         )
@@ -483,6 +486,26 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
         return _handle_step_timeout(rn, step, eff, step_record, sname, exc, t0)
     except Exception as e:
         return _handle_step_error(rn, step, step_record, sname, e, t0)
+    finally:
+        _attach_step_resources(rn, sname, step_record)
+
+
+def _attach_step_resources(
+    rn: Any, sname: str, step_record: dict, read: Callable[[str, str], StepResources | None] = take_resources
+) -> None:
+    """Store sampled CPU/memory usage of the step's sandbox sessions (unknown stays omitted)."""
+    resources = read(str(getattr(rn, "run_id", "") or ""), sname)
+    if resources is None:
+        return
+    values = {
+        "cpu_seconds": resources.cpu_seconds,
+        "cpu_peak_cores": resources.cpu_peak_cores,
+        "memory_avg_bytes": resources.memory_avg_bytes,
+        "memory_peak_bytes": resources.memory_peak_bytes,
+    }
+    present = {k: v for k, v in values.items() if v is not None}
+    if present:
+        step_record["resources"] = present
 
 
 def _skip_remaining(rn: Any, loop: dict, done_i: int) -> None:
