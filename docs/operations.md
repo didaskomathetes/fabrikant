@@ -106,7 +106,10 @@ Each installation has one egress allowlist value (ADR 0051, amendment 2026-12-10
 
 When a sandboxed session fails with `403 Filtered`, fabrikant appends a hint naming the setting and the restart for
 the current runtime, and the host when it knows it (an opencode connection's endpoint). Otherwise the proxy log
-names the refused host.
+names the refused host. A failed tunnel that the filter let through (for example `500 Unable to connect`) gets a
+different hint: the host is down, its name does not resolve, or it has a private address — on Kubernetes naming
+`egressProxy.privateHosts` (Helm chart fabrikant-steps) for private addresses, outside Kubernetes naming no chart
+value.
 
 ### Proxy connection cap
 

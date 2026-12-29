@@ -785,6 +785,40 @@ def test_annotate_proxy_refusal_appends_the_hint_only_on_a_refusal():
     assert "llm.example" in annotated and egress.ALLOWLIST_VAR in annotated
 
 
+def test_mentions_proxy_tunnel_failure():
+    assert egress.mentions_proxy_tunnel_failure("ERR_PROXY_TUNNEL: 500 Unable to connect")
+    assert egress.mentions_proxy_tunnel_failure("ERR_PROXY_TUNNEL")
+    assert not egress.mentions_proxy_tunnel_failure("ERR_PROXY_TUNNEL: 403 Filtered")
+    assert not egress.mentions_proxy_tunnel_failure("API Error: 500")
+    assert not egress.mentions_proxy_tunnel_failure("")
+
+
+def test_proxy_tunnel_hint_names_causes_and_no_chart_value_outside_kubernetes():
+    hint = egress.proxy_tunnel_hint("llm.example")
+    assert "llm.example" in hint
+    assert egress.ALLOWLIST_VAR not in hint and "egressProxy" not in hint
+    assert egress.proxy_tunnel_hint() != hint
+    assert "privateHosts" not in hint
+
+
+def test_proxy_tunnel_hint_on_kubernetes_names_private_hosts_chart_value():
+    hint = egress.proxy_tunnel_hint("llm.example", kubernetes=True)
+    assert "egressProxy.privateHosts" in hint and "helm upgrade" in hint
+    assert egress.ALLOWLIST_VAR not in hint
+
+
+def test_annotate_proxy_refusal_separates_tunnel_failure_from_refusal():
+    """Issue #1162: `500 Unable to connect` is a tunnel failure, not a filter refusal — the hint must not
+    blame the allowlist; `ERR_PROXY_TUNNEL` without a status must not claim the filter refused the host."""
+    failure = "ERR_PROXY_TUNNEL: Proxy refused to open a tunnel: 500 Unable to connect"
+    annotated = egress.annotate_proxy_refusal(failure, "llm.example")
+    assert annotated == f"{failure}\n{egress.proxy_tunnel_hint('llm.example')}"
+    assert egress.ALLOWLIST_VAR not in annotated and "403 Filtered" not in annotated
+    bare = egress.annotate_proxy_refusal("ERR_PROXY_TUNNEL", "llm.example")
+    assert bare == f"ERR_PROXY_TUNNEL\n{egress.proxy_tunnel_hint('llm.example')}"
+    assert "The egress proxy refused" not in bare
+
+
 def test_parse_egress_counts_per_host():
     counts = egress.parse_egress_counts(_LOG)
     # Refused CONNECTs also emit a Request line: they count only as denied,

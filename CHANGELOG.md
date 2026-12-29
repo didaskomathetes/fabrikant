@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Egress tunnel failures the proxy filter let through (e.g. `500 Unable to connect`) get their own hint naming the
+  possible causes (host down, name does not resolve, private address); on Kubernetes a private address points at
+  `egressProxy.privateHosts`, outside Kubernetes no chart value is named (#1162). Only `403 Filtered` / `Proxying
+  refused` keep the allowlist hint.
+
 - `fabrikant project remove <path>` deregisters a target repository from the spec sources without deleting its spec, repository, local git excludes, run history, or pause state; removing an unregistered path fails with an error naming the path.
 - The `git_push` decision-request size cap (patch and message together) is configurable with the server setting
   `FABRIKANT_GIT_PUSH_MAX_CHARS` (default 200,000 characters; an invalid value is reported and keeps the default).
