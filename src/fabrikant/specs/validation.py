@@ -174,11 +174,9 @@ def _validate_report_log(st: dict, where: str) -> list[str]:
 
 
 def _validate_stale_after(st: dict, where: str) -> list[str]:
-    """Shell-step idle rule (``stale_after``, issue #675): shell only, finite number > 0 seconds."""
-    if "stale_after" not in st:
+    """Shell-step idle rule (``stale_after``, issue #675): off other step types, finite number > 0 seconds."""
+    if st.get("type") != "shell" or "stale_after" not in st:
         return []
-    if st.get("type") != "shell":
-        return [_t("steps.shell.stale_after_only_applies_to", type=st.get("type"))]
     value = st["stale_after"]
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         return [_t("steps.shell.stale_after_invalid", value=value)]

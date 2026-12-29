@@ -1,8 +1,8 @@
 """Timeout reason and last progress sample on timed-out steps (issue #675).
 
 Adds ``timeout_reason`` (deadline | idle) and ``progress`` (JSON text of the last progress sample) to
-``steps`` with plain ALTER TABLE statements (no table rebuild, which would cascade-delete child rows).
-Existing records keep NULL and stay valid.
+``steps`` and to gate re-run ``step_records`` with plain ALTER TABLE statements (no table rebuild,
+which would cascade-delete child rows). Existing records keep NULL and stay valid.
 
 Revision ID: 0032
 Revises: 0031
@@ -21,10 +21,12 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("steps", sa.Column("timeout_reason", sa.Text(), nullable=True))
-    op.add_column("steps", sa.Column("progress", sa.Text(), nullable=True))
+    for table in ("steps", "step_records"):
+        op.add_column(table, sa.Column("timeout_reason", sa.Text(), nullable=True))
+        op.add_column(table, sa.Column("progress", sa.Text(), nullable=True))
 
 
 def downgrade() -> None:
-    op.drop_column("steps", "progress")
-    op.drop_column("steps", "timeout_reason")
+    for table in ("steps", "step_records"):
+        op.drop_column(table, "progress")
+        op.drop_column(table, "timeout_reason")

@@ -371,7 +371,7 @@ def _profiling_families(runs: Iterable[Run]) -> list[str]:
     timeouts: dict[tuple[str, str, str, str], int] = {}
     for run in runs:
         for step in run.steps:
-            if step.type != "shell" or step.status is not StepStatus.TIMEOUT:
+            if step.type != "shell" or not (step.timeout_reason is not None or step.status is StepStatus.TIMEOUT):
                 continue
             reason = step.timeout_reason.value if step.timeout_reason is not None else "deadline"
             tkey = (run.project, run.loop, step.name, reason)

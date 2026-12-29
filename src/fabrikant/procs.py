@@ -47,11 +47,12 @@ def untrack(proc: subprocess.Popen) -> None:
 def kill_group(proc: subprocess.Popen) -> None:
     """SIGKILL to the process group of `proc`; no-op if it is already gone.
 
-    Deliberately SIGKILL (not SIGTERM): the groups are test runs, `git` and agent CLIs —
-    an orderly shutdown gains nothing, and an ignoring child would otherwise block
-    the end of the server/step."""
+    The group id is the leader's pid (`start_new_session=True`), so a reaped leader no longer
+    prevents signalling its remaining children. Deliberately SIGKILL (not SIGTERM): the groups
+    are test runs, `git` and agent CLIs — an orderly shutdown gains nothing, and an ignoring
+    child would otherwise block the end of the server/step."""
     with contextlib.suppress(OSError):  # ProcessLookupError: group already gone
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 def kill_all() -> int:
@@ -82,14 +83,19 @@ def _timeout_expired(argv, timeout, reason: str, *, output=None, stderr=None) ->
 
 def terminate_group(proc: subprocess.Popen, grace: float) -> None:
     """SIGTERM the process group, wait up to ``grace`` seconds, then SIGKILL it."""
+    pgid = proc.pid  # start_new_session=True: the child is its process group's leader
     with contextlib.suppress(OSError):
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        os.killpg(pgid, signal.SIGTERM)
     deadline = time.monotonic() + max(0.0, grace)
     while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        proc.poll()  # reap the leader so only live children keep the group alive
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
             break
         time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-    kill_group(proc)
+    with contextlib.suppress(OSError):
+        os.killpg(pgid, signal.SIGKILL)
 
 
 @overload
@@ -215,9 +221,9 @@ def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text, st
     for reader in readers:
         reader.start()
     try:
-        # Wait for the pipes to reach EOF first: the leader must stay an unreaped zombie so
-        # kill_group can still resolve its process group on a timeout or cancel. EOF also
-        # waits for background children that inherited the pipes, like communicate().
+        # Wait for the pipes to reach EOF first: the group id is the leader's pid, so
+        # kill_group can still reach it on a timeout or cancel. EOF also waits for
+        # background children that inherited the pipes, like communicate().
         while any(reader.is_alive() for reader in readers):
             _check_cancel_or_deadline(argv, timeout, deadline, cancel)
             _check_stale(proc, argv, timeout, activity, stale_grace)

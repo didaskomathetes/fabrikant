@@ -254,6 +254,8 @@ step_records = Table(
     Column("summary", Text),
     Column("output", Text),
     Column("failure_kind", Text),
+    Column("timeout_reason", Text),  # deadline | idle on timeout (#675)
+    Column("progress", Text),  # last progress sample of an idle timeout, JSON (#675)
     Column("kind", Text),  # stable extra-record kind (migration 0028)
     *_usage_columns(),
     CheckConstraint(in_enum("status", StepStatus), name="status"),

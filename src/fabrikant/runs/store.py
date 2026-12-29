@@ -55,7 +55,13 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 from .. import config
 from ..failures import Failure, parse_kind
 from ..i18n import t
-from ..steprecords import EXTRA_RECORDS_KEY, effective_status, effective_summary, parse_record_kind
+from ..steprecords import (
+    EXTRA_RECORDS_KEY,
+    effective_status,
+    effective_summary,
+    effective_timeout_reason,
+    parse_record_kind,
+)
 from .model import (
     FAILED_RUN_STATUSES,
     FAILED_STEP_STATUSES,
@@ -240,12 +246,16 @@ def _failure_kind(d: Mapping[str, Any], failed: bool) -> FailureKind | None:
     return parse_kind(d.get("failure_kind")) if failed else None
 
 
-def _timeout_reason(d: Mapping[str, Any]) -> TimeoutReason | None:
-    """Valid ``timeout_reason`` or ``None`` (records without the field stay valid)."""
+def _timeout_reason_value(value: object) -> TimeoutReason | None:
     try:
-        return TimeoutReason(d.get("timeout_reason"))
+        return TimeoutReason(value)
     except ValueError:
         return None
+
+
+def _timeout_reason(d: Mapping[str, Any]) -> TimeoutReason | None:
+    """Valid ``timeout_reason`` or ``None`` (records without the field stay valid)."""
+    return _timeout_reason_value(d.get("timeout_reason"))
 
 
 def _total_usage(base: Usage | None, extras: Sequence[Step]) -> Usage | None:
@@ -293,7 +303,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
             for c in _dicts(d.get("verify"))
         ),
         failure_kind=_failure_kind(d, status in FAILED_STEP_STATUSES),
-        timeout_reason=_timeout_reason(d),
+        timeout_reason=_timeout_reason_value(effective_timeout_reason(d)),
         progress=dict(d["progress"]) if isinstance(d.get("progress"), dict) else {},
         retry_after=_text(d.get("retry_after")),
         retry_blocked=d.get("retry_blocked") is True,

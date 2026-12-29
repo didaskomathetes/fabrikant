@@ -662,13 +662,17 @@ class StepProgressSampler:
         return attributes
 
     def _update_idle_state(self, now: float, attributes: dict[str, Any]) -> None:
-        """Track the idle window: silent output and CPU rate at/below threshold continuously."""
+        """Track the idle window: silent output and CPU rate at/below threshold continuously.
+
+        Unmeasured time (CPU unknown or no rate yet) never counts as idle, so the window
+        resets until a measured idle rate is available."""
         if self._stale_after is None:
             return
         cpu_known = bool(attributes.get("cpu_known"))
         if not cpu_known:
             report = False
             with self._lock:
+                self._last_active_at = now
                 if not self._cpu_unknown_reported:
                     self._cpu_unknown_reported = True
                     report = True
@@ -676,7 +680,7 @@ class StepProgressSampler:
                 self._on_cpu_unknown()
             return
         rate = attributes.get("cpu_rate")
-        if rate is not None and rate > self._idle_cpu_threshold:
+        if rate is None or rate > self._idle_cpu_threshold:
             with self._lock:
                 self._last_active_at = now
 

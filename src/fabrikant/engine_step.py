@@ -221,8 +221,9 @@ def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpir
     a timeout does not invent a class of its own. The output read before the kill and the executed
     command go with it, redacted like a normal shell failure's output and command: a gate-fix round
     (ADR 0097) needs both for its prompt."""
-    if timeout_reason_of(exc) == "idle":
-        sample = getattr(exc, "progress_sample", None) or {}
+    reason = timeout_reason_of(exc)
+    sample = getattr(exc, "progress_sample", None) or {}
+    if reason == "idle":
         running = sample.get("running_nodeids") or []
         if running:
             summary = _t(
@@ -244,12 +245,16 @@ def _timeout_failure_result(step: dict, sname: str, exc: subprocess.TimeoutExpir
     stderr = eng._as_text(exc.stderr).strip()
     if stderr:
         partial += ("\n" if partial else "") + "[stderr]\n" + eng._as_text(exc.stderr).rstrip()
+    extra: dict[str, Any] = {"timeout_reason": reason}
+    if sample:
+        extra["progress"] = dict(sample)
     return eng.failed(
         summary,
         parse_kind(step.get("failure_kind")),
         status="timeout",
         output=cap_output(_redact(partial)),
         command=_redact(eng._executed_cmd(exc, step, ctx)),
+        **extra,
     )
 
 

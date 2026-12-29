@@ -88,6 +88,31 @@ def test_sampler_unknown_cpu_reports_once_and_never_fires():
     assert sampler.stale_due() is False
 
 
+def test_sampler_unknown_then_known_cpu_only_counts_measured_idle_time():
+    clock, cpu, calls = _Clock(), _Cpu(None), []
+    sampler = step_progress.StepProgressSampler(
+        [].append,
+        interval=0.1,
+        clock=clock,
+        cpu_source=cpu,
+        stale_after=1.0,
+        idle_cpu_threshold=0.05,
+        on_cpu_unknown=lambda: calls.append(1),
+    )
+    sampler.sample()  # CPU unknown: the unmeasured window does not run
+    clock.now = 5.0
+    cpu.value = 10.0
+    sampler.sample()  # first known reading has no rate yet: the idle window starts here
+    assert sampler.stale_due() is False
+    assert calls == [1]
+    clock.now = 5.5
+    sampler.sample()  # measured idle for 0.5 s
+    assert sampler.stale_due() is False
+    clock.now = 6.0
+    sampler.sample()  # measured idle for 1.0 s
+    assert sampler.stale_due() is True
+
+
 def test_run_group_idle_timeout_terminates_group_and_carries_sample(tmp_path):
     sampler = step_progress.StepProgressSampler(
         [].append,
@@ -130,7 +155,9 @@ def test_validate_stale_after():
     assert _validate_stale_after({"type": "shell", "stale_after": 5}, "w") == []
     assert _validate_stale_after({"type": "shell", "stale_after": 0.5}, "w") == []
     assert _validate_stale_after({"type": "shell"}, "w") == []
-    assert _validate_stale_after({"type": "agent", "stale_after": 5}, "w")
+    for step_type in ("agent", "review", "pr_review"):
+        assert _validate_stale_after({"type": step_type, "stale_after": 5}, "w") == []
+        assert _validate_stale_after({"type": step_type, "stale_after": 0}, "w") == []
     for bad in (0, -1, True, "4", float("inf")):
         assert _validate_stale_after({"type": "shell", "stale_after": bad}, "w")
 

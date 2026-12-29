@@ -19,7 +19,7 @@ from enum import StrEnum
 from typing import Any
 
 from .failures import from_result
-from .runmodel import FAILED_STEP_STATUSES, Step, StepStatus
+from .runmodel import FAILED_STEP_STATUSES, Step, StepStatus, TimeoutReason
 
 EXTRA_RECORDS_KEY = "extra_records"  # step record key: list of extra record dicts (store: table step_records)
 
@@ -56,6 +56,7 @@ _RECORD_NAME_TEMPLATES: Mapping[RecordKind, str] = {
 }
 RUNNING_STEP_CTX = "_running_step"  # engine-internal ctx: the :class:`RunningStep` of the current handler call
 _FAILED_STATUS_VALUES = frozenset(s.value for s in FAILED_STEP_STATUSES)
+_TIMEOUT_REASON_VALUES = frozenset(r.value for r in TimeoutReason)
 
 
 def extra_record_name(name: str, kind: RecordKind, n: int) -> str:
@@ -94,6 +95,8 @@ class ExtraRecord:
     summary: str = ""
     output: str = ""
     failure_kind: str | None = None
+    timeout_reason: str | None = None
+    progress: dict | None = None
     usage: dict | None = None
     kind: RecordKind | None = None  # stable machine-readable kind; None on legacy/unknown records
 
@@ -113,6 +116,8 @@ class ExtraRecord:
             if status not in _FAILED_STATUS_VALUES:
                 status = StepStatus.FAIL.value
         usage = res.get("usage")
+        reason = res.get("timeout_reason")
+        progress = res.get("progress")
         return cls(
             name=name,
             type=step_type,
@@ -121,6 +126,8 @@ class ExtraRecord:
             summary=str(res.get("summary") or ""),
             output=str(res.get("output") or ""),
             failure_kind=None if ok else from_result(res).kind.value,
+            timeout_reason=reason if isinstance(reason, str) and reason in _TIMEOUT_REASON_VALUES else None,
+            progress=dict(progress) if isinstance(progress, Mapping) and progress else None,
             usage=usage if isinstance(usage, dict) and usage else None,
             kind=kind,
         )
@@ -130,6 +137,8 @@ class ExtraRecord:
         """The record from its stored dict shape (inverse of :meth:`to_dict`, tolerant of legacy data)."""
         duration = data.get("duration_s")
         usage = data.get("usage")
+        reason = data.get("timeout_reason")
+        progress = data.get("progress")
         return cls(
             name=str(data.get("name") or ""),
             type=str(data.get("type") or ""),
@@ -138,6 +147,8 @@ class ExtraRecord:
             summary=str(data.get("summary") or ""),
             output=str(data.get("output") or ""),
             failure_kind=data.get("failure_kind"),
+            timeout_reason=reason if isinstance(reason, str) and reason in _TIMEOUT_REASON_VALUES else None,
+            progress=dict(progress) if isinstance(progress, Mapping) and progress else None,
             usage=usage if isinstance(usage, dict) and usage else None,
             kind=parse_record_kind(data.get("kind")),
         )
@@ -154,6 +165,10 @@ class ExtraRecord:
         }
         if self.failure_kind is not None:
             out["failure_kind"] = self.failure_kind
+        if self.timeout_reason is not None:
+            out["timeout_reason"] = self.timeout_reason
+        if self.progress is not None:
+            out["progress"] = self.progress
         if self.usage is not None:
             out["usage"] = self.usage
         if self.kind is not None:
@@ -222,6 +237,18 @@ def effective_summary(step_record: Mapping[str, Any]) -> str:
     """Summary of the deciding attempt (the extra re-run when there is one, else the step's own)."""
     extra = _deciding_extra(step_record)
     return str(extra.get("summary") or "") if extra is not None else str(step_record.get("summary") or "")
+
+
+def effective_timeout_reason(step_record: Mapping[str, Any]) -> str | None:
+    """Timeout reason of the step's own record, else of its deciding re-run (ADR 0097, #675)."""
+    reason = step_record.get("timeout_reason")
+    if isinstance(reason, str) and reason in _TIMEOUT_REASON_VALUES:
+        return reason
+    extra = _deciding_extra(step_record)
+    if extra is None:
+        return None
+    reason = extra.get("timeout_reason")
+    return reason if isinstance(reason, str) and reason in _TIMEOUT_REASON_VALUES else None
 
 
 def is_fix_round(record: Step) -> bool:
