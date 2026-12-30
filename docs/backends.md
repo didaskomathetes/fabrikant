@@ -343,7 +343,11 @@ Can be enabled individually; see the ADRs.
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle —
   shallow (#148): the worktree state and the remote default branch (`origin/HEAD`, else `origin/main|master`) as
   a grafted history above one parentless boundary commit (the merge-base tree), so merge-base and three-dot
-  diffs keep working in the container — deleted files and old secrets stay on the host — the result
+  diffs keep working in the container. The history below the merge-base (deleted files, old secrets) stays on the
+  host; the commits above it travel with everything they add or delete. Without a visible merge-base (unrelated
+  histories, a shallow clone) the default branch travels as one commit without history. To refresh the ref in the
+  container, fetch with a forced refspec (`+main:refs/remotes/origin/main`), and fetch before merging it into a
+  branch that was checked out there: the ref in the bundle is a rebuilt commit without shared history with it. The result
   comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes
   through a symlink leaving its git worktree is rejected, so repository content cannot redirect the exchange to
   another repository. The other host content is

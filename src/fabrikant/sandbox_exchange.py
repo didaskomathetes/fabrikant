@@ -27,9 +27,9 @@ The exchange moves the worktree state in three steps:
 Shallow bundle (#148): the state travels as a parentless commit, or above one parentless
 merge-base boundary when extra refs (e.g. ``origin/main``) are bundled, so merge-base and
 three-dot diffs work in the container, while the history below the boundary (deleted files,
-old secrets) stays on the host. Commits above the boundary travel with their full trees, and a
-ref without shared history travels as it is. The exchange checks still hold: the result descends
-from the shallow base and the host has the commit.
+old secrets) stays on the host. Commits above the boundary travel with their full trees; a ref
+without a visible merge-base travels as one parentless commit of its tree. The exchange checks
+still hold: the result descends from the shallow base and the host has the commit.
 
 ``CARRY_DIRS`` is the exception to "ignored files stay out": locally ignored directories such as
 ``HARNESS_DIR`` travel into the container and back. Staging runs in three steps identically on
@@ -374,6 +374,15 @@ def _shallow_base(workdir: str, state: str) -> str:
     return _s()._git(workdir, "commit-tree", tree, "-m", msg, env=_s()._GIT_IDENTITY).stdout.decode().strip()
 
 
+def _ref_snapshot(workdir: str, tip: str) -> str:
+    """An extra ref without a visible merge-base (unrelated history, or a shallow clone that cuts it off) as
+    one parentless commit of its tree: its history stays on the host, and a bundle of it would not be
+    readable anyway when the clone lacks the commits below the cut."""
+    tree = _s()._git(workdir, "rev-parse", "-q", "--verify", f"{tip}^{{tree}}").stdout.decode().strip()
+    msg = "fabrikant-sandbox: remote branch without its history (no merge-base with the worktree state)"
+    return _s()._git(workdir, "commit-tree", tree, "-m", msg, env=_s()._GIT_IDENTITY).stdout.decode().strip()
+
+
 def _boundary_commit(workdir: str, merge_base: str) -> str:
     """The graft boundary of a shallow exchange (#148): the merge-base tree as one parentless
     commit. The history below it stays on the host; the grafted history above meets it in the
@@ -474,21 +483,24 @@ def _graft(workdir: str, state: str, extra_refs: tuple[str, ...]) -> tuple[str, 
     history down to its merge-base with them: base and refs are rebuilt (tree, message, author
     kept) above one parentless boundary commit — the merge-base tree — so `git merge-base <ref>
     HEAD` and `git diff <ref>...HEAD` work in the container while the history below the boundary
-    stays on the host. A ref that shares no history with the state cannot be grafted; it is not
-    rebuilt (it travels as it is).
+    stays on the host. A ref without a visible merge-base cannot be grafted; it becomes one
+    parentless commit of its tree (`_ref_snapshot`).
 
-    Returns: (base commit, [(ref name, rebuilt tip, host commit), ...] for the rebuilt refs)."""
+    Returns: (base commit, [(ref name, rebuilt tip, host commit), ...] for every extra ref)."""
     if not extra_refs:
         return _s()._shallow_base(workdir, state), []
     merge_bases: dict[str, tuple[str, str]] = {}  # ref -> (host commit, merge-base with the state)
+    snapshots: list[tuple[str, str, str]] = []
     for ref in extra_refs:
         # Pinned once: another run may fetch in the same repository and move the ref meanwhile.
         tip = _s()._git(workdir, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.decode().strip()
         p = _s()._run_git(workdir, "merge-base", tip, state)
         if p.returncode == 0 and (sha := p.stdout.decode().split()):
             merge_bases[ref] = (tip, sha[0])
+        else:
+            snapshots.append((ref, _s()._ref_snapshot(workdir, tip), tip))
     if not merge_bases:
-        return _s()._shallow_base(workdir, state), []
+        return _s()._shallow_base(workdir, state), snapshots
     boundary_mb = next(iter(merge_bases.values()))[1]
     boundary = _s()._boundary_commit(workdir, boundary_mb)
 
@@ -499,30 +511,25 @@ def _graft(workdir: str, state: str, extra_refs: tuple[str, ...]) -> tuple[str, 
     grafted = [
         (ref, _s()._rebuild_chain(workdir, chain(mb, tip), boundary), tip) for ref, (tip, mb) in merge_bases.items()
     ]
-    return base, grafted
+    return base, grafted + snapshots
 
 
-def _bundle_exchange(
-    workdir: str, tmpdir: Path, ref: str, extra_refs: tuple[str, ...], grafted: list[tuple[str, str, str]]
-) -> None:
+def _bundle_exchange(workdir: str, tmpdir: Path, ref: str, rebuilt: list[tuple[str, str, str]]) -> None:
     """The exchange's input bundle: the base ref plus the extra refs under their own names.
 
     The rebuilt refs cannot take their name in the worktree (its real refs stay untouched), so a
     temporary repo assembles the bundle: it fetches the rebuilt tips — reachable from them is only
-    the grafted history — and bundles them under the names the entrypoint fetches. Refs that were
-    not rebuilt travel from the worktree as they are."""
+    the grafted history — and bundles them under the names the entrypoint fetches."""
     path = str(tmpdir / "base.bundle")
-    if not grafted:
-        _s()._git(workdir, "bundle", "create", "-q", path, ref, *extra_refs)
+    if not rebuilt:
+        _s()._git(workdir, "bundle", "create", "-q", path, ref)
         return
-    grafted_refs = [name for name, _, _ in grafted]
-    as_is = [name for name in extra_refs if name not in grafted_refs]
     stage = tmpdir / "stage"
     stage.mkdir()
     _s()._git(str(stage), "init", "-q")
-    specs = [f"+{ref}:{ref}", *(f"+{tip}:{name}" for name, tip, _ in grafted), *(f"+{name}:{name}" for name in as_is)]
+    specs = [f"+{ref}:{ref}", *(f"+{tip}:{name}" for name, tip, _ in rebuilt)]
     _s()._git(str(stage), "fetch", "-q", workdir, *specs)
-    _s()._git(str(stage), "bundle", "create", "-q", path, ref, *grafted_refs, *as_is)
+    _s()._git(str(stage), "bundle", "create", "-q", path, ref, *(name for name, _, _ in rebuilt))
 
 
 def prepare_exchange(
@@ -546,9 +553,9 @@ def prepare_exchange(
         _s().reject_escaping_symlinks(workdir)
         _s()._require_worktree_root(workdir)
         state = _s()._worktree_commit(workdir, tmpdir)
-        base, grafted = _s()._graft(workdir, state, extra_refs)
+        base, rebuilt_refs = _s()._graft(workdir, state, extra_refs)
         _s()._git(workdir, "update-ref", ref, base)
-        _s()._bundle_exchange(workdir, tmpdir, ref, extra_refs, grafted)
+        _s()._bundle_exchange(workdir, tmpdir, ref, rebuilt_refs)
         out = tmpdir / "out"
         out.mkdir()
         out.chmod(0o777)  # NOSONAR # parent tmpdir is 0700; container user may differ from the host user
@@ -556,7 +563,7 @@ def prepare_exchange(
         _s().discard_exchange(_s().Exchange(tmpdir, "", ref), workdir)
         raise
     anchors = _s()._resolve_anchors(workdir, result_refs)
-    rebuilt = tuple((tip, commit) for _, tip, commit in grafted)
+    rebuilt = tuple((tip, commit) for _, tip, commit in rebuilt_refs)
     return _s().Exchange(tmpdir=tmpdir, base=base, ref=ref, session_id=session_id, anchors=anchors, rebuilt=rebuilt)
 
 
@@ -633,7 +640,8 @@ def _result_merge_parents(ex: Exchange, workdir: str) -> tuple[str, ...]:
     base/anchors, when the chain leaves their ancestry (a checked-out branch outside it), or at a published
     commit (already on the remote). The synthetic base, unpublished parents, parents already contained in the
     host ``HEAD`` (including ``HEAD`` itself) and duplicates are dropped. The rebuilt tip of an extra ref (the
-    container's ``origin/main``) counts as the host commit it stands for."""
+    container's ``origin/main``) counts as the host commit it stands for, also when the chain itself runs into it
+    (a fast-forward, or a rebase of a branch without own commits); the walk ends there."""
     rebuilt = dict(ex.rebuilt)
     accepted = (ex.base, *ex.anchors)
     head_proc = _s()._run_git(workdir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
@@ -641,7 +649,20 @@ def _result_merge_parents(ex: Exchange, workdir: str) -> tuple[str, ...]:
     current = _s()._git(workdir, "rev-parse", "--verify", f"{ex.result_ref}^{{commit}}").stdout.decode().strip()
     found: list[str] = []
     seen: set[str] = set()
+
+    def keep(parent: str) -> None:
+        parent = rebuilt.get(parent, parent)
+        if parent in seen or not _s()._is_published(workdir, parent):
+            return
+        if head and _s()._is_ancestor(workdir, parent, head):
+            return
+        seen.add(parent)
+        found.append(parent)
+
     while not any(_s()._is_ancestor(workdir, current, commit) for commit in accepted):
+        if current in rebuilt:
+            keep(current)
+            break
         if not any(_s()._is_ancestor(workdir, commit, current) for commit in accepted) or _s()._is_published(
             workdir, current
         ):
@@ -649,16 +670,8 @@ def _result_merge_parents(ex: Exchange, workdir: str) -> tuple[str, ...]:
         fields = _s()._git(workdir, "rev-list", "--parents", "-n", "1", current).stdout.decode().split()
         parents = fields[1:]
         for parent in parents[1:]:
-            if parent == ex.base:
-                continue
-            if parent in rebuilt:
-                parent = rebuilt[parent]
-            if parent in seen or not _s()._is_published(workdir, parent):
-                continue
-            if head and _s()._is_ancestor(workdir, parent, head):
-                continue
-            seen.add(parent)
-            found.append(parent)
+            if parent != ex.base:
+                keep(parent)
         if not parents:
             break
         current = parents[0]

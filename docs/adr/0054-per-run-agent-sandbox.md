@@ -366,6 +366,16 @@ repository's own diff-based checks and agent hooks (`git merge-base origin/main 
 agent spent its time on an error it had not caused.
 
 **Decision.** Agent sessions get the same ref as shell steps, grafted above the merge-base (#148). The commits between
-the merge-base and the two tips therefore travel into the container; the history below still stays on the host. The
-exchange remembers which host commit the rebuilt tip stands for: when the agent merges it, `MERGE_HEAD` gets the
-published commit, so the rule from #832 holds. The result checks are unchanged.
+the merge-base and the two tips therefore travel into the container, including files added and deleted again in that
+range; the history below still stays on the host. A ref without a visible merge-base (unrelated histories, or a shallow
+clone that cuts it off) travels as one parentless commit of its tree, for shell steps too: before, it travelled with its
+whole history, which failed in a shallow clone.
+
+The exchange remembers which host commit the rebuilt tip stands for: when the agent merges that tip or fast-forwards to
+it, `MERGE_HEAD` gets the published commit, so the rule from #832 holds. This covers the tip only: a merge of an older
+commit of the ref (`origin/main~1`), or one that reaches the branch through a side branch, is still flattened. The
+result checks are unchanged.
+
+**Consequence.** The container's `origin/main` is not the published commit. An unforced fetch into that ref is rejected
+(`+main:refs/remotes/origin/main` works, as does the default refspec of a configured remote), and a prompt that checks
+out the real PR branch must fetch the default branch before merging it.

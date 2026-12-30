@@ -101,6 +101,54 @@ def test_merging_the_default_branch_keeps_the_published_commit_as_parent(repo, m
     assert _sh(repo, "git", "diff", "--name-only", f"{_ORIGIN_MAIN}...HEAD").split() == ["branch.txt", "fix.txt"]
 
 
+def _take_over(repo: Path, script: str) -> tuple[list[str], list[str]]:
+    """Run the agent script, commit its result; (parents of that commit, its three-dot diff against main)."""
+    res = _run(script, repo)
+    assert res["status"] == "done", res
+    _sh(repo, "git", "add", "-A")
+    _sh(repo, "git", "commit", "-q", "-m", "result")
+    parents = _sh(repo, "git", "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+    return parents, _sh(repo, "git", "diff", "--name-only", f"{_ORIGIN_MAIN}...HEAD").split()
+
+
+@pytest.mark.parametrize("command", ["merge -q --ff-only origin/main", "rebase -q origin/main"])
+def test_fast_forward_to_the_default_branch_keeps_the_published_commit_as_parent(repo, monkeypatch, command):
+    """A branch without own commits moves onto the rebuilt `origin/main` without a merge commit; upstream's
+    changes must not count as the run's own there either (#832)."""
+    _configure_host_exchange(monkeypatch)
+    _sh(repo, "git", "reset", "-q", "--hard", "main~1")
+    parents, changed = _take_over(repo, f"git {command}; echo fix > fix.txt")
+    assert parents == [_sh(repo, "git", "rev-parse", _ORIGIN_MAIN)]  # git drops HEAD: main contains it
+    assert changed == ["fix.txt"]
+
+
+def test_merging_the_branch_into_the_default_branch_keeps_the_published_commit_as_parent(repo, monkeypatch):
+    """The same merge the other way round: `origin/main` is the first parent."""
+    _configure_host_exchange(monkeypatch)
+    head, upstream = _sh(repo, "git", "rev-parse", "HEAD"), _sh(repo, "git", "rev-parse", _ORIGIN_MAIN)
+    ident = "git -c user.name=a -c user.email=a@a"
+    script = (
+        f"b=$(git rev-parse HEAD); git checkout -q -b x origin/main; {ident} merge -q --no-edit $b; echo fix > fix.txt"
+    )
+    parents, changed = _take_over(repo, script)
+    assert parents == [head, upstream]
+    assert changed == ["branch.txt", "fix.txt"]
+
+
+def test_agent_runs_in_a_shallow_clone_without_a_merge_base(repo, tmp_path, monkeypatch):
+    """A clone that cuts off the merge-base cannot bundle its `origin/main` with history; the session must start
+    and see the branch's files, not its history."""
+    _configure_host_exchange(monkeypatch)
+    clone = tmp_path / "clone"
+    _sh(tmp_path, "git", "clone", "-q", "--depth", "1", "--branch", "main", f"file://{repo}", str(clone))
+    _sh(clone, "git", "fetch", "-q", "--depth", "1", "origin", "+work:refs/remotes/origin/work")
+    _sh(clone, "git", "checkout", "-q", "-b", "work", "origin/work")
+    res = _run("git ls-tree --name-only origin/main; git rev-list --count origin/main; echo fix > fix.txt", clone)
+    assert res["status"] == "done", res
+    assert res["text"].split() == ["base.txt", "old.txt", "upstream.txt", "1"]
+    assert (clone / "fix.txt").read_text() == "fix\n"
+
+
 def test_agent_without_a_default_branch_still_runs(repo, monkeypatch):
     _configure_host_exchange(monkeypatch)
     _sh(repo, "git", "update-ref", "-d", _ORIGIN_MAIN)

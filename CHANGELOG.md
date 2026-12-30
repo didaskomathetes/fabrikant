@@ -97,7 +97,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 - Sandboxed agent sessions get the remote default branch (`origin/main`) in their clone, like sandboxed shell steps, so
   a repository's diff-based checks and agent hooks (`git merge-base origin/main HEAD`) no longer crash there. When the
-  agent merges that ref, the host records the published commit as the merge parent.
+  agent merges the tip of that ref or fast-forwards to it, the host records the published commit as the merge parent.
+- A sandboxed step no longer fails in a shallow clone that cuts off the merge-base with the default branch, and a default
+  branch without shared history no longer brings its whole history into the container: only its current files travel.
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
