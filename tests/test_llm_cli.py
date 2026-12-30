@@ -437,6 +437,8 @@ def test_opencode_chat_closes_the_skill_search_paths(monkeypatch, tmp_path):
     assert env["XDG_CACHE_HOME"] == "/home/user/.cache"
     monkeypatch.setenv("XDG_DATA_HOME", "/data")
     assert "XDG_DATA_HOME" not in _oc(home_dir=str(tmp_path / "home"))._env()  # inherited, not overridden
+    monkeypatch.setenv("XDG_DATA_HOME", "")  # XDG spec: empty counts as unset, so fall back to the real HOME
+    assert _oc(home_dir=str(tmp_path / "home"))._env()["XDG_DATA_HOME"] == "/home/user/.local/share"
 
 
 def test_opencode_chat_config_disables_the_title_agent():

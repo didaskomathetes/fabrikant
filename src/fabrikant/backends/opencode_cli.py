@@ -31,7 +31,7 @@ account subscription → `subscription`, else `unknown`.
 Isolation on top of the sandbox: no project config from the (untrusted) repo, no
 Claude Code import or skills, no model-catalog download, no auto-update, no sharing. The
 sandbox's empty HOME also closes opencode's skill search paths (the built-in `skill` tool
-itself survives deny-all permissions, #373).
+itself survives deny-all permissions and can still load its bundled skill, #373).
 """
 
 from __future__ import annotations

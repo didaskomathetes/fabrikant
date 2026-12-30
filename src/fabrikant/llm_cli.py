@@ -28,8 +28,8 @@ opencode's coding prompt and whose permissions deny every action on every resour
 opencode drops every permission-controlled tool from the request, and Code Mode and subagents are off with
 them. Its built-in `skill` tool is exempt from permissions/policies and stays offered (opencode 2.2.5, #373),
 so the skill search paths are closed instead (empty HOME and config directory, Claude-code skills and project
-config off). Should a model still emit a tool call, opencode blocks it before execution and returns the denial
-to the model as the tool's output; the run goes on and ends with exit 0. opencode still adds its own system
+config off). Should a model emit a call of a denied tool, opencode blocks it before execution and returns the
+denial to the model as the tool's output; the run goes on and ends with exit 0. opencode still adds its own system
 parts: today's date, an `<env>` block (working directory, workspace root, platform, opencode's temp directory),
 a short model-identity block and a one-line worktree hint. The session (prompt and answer) is stored in
 opencode's database in its data directory. On the host every call gets a fresh empty workdir, config directory
@@ -269,7 +269,7 @@ class _OpenCodeChat(OpenCodeCliBackend):
                 ("XDG_STATE_HOME", ".local/state"),
                 ("XDG_CACHE_HOME", ".cache"),
             ):
-                if base and var not in os.environ:
+                if base and not os.environ.get(var, "").strip():
                     env[var] = os.path.join(base, suffix)
         return env
 
@@ -329,8 +329,8 @@ class _OpenCodeDirs(NamedTuple):
 @contextlib.contextmanager
 def _opencode_dirs(system: str, sandboxed: bool) -> Iterator[_OpenCodeDirs]:
     """Directories of one opencode call. Sandbox: the throwaway repository as for the other CLIs. Host: a fresh
-    temporary directory per call with an empty workdir, an empty config directory and the system prompt beside
-    them (outside the workdir); all removed afterwards. A blank system prompt becomes
+    temporary directory per call with an empty workdir, an empty config directory, an empty HOME and the system
+    prompt beside them (outside the workdir); all removed afterwards. A blank system prompt becomes
     :data:`OPENCODE_DEFAULT_SYSTEM`."""
     if not system.strip():
         system = OPENCODE_DEFAULT_SYSTEM

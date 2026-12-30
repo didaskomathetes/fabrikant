@@ -90,9 +90,20 @@ def test_chat_tools_never_reach_a_cli_on_the_host(monkeypatch, temp_root):
         llm.complete(provider, "s", "u", timeout=5, mcp=llm_cli.McpAccess("http://h.example:1/api/chat/mcp", "t"))
 
 
-def test_builtin_opencode_connection_answers_through_the_cli(agent_runtime, temp_root, monkeypatch):
+def test_builtin_opencode_connection_answers_through_the_cli(agent_runtime, temp_root, monkeypatch, tmp_path):
     """The built-in opencode connection (free models) is a provider for chat and `llm` steps: the shared
-    `llm.complete` reaches the `opencode` program with the chat agent, deny-all permissions and the system prompt."""
+    `llm.complete` reaches the `opencode` program with the chat agent, deny-all permissions and the system prompt.
+    A skill in the user's HOME and config directory stays invisible to the call."""
+    home = tmp_path / "userhome"
+    skill = home / ".agents/skills/x/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("x", encoding="utf-8")
+    config = tmp_path / "userconfig"
+    config_skill = config / "skills/y/SKILL.md"
+    config_skill.parent.mkdir(parents=True)
+    config_skill.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(config))
     builtin = connections.Connection(
         name="free",
         kind=connections.ConnectionKind.LLM,
