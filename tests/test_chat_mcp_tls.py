@@ -108,8 +108,14 @@ def port(tls_env):
     server.server_close()
 
 
+def _client_context(ca_pem: str) -> ssl.SSLContext:
+    context = ssl.create_default_context(cadata=ca_pem)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
 def _status(port: int, ca_pem: str) -> int:
-    conn = http.client.HTTPSConnection("localhost", port, timeout=5, context=ssl.create_default_context(cadata=ca_pem))
+    conn = http.client.HTTPSConnection("localhost", port, timeout=5, context=_client_context(ca_pem))
     try:
         conn.request("POST", mcp_http.PATH, body=b"")
         return conn.getresponse().status
@@ -118,7 +124,7 @@ def _status(port: int, ca_pem: str) -> int:
 
 
 def _served_serial(port: int, ca_pem: str) -> int:
-    context = ssl.create_default_context(cadata=ca_pem)
+    context = _client_context(ca_pem)
     with (
         socket.create_connection(("127.0.0.1", port), timeout=5) as raw,
         context.wrap_socket(raw, server_hostname="localhost") as s,

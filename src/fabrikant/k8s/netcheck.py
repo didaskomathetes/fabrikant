@@ -129,6 +129,7 @@ def _via_proxy(proxy: tuple[str, int], url: str, ca: str = "") -> str:
             if " 200 " not in f"{answer.partition(chr(13))[0]} ":
                 return answer
             context = ssl.create_default_context(cadata=ca or None)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
             with context.wrap_socket(s, server_hostname=name) as tls:
                 return _exchange(tls, post.format(f"/{path}"))
     except ssl.SSLError as e:
