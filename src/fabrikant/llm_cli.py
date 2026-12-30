@@ -25,14 +25,16 @@ its built-in tools off, copilot by the allowlist ``--available-tools``; opencode
 
 opencode has no "no tools" flag: :class:`_OpenCodeChat` runs its own agent whose system prompt replaces
 opencode's coding prompt and whose permissions deny every action on every resource. With that rule last,
-opencode offers the model no tools at all (a tool whose last matching rule is a `*` deny is dropped from the
-request), and Code Mode and subagents are off with them. Should a model still emit a tool call, opencode blocks
-it before execution and returns the denial to the model as the tool's output; the run goes on and ends with
-exit 0. opencode still adds its own system parts: today's date, an `<env>` block (working directory, workspace
-root, platform, opencode's temp directory), a short model-identity block and a one-line worktree hint. The
-session (prompt and answer) is stored in opencode's database in its data directory. On the host every call gets
-a fresh empty workdir and an empty opencode config directory, so neither a project nor the user's global
-opencode config (AGENTS.md, plugins, MCP servers) is loaded.
+opencode drops every permission-controlled tool from the request, and Code Mode and subagents are off with
+them. Its built-in `skill` tool is exempt from permissions/policies and stays offered (opencode 2.2.5, #373),
+so the skill search paths are closed instead (empty HOME and config directory, Claude-code skills and project
+config off). Should a model emit a call of a denied tool, opencode blocks it before execution and returns the
+denial to the model as the tool's output; the run goes on and ends with exit 0. opencode still adds its own system
+parts: today's date, an `<env>` block (working directory, workspace root, platform, opencode's temp directory),
+a short model-identity block and a one-line worktree hint. The session (prompt and answer) is stored in
+opencode's database in its data directory. On the host every call gets a fresh empty workdir, config directory
+and HOME (keeping the XDG data/state/cache directories for the login), so neither a project nor the user's
+global opencode config (AGENTS.md, plugins, MCP servers, skills) is loaded.
 """
 
 from __future__ import annotations
@@ -233,10 +235,11 @@ class _OpenCodeChat(OpenCodeCliBackend):
     ``--standalone`` starts a private server for the call, so a background opencode service of the user
     (which would ignore this call's config) is never used. Prompt via stdin like the agent backend."""
 
-    def __init__(self, model: str, system_ref: str, config_dir: str | None = None):
+    def __init__(self, model: str, system_ref: str, config_dir: str | None = None, home_dir: str | None = None):
         super().__init__(model=opencode_model_ref(model))
         self.system_ref = system_ref
         self.config_dir = config_dir
+        self.home_dir = home_dir
 
     def create_task(self, workdir: str, title: str, permissions: list | None = None) -> str:
         # No connection lookup (the agent backend's `<connection>/<model>`): the provider is already resolved.
@@ -253,6 +256,21 @@ class _OpenCodeChat(OpenCodeCliBackend):
         env = {CONFIG_CONTENT_VAR: opencode_chat_config(self.model, self.system_ref), **ISOLATION_ENV}
         if self.config_dir:
             env[OPENCODE_CONFIG_DIR_VAR] = self.config_dir
+        if self.home_dir:
+            # opencode 2.2.5 always offers its built-in `skill` tool, even with deny-all permissions: switching the
+            # permission/policies/config settings does not remove it. Close the skill search paths instead: an
+            # empty HOME hides ~/.agents/skills (and ~/.claude/skills, already off by the env above), the empty
+            # OPENCODE_CONFIG_DIR hides its skills/ directory. Keep the user's data/state/cache directories so
+            # the stored opencode login and sessions keep working.
+            base = os.environ.get("HOME", "")
+            env["HOME"] = self.home_dir
+            for var, suffix in (
+                ("XDG_DATA_HOME", ".local/share"),
+                ("XDG_STATE_HOME", ".local/state"),
+                ("XDG_CACHE_HOME", ".cache"),
+            ):
+                if base and not os.environ.get(var, "").strip():
+                    env[var] = os.path.join(base, suffix)
         return env
 
     def _build_cmd(self) -> list[str]:
@@ -305,27 +323,29 @@ class _OpenCodeDirs(NamedTuple):
     workdir: str
     system_ref: str  # the system prompt file as opencode resolves it (relative to the workdir in the sandbox)
     config_dir: str | None  # empty opencode config directory (host only)
+    home_dir: str | None  # empty HOME directory (host only)
 
 
 @contextlib.contextmanager
 def _opencode_dirs(system: str, sandboxed: bool) -> Iterator[_OpenCodeDirs]:
     """Directories of one opencode call. Sandbox: the throwaway repository as for the other CLIs. Host: a fresh
-    temporary directory per call with an empty workdir, an empty config directory and the system prompt beside
-    them (outside the workdir); all removed afterwards. A blank system prompt becomes
+    temporary directory per call with an empty workdir, an empty config directory, an empty HOME and the system
+    prompt beside them (outside the workdir); all removed afterwards. A blank system prompt becomes
     :data:`OPENCODE_DEFAULT_SYSTEM`."""
     if not system.strip():
         system = OPENCODE_DEFAULT_SYSTEM
     if sandboxed:
         with _workdir(True) as workdir, _system_file(system, workdir, True) as system_ref:
-            yield _OpenCodeDirs(workdir, system_ref, None)
+            yield _OpenCodeDirs(workdir, system_ref, None, None)
         return
     with tempfile.TemporaryDirectory(prefix="fabrikant-opencode-") as tmp:
         root = Path(tmp)
-        workdir, config_dir, system_file = root / "work", root / "config", root / "system.md"
+        workdir, config_dir, home_dir, system_file = root / "work", root / "config", root / "home", root / "system.md"
         workdir.mkdir()
         config_dir.mkdir()
+        home_dir.mkdir()
         system_file.write_text(system, encoding="utf-8")
-        yield _OpenCodeDirs(str(workdir), str(system_file), str(config_dir))
+        yield _OpenCodeDirs(str(workdir), str(system_file), str(config_dir), str(home_dir))
 
 
 @contextlib.contextmanager
@@ -394,7 +414,7 @@ def _call(
         if mcp is not None:  # see offers_tools
             raise LlmCliError(t("llm_cli.mcp_unsupported", cli=cli), FailureKind.ENVIRONMENT)
         with _opencode_dirs(system, sandboxed) as dirs:
-            backend = _with_mcp(_OpenCodeChat(model, dirs.system_ref, dirs.config_dir), None, chat)
+            backend = _with_mcp(_OpenCodeChat(model, dirs.system_ref, dirs.config_dir, dirs.home_dir), None, chat)
             return _run(backend, user, dirs.workdir, timeout, cancel_event)
     with _workdir(sandboxed) as workdir:
         if cli == "claude":

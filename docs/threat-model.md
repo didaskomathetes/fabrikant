@@ -165,7 +165,9 @@ token; the registry checks the role on every call; 64 calls per token.
 only for that user's role. Inside the container it is the CLI's credential, so whoever controls the CLI can replay it
 until it expires; the model cannot read it because the CLIs get no tool besides MCP (`claude`: no built-in tools,
 strict MCP config; `copilot`: the allowlist `--available-tools` names only the fabrikant tools, and shell, write,
-read, url and memory are denied besides; `opencode`: no tools in the chat at all). For copilot 1.0.129 the tool list
+read, url and memory are denied besides; `opencode`: no permission-controlled tools, but its built-in `skill` tool
+stays offered; its filesystem search paths are closed, while the bundled skill embedded in the binary remains
+reachable (#373, kept open)). For copilot 1.0.129 the tool list
 of a request, a call of an offered tool and the refusal of other calls were checked with a stand-in model; a model
 reply through the real service is not checked yet, and none of it runs in CI (#370). On the network it travels in
 clear text between the chat proxy and the listener (#365). With Docker, `docker inspect` shows it while the container lives (docker socket = host root, #369).

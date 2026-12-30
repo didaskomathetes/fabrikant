@@ -352,8 +352,8 @@ OC_NO_TEXT = json.dumps(
 )
 
 
-def _oc(model="deepseek-v4.1-flash-free", system_ref="/tmp/sys.md", config_dir=None):
-    return llm_cli._OpenCodeChat(model, system_ref, config_dir)
+def _oc(model="deepseek-v4.1-flash-free", system_ref="/tmp/sys.md", config_dir=None, home_dir=None):
+    return llm_cli._OpenCodeChat(model, system_ref, config_dir, home_dir)
 
 
 def test_opencode_gets_no_copilot_tools(monkeypatch):
@@ -418,8 +418,27 @@ def test_opencode_chat_config_denies_everything_and_takes_the_system_prompt_from
     assert config["update"] == "disable"  # no self-update of the binary from a chat call
     assert config["share"] == "disabled"  # no session link on opencode.ai
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1" and env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
+    assert env["OPENCODE_DISABLE_CLAUDE_CODE_SKILLS"] == "1"
     assert env["OPENCODE_CONFIG_DIR"] == "/tmp/cfg"
     assert "OPENCODE_CONFIG_DIR" not in _oc(config_dir=None)._env()  # sandbox: the container has no user config
+
+
+def test_opencode_chat_closes_the_skill_search_paths(monkeypatch, tmp_path):
+    """opencode 2.2.5 always offers its built-in `skill` tool, even with deny-all permissions and policies; the
+    config cannot remove it. Close the filesystem search paths: empty HOME (~/.agents/skills) and empty config
+    directory, while the user's data/state/cache directories stay so the login and sessions keep working."""
+    monkeypatch.setenv("HOME", "/home/user")
+    for var in ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv(var, raising=False)
+    env = _oc(config_dir=str(tmp_path / "cfg"), home_dir=str(tmp_path / "home"))._env()
+    assert env["HOME"] == str(tmp_path / "home") and env["OPENCODE_CONFIG_DIR"] == str(tmp_path / "cfg")
+    assert env["XDG_DATA_HOME"] == "/home/user/.local/share"
+    assert env["XDG_STATE_HOME"] == "/home/user/.local/state"
+    assert env["XDG_CACHE_HOME"] == "/home/user/.cache"
+    monkeypatch.setenv("XDG_DATA_HOME", "/data")
+    assert "XDG_DATA_HOME" not in _oc(home_dir=str(tmp_path / "home"))._env()  # inherited, not overridden
+    monkeypatch.setenv("XDG_DATA_HOME", "")  # XDG spec: empty counts as unset, so fall back to the real HOME
+    assert _oc(home_dir=str(tmp_path / "home"))._env()["XDG_DATA_HOME"] == "/home/user/.local/share"
 
 
 def test_opencode_chat_config_disables_the_title_agent():
@@ -511,9 +530,15 @@ def test_opencode_on_the_host_gets_a_fresh_empty_workdir_and_config_dir(clean_ll
     seen = {}
 
     def fake_run(backend, prompt, workdir, timeout, cancel_event):
-        seen.update(workdir=Path(workdir), config_dir=Path(backend.config_dir), system=Path(backend.system_ref))
+        seen.update(
+            workdir=Path(workdir),
+            config_dir=Path(backend.config_dir),
+            home_dir=Path(backend.home_dir),
+            system=Path(backend.system_ref),
+        )
         seen["work_listing"] = list(Path(workdir).iterdir())
         seen["config_listing"] = list(Path(backend.config_dir).iterdir())
+        seen["home_listing"] = list(Path(backend.home_dir).iterdir())
         seen["system_text"] = seen["system"].read_text()
         seen["prompt"] = prompt
         return {"status": "done", "text": "ok", "tokens": {"input": 1, "output": 1}}
@@ -521,7 +546,7 @@ def test_opencode_on_the_host_gets_a_fresh_empty_workdir_and_config_dir(clean_ll
     monkeypatch.setattr(llm_cli, "_run", fake_run)
     assert llm_cli.complete("opencode", "m", "SYSTEM", "USER", 10) == ("ok", {"input": 1, "output": 1})
 
-    assert seen["work_listing"] == [] and seen["config_listing"] == []
+    assert seen["work_listing"] == [] and seen["config_listing"] == [] and seen["home_listing"] == []
     assert seen["system"].is_absolute() and seen["workdir"] not in seen["system"].parents  # prompt outside the workdir
     assert seen["system_text"] == "SYSTEM" and seen["prompt"] == "USER"
     assert seen["workdir"] != llm_cli._WORKDIR
@@ -533,7 +558,7 @@ def test_opencode_in_the_sandbox_uses_the_throwaway_repository(clean_llm_env, mo
     seen = {}
 
     def fake_run(backend, prompt, workdir, timeout, cancel_event):
-        assert not os.path.isabs(backend.system_ref) and backend.config_dir is None
+        assert not os.path.isabs(backend.system_ref) and backend.config_dir is None and backend.home_dir is None
         seen["system"] = (Path(workdir) / backend.system_ref).read_text()
         seen["toplevel"] = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"], cwd=workdir, check=True, capture_output=True, text=True

@@ -95,6 +95,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Mitigates #373: opencode 2.2.5 always offers its built-in `skill` tool even when fabrikant denies all tools in
+  `OPENCODE_CONFIG_CONTENT`; the config cannot remove it (permissions, policies, tools and `skills` entries were
+  checked). The opencode CLI calls now close the skill search paths: the host call gets an empty `HOME` (keeping
+  the user's XDG data/state/cache directories so the login and sessions keep working) and an empty
+  `OPENCODE_CONFIG_DIR`, the sandbox already has an empty `HOME`, Claude-code skill loading stays off, and project
+  config stays off. The bundled `skill` tool itself remains offered and can still load the skill embedded in the
+  binary, so #373 stays open until opencode provides a switch to remove it.
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no

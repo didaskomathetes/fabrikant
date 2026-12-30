@@ -165,17 +165,26 @@ them exactly the user's tools. A call of an offered tool reaches the MCP server;
 another tool of that server is refused as unknown. A model reply through the real Copilot service is still to be
 verified, and the check does not run in CI yet (#370).
 
-#### opencode in the chat: no tools
+#### opencode in the chat: no tools besides `skill`
 
-`opencode` gets no tools in the chat, for every user (degraded, not refused): the reply says so, and no token is
-minted. opencode 2.2.5 connects MCP servers in the background, and `opencode run` takes the tool list of its first
+`opencode` gets no permission-controlled tools in the chat, for every user (degraded, not refused): the reply says
+so, and no token is minted. opencode 2.2.5 connects MCP servers in the background, and `opencode run` takes the tool list of its first
 model request before the server is connected; the fabrikant tools appear from the second request at the earliest,
 so a chat answer would almost never use them. Checked against opencode 2.2.5 with a stand-in model and MCP server:
 a remote `mcp.servers.fabrikant` entry (`headers` with `{file:…}`, `oauth: false`, `codemode: false`) and the chat
 agent's rules "deny `*`, then allow `fabrikant_<tool>`" do narrow the second request to exactly those tools (plus
-opencode's `skill` tool, which deny-all does not remove either); the first request had none. The chat runs in the
-chat sandbox like the other CLIs, every permission denied; the built-in provider's host `opencode.ai` is on the chat
-allowlist (its model gets the chat's system prompt and summary, as any chat provider does).
+opencode's `skill` tool); the first request had none. opencode 2.2.5 also offers the built-in `skill` tool when
+every permission is denied, and neither a `skill` permission rule, nor `policies` (`skill.use` deny), nor a `tools`
+entry or a `skills` config entry removes it (checked against 2.2.5 with a stand-in model); the `skill` tool only
+loads the skills opencode discovers from its search paths (`<OPENCODE_CONFIG_DIR>/skills`, `~/.agents/skills` and,
+unless `OPENCODE_DISABLE_CLAUDE_CODE` is set, `~/.claude/skills`; project config is off). Fabrikant closes those
+paths: host calls run with an empty `HOME` (the XDG data/state/cache directories stay so the login and sessions
+still work) and an empty `OPENCODE_CONFIG_DIR`; the sandbox's `HOME` is an empty tmpfs and the Claude Code skill
+loader is switched off. What remains is opencode's bundled `skill` tool itself, which can still load the built-in
+skill embedded in the binary; #373 stays open for an opencode switch that removes it. The chat runs in the chat
+sandbox like the other CLIs, every permission denied; the
+built-in provider's host `opencode.ai` is on the chat allowlist (its model gets the chat's system prompt and
+summary, as any chat provider does).
 
 The container does not see the host's CLI login, so set the credential in `fabrikant.env`: `ANTHROPIC_API_KEY` or
 `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, `COPILOT_GITHUB_TOKEN` for `copilot`. The sandbox image must be set up as for
@@ -196,14 +205,16 @@ Each call is `opencode run --standalone --format json --model <provider/model> -
 prompt on stdin. The config comes in `OPENCODE_CONFIG_CONTENT`: an own agent whose system prompt (read from a
 temporary file via `{file:…}`; an empty system prompt becomes a one-line default) replaces opencode's coding
 prompt, and permission rules that deny every action on every resource. opencode has no "no tools" flag, but with
-that rule last it offers the model no tools at all, and Code Mode and subagents are off with them. Should a model
-still emit a tool call, opencode blocks it before execution and returns the denial to the model as the tool's
-output; the run goes on and ends with exit 0. opencode still adds its own system parts: today's date, an `<env>`
-block (working directory, workspace root, platform, opencode's temp directory), a short block naming the model
-and a one-line worktree hint. Project config and `AGENTS.md` discovery, the Claude Code import, the model catalog
-download, updates, sharing and the session title (a second model request) are switched off. On the host every
-call runs in a fresh empty temporary directory with an empty `OPENCODE_CONFIG_DIR`, so neither a project nor your
-global opencode config (global `AGENTS.md`, plugins, MCP servers, custom providers) is loaded. What remains:
+that rule last it drops every permission-controlled tool, and Code Mode and subagents are off with them; only the
+built-in `skill` tool stays offered (#373, see above). Should a model emit a call of a denied tool, opencode
+blocks it before execution and returns the denial to the model as the tool's output; the run goes on and ends
+with exit 0. opencode still adds its own system parts: today's date, an `<env>` block (working directory,
+workspace root, platform, opencode's temp directory), a short block naming the model and a one-line worktree
+hint. Project config and `AGENTS.md` discovery, the Claude Code import, the model catalog download, updates,
+sharing and the session title (a second model request) are switched off. On the host every call runs in a fresh
+empty temporary directory with an empty `OPENCODE_CONFIG_DIR` and an empty `HOME` (the XDG data/state/cache
+directories stay so the login and sessions keep working), so neither a project nor your global opencode config
+(global `AGENTS.md`, plugins, MCP servers, custom providers, skills) is loaded. What remains:
 opencode stores the session (prompt and answer) in its database in its data directory (`~/.local/share/opencode`)
 and uses the login stored there for non-free providers. Errors come from opencode's `error` event (rate limits →
 `transient`; the free-usage limit, `Free usage limit reached`, lasts hours → `environment`); a missing `opencode`
