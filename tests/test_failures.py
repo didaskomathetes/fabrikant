@@ -240,6 +240,15 @@ def test_typed_errors_keep_their_base_types():
             K.TRANSIENT,
         ),
         ("fatal: unable to access '…': OpenSSL SSL_connect: SSL_ERROR_ZERO_RETURN", K.TRANSIENT),
+        (
+            "fatal: unable to access '…': error:0A000126:SSL routines::unexpected eof while reading",
+            K.TRANSIENT,
+        ),
+        (
+            "fatal: unable to access '…': TLS connect error: error:0A000126:SSL routines::unexpected eof while reading",
+            K.TRANSIENT,
+        ),
+        ("fatal: unable to access '…': SSL connection timeout", K.TRANSIENT),
         ("error:0A000410:SSL routines::sslv3 alert handshake failure", K.TRANSIENT),
         # Real: expired/wrong token
         (
@@ -267,6 +276,22 @@ def test_typed_errors_keep_their_base_types():
         ),
         (
             "fatal: unable to access '…': The certificate is not trusted. The certificate issuer is unknown.",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': SSL: certificate subject name 'x' does not match target hostname 'y'",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': certificate subject name 'x' (does not match target hostname 'y')",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': OpenSSL SSL_read: error:0A000418:SSL routines::tlsv1 alert unknown ca",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': OpenSSL SSL_read: error:0A000416:SSL routines::tlsv13 alert certificate required",
             K.ENVIRONMENT,
         ),
         ("fatal: unable to access '…': Could not resolve proxy: proxy.local", K.ENVIRONMENT),

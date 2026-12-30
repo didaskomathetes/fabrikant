@@ -448,8 +448,9 @@ _GIT_ENVIRONMENT = re.compile(
     r"|ssl certificate problem|certificate verify failed|certificate verification|certificate has expired"
     r"|certificate is not yet valid|certificate is not trusted|self-signed certificate"
     r"|unable to get local issuer certificate|unable to verify the first certificate|host ?name mismatch"
-    r"|no alternative certificate subject name matches|could not resolve proxy|proxy connect aborted"
-    r"|without ['\"`]?workflows['\"`]? permission",
+    r"|no alternative certificate subject name matches|certificate subject name .{0,200}?does not match target host"
+    r"|alert (?:unknown ca|bad certificate|certificate (?:required|expired|revoked|unknown))"
+    r"|could not resolve proxy|proxy connect aborted|without ['\"`]?workflows['\"`]? permission",
     re.IGNORECASE,
 )
 
@@ -469,6 +470,7 @@ _GIT_TRANSIENT = re.compile(
     r"|connection reset|operation timed out|early eof|rpc failed|remote end hung up"
     r"|gnutls_handshake\(\) failed|handshake fail(?:ed|ure)|ssl_connect:|openssl ssl_(?:connect|read|write)"
     r"|ssl_error_syscall|ssl_error_zero_return|non-properly terminated|gnutls (?:recv|send) error"
+    r"|unexpected eof while reading|ssl connection time-?out|tls handshake time-?out"
     r"|returned error: (?:429|5\d\d)",
     re.IGNORECASE,
 )
