@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Project overview panel (`GET /api/projects/<name>`): shows spec source/path/hash, repository/branch/root/folder,
+  sandbox image and resources, worktree root, egress profile, `max_parallel`, role backends/models from vars and
+  agent steps, path variables with an exists/missing hint (warning only), and environment variable names
+  (never secrets); runs and decision requests link to it and show a one-line project · repo@branch · folder · spec
+  summary (#642).
 - Helm chart: the bundled PostgreSQL pod has its own `postgresql.nodeSelector`, `postgresql.tolerations` and
   `postgresql.affinity` values (empty by default); the top-level scheduling values still apply to the server and
   dispatcher only (#1149).
