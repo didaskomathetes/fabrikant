@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -102,6 +104,8 @@ def test_builtin_opencode_connection_answers_through_the_cli(agent_runtime, temp
     config_skill = config / "skills/y/SKILL.md"
     config_skill.parent.mkdir(parents=True)
     config_skill.write_text("x", encoding="utf-8")
+    if agent_runtime == "kubernetes":  # the cluster client finds its default kubeconfig through HOME
+        monkeypatch.setenv("KUBECONFIG", os.environ.get("KUBECONFIG") or str(Path.home() / ".kube" / "config"))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("OPENCODE_CONFIG_DIR", str(config))
     builtin = connections.Connection(
