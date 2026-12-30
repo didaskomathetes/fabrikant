@@ -110,7 +110,7 @@ def _step_failed(step: Step) -> bool:
     return step.status in FAILED_STEP_STATUSES or step.failure_kind is not None
 
 
-_EXTRA_NUMBER_RE = re.compile(r"\s+\d+$")
+_EXTRA_NUMBER_RE = re.compile(r" \d+$")
 
 
 def _extra_group_name(name: str) -> str:
@@ -125,18 +125,22 @@ def _usage_tokens(usage: Any) -> int:
 def _base_usage(step: Step) -> tuple[int, float | None, bool]:
     """The base record's own ``(tokens, cost_usd, present)``, excluding its extra records.
 
-    The read model stores the summed usage of the base record and its extra records in
-    ``step.usage`` (see ``runs.store._total_usage``), so subtract the extras before reporting
-    them separately to avoid counting tokens or cost twice."""
+    The read model stores the summed usage in ``step.usage`` (see ``runs.store._total_usage``)
+    and keeps the parsed base record in ``step.own_usage`` so an unknown base cost stays unknown
+    even when an extra record has a known cost. Steps built without ``own_usage`` fall back to
+    subtracting the extras from the summed usage."""
+    extras = [e.usage for e in step.extra_records if e.usage is not None]
+    if step.own_usage is not None:
+        tokens = _usage_tokens(step.own_usage) if extras else step.own_usage.total_tokens
+        return tokens, step.own_usage.cost_usd, True
     if step.usage is None:
         return 0, None, False
-    extras = [e.usage for e in step.extra_records if e.usage is not None]
     if not extras:
-        return _usage_tokens(step.usage), step.usage.cost_usd, True
+        return step.usage.total_tokens, step.usage.cost_usd, True
     extra_tokens = sum(_usage_tokens(u) for u in extras)
     extra_costs = [u.cost_usd for u in extras if u.cost_usd is not None]
     tokens = _usage_tokens(step.usage) - extra_tokens
-    cost = None if step.usage.cost_usd is None else round(step.usage.cost_usd - sum(extra_costs), 6)
+    cost = None if step.usage.cost_usd is None else (round(step.usage.cost_usd - sum(extra_costs), 6) or None)
     if tokens <= 0 and not cost:
         return 0, None, False
     return max(tokens, 0), cost, True

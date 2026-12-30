@@ -11,7 +11,10 @@ file `.fabrikant-session/memory/requests.json`.
 Read the export files in `.fabrikant-session/self-improve/export/`:
 
 - `runs.json` — the last N runs with per-step status, duration, failure kind, tokens and cost,
-  and the longest gap between run events. A step's `extra_records` list its hidden executions
+  and the longest gap between run events. A step's status and failure kind are its final outcome:
+  a gate that failed and passed on a retry shows `pass`. Its duration, tokens and cost are those of
+  the first execution. A `· fix` or `· retry` record on a gate means that the first execution failed.
+  A step's `extra_records` list its hidden executions
   (fix rounds, review rounds, gate retries, fix checks) with the same fields as a step. The step's
   own tokens/cost cover only its base record; each extra record carries its own, so they add up
   without double counting.

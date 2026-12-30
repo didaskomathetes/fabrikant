@@ -461,3 +461,88 @@ def test_base_usage_edge_cases():
     )
     with_cost = Step(name="x", type="shell", status=StepStatus.PASS, usage=priced, extra_records=(priced_extra,))
     assert self_improve._base_usage(with_cost) == (5, 0.5, True)
+    priced_extra = Step(
+        name="x · fix 1", type="agent", status=StepStatus.PASS, usage=Usage(total_tokens=4, cost_usd=0.25)
+    )
+    unknown_base = Step(
+        name="x",
+        type="pr_review",
+        status=StepStatus.PASS,
+        usage=Usage(total_tokens=19, cost_usd=0.25),
+        extra_records=(priced_extra,),
+    )
+    assert self_improve._base_usage(unknown_base) == (15, None, True)
+
+
+def test_unknown_base_cost_stays_none_with_priced_extra(tmp_path):
+    _seed(
+        "p",
+        "r-unknown-cost",
+        steps=[
+            {
+                "name": "review",
+                "type": "pr_review",
+                "status": "fail",
+                "failure_kind": "outcome",
+                "duration_s": 95,
+                "usage": {"model": "opencode", "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                "extra_records": [
+                    {
+                        "name": "review · fix 1",
+                        "type": "agent",
+                        "status": "pass",
+                        "duration_s": 100,
+                        "usage": {
+                            "model": "claude",
+                            "prompt_tokens": 2,
+                            "completion_tokens": 3,
+                            "total_tokens": 5,
+                            "cost_usd": 0.25,
+                        },
+                    }
+                ],
+            }
+        ],
+    )
+    out = tmp_path / "export"
+    self_improve.export_project("p", out, data_dir=tmp_path / "data", private_dir=tmp_path / "private")
+    runs = json.loads((out / self_improve.EXPORT_RUNS).read_text())["runs"]
+    review = runs[0]["steps"][0]
+    assert review["tokens"] == 15 and review["cost_usd"] is None
+    assert review["extra_records"][0]["tokens"] == 5
+    assert review["extra_records"][0]["cost_usd"] == 0.25
+    checked = self_improve.STORE.get("r-unknown-cost", "p").steps[0]
+    assert checked.own_usage is not None and checked.own_usage.cost_usd is None
+    aggs = json.loads((out / self_improve.EXPORT_AGGREGATES).read_text())
+    assert aggs["steps"]["review"]["cost_usd"] == 0.0
+    assert aggs["steps"]["review · fix"]["cost_usd"] == 0.25
+    assert aggs["models"]["claude"]["cost_usd"] == 0.25
+
+
+def test_step_without_extra_records_keeps_raw_total_tokens(tmp_path):
+    _seed(
+        "p",
+        "r-llm-total",
+        steps=[
+            {
+                "name": "llm",
+                "type": "llm",
+                "status": "pass",
+                "duration_s": 1,
+                "usage": {
+                    "model": "m",
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 0,
+                    "cost_usd": 0.1,
+                },
+            }
+        ],
+    )
+    out = tmp_path / "export"
+    self_improve.export_project("p", out, data_dir=tmp_path / "data", private_dir=tmp_path / "private")
+    runs = json.loads((out / self_improve.EXPORT_RUNS).read_text())["runs"]
+    assert runs[0]["steps"][0]["tokens"] == 0
+    aggs = json.loads((out / self_improve.EXPORT_AGGREGATES).read_text())
+    assert aggs["steps"]["llm"]["tokens"] == 0
+    assert aggs["models"]["m"]["tokens"] == 0

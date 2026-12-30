@@ -241,6 +241,8 @@ def test_step_extra_records_usage_sums_base_and_extras_once():
             ]
         )
     )
+    own = run.steps[0].own_usage
+    assert own is not None and own.cost_usd == pytest.approx(0.1) and own.total_tokens == 15
     u = run.steps[0].usage
     assert u is not None
     assert (u.model, u.provider, u.billing) == ("m", "b", "api")
@@ -248,6 +250,7 @@ def test_step_extra_records_usage_sums_base_and_extras_once():
     assert u.cost_usd == pytest.approx(0.6)
     assert (u.cache_read_tokens, u.cache_write_tokens) == (2, 4)
     # Without an own usage, the single extra usage is still exposed; unknown cost stays None.
+    assert run.steps[1].own_usage is None
     only = run.steps[1].usage
     assert only is not None and (only.prompt_tokens, only.completion_tokens) == (2, 3)
     assert only.cost_usd is None and only.billing == "subscription"
