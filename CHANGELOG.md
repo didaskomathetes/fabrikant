@@ -94,6 +94,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
+  uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
   longer ends in a rejected non-fast-forward push: the branch merges the remote work branch without rewriting its
   commits, keeps the checkpoint's unpushed work and, when the checkpoint had uncommitted changes, turns its snapshot
