@@ -90,6 +90,13 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Self-improve exports now include a step's extra records (fix/review rounds, gate retries and fix checks) in
+  `runs.json` (`extra_records`) and in the step/model aggregates, grouped without round numbers (e.g.
+  `review · check`); base and extra tokens/cost are counted once (#1200).
+- Engine internals: step execution types its run bundle as `_Run`, gate/step outcomes are enums, and the
+  step/setup traceback limits are named constants; a setup error keeps naming its failing function in the
+  run log (no behaviour change).
+
 - Approving an irreversible merge in the inbox UI, with `fabrikant approve` or with `fabrikant requests approve` now
   asks for explicit confirmation naming the merge action and head commit; the confirmation is skipped by `--yes`
   (`-y`) and when stdin is not a terminal, so scripts keep working. In the inbox, reject comes before approve and no
@@ -110,6 +117,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A start variable named `root` no longer replaces the project root: the engine keeps the spec's root for fresh runs and resumes and logs that the variable was ignored (#1134).
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
