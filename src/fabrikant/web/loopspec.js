@@ -278,10 +278,6 @@ function locationSummaryHtml(project) {
   return `<div class="projectsummary" data-project-summary="${esc(project)}">${ov ? projectSummaryHtml(ov) : esc(t("overview.loading"))}</div>`;
 }
 
-function overviewKv(label, value) {
-  return apprRow(t(label), value);
-}
-
 function overviewLink(url, text) {
   return url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>` : esc(text || "—");
 }
@@ -295,22 +291,22 @@ function projectOverviewHtml(ov) {
     sb.cpu_request ? `req ${sb.cpu_request} cpu` : "", sb.memory_request ? `req ${sb.memory_request} mem` : ""]
     .filter(Boolean).join(" · ");
   const identity = [
-    overviewKv("overview.specSource", `${esc(spec.kind || "file")} · <span class="mono">${esc(spec.path || "—")}</span>`),
-    overviewKv("overview.specHash", `<span class="mono" title="${esc(spec.hash || "")}">${esc(String(spec.hash || "").slice(0, 12) || "—")}</span>`),
-    overviewKv("overview.repo", overviewLink(id.repo_url, id.repo)),
-    overviewKv("overview.branch", esc(id.branch || "-")),
-    overviewKv("overview.root", `<span class="mono">${esc(id.root || "—")}</span>`),
-    overviewKv("overview.folder", `<span class="mono">${esc(id.folder ? `${id.folder}/` : "./")}</span>`),
+    apprRow(t("overview.specSource"), `${esc(spec.kind || "file")} · <span class="mono">${esc(spec.path || "—")}</span>`),
+    apprRow(t("overview.specHash"), `<span class="mono" title="${esc(spec.hash || "")}">${esc(String(spec.hash || "").slice(0, 12) || "—")}</span>`),
+    apprRow(t("overview.repo"), overviewLink(id.repo_url, id.repo)),
+    apprRow(t("overview.branch"), esc(id.branch || "-")),
+    apprRow(t("overview.root"), `<span class="mono">${esc(id.root || "—")}</span>`),
+    apprRow(t("overview.folder"), `<span class="mono">${esc(id.folder ? `${id.folder}/` : "./")}</span>`),
   ].join("");
   const execution = [
-    overviewKv("overview.sandboxImage", `<span class="mono">${esc(sb.image || "—")}</span>`),
-    overviewKv("overview.sandboxResources", esc(resources || "—")),
-    overviewKv("overview.worktrees", `<span class="mono">${esc(ex.worktrees_dir || "—")}</span>`),
-    overviewKv("overview.egress", esc(ex.egress || "—")),
-    overviewKv("overview.maxParallel", esc(ex.max_parallel == null ? "—" : ex.max_parallel)),
+    apprRow(t("overview.sandboxImage"), `<span class="mono">${esc(sb.image || "—")}</span>`),
+    apprRow(t("overview.sandboxResources"), esc(resources || "—")),
+    apprRow(t("overview.worktrees"), `<span class="mono">${esc(ex.worktrees_dir || "—")}</span>`),
+    apprRow(t("overview.egress"), esc(ex.egress || "—")),
+    apprRow(t("overview.maxParallel"), esc(ex.max_parallel == null ? "—" : ex.max_parallel)),
   ].join("");
   const roles = (ov.roles || []).length
-    ? (ov.roles || []).map((r) => overviewKv(`overview.role.${r.role}`, `${esc(r.role)}: ${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}`)).join("")
+    ? (ov.roles || []).map((r) => apprRow(r.role, `${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}`)).join("")
     : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
   const pathVars = (ov.path_vars || []).length
     ? (ov.path_vars || []).map((p) => `<div class="appr-row"><span class="appr-k">${esc(p.name)}</span>
