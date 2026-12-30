@@ -312,9 +312,125 @@ function formatRunChain(rec) {
   return `<div class="runchain">${rows.join("")}</div>`;
 }
 
+// ---- Project overview (issue #642): identity, execution, roles and path vars ----
+const OVERVIEW_REFRESH_MS = 60000;
+const overviewCache = {};
+const overviewLoadedAt = {};
+const overviewPending = {};
+const overviewError = {};
+// The user's choice per kind of view. Graph and flow need the height: there the card starts collapsed.
+const overviewOpen = { list: true, canvas: false };
+
+const overviewView = (project) => (state.graphOpen === project || state.flowOpen === project ? "canvas" : "list");
+
+function ensureProjectOverview(project) {
+  if (!project || overviewPending[project]) return;
+  if (overviewCache[project] && Date.now() - overviewLoadedAt[project] < OVERVIEW_REFRESH_MS) return;
+  overviewPending[project] = api(`/api/projects/${encodeURIComponent(project)}`)
+    .then((ov) => {
+      overviewCache[project] = ov;
+      overviewLoadedAt[project] = Date.now();
+      delete overviewError[project];
+    })
+    .catch((e) => { overviewError[project] = e.message; })
+    .then(() => {
+      delete overviewPending[project];
+      refreshOverviewDisplays(project);
+    });
+}
+
+// After a spec change: keep showing the old data until the next ensureProjectOverview has the new one.
+function invalidateProjectOverview(project) {
+  overviewLoadedAt[project] = 0;
+}
+
+// The data, or why there is none (yet).
+function overviewOr(project, html) {
+  if (overviewCache[project]) return html(overviewCache[project]);
+  if (overviewError[project]) return esc(t("overview.failed", { error: overviewError[project] }));
+  return esc(t("overview.loading"));
+}
+
+// Updates the overview in place. It must not render the views around it: those call ensureProjectOverview, so a
+// failed request would start the next one at once.
+function refreshOverviewDisplays(project) {
+  document.querySelectorAll("[data-project-summary]").forEach((el) => {
+    if (el.dataset.projectSummary === project) el.innerHTML = overviewOr(project, projectSummaryHtml);
+  });
+  const box = $("#project-overview");
+  if (box && box.dataset.project === project) box.innerHTML = overviewOr(project, projectOverviewHtml);
+}
+
+function projectSummaryHtml(ov) {
+  const id = ov.identity || {};
+  const spec = id.spec || {};
+  const repo = id.repo
+    ? (id.repo_url ? `<a href="${esc(id.repo_url)}" target="_blank" rel="noopener">${esc(id.repo)}</a>` : esc(id.repo))
+    : "—";
+  const folder = id.folder ? `${id.folder}/` : "./";
+  const specName = String(spec.path || "").split("/").pop();
+  const specLink = `<span title="${esc(spec.path || "")}">${esc(specName)}</span>`;
+  return `<a href="#/" data-act="open-project" data-name="${esc(ov.project)}">${esc(ov.project)}</a>
+    · ${repo}@${esc(id.branch || "-")} · <span title="${esc(t("overview.folderTitle"))}">${esc(folder)}</span> · ${specLink}`;
+}
+
+function locationSummaryHtml(project) {
+  return `<div class="projectsummary" data-project-summary="${esc(project)}">${overviewOr(project, projectSummaryHtml)}</div>`;
+}
+
+function overviewLink(url, text) {
+  return url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>` : esc(text || "—");
+}
+
+function projectOverviewHtml(ov) {
+  const id = ov.identity || {};
+  const spec = id.spec || {};
+  const ex = ov.execution || {};
+  const sb = ex.sandbox || {};
+  const resources = [["cpus", sb.cpus], ["memory", sb.memory], ["cpuRequest", sb.cpu_request],
+    ["memoryRequest", sb.memory_request]]
+    .filter(([, n]) => n).map(([key, n]) => t(`overview.resource.${key}`, { n })).join(" · ");
+  const identity = [
+    apprRow(t("overview.specSource"), `${esc(spec.kind || "file")} · <span class="mono">${esc(spec.path || "—")}</span>`),
+    apprRow(t("overview.specHash"), `<span class="mono" title="${esc(spec.hash || "")}">${esc(String(spec.hash || "").slice(0, 12) || "—")}</span>`),
+    apprRow(t("overview.repo"), overviewLink(id.repo_url, id.repo)),
+    apprRow(t("overview.branch"), esc(id.branch || "-")),
+    apprRow(t("overview.root"), `<span class="mono">${esc(id.root || "—")}</span>`),
+    apprRow(t("overview.folder"), `<span class="mono">${esc(id.folder ? `${id.folder}/` : "./")}</span>`),
+  ].join("");
+  const execution = [
+    apprRow(t("overview.sandboxImage"), `<span class="mono">${esc(sb.image || "—")}</span>`),
+    apprRow(t("overview.sandboxResources"), esc(resources || "—")),
+    apprRow(t("overview.worktrees"), `<span class="mono">${esc(ex.worktrees_dir || "—")}</span>`),
+    apprRow(t("overview.egress"), esc(ex.egress || "—")),
+    apprRow(t("overview.maxParallel"), esc(ex.max_parallel == null ? "—" : ex.max_parallel)),
+  ].join("");
+  const roles = (ov.roles || []).length
+    ? (ov.roles || []).map((r) => apprRow(r.role, `${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}${r.connection_ok ? "" : ` <span class="badge warn">${esc(t("overview.badConnection"))}</span>`}`)).join("")
+    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
+  const pathVars = (ov.path_vars || []).length
+    ? (ov.path_vars || []).map((p) => `<div class="appr-row"><span class="appr-k">${esc(p.name)}</span>
+        <span class="appr-v"><span class="mono">${esc(p.value)}</span> ${p.exists
+          ? `<span class="badge pass">${esc(t("overview.exists"))}</span>`
+          : `<span class="badge warn">${esc(t("overview.missing"))}</span>`}</span></div>`).join("")
+    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
+  const envNames = (ov.env_names || []).length
+    ? `<div class="appr-row"><span class="appr-k">${esc(t("overview.envNames"))}</span><span class="appr-v">${esc((ov.env_names || []).join(", "))}</span></div>`
+    : "";
+  const view = overviewView(ov.project);
+  return `<details${overviewOpen[view] ? " open" : ""} class="overviewcard"><summary data-act="toggle-overview" data-view="${view}">${esc(t("overview.title"))}</summary>
+    <div class="overviewgrid">
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.identity"))}</div>${identity}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.execution"))}</div>${execution}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.roles"))}</div>${roles}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.pathVars"))}</div>${pathVars}${envNames}</div>
+    </div></details>`;
+}
+
 function formatRun(rec) {
   if (!rec) return t("run.noRecord");
   let out = `<div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)}${kindBadge(rec)}${verdictBadge(rec)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}</div>`;
+  out += locationSummaryHtml(rec.project || "");
   // Retry chain (ADR 0036, decision 6): "attempt n/max, next at …".
   if (rec.retry) {
     const st = rec.retry.state;
@@ -374,6 +490,7 @@ function timeoutReasonBadge(s) {
 function setRunRecord(rec) {
   const isNew = !runPanelRec || runPanelRec.id !== rec.id;
   runPanelRec = rec;
+  ensureProjectOverview(rec.project || "");
   setRunStatus(rec.status);
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).

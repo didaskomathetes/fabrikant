@@ -329,6 +329,7 @@ function runDecisionHtml(rec) {
   const waits = pending && waitsOn
     ? `<div class="appr-inbox"><a href="${esc(inboxHash({ project: rec.project, id: waitsOn }))}">${esc(t("run.decideInInbox"))} →</a></div>` : "";
   return `<h2>${esc(inboxKindLabel(INBOX_RUN_GATE))} · ${esc(rec.project)} / ${esc(rec.loop)}</h2>
+    ${locationSummaryHtml(rec.project || "")}
     <div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(runStatusKey(rec)), runStatusKey(rec))} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}${step}</div>
     ${pending ? "" : `<div class="proposal-warn">${esc(t("inbox.decided"))}</div>`}
     ${isQueuedResume(rec) ? queuedResumeHtml(rec) : ""}
@@ -377,6 +378,7 @@ function requestDecisionHtml(d) {
       <span class="inboxdim">${esc(t("run.decidedStillWaiting"))}</span>
       <button class="run" data-act="run-resume" data-decision="${esc(d.run_id)}" data-run="${esc(d.run_id)}" data-project="${esc(d.project || "")}">${esc(t("run.resume"))}</button></div>` : "";
   return `<h2>${esc(inboxKindLabel(d.kind))} · ${esc(d.project || t("inbox.global"))}</h2>
+    ${d.project ? locationSummaryHtml(d.project) : ""}
     <div class="runmeta">${esc(d.id)} · ${badge(requestStatusLabel(d), d.status)} · ${esc(d.summary || "")}</div>${resume}
     ${d.stale_reason ? `<div class="proposal-warn">${esc(t("inbox.staleReason", { reason: d.stale_reason }))}</div>` : ""}
     ${pending && d.response_refused ? `<div class="proposal-warn drelsewhere">${esc(d.response_refused)}</div>` : ""}
@@ -593,6 +595,7 @@ function renderInboxDetail() {
   else if (!d) body = `<div class="histempty">${esc(t("inbox.loading"))}</div>`;
   else if (isRequestId(r.id)) body = requestDecisionHtml(d);
   else body = runDecisionHtml(d);
+  if (d && d.project) ensureProjectOverview(d.project);
   const note = $("#dr-note")?.value || ""; // keep a note (and an answer) being typed across re-renders
   const answer = $("#dr-answer")?.value || "";
   $("#inbox").innerHTML = `<div class="inboxdetail"><a class="inboxback" href="${esc(inbox.listHash)}">← ${esc(t("inbox.back"))}</a>${body}</div>`;
