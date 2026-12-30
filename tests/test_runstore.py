@@ -537,6 +537,22 @@ def test_reap_running_run_sets_error(store):
     assert on_disk["status"] == "error" and on_disk["failure_kind"] == "interrupted" and on_disk["finished"]
 
 
+def test_reap_ends_the_step_the_dead_worker_left_running(store):
+    """The live progress stores running steps: a reaped run must not show one as running forever."""
+    running = {"name": "b", "type": "shell", "status": "running"}
+    fix = {"name": "c · fix 1", "type": "agent", "status": "running", "duration_s": 0.0}
+    steps = [
+        {"name": "a", "type": "shell", "status": "pass"},
+        {**running, "extra_records": [{**fix, "name": "b · fix 1", "status": "pass"}, fix]},
+    ]
+    store.create("p", "r1", _rec(id="r1", status="running", steps=steps))
+    store.reap("p", "r1", error="stale")
+    first, second = _stored(store)["steps"]
+    assert (first["status"], first.get("failure_kind")) == ("pass", None)
+    assert (second["status"], second["failure_kind"]) == ("error", "interrupted")
+    assert [extra["status"] for extra in second["extra_records"]] == ["pass", "error"]
+
+
 def test_reap_preserves_concurrent_checkpoint(store):
     """Reap is read-modify-write: an intervening engine checkpoint is not lost."""
     steps = [{"name": "a", "type": "shell", "status": "pass"}]
@@ -607,6 +623,23 @@ def test_book_canceled_ends_run(store):
     assert on_disk["cancel_requested_by"] == "ann"  # Audit bleibt
     assert "failure_kind" not in on_disk  # kein Fehler, kein Alert
     assert rec["status"] == "canceled"
+
+
+def test_book_canceled_ends_the_steps_a_dead_worker_left_running(store):
+    done = {"name": "c · check 1", "type": "shell", "status": "fail", "duration_s": 1.0}
+    fix = {"name": "c · fix 1", "type": "agent", "status": "running", "duration_s": 0.0}
+    steps = [
+        {"name": "a", "type": "shell", "status": "fail", "failure_kind": "outcome"},
+        {"name": "b", "type": "shell", "status": "running"},
+        {"name": "c", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": [done, fix]},
+    ]
+    store.create("p", "r1", _rec(id="r1", status="running", steps=steps))
+    store.book_canceled("p", "r1")
+    first, second, third = _stored(store)["steps"]
+    assert (first["status"], first["failure_kind"]) == ("fail", "outcome")  # ended before the cancel
+    assert (second["status"], second.get("failure_kind")) == ("canceled", None)
+    assert (third["status"], third.get("failure_kind")) == ("canceled", None)
+    assert [extra["name"] for extra in third["extra_records"]] == ["c · check 1"]
 
 
 def test_book_canceled_from_queued_and_needs_approval(store):

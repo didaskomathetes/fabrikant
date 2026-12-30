@@ -109,6 +109,21 @@ class ProjectEndpointsMixin(HandlerBase):
         memories = flowmap.attach_memories(memory_store().active(name), loops, repo)
         self._json({**fmap.to_dict(), "memories": memories.to_dict()})
 
+    def _get_model_stats(self, name: str) -> None:
+        """GET /api/projects/<name>/model-stats[?loop=&since=]: run outcome stats per loop and builder model."""
+        from .. import model_stats
+
+        try:
+            report = model_stats.model_stats_report(
+                name,
+                loop=self._query_param("loop") or None,
+                since=self._query_param("since") or "",
+            )
+        except ValueError as e:
+            self._json({"error": str(e)}, 400)
+            return
+        self._json(report)
+
     def _get_branches(self, name: str) -> None:
         """GET /api/projects/<name>/branches"""
         spec = load_projects().get(name)

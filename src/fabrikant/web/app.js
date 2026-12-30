@@ -1,6 +1,6 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
-let state = { projects: [], selected: null, runTimer: null, openLoop: null, graphOpen: null, flowOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
+let state = { projects: [], selected: null, runTimer: null, runPollGen: 0, openLoop: null, graphOpen: null, flowOpen: null, openShelved: null, schedOpen: false, schedTimer: null };
 // Cross-file shared globals: declared + initialised here (loaded early), assigned from the
 // split files below. They use `var` on purpose — Sonar javascript:S2703 requires a declaration
 // in every assigning file, and those files re-declare them with a bare `var` (which never
@@ -106,7 +106,7 @@ function i18nApply() {
     const st = $("#runstatus").dataset.status;
     setRunStatus(st);
     renderRunActions(st);
-    if (runTab === "overview") $("#runlog").innerHTML = formatRun(runPanelRec);
+    if (runTab === "overview") updateRunOverview();
   }
 }
 
