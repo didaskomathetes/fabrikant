@@ -97,8 +97,8 @@ def test_render_prometheus_skips_undefined_values():
     assert 'fabrikant_kpi_cycle_time_avg_seconds{project="p",loop="a\\"b"} 5.0' in text
     assert 'fabrikant_kpi_defects_caught{project="p",loop="a\\"b"} 0' in text
     assert "fabrikant_kpi_judge_veto_rate{" not in text  # no review → no sample
-    # KPI gauges + profiling families (step/round histograms, rounds, agent sessions/attempts/tokens).
-    assert kpis.render_prometheus([]).count("# HELP") == len(kpis._PROM_GAUGES) + 9
+    # KPI gauges + profiling families (step/round histograms, rounds, agent sessions/attempts/tokens, model stats).
+    assert kpis.render_prometheus([]).count("# HELP") == len(kpis._PROM_GAUGES) + 31
 
 
 def test_counter_render_unchanged_by_shared_helper():
