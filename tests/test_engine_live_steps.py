@@ -59,7 +59,7 @@ def test_persist_steps_swallows_store_errors(monkeypatch):
         raise RunStoreError("store down")
 
     monkeypatch.setattr(engine, "STORE", SimpleNamespace(update_fields=fail))
-    rn = SimpleNamespace(project="p", run_id="r", record={"steps": [{"name": "s", "status": "running"}]})
+    rn: Any = SimpleNamespace(project="p", run_id="r", record={"steps": [{"name": "s", "status": "running"}]})
     engine_step._persist_steps(rn)
     assert calls == [("p", "r", {"steps": [{"name": "s", "status": "running"}]})]
 
@@ -72,7 +72,7 @@ class _FakeLog:
         self.events.append((kind, fields))
 
 
-def _fake_run(record):
+def _fake_run(record) -> Any:
     return SimpleNamespace(
         project="p",
         run_id="r",
@@ -141,7 +141,7 @@ def test_a_reused_gate_approval_logs_the_records_of_the_first_dispatch_once(monk
     monkeypatch.setattr(engine, "_dispatch_step", dispatch)
     res, extras = engine_step._dispatch_and_collect(rn, {}, step_record)
     waiting, res, extras, _dur = engine_step._maybe_wait_for_approval(
-        rn, {}, {}, step_record, "review", res, extras, 1, None, 0.0, 0.0
+        rn, {}, step_record, "review", res, extras, 1, None, 0.0, 0.0
     )
     engine_step._log_extra_records(rn, extras)
     assert waiting is None and res["ok"] is True
@@ -155,7 +155,7 @@ def test_log_extra_records_routes_through_live_publisher_when_present(monkeypatc
     logged = []
     monkeypatch.setattr(engine, "_log_extra_record", lambda _rn, extra: logged.append(extra))
     extra = ExtraRecord(name="review · fix 1", type="agent", status="pass", duration_s=1.0, kind=RecordKind.FIX)
-    rn = SimpleNamespace(ctx={LIVE_EXTRAS_CTX: live})
+    rn: Any = SimpleNamespace(ctx={LIVE_EXTRAS_CTX: live})
     engine_step._log_extra_records(rn, [extra])
     assert live.logged == [extra] and logged == []
     rn.ctx = {}
