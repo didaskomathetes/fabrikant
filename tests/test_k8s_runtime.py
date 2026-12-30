@@ -176,7 +176,23 @@ def test_request_round_trips_and_names_are_dns_safe():
 def test_quantity_and_ids():
     assert [
         manifests.quantity(v)
-        for v in ("4g", "512m", "2048k", "4Gi", "100", "500M", "2G", "2GB", "500MB", "4KB", "4K", "4k")
+        for v in (
+            "4g",
+            "512m",
+            "2048k",
+            "4Gi",
+            "100",
+            "500M",
+            "2G",
+            "2GB",
+            "500MB",
+            "4KB",
+            "4K",
+            "4k",
+            "1.5g",
+            "1 GiB",
+            "1024b",
+        )
     ] == [
         "4Gi",
         "512Mi",
@@ -190,6 +206,9 @@ def test_quantity_and_ids():
         "4Ki",
         "4k",  # bare K is lowered: Kubernetes has no uppercase-K decimal SI
         "4Ki",  # lowercase bare k stays the Docker form
+        "1.5Gi",
+        "1Gi",
+        "1024",
     ]
     assert manifests._ids("") == (10001, 10001)
     assert manifests._ids("1000:2000") == (1000, 2000)
@@ -263,6 +282,30 @@ def test_spec_requests_reach_the_pod_through_the_client_request(monkeypatch, tmp
     assert resources({"cpu_request": "1500m", "memory_request": "3g"}) == {
         "requests": {"cpu": "1500m", "memory": "3Gi"},
         "limits": {"cpu": "2", "memory": "4Gi"},
+    }
+
+
+def test_exchange_start_sends_override_image_and_limits_to_the_pod_request(monkeypatch, tmp_path):
+    from fabrikant.execution import exchange
+    from fabrikant.execution.port import ExecutionRequest
+
+    for key, value in _BASE_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "registry.local/godot@sha256:abc")
+    ex = sandbox.Exchange(tmpdir=tmp_path, base="b", ref="refs/x", session_id="s")
+    monkeypatch.setattr(sandbox, "prepare_exchange", lambda *a, **k: ex)
+    spec = {"sandbox": {"image": "godot", "memory": "8g", "cpus": "500m"}}
+    with spec_context(spec):
+        execution = exchange.start(
+            runtime.KubernetesRuntime(settings=SETTINGS),
+            ExecutionRequest(session_id="s", cmd=("agent",), workdir=str(tmp_path)),
+        )
+    req = PodRequest.from_json(execution.argv[-1])
+    assert (req.image, req.memory, req.cpus) == ("registry.local/godot@sha256:abc", "8g", "500m")
+    resources = manifests.execution_pod(SETTINGS, req)["spec"]["containers"][0]["resources"]
+    assert resources == {
+        "requests": {"cpu": "100m", "memory": "128Mi"},
+        "limits": {"cpu": "500m", "memory": "8Gi"},
     }
 
 

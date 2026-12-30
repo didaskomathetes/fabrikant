@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
+  is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`
+  tmpfs logs a warning. `cpus: "500m"` now works on Docker too. The `fabrikant-steps` chart has an optional
+  `LimitRange` (`limitRange.enabled`, off by default) that caps the resources of every container (#414).
 - Project overview panel (`GET /api/projects/<name>`): shows spec source/path/hash, repository/branch/root/folder,
   sandbox image and resources, worktree root, egress profile, `max_parallel`, role backends/models from vars and
   agent steps, path variables with an exists/missing hint (warning only), and environment variable names
@@ -609,9 +613,7 @@ No env variable, API route, CLI command or flag, or Helm value was removed or re
   overrides the global `FABRIKANT_SANDBOX_*` deployment defaults for that project's sandboxed steps. `image` names an
   operator-configured image (#163): the deployment maps names to references (`FABRIKANT_SANDBOX_IMAGE_<NAME>`, ideally
   digest-pinned), never the other way round — a spec can come from a target repository (ADR 0047), so the image choice
-  stays with the operator. E.g. pinning a heavier Godot+MCP execution image (engine, MCP server, software rendering)
-  for a game project while every other project stays on the lightweight sandbox image, with the extra cores and memory
-  software rendering needs. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
+  stays with the operator. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
 
 - Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
   decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,

@@ -177,6 +177,8 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `memoryGateway.resources.requests` | object |  | type `"object"` | — |
 | `memoryGateway.resources.limits` | object |  | type `"object"` | — |
 | `executor` | object |  | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace. |
+| `limitRange` | object |  | type `"object"` | Optional LimitRange for containers in this namespace (#414): caps execution pods at the given maximum so per-project sandbox overrides cannot exceed the deployment ceiling. Off by default. |
+| `limitRange.max` | object |  | type `"object"` | Maximum per container; adjust to the deployment's sandbox limits. |
 | `metrics` | object |  | — | Optional CPU/memory usage samples of step pods (issue #681): adds a Role/RoleBinding in this namespace allowing the executor service accounts get/list on pods.metrics.k8s.io. Off by default: existing setups and runs behave exactly as before. The server samples only when FABRIKANT_K8S_POD_METRICS=true as well. |
 | `installation` | string | `"default"` | — | FABRIKANT_K8S_INSTALLATION of the server: the label that tells its pods apart. |
 | `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | — | The fabrikant image: renders the proxy's filter rules (fabrikant.egress) and runs `helm test`. Pin it by digest. |
@@ -226,6 +228,9 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `memoryGateway.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the gateway pod (ephemeral-storage: the /tmp emptyDir and logs). |
 | `memoryGateway.resources.limits.ephemeral-storage` | string | `"64Mi"` | — | Requests and limits of the gateway pod (ephemeral-storage: the /tmp emptyDir and logs). |
 | `executor.serviceAccounts` | list | `[]` | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace. |
+| `limitRange.enabled` | boolean | `false` | type `"boolean"` | Optional LimitRange for containers in this namespace (#414): caps execution pods at the given maximum so per-project sandbox overrides cannot exceed the deployment ceiling. Off by default. |
+| `limitRange.max.cpu` | string | `"4"` | — | Maximum per container; adjust to the deployment's sandbox limits. |
+| `limitRange.max.memory` | string | `"8Gi"` | — | Maximum per container; adjust to the deployment's sandbox limits. |
 | `metrics.enabled` | boolean | `false` | type `"boolean"` | Optional CPU/memory usage samples of step pods (issue #681): adds a Role/RoleBinding in this namespace allowing the executor service accounts get/list on pods.metrics.k8s.io. Off by default: existing setups and runs behave exactly as before. The server samples only when FABRIKANT_K8S_POD_METRICS=true as well. |
 
 <!-- [[[end]]] -->
