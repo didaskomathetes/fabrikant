@@ -9,41 +9,87 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .. import config, sandbox, spec_sources
-from ..connections import AGENT_STEP_TYPES, ConnectionKind, list_connections
+from ..connections import AGENT_STEP_TYPES, ConnectionKind, InvalidConnection, resolve_connection, resolve_step
+from ..hosting import HostingConfigError, get_provider
+from ..hosting.base import repo_host
 from ..specs import snapshot, spec_hash
-from ..specs.expand import resolve_vars
+from ..specs.expand import placeholders, resolve_vars
 
 _ROLE_SUFFIXES = ("_backend", "_model", "_connection")
 _PATH_PREFIXES = ("/", "~/", "./", "../", "$HOME", "${HOME}")
 _PATH_NAME_SUFFIXES = ("_dir", "_path", "_file", "_root")
 _NON_PATH_NAME_SUFFIXES = ("_model", "_backend")
 _SECRET_NAME_WORDS = ("secret", "token", "password", "passwd", "key")
-_REPO_SLUG_RE = re.compile(r"[\w.-]+/[\w.-]+")
 _HOME_VAR_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")
 
 
+@dataclass(frozen=True)
+class Role:
+    """Who works in a role: a ``<role>_backend``/``_model``/``_connection`` variable or an agent step."""
+
+    role: str
+    backend: str = ""
+    model: str = ""
+    connection: str = ""
+    connection_ok: bool = True  # False: the run would refuse the connection (unknown, or of another backend)
+
+    def covers(self, other: Role) -> bool:
+        """Whether ``other`` runs on the same backend, model and connection (one this role leaves open fits any)."""
+        same = (self.backend, self.model) == (other.backend, other.model)
+        return same and other.connection_ok and self.connection in ("", other.connection)
+
+
+def _steps(spec: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """``(loop name, step)`` for every step of the (expanded) spec."""
+    loops = spec.get("loops")
+    for lname, ldef in (loops if isinstance(loops, dict) else {}).items():
+        steps = ldef.get("steps") if isinstance(ldef, dict) else None
+        for step in steps or []:
+            if isinstance(step, dict):
+                yield str(lname), step
+
+
 def _repo_ref(spec: dict[str, Any], vars_: dict[str, Any]) -> str:
-    """Repository slug/URL (`github:` first, then the `repo` variable), without credentials in the URL."""
-    raw = str(spec.get("github") or vars_.get("repo") or "").strip()
-    scheme, sep, rest = raw.partition("://")
-    if not sep:
-        return raw
-    # User info, query and fragment can all carry a token.
-    authority, slash, path = re.split(r"[?#]", rest, maxsplit=1)[0].partition("/")
-    return f"{scheme}://{authority.rpartition('@')[2]}{slash}{path}"
+    """The project's repository: ``github:``, then the ``repo`` variable, then the first step that names one
+    (``with: repo:`` of a template)."""
+    in_steps = (step.get("repo") for _, step in _steps(spec))
+    for value in (spec.get("github"), vars_.get("repo"), *in_steps):
+        if isinstance(value, str) and value.strip() and not placeholders(value):
+            return value.strip()
+    return ""
 
 
-def _repo_url(ref: str) -> str:
-    """Browsable URL for a repository reference ("" when there is none); bare ``owner/name`` targets github.com.
-
-    Only http(s) becomes a link: the value comes from the spec, and the page renders it as ``href``."""
-    if ref.lower().startswith(("https://", "http://")):
+def _shown_repo(ref: str) -> str:
+    """``ref`` as the page may show it: a URL without user info, query and fragment, "" when a password makes its
+    host unreadable."""
+    if "://" not in ref:
         return ref
-    return f"https://github.com/{ref}" if _REPO_SLUG_RE.fullmatch(ref) else ""
+    try:
+        host, parts = repo_host(ref), urlsplit(ref)
+    except ValueError:  # includes HostingConfigError
+        return ""
+    if "@" in f"{parts.path}{parts.query}{parts.fragment}":  # a `/`, `?` or `#` in the password cut the host off
+        return ""
+    return f"{parts.scheme}://{host or ''}{parts.path}"
+
+
+def _repo_url(ref: str, spec: dict[str, Any]) -> str:
+    """The repository's page on the project's code host, "" without one. The page renders it as ``href`` and the
+    value comes from the spec, so only http(s) passes."""
+    if not ref:
+        return ""
+    try:
+        url = get_provider(ref, spec).repo_url(ref)
+    except HostingConfigError:
+        return ""
+    return url if url.startswith(("https://", "http://")) else ""
 
 
 def _spec_source(path: Path, spec: dict[str, Any]) -> dict[str, str]:
@@ -61,98 +107,43 @@ def _spec_source(path: Path, spec: dict[str, Any]) -> dict[str, str]:
     return {"path": str(path), "kind": kind, "hash": digest}
 
 
-def _agent_steps(spec: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """``(loop/step label, step)`` for every agent step of the (expanded) spec."""
-    if not isinstance(spec.get("loops"), dict):
-        return []
-    out: list[tuple[str, dict[str, Any]]] = []
-    for lname, ldef in (spec.get("loops") or {}).items():
-        if not isinstance(ldef, dict):
-            continue
-        for step in ldef.get("steps") or []:
-            if not isinstance(step, dict):
-                continue
-            step_type = step.get("type")
-            agent_keys = any(k in step for k in ("backend", "model", "connection"))
-            if step_type in AGENT_STEP_TYPES or (not step_type and agent_keys):
-                label = step.get("name") or step_type or "agent"
-                out.append((f"{lname}/{label}", step))
-    return out
-
-
-def _var_roles(
-    vars_: dict[str, Any],
-    connections: dict[str, Any],
-    steps: list[tuple[str, dict[str, Any]]],
-) -> list[dict[str, str]]:
-    """Roles named by ``vars.*_backend``/``*_model``/``*_connection`` (and missing template backends)."""
-    names = sorted({str(k).removesuffix(s) for k in vars_ for s in _ROLE_SUFFIXES if str(k).endswith(s)})
-    roles: list[dict[str, str]] = []
-    for role in names:
-        backend = str(vars_.get(f"{role}_backend") or "")
-        model = str(vars_.get(f"{role}_model") or "")
-        conn_name = str(vars_.get(f"{role}_connection") or "")
-        c = connections.get(conn_name) if conn_name else None
-        if c is not None:
-            backend = backend or str(c.driver or "")
-            model = model or str(c.model or "")
-        if not backend and model:
-            # Template defaults live in the expanded agent steps, not in vars.
-            backend = next(
-                (
-                    str(step.get("backend") or "")
-                    for _, step in steps
-                    if str(step.get("model") or "") == model and step.get("backend")
-                ),
-                "",
-            )
-        roles.append({"role": role, "backend": backend, "model": model, "connection": conn_name})
-    return roles
-
-
-def _step_roles(
-    steps: list[tuple[str, dict[str, Any]]],
-    connections: dict[str, Any],
-    seen_connections: set[str],
-) -> list[dict[str, str]]:
-    """Agent steps with a named connection or a literal backend/model of their own."""
-    roles: list[dict[str, str]] = []
-    for label, step in steps:
-        cname = str(step.get("connection") or "").strip()
-        if cname:
-            c = connections.get(cname)
-            if c is None:
-                continue
-            override = bool(step.get("backend") or step.get("model"))
-            if cname in seen_connections and not override:
-                continue
-            seen_connections.add(cname)
-            roles.append(
-                {
-                    "role": label,
-                    "backend": str(step.get("backend") or c.driver or ""),
-                    "model": str(step.get("model") or c.model or ""),
-                    "connection": cname,
-                }
-            )
-            continue
-        backend = str(step.get("backend") or "")
-        model = str(step.get("model") or "")
-        if backend or model:
-            roles.append({"role": label, "backend": backend, "model": model, "connection": ""})
-    return roles
-
-
-def _roles(spec: dict[str, Any], vars_: dict[str, Any]) -> list[dict[str, str]]:
-    """Backend and model per role from vars, named connections and agent steps."""
+def _step_role(label: str, step: dict[str, Any]) -> Role:
+    """The backend, model and connection the step runs on, resolved like the engine does (default connection
+    included)."""
     try:
-        connections = {c.name: c for c in list_connections(ConnectionKind.AGENT, with_secret=False)}
-    except Exception:  # an unreadable connection store must not break the project page
-        connections = {}
-    steps = _agent_steps(spec)
-    roles = _var_roles(vars_, connections, steps)
-    seen = {r["connection"] for r in roles if r.get("connection")}
-    return roles + _step_roles(steps, connections, seen)
+        resolved, connection = resolve_step(step, with_secret=False)
+        ok = True
+    except InvalidConnection:
+        resolved, connection, ok = step, str(step.get("connection") or ""), False
+    return Role(label, str(resolved.get("backend") or ""), str(resolved.get("model") or ""), connection, ok)
+
+
+def _step_roles(spec: dict[str, Any]) -> list[Role]:
+    return [
+        _step_role(f"{lname}/{step.get('name') or step['type']}", step)
+        for lname, step in _steps(spec)
+        if step.get("type") in AGENT_STEP_TYPES
+    ]
+
+
+def _var_role(name: str, vars_: dict[str, Any], steps: list[Role]) -> Role:
+    """The role that ``<name>_backend``, ``<name>_model`` and ``<name>_connection`` describe. A missing backend or
+    model comes from the connection, a backend also from a step with the same model (template defaults live there)."""
+    backend, model, connection = (str(vars_.get(f"{name}{suffix}") or "") for suffix in _ROLE_SUFFIXES)
+    conn = resolve_connection(connection, ConnectionKind.AGENT, with_secret=False) if connection else None
+    if conn is not None:
+        backend, model = backend or conn.driver, model or conn.model
+    if not backend and model:
+        backend = next((s.backend for s in steps if s.model == model and s.backend), "")
+    return Role(name, backend, model, connection, connection_ok=conn is not None or not connection)
+
+
+def _roles(spec: dict[str, Any], vars_: dict[str, Any]) -> list[Role]:
+    """The roles named by variables, then every agent step that runs on something else."""
+    steps = _step_roles(spec)
+    names = sorted({str(k).removesuffix(s) for k in vars_ for s in _ROLE_SUFFIXES if str(k).endswith(s)})
+    named = [_var_role(name, vars_, steps) for name in names]
+    return named + [step for step in steps if not any(role.covers(step) for role in named)]
 
 
 def _looks_like_path(value: str, name: str = "") -> bool:
@@ -167,39 +158,40 @@ def _looks_like_path(value: str, name: str = "") -> bool:
     return lowered.endswith(_PATH_NAME_SUFFIXES)
 
 
+def _path_var(name: str, raw: str, base: Path | None) -> dict[str, object] | None:
+    """One path variable with ``$HOME`` and ``~`` expanded and an existence hint; None when it is no path or its
+    value is only known in a run.
+
+    Decides on the raw value and expands nothing else: any other ``$...`` reference is skipped instead of reading
+    the server environment (which could expose secret values)."""
+    if not _looks_like_path(raw, name) or placeholders(raw) or "$" in _HOME_VAR_RE.sub("", raw):
+        return None
+    try:
+        path = Path(_HOME_VAR_RE.sub(lambda _: str(Path.home()), raw)).expanduser()
+    except RuntimeError:  # no home directory, or `~user` of an unknown user
+        return {"name": name, "value": raw, "exists": False}
+    if not path.is_absolute() and base is not None:
+        path = base / path
+    try:
+        exists = path.exists()
+    except OSError:
+        exists = False
+    return {"name": name, "value": str(path), "exists": exists}
+
+
 def _path_vars(vars_: dict[str, Any], root: str) -> list[dict[str, object]]:
-    """Path-like variables with ``$HOME`` expanded and an existence hint (never a hard error).
-
-    Decides on the raw value and expands only ``$HOME``: any other ``$...`` reference is skipped
-    instead of reading the server environment (which could expose secret values)."""
-    out: list[dict[str, object]] = []
+    """The path-like variables, without those whose name says secret."""
     base = Path(root) if root else None
-    for key in sorted(vars_):
-        name = str(key)
-        lowered = name.lower()
-        if any(word in lowered for word in _SECRET_NAME_WORDS):
-            continue
-        raw = vars_[key]
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        raw = raw.strip()
-        if not _looks_like_path(raw, name):
-            continue
-        text = _HOME_VAR_RE.sub(lambda _: str(Path.home()), raw)
-        if "$" in text:
-            continue
-        path = Path(text).expanduser()
-        if not path.is_absolute() and base is not None:
-            path = base / path
-        try:
-            exists = path.exists()
-        except OSError:
-            exists = False
-        out.append({"name": name, "value": str(path), "exists": bool(exists)})
-    return out
+    named = ((str(key), value) for key, value in vars_.items())
+    rows = (
+        _path_var(name, value.strip(), base)
+        for name, value in sorted(named, key=lambda item: item[0])
+        if isinstance(value, str) and not any(word in name.lower() for word in _SECRET_NAME_WORDS)
+    )
+    return [row for row in rows if row is not None]
 
 
-def _sandbox_payload(raw_sandbox: dict[str, Any]) -> dict[str, str]:
+def _sandbox_payload(spec: dict[str, Any]) -> dict[str, str]:
     """Effective sandbox image and resources: spec overrides over the installation defaults."""
     try:
         base = sandbox.SandboxConfig.from_env()
@@ -209,12 +201,18 @@ def _sandbox_payload(raw_sandbox: dict[str, Any]) -> dict[str, str]:
             memory=os.environ.get(sandbox.MEMORY_VAR) or sandbox.DEFAULT_MEMORY,
             cpus=os.environ.get(sandbox.CPUS_VAR) or sandbox.DEFAULT_CPUS,
         )
+    overrides = sandbox.SandboxOverrides.from_spec(spec)
+    try:
+        cfg = overrides.apply(base)
+    except ValueError:  # an image name this installation does not configure: show the name
+        cfg = replace(overrides, image="").apply(base)
+        cfg = replace(cfg, image=overrides.image)
     return {
-        "image": str(raw_sandbox.get("image") or base.image),
-        "cpus": str(raw_sandbox.get("cpus") or base.cpus),
-        "memory": str(raw_sandbox.get("memory") or base.memory),
-        "cpu_request": str(raw_sandbox.get("cpu_request") or base.cpu_request or ""),
-        "memory_request": str(raw_sandbox.get("memory_request") or base.memory_request or ""),
+        "image": cfg.image,
+        "cpus": cfg.cpus,
+        "memory": cfg.memory,
+        "cpu_request": cfg.cpu_request or "",
+        "memory_request": cfg.memory_request or "",
     }
 
 
@@ -230,27 +228,25 @@ def project_overview(spec: dict[str, Any], *, name: str) -> dict[str, Any]:
     repo_spec: dict[str, Any] = raw_repo if isinstance(raw_repo, dict) else {}
     ref = _repo_ref(spec, vars_)
     root = str(spec.get("root") or "")
-    raw_sb = spec.get("sandbox")
-    raw_sandbox: dict[str, Any] = raw_sb if isinstance(raw_sb, dict) else {}
     raw_env = spec.get("env")
     env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
     return {
         "project": name,
         "identity": {
             "spec": _spec_source(Path(str(spec.get("_path") or "")), spec),
-            "repo": ref,
-            "repo_url": _repo_url(ref),
+            "repo": _shown_repo(ref),
+            "repo_url": _repo_url(ref, spec),
             "branch": str(repo_spec.get("branch") or "-"),
             "root": root,
             "folder": str(repo_spec.get("subpath") or ""),
         },
         "execution": {
-            "sandbox": _sandbox_payload(raw_sandbox),
+            "sandbox": _sandbox_payload(spec),
             "worktrees_dir": str(config.WORKTREES_DIR),
-            "egress": str(spec.get("egress") or sandbox.EGRESS_AGENT),
+            "egress": sandbox.EGRESS_AGENT,
             "max_parallel": spec.get("max_parallel"),
         },
-        "roles": _roles(spec, vars_),
+        "roles": [asdict(role) for role in _roles(spec, vars_)],
         "path_vars": _path_vars(vars_, root),
         "env_names": sorted(str(k) for k in env),
     }

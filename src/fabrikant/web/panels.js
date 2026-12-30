@@ -803,6 +803,11 @@ document.addEventListener("keydown", onFlowKey);
 window.addEventListener("hashchange", applyRoute);
 // Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
 document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });
+// Keep the user's choice: the auto-refresh renders the card again (the click comes before the browser toggles it).
+document.addEventListener("click", (e) => {
+  const summary = e.target.closest("[data-act='toggle-overview']");
+  if (summary) overviewOpen[summary.dataset.view] = !summary.parentElement.open;
+});
 // Project overview link (run view / decision request): leave the inbox or modal and select the project.
 document.addEventListener("click", (e) => {
   const link = e.target.closest("[data-act='open-project']");

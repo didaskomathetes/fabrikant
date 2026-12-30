@@ -420,7 +420,7 @@ function renderDetail(name) {
       <button class="ghost" data-act="toggle-spec" data-name="${esc(p.name)}">${esc(t("detail.spec"))}</button>
       <span class="seg" role="group" aria-label="${esc(t("detail.viewMode"))}">${modeButton("list", t("detail.list"))}${modeButton("graph", t("detail.graph"))}${modeButton("flow", t("detail.flow"), t("detail.flowTitle"))}</span>
     </div>
-    <div id="project-overview" class="projectoverview" data-project="${esc(p.name)}">${overviewCache[p.name] ? projectOverviewHtml(overviewCache[p.name]) : esc(t("overview.loading"))}</div>
+    <div id="project-overview" class="projectoverview" data-project="${esc(p.name)}">${overviewOr(p.name, projectOverviewHtml)}</div>
     <div id="modelstats" class="modelstats"></div>
     <div id="specview" class="specview hidden"></div>
     ${flowMode

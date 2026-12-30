@@ -2,9 +2,40 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
+from fabrikant import connections as connection_store
+from fabrikant import sandbox
+from fabrikant.connections import Connection, ConnectionKind
+from fabrikant.server import overview
 from fabrikant.server.overview import project_overview
+
+
+@pytest.fixture
+def connections(monkeypatch):
+    """Set the agent connections of the installation."""
+
+    def use(*conns: Connection) -> None:
+        by_name = {c.name: c for c in conns}
+        default = next((c for c in conns if c.is_default), None)
+        for module in (connection_store, overview):
+            monkeypatch.setattr(
+                module, "resolve_connection", lambda name, *_, **__: default if name is None else by_name.get(name)
+            )
+
+    return use
+
+
+def _role(role, backend="", model="", connection="", connection_ok=True):
+    return {
+        "role": role,
+        "backend": backend,
+        "model": model,
+        "connection": connection,
+        "connection_ok": connection_ok,
+    }
 
 
 def _spec(tmp_path, **extra):
@@ -68,18 +99,10 @@ def test_overview_path_vars_never_expand_server_env_or_urls(tmp_path, monkeypatc
     assert "secret-pw" not in str(ov)
 
 
-def test_overview_roles_from_models_connections_and_literal_steps(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from fabrikant.server import overview
-
-    monkeypatch.setattr(
-        overview,
-        "list_connections",
-        lambda *a, **k: [
-            SimpleNamespace(name="cc", driver="claude_code", model="conn-model"),
-            SimpleNamespace(name="ops_conn", driver="opencode", model="ops-model"),
-        ],
+def test_overview_roles_from_models_connections_and_literal_steps(tmp_path, connections):
+    connections(
+        Connection("cc", ConnectionKind.AGENT, driver="claude_code", model="conn-model"),
+        Connection("ops_conn", ConnectionKind.AGENT, driver="opencode", model="ops-model"),
     )
     spec = _spec(
         tmp_path,
@@ -114,12 +137,7 @@ def test_overview_roles_from_models_connections_and_literal_steps(tmp_path, monk
     # Step fields win over the named connection's model/backend.
     assert roles["dev/review"]["model"] == "m-step"
     assert roles["dev/review"]["backend"] == "claude_code"
-    assert roles["dev/literal"] == {
-        "role": "dev/literal",
-        "backend": "opencode",
-        "model": "m-literal",
-        "connection": "",
-    }
+    assert roles["dev/literal"] == _role("dev/literal", "opencode", "m-literal")
 
 
 def test_overview_sandbox_uses_installation_defaults_and_guards_invalid_pids(tmp_path, monkeypatch):
@@ -153,22 +171,14 @@ def test_overview_local_only_spec_without_repo(tmp_path):
     assert ov["identity"]["branch"] == "-"
     assert ov["identity"]["spec"]["kind"] == "file"
     assert ov["execution"]["sandbox"]["image"]
-    assert ov["roles"] == [{"role": "dev/a", "backend": "opencode", "model": "m", "connection": ""}]
+    assert ov["roles"] == [_role("dev/a", "opencode", "m")]
 
 
-def test_overview_identity_execution_and_roles(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from fabrikant.server import overview
-
+def test_overview_identity_execution_and_roles(tmp_path, connections):
     (tmp_path / "cache").mkdir()
-    monkeypatch.setattr(
-        overview,
-        "list_connections",
-        lambda *a, **k: [
-            SimpleNamespace(name="cc", driver="claude_code", model="cm"),
-            SimpleNamespace(name="other", driver="opencode", model="om"),
-        ],
+    connections(
+        Connection("cc", ConnectionKind.AGENT, driver="claude_code", model="cm"),
+        Connection("other", ConnectionKind.AGENT, driver="opencode", model="om"),
     )
     spec = _spec(tmp_path)
     ov = project_overview(spec, name="demo")
@@ -237,9 +247,13 @@ def test_overview_missing_spec_file_has_empty_hash(tmp_path, monkeypatch):
     ("repo", "shown", "link"),
     [
         ("https://u:s3cret@git.example/o/r?t=s3cret#s3cret", "https://git.example/o/r", "https://git.example/o/r"),
-        ("https://s3cret@git.example", "https://git.example", "https://git.example"),
-        ("ssh://git@git.example/o/r", "ssh://git.example/o/r", ""),
-        ("git@git.example:o/r.git", "git@git.example:o/r.git", ""),
+        ("https://s3cret@git.example", "https://git.example", ""),
+        ("https://u:s3/cret@git.example/o/r", "", ""),
+        ("https://u:s3#cret@git.example/o/r", "", ""),
+        ("https://u:12#s3cret@git.example/o/r", "", ""),
+        ("https://u:12?s3cret@git.example/o/r", "", ""),
+        ("ssh://git@git.example/o/r", "ssh://git.example/o/r", "https://git.example/o/r"),
+        ("git@git.example:o/r.git", "git@git.example:o/r.git", "https://git.example/o/r"),
         ("javascript://x/%0aalert(1)", "javascript://x/%0aalert(1)", ""),
         ("javascript:alert(1)//x", "javascript:alert(1)//x", ""),
         ("owner/repo", "owner/repo", "https://github.com/owner/repo"),
@@ -248,3 +262,55 @@ def test_overview_missing_spec_file_has_empty_hash(tmp_path, monkeypatch):
 def test_overview_repo_shows_no_credentials_and_links_only_http(tmp_path, repo, shown, link):
     identity = project_overview(_spec(tmp_path, github="", vars={"repo": repo}), name="demo")["identity"]
     assert (identity["repo"], identity["repo_url"]) == (shown, link)
+
+
+def test_overview_links_the_repo_on_the_projects_code_host(tmp_path):
+    spec = _spec(tmp_path, hosting="gitlab", gitlab_host="gitlab.example.org", github="group/project")
+    assert project_overview(spec, name="demo")["identity"]["repo_url"] == "https://gitlab.example.org/group/project"
+
+
+def test_overview_repo_from_a_step_when_the_spec_names_none(tmp_path):
+    steps = [{"type": "shell", "cmd": "x"}, {"type": "pr", "repo": "{repo}"}, {"type": "pr", "repo": "group/project"}]
+    spec = _spec(tmp_path, github="", vars={}, loops={"dev": {"steps": steps}})
+    assert project_overview(spec, name="demo")["identity"]["repo"] == "group/project"
+
+
+def test_overview_path_vars_that_cannot_be_expanded_or_checked(tmp_path, monkeypatch):
+    """None of them breaks the overview; a value with a run-time placeholder is no path yet."""
+
+    def broken(self, **_):
+        raise OSError("stale handle")
+
+    vars_ = {"a_dir": "~no-such-user-x/y", "b_dir": "~/{loop}/x", "c_dir": "/stale"}
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "exists", broken)
+        rows = overview._path_vars(vars_, "")
+    assert rows == [
+        {"name": "a_dir", "value": "~no-such-user-x/y", "exists": False},
+        {"name": "c_dir", "value": "/stale", "exists": False},
+    ]
+
+
+def test_overview_steps_run_on_the_default_connection(tmp_path, connections):
+    """Resolved like a run does: no `connection:` means the default one if the backend fits; a connection the run
+    would refuse is shown as such."""
+    connections(Connection("main", ConnectionKind.AGENT, driver="opencode", model="dm", is_default=True))
+    steps = [
+        {"type": "agent", "name": "bare"},
+        {"type": "agent", "name": "backend", "backend": "opencode"},
+        {"type": "review", "backend": "copilot"},
+        {"type": "agent", "name": "unknown", "connection": "nope"},
+    ]
+    spec = _spec(tmp_path, vars={"fixer_connection": "gone"}, loops={"dev": {"steps": steps}})
+    assert project_overview(spec, name="demo")["roles"] == [
+        _role("fixer", connection="gone", connection_ok=False),
+        _role("dev/bare", "opencode", "dm", "main"),
+        _role("dev/backend", "opencode", "dm", "main"),
+        _role("dev/review", "copilot"),
+        _role("dev/unknown", connection="nope", connection_ok=False),
+    ]
+
+
+def test_overview_sandbox_shows_the_reference_of_a_named_image(tmp_path, monkeypatch):
+    monkeypatch.setenv(sandbox.image_name_env_var("custom"), "registry/agent:named")
+    assert project_overview(_spec(tmp_path), name="demo")["execution"]["sandbox"]["image"] == "registry/agent:named"

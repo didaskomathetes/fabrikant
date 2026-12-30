@@ -674,12 +674,12 @@
   "overview.roles": "Roles and models",
   "overview.pathVars": "Path variables",
   "overview.specSource": "Spec source",
-  "overview.specHash": "Snapshot hash",
+  "overview.specHash": "Spec hash",
   "overview.repo": "Repository",
   "overview.branch": "Base branch",
   "overview.root": "Checkout root",
   "overview.folder": "Project folder",
-  "overview.folderTitle": "Folder inside the repository that the ship step stages",
+  "overview.folderTitle": "Folder inside the repository that runs work in",
   "overview.sandboxImage": "Sandbox image",
   "overview.sandboxResources": "Sandbox resources",
   "overview.worktrees": "Worktree root",
@@ -688,5 +688,7 @@
   "overview.envNames": "Environment variables (names only)",
   "overview.exists": "exists",
   "overview.missing": "missing",
-  "overview.none": "none"
+  "overview.none": "none",
+  "overview.badConnection": "connection not usable",
+  "overview.failed": "Project overview could not be loaded: {error}"
 }

@@ -313,28 +313,50 @@ function formatRunChain(rec) {
 }
 
 // ---- Project overview (issue #642): identity, execution, roles and path vars ----
+const OVERVIEW_REFRESH_MS = 60000;
 const overviewCache = {};
+const overviewLoadedAt = {};
 const overviewPending = {};
+const overviewError = {};
+// The user's choice per kind of view. Graph and flow need the height: there the card starts collapsed.
+const overviewOpen = { list: true, canvas: false };
+
+const overviewView = (project) => (state.graphOpen === project || state.flowOpen === project ? "canvas" : "list");
 
 function ensureProjectOverview(project) {
-  if (!project || overviewCache[project] || overviewPending[project]) return;
+  if (!project || overviewPending[project]) return;
+  if (overviewCache[project] && Date.now() - overviewLoadedAt[project] < OVERVIEW_REFRESH_MS) return;
   overviewPending[project] = api(`/api/projects/${encodeURIComponent(project)}`)
     .then((ov) => {
       overviewCache[project] = ov;
+      overviewLoadedAt[project] = Date.now();
+      delete overviewError[project];
+    })
+    .catch((e) => { overviewError[project] = e.message; })
+    .then(() => {
       delete overviewPending[project];
       refreshOverviewDisplays(project);
-    })
-    .catch(() => { delete overviewPending[project]; });
+    });
+}
+
+// After a spec change: keep showing the old data until the next ensureProjectOverview has the new one.
+function invalidateProjectOverview(project) {
+  overviewLoadedAt[project] = 0;
+}
+
+// The data, or why there is none (yet).
+function overviewOr(project, html) {
+  if (overviewCache[project]) return html(overviewCache[project]);
+  if (overviewError[project]) return esc(t("overview.failed", { error: overviewError[project] }));
+  return esc(t("overview.loading"));
 }
 
 function refreshOverviewDisplays(project) {
-  const ov = overviewCache[project];
-  if (!ov) return;
   document.querySelectorAll("[data-project-summary]").forEach((el) => {
-    if (el.dataset.projectSummary === project) el.innerHTML = projectSummaryHtml(ov);
+    if (el.dataset.projectSummary === project) el.innerHTML = overviewOr(project, projectSummaryHtml);
   });
   const box = $("#project-overview");
-  if (box && box.dataset.project === project) box.innerHTML = projectOverviewHtml(ov);
+  if (box && box.dataset.project === project) box.innerHTML = overviewOr(project, projectOverviewHtml);
   if (runPanelRec && runPanelRec.project === project && runTab === "overview") {
     $("#runlog").innerHTML = formatRun(runPanelRec);
   }
@@ -355,8 +377,7 @@ function projectSummaryHtml(ov) {
 }
 
 function locationSummaryHtml(project) {
-  const ov = overviewCache[project];
-  return `<div class="projectsummary" data-project-summary="${esc(project)}">${ov ? projectSummaryHtml(ov) : esc(t("overview.loading"))}</div>`;
+  return `<div class="projectsummary" data-project-summary="${esc(project)}">${overviewOr(project, projectSummaryHtml)}</div>`;
 }
 
 function overviewLink(url, text) {
@@ -387,7 +408,7 @@ function projectOverviewHtml(ov) {
     apprRow(t("overview.maxParallel"), esc(ex.max_parallel == null ? "—" : ex.max_parallel)),
   ].join("");
   const roles = (ov.roles || []).length
-    ? (ov.roles || []).map((r) => apprRow(r.role, `${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}`)).join("")
+    ? (ov.roles || []).map((r) => apprRow(r.role, `${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}${r.connection_ok ? "" : ` <span class="badge warn">${esc(t("overview.badConnection"))}</span>`}`)).join("")
     : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
   const pathVars = (ov.path_vars || []).length
     ? (ov.path_vars || []).map((p) => `<div class="appr-row"><span class="appr-k">${esc(p.name)}</span>
@@ -398,9 +419,8 @@ function projectOverviewHtml(ov) {
   const envNames = (ov.env_names || []).length
     ? `<div class="appr-row"><span class="appr-k">${esc(t("overview.envNames"))}</span><span class="appr-v">${esc((ov.env_names || []).join(", "))}</span></div>`
     : "";
-  // Graph and flow need the height: there the card starts collapsed, or it pushes the canvas out of view.
-  const open = state.graphOpen === ov.project || state.flowOpen === ov.project ? "" : " open";
-  return `<details${open} class="overviewcard"><summary>${esc(t("overview.title"))}</summary>
+  const view = overviewView(ov.project);
+  return `<details${overviewOpen[view] ? " open" : ""} class="overviewcard"><summary data-act="toggle-overview" data-view="${view}">${esc(t("overview.title"))}</summary>
     <div class="overviewgrid">
       <div class="runmetabox"><div class="appr-title">${esc(t("overview.identity"))}</div>${identity}</div>
       <div class="runmetabox"><div class="appr-title">${esc(t("overview.execution"))}</div>${execution}</div>

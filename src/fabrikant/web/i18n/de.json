@@ -674,12 +674,12 @@
   "overview.roles": "Rollen und Modelle",
   "overview.pathVars": "Pfadvariablen",
   "overview.specSource": "Spec-Quelle",
-  "overview.specHash": "Snapshot-Hash",
+  "overview.specHash": "Spec-Hash",
   "overview.repo": "Repository",
   "overview.branch": "Basis-Branch",
   "overview.root": "Checkout-Wurzel",
   "overview.folder": "Projektordner",
-  "overview.folderTitle": "Ordner im Repository, den der Ship-Schritt staged",
+  "overview.folderTitle": "Ordner im Repository, in dem Runs arbeiten",
   "overview.sandboxImage": "Sandbox-Image",
   "overview.sandboxResources": "Sandbox-Ressourcen",
   "overview.worktrees": "Worktree-Wurzel",
@@ -688,5 +688,7 @@
   "overview.envNames": "Umgebungsvariablen (nur Namen)",
   "overview.exists": "vorhanden",
   "overview.missing": "fehlt",
-  "overview.none": "keine"
+  "overview.none": "keine",
+  "overview.badConnection": "Verbindung nicht nutzbar",
+  "overview.failed": "Projektübersicht konnte nicht geladen werden: {error}"
 }
