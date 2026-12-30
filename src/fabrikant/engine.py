@@ -23,8 +23,9 @@ import time
 import traceback
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
 from . import (
     agent_state,
@@ -613,7 +614,25 @@ __all__ = [
 _decision_waker: decisions.Waker | None = None
 
 
-_STEP_CONTINUE = object()  # sentinel: a gate check completed, continue with the step
+class _GateResult(Enum):
+    """Outcome of the gate check before a step: the step may run."""
+
+    CONTINUE = "continue"
+
+
+class _StepAction(Enum):
+    """What the step loop does after a step outcome."""
+
+    CONTINUE = "continue"
+    BREAK = "break"
+    PAUSED = "paused"
+    STOP = "stop"
+
+
+_STEP_CONTINUE = _GateResult.CONTINUE  # sentinel: a gate check completed, continue with the step
+# Frames kept for a run-abort traceback: enough to reach the failing setup helper
+# (for example ensure_worktree) through the setup helpers.
+_SETUP_TRACEBACK_LIMIT = 5
 _MSG_RUN_CANCELED = "engine.run_canceled"
 _MSG_RUN_RECORD_NOT_WRITTEN = "engine.run_record_not_written"
 _MSG_RUN_RECORD_NOT_WRITTEN_RUN = "engine.run_record_not_written_run"
@@ -633,7 +652,7 @@ def _mark_run_canceled(rn: _Run) -> None:
     rn.emit(_t(_MSG_RUN_CANCELED))
 
 
-def _gate_before_step(rn: _Run, step: dict, i: int, resuming: bool, start_i: int) -> dict | None | object:
+def _gate_before_step(rn: _Run, step: dict, i: int, resuming: bool, start_i: int) -> dict | None | _GateResult:
     """Handle a step's static approval gate and decision grant; returns paused/refused record, None to stop, or
     :data:`_STEP_CONTINUE` when the step may run."""
     sname = step.get("name", f"step-{i}")
@@ -668,7 +687,7 @@ def _gate_before_step(rn: _Run, step: dict, i: int, resuming: bool, start_i: int
     return _STEP_CONTINUE
 
 
-def _execute_and_apply_outcome(rn: _Run, loop: dict, step: dict, i: int) -> tuple[str, bool]:
+def _execute_and_apply_outcome(rn: _Run, loop: dict, step: dict, i: int) -> tuple[_StepAction, bool]:
     """Run one step, save checkpoints and book its outcome; returns ``(action, failed_with_gate_false)``."""
     record = rn.record
     try:
@@ -677,26 +696,26 @@ def _execute_and_apply_outcome(rn: _Run, loop: dict, step: dict, i: int) -> tupl
         rn.ctx.pop(DECISION_CTX, None)
     if outcome == "canceled":
         _mark_run_canceled(rn)
-        return "stop", False
+        return _StepAction.STOP, False
     if outcome in ("pass", "done", "waiting"):
         # Durable checkpoint (ADR 0082): the worktree state goes to the run-artifact store
         # after every step — a pod death loses at most the in-flight step.
         _save_checkpoint(rn)
     if outcome == "waiting":
-        return "paused", False
+        return _StepAction.PAUSED, False
     if outcome == "done":
         # Early, successful end; the tier gate still applies (see below).
         _skip_remaining(rn, loop, i)
-        return "break", False
+        return _StepAction.BREAK, False
     if outcome == "pass":
-        return "continue", False
+        return _StepAction.CONTINUE, False
     # gate (default true): a step error aborts the run. gate: false →
     # the error is noted, the loop continues, the run ends as fail.
     if step.get("gate", True):
         record["status"] = _ABORT_STATUS[outcome]
         rn.aborted_by = i - 1 + getattr(rn, "step_offset", 0)
-        return "stop", False
-    return "continue", True
+        return _StepAction.STOP, False
+    return _StepAction.CONTINUE, True
 
 
 def _finish_steps(rn: _Run, loop: dict, any_failed: bool) -> dict | None:
@@ -730,14 +749,14 @@ def _run_steps(rn: _Run, loop: dict, start_i: int, resuming: bool) -> dict | Non
             return None
         gate_result = _gate_before_step(rn, step, i, resuming, start_i)
         if gate_result is not _STEP_CONTINUE:
-            return gate_result  # type: ignore[return-value]
+            return gate_result
         action, gate_failed = _execute_and_apply_outcome(rn, loop, step, i)
         any_failed = any_failed or gate_failed
-        if action == "stop":
+        if action is _StepAction.STOP:
             return None
-        if action == "paused":
+        if action is _StepAction.PAUSED:
             return record
-        if action == "break":
+        if action is _StepAction.BREAK:
             break
     return _finish_steps(rn, loop, any_failed)
 
@@ -1002,7 +1021,15 @@ def _existing_run_result(project_name: str, run_id: str) -> dict | None:
     return None
 
 
-def _run_log(project_name: str, loop_name: str, trigger: str, run_id: str, record: dict):
+class _Emit(Protocol):
+    """Run log emitter: free-text messages plus structured events."""
+
+    def __call__(self, msg: str, level: Level = ...) -> None: ...
+
+    def event(self, kind: str, attributes: dict | None = None, step: str = "", level: Level = ...) -> None: ...
+
+
+def _run_log(project_name: str, loop_name: str, trigger: str, run_id: str, record: dict) -> tuple[SessionLog, _Emit]:
     """Build the one observability pipeline / session log and its ``emit`` function (ADR 0091)."""
     from .observability import Correlation, Event, EventPipeline, RunLogSink, log_event
     from .observability_live import live_sinks
@@ -1020,7 +1047,7 @@ def _run_log(project_name: str, loop_name: str, trigger: str, run_id: str, recor
         events.emit(Event(kind=kind, level=level, correlation=event_correlation, attributes=dict(attributes or {})))
 
     emit.event = emit_event  # type: ignore[attr-defined]
-    return log, emit
+    return log, cast(_Emit, emit)
 
 
 def _stored_run_outcome(project_name: str, run_id: str, loop_name: str, record: dict, log: SessionLog, emit) -> dict:
@@ -1033,13 +1060,12 @@ def _stored_run_outcome(project_name: str, run_id: str, loop_name: str, record: 
 
 def _execute_run(
     rn: _Run,
-    spec: dict,
     loop: dict,
     start: RunStart,
     start_i: int,
     record: dict,
     log: SessionLog,
-    emit,
+    emit: _Emit,
 ) -> dict | None:
     """Run setup/context, cancellation context and the step loop; returns a paused/finished record or None."""
     project_name = start.project_name
@@ -1094,7 +1120,7 @@ def _execute_run(
         record["error"] = str(e)
         rn.abort_failure = classify_exception(e)
         emit(_t(_MSG_RUN_ABORTED, e=e), Level.ERROR)
-        emit(traceback.format_exc(limit=5), Level.ERROR)
+        emit(traceback.format_exc(limit=_SETUP_TRACEBACK_LIMIT), Level.ERROR)
         return None
 
 
@@ -1210,7 +1236,7 @@ def _run_loop(
     )
     for line in notes:
         emit(line)
-    paused = _execute_run(rn, spec, loop, start, start_i, record, log, emit)
+    paused = _execute_run(rn, loop, start, start_i, record, log, emit)
     if paused is not None:
         return paused
     return _complete_run(rn, spec, project_name, loop_name, record, log, emit)
