@@ -7,7 +7,7 @@ import logging
 import secrets
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -15,6 +15,8 @@ from . import auth, config, llm_cli, pause
 from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
+from .chat_history import HISTORY_NOTE, Exchange, as_messages, as_transcript, replayed
+from .chat_sessions import TurnRun
 from .decisions import service as decisions
 from .decisions import spec_change, step_run
 from .decisions.kinds import get_kind
@@ -34,7 +36,7 @@ from .engine import end_rejected_gate, reject_run, run_loop, spawn_priority_work
 from .i18n import current_lang, t
 from .observability import Correlation, EventPipeline, RunLogSink, log_event
 from .observability_live import live_sinks
-from .runmodel import DecisionStatus
+from .runmodel import ChatTurnStatus, DecisionStatus
 from .runs import RunClaim, get_run, list_runs
 from .runstore import STORE, PreconditionError
 from .specs import load_projects, spec_path
@@ -90,8 +92,8 @@ SUMMARY_NO_PROJECTS = "(no projects)"
 LANGUAGE_NAMES = {"en": "English", "de": "German"}
 
 
-# In-flight chat requests: req_id -> {"cancel": Event}
-# Makes it possible to cancel a running chat request (UI button / POST /api/chat/cancel).
+# In-flight chat requests of this process: req_id (a stored turn's id) -> {"cancel": Event}
+# Only the signal to the thread that answers; whether a turn runs or is cancelled is stored (chat_sessions).
 # The cancel takes effect via the server handler's wait loop (the worker thread is
 # no longer awaited); the LLM call runs to completion in the background (daemon).
 _inflight: dict[str, dict] = {}
@@ -671,23 +673,36 @@ def _cancelled(cancel_event: threading.Event | None) -> bool:
 
 
 def _ask_copilot(
-    prov: dict, sys_prompt: str, message: str, scope: ChatScope | None, cancel_event: threading.Event | None
+    prov: dict,
+    sys_prompt: str,
+    message: str,
+    scope: ChatScope | None,
+    cancel_event: threading.Event | None,
+    history: Sequence[Exchange] = (),
 ) -> tuple[str | None, str]:
     """The copilot's answer → ``(text, finish_reason)``; with ``scope`` (a logged-in user) with its tools.
 
     A CLI provider runs only in the sandbox, behind the chat egress proxy; with tools it reaches them over MCP with a
     token for this request. An HTTP provider gets them as function calling, run in-process as the same principal
-    (ADR 0078, "Chat copilot"). Without ``scope`` there are no tools at all (ADR 0064 "Profiles")."""
+    (ADR 0078, "Chat copilot"). Without ``scope`` there are no tools at all (ADR 0064 "Profiles").
+    ``history``: the session's earlier turns, as messages (HTTP) or as a transcript in the prompt (CLI)."""
     from .copilot import fncall, mcp_http  # local: the tools read through mcp_server, which imports this module
 
     if prov.get("cli"):
         if reason := mcp_http.cli_unavailable_reason(with_tools=scope is not None):
             raise CopilotRefused(t("chat.cli_refused", name=prov["name"], reason=reason))
         with _cli_slot(scope.user if scope else ""):
-            return _ask_cli(prov, sys_prompt, message, scope, cancel_event)
+            return _ask_cli(prov, sys_prompt, as_transcript(history, message), scope, cancel_event)
+    earlier = as_messages(history)
     if scope is None:
         res = llm_registry.complete(
-            prov, sys_prompt, message, max_tokens=_CHAT_MAX_TOKENS, timeout=_CHAT_TIMEOUT_S, cancel_event=cancel_event
+            prov,
+            sys_prompt,
+            message,
+            history=earlier,
+            max_tokens=_CHAT_MAX_TOKENS,
+            timeout=_CHAT_TIMEOUT_S,
+            cancel_event=cancel_event,
         )
         return res["text"], res["finish_reason"]
     try:
@@ -695,6 +710,7 @@ def _ask_copilot(
             prov,
             sys_prompt,
             message,
+            history=earlier,
             scope=scope,
             timeout=_CHAT_TIMEOUT_S,
             max_tokens=_CHAT_MAX_TOKENS,
@@ -749,17 +765,26 @@ class CopilotRefused(Exception):
 
 
 def _llm_chat(
-    message: str, cancel_event: threading.Event | None = None, req_id: str = "", tool_user: Principal | None = None
+    message: str,
+    cancel_event: threading.Event | None = None,
+    req_id: str = "",
+    tool_user: Principal | None = None,
+    run: TurnRun | None = None,
 ) -> str | None:
     """The copilot (active provider) answers ``message``. Without a provider → None.
 
     ``tool_user``: the logged-in user of a session (never auth mode ``none``, never the API token). Only then does the
     copilot get its tools, narrowed to the user's role (ADR 0030) and acting as ``chat:<user>``; otherwise it answers
     from the summary and the reply says that tools need a login.
-    ``cancel_event``: if set → '⊘ cancelled' is returned (an HTTP call ends in the background, a CLI is killed)."""
+    ``cancel_event``: if set → '⊘ cancelled' is returned (an HTTP call ends in the background, a CLI is killed).
+    ``run``: the stored turn being answered: its session's earlier turns are replayed, its tool calls recorded, and
+    how it ended is set on it."""
     from .copilot import scope as copilot_scope
     from .copilot import tools as copilot_tools
 
+    run = run or TurnRun()
+    run.command = False
+    run.status = ChatTurnStatus.FAILED  # until the copilot has answered
     prov = llm_registry.active_chat_provider()
     if not prov:
         return None
@@ -768,6 +793,9 @@ def _llm_chat(
         f"{SYSTEM_PROMPT.replace('{language}', language)}\n\n{SYSTEM_SUMMARY_HEADER}\n"
         f"{_context_summary(load_projects())}"
     )
+    history = replayed(run)
+    if history:
+        sys_prompt += f"\n\n{HISTORY_NOTE}"
     if _cancelled(cancel_event):
         return t("chat.cancelled")
     scope = None
@@ -779,9 +807,10 @@ def _llm_chat(
             req_id,
             copilot_tools.tools_for(tool_user.role),
             time.monotonic() + _CHAT_TIMEOUT_S + copilot_scope.TTL_MARGIN_S,
+            run,
         )
     try:
-        text, finish_reason = _ask_copilot(prov, sys_prompt, message, scope, cancel_event)
+        text, finish_reason = _ask_copilot(prov, sys_prompt, message, scope, cancel_event, history)
     except CopilotRefused as e:
         return str(e)
     except Exception as e:
@@ -790,13 +819,15 @@ def _llm_chat(
         return t("chat.llm_failed", error=e)
     if not text:
         return t("chat.llm_empty", reason=finish_reason)
+    run.status = ChatTurnStatus.DONE
+    run.answer = text.strip()  # without the notice below: it is not the copilot's and must not be replayed as such
     if scope is not None:
         note = ""
     elif tools_reach:
         note = t("chat.tools_need_login")
     else:
         note = t("chat.tools_not_for_cli", cli=prov["cli"])
-    return text.strip() + note
+    return run.answer + note
 
 
 def _chat_projects_list(projects: dict[str, dict]) -> str:
@@ -818,10 +849,11 @@ def _chat(
     who: Principal | None = None,
     tool_user: Principal | None = None,
     external_links: bool = False,
+    run: TurnRun | None = None,
 ) -> str:
     """A chat message: a command, or the copilot. ``who`` audits commands; ``tool_user`` is the logged-in user whose
     session gives the copilot its tools (see :func:`_llm_chat`). ``external_links`` makes request links usable
-    outside the browser (the CLI chat)."""
+    outside the browser (the CLI chat). ``run``: the stored turn this answers (none for the CLI chat)."""
     m = message.strip()
     low = m.lower()
     parts = m.split()
@@ -877,7 +909,7 @@ def _chat(
         req_id = config.now_id()
     cancel_event = _register_chat(req_id)
     try:
-        ans = _llm_chat(message, cancel_event, req_id, tool_user)
+        ans = _llm_chat(message, cancel_event, req_id, tool_user, run)
     finally:
         _finish_chat(req_id)
     if ans is None:

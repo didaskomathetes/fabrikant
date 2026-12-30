@@ -55,6 +55,7 @@ from ..steps.escalation import migrate_waiting_runs
 from . import payloads as server_payloads
 from . import streaming as server_streaming
 from .endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
+from .endpoints_chat import ChatEndpointsMixin
 from .endpoints_connections import ConnectionEndpointsMixin
 from .endpoints_decisions import DecisionEndpointsMixin
 from .endpoints_mcp import TOKENS_PATH, McpEndpointsMixin
@@ -66,6 +67,7 @@ _logger = logging.getLogger(__name__)
 DECISIONS_PATH = "/api/decision-requests"
 MEMORIES_PATH = "/api/memories"
 APPROVALS_PATH = "/api/approvals"
+CHAT_SESSIONS_PATH = "/api/chat/sessions"
 # INTAKE_PATH_PREFIXES (own HMAC auth, reachable via the tunnel host) lives with the auth endpoints.
 
 
@@ -74,6 +76,7 @@ class FabrikantHandler(
     DecisionEndpointsMixin,
     ProjectEndpointsMixin,
     RunEndpointsMixin,
+    ChatEndpointsMixin,
     ConnectionEndpointsMixin,
     McpEndpointsMixin,
 ):
@@ -500,11 +503,39 @@ ROUTES: tuple[Route, ...] = (
         "POST",
         "/api/chat",
         _H._post_chat,
-        "Chat (command or LLM); answers with `req_id`",
-        body='{"message","project"?,"req_id"?}',
+        "Chat (command or LLM): one turn of a stored chat session (#740). Without `session` a new one starts, with "
+        "`project` as its scope; the answer has `session` and `req_id`. `404`: not one of the caller's sessions; `409`: "
+        "the session is still answering, or belongs to another project",
+        body='{"message","project"?,"req_id"?,"session"?}',
     ),
     Route(
-        "POST", "/api/chat/cancel", _H._post_chat_cancel, "Cancel a running chat request (UI button)", body='{"req_id"}'
+        "POST",
+        "/api/chat/cancel",
+        _H._post_chat_cancel,
+        "Cancel the caller's running chat request (UI button); recorded in the store, so any server process stops it. "
+        "The answer has `ok` and `session`",
+        body='{"req_id"}',
+    ),
+    Route(
+        "GET",
+        CHAT_SESSIONS_PATH,
+        _H._list_chat_sessions,
+        "The caller's own chat sessions, last used first (`running`: a turn is being answered); keyset-paged → "
+        "`{sessions, next_cursor}`",
+        query="project=&limit=&cursor=",
+    ),
+    Route(
+        "GET",
+        CHAT_SESSIONS_PATH + "/<id>",
+        _H._get_chat_session,
+        "One of the caller's chat sessions with its `turns` (message, answer, status, tool calls), secrets masked; "
+        "`404` for any other",
+    ),
+    Route(
+        "DELETE",
+        CHAT_SESSIONS_PATH + "/<id>",
+        _H._delete_chat_session,
+        "Delete one of the caller's chat sessions with its turns; a running turn is stopped",
     ),
     Route("GET", "/api/llm", _H._get_llm, "LLM providers (with their models, never the key) + active provider/model"),
     Route(

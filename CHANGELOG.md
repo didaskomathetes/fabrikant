@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Stored chat sessions (#740): a chat in the web UI or through `POST /api/chat` keeps its earlier turns, so the
+  copilot knows what "yes" answers. A session belongs to one user and one project, survives a restart, and is listed,
+  opened and deleted through `/api/chat/sessions`; text and tool calls are stored masked. `FABRIKANT_CHAT_CONTEXT_TOKENS`
+  (default 8000) limits the earlier turns sent to the model. Cancelling works across server processes and only for the
+  user's own request. The chat agent's audit name is now `chat:<user>/<session id>`, and the requests it creates carry
+  the session id.
 - HTTP API docs (issue #634): `GET /api/openapi.json` publishes an OpenAPI 3.1 document generated from the
   route table (method, path, description, query/body schemas and session-cookie + CSRF-header / bearer-token
   auth), and `GET /api/docs` serves a small self-hosted interactive explorer (no CDN) that the footer's

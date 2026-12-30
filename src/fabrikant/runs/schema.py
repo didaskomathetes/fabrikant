@@ -47,6 +47,10 @@ by :mod:`fabrikant.llm`.
 Per-user API tokens (ADR 0064, hosted profile): ``api_tokens`` holds one row per token, owned by
 :mod:`fabrikant.api_tokens` — only the SHA-256 of the secret, never the secret itself; revoked and expired tokens
 stay as rows (the list shows them). No foreign key to a user table: users live in the user store (ADR 0030).
+
+Chat sessions (#740), owned by :mod:`fabrikant.chat_sessions`: ``chat_sessions`` (one owner, one project scope),
+``chat_turns`` (a user message and its answer, with the running state and its heartbeat) and ``chat_tool_calls`` (the
+copilot's tool calls of a turn, size-limited). Every text column is masked before it is written.
 """
 
 from __future__ import annotations
@@ -67,12 +71,16 @@ from sqlalchemy import (
     MetaData,
     Table,
     Text,
+    UniqueConstraint,
+    text,
 )
 
 from .model import (
+    ACTIVE_CHAT_TURNS,
     AcceptanceStatus,
     ApprovalReason,
     ApprovalStatus,
+    ChatTurnStatus,
     DecisionStatus,
     FailureKind,
     MemoryStatus,
@@ -784,3 +792,60 @@ api_tokens = Table(
     CheckConstraint("token_hash <> ''", name="token_hash_not_empty"),
 )
 Index("ix_api_tokens_username", api_tokens.c.username)
+
+# Chat sessions (#740). ``owner`` is the namespaced caller (``user:ada``), ``project`` '' = no project scope; times
+# are fixed-width ISO-8601 UTC, so text order is time order.
+chat_sessions = Table(
+    "chat_sessions",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("owner", Text, nullable=False),
+    Column("project", Text, nullable=False, server_default=""),
+    Column("title", Text, nullable=False, server_default=""),
+    Column("created_at", Text, nullable=False),
+    Column("updated_at", Text, nullable=False),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint("owner <> ''", name="owner_not_empty"),
+)
+Index("ix_chat_sessions_owner_order", chat_sessions.c.owner, chat_sessions.c.updated_at, chat_sessions.c.id)
+
+chat_turns = Table(
+    "chat_turns",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("session_id", Text, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False),
+    Column("seq", Integer, nullable=False),
+    Column("req_id", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("command", Boolean, nullable=False, server_default="0"),
+    Column("message", Text, nullable=False),
+    Column("answer", Text),
+    Column("heartbeat", Float, nullable=False),
+    Column("started_at", Text, nullable=False),
+    Column("finished_at", Text),
+    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint(in_enum("status", ChatTurnStatus), name="status"),
+    UniqueConstraint("session_id", "seq"),
+)
+Index("ix_chat_turns_req", chat_turns.c.req_id)
+# One turn at a time per session, also between server replicas.
+_ACTIVE_TURN = text("status IN (" + ", ".join(f"'{s.value}'" for s in ACTIVE_CHAT_TURNS) + ")")
+Index(
+    "uq_chat_turns_active",
+    chat_turns.c.session_id,
+    unique=True,
+    sqlite_where=_ACTIVE_TURN,
+    postgresql_where=_ACTIVE_TURN,
+)
+
+chat_tool_calls = Table(
+    "chat_tool_calls",
+    metadata,
+    Column("turn_id", Text, ForeignKey("chat_turns.id", ondelete="CASCADE"), primary_key=True),
+    Column("seq", Integer, primary_key=True, autoincrement=False),
+    Column("tool", Text, nullable=False),
+    Column("arguments", Text, nullable=False),
+    Column("result", Text, nullable=False),
+    Column("error", Boolean, nullable=False, server_default="0"),
+    Column("called_at", Text, nullable=False),
+)

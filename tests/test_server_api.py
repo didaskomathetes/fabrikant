@@ -699,9 +699,9 @@ def test_post_runs_project_busy_queues(fabrikant_url, monkeypatch):
 
 
 def test_post_chat(fabrikant_url, monkeypatch):
-    from fabrikant.server import endpoints_runs as srv  # _chat/decide_run_gate moved there with the run endpoints
+    from fabrikant.server import endpoints_chat as srv  # _chat moved there with the chat endpoints
 
-    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None: "answer")
+    monkeypatch.setattr(srv, "_chat", lambda msg, proj="", req_id="", who=None, tool_user=None, run=None: "answer")
     status, body, _ = _req(f"{fabrikant_url}/api/chat", "POST", {"message": "hello"})
     assert status == 200
     assert json.loads(body)["reply"] == "answer"

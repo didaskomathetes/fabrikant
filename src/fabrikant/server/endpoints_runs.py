@@ -1,4 +1,4 @@
-"""Run/chat/schedule/report endpoints for the HTTP API.
+"""Run/schedule/report endpoints for the HTTP API.
 
 Extracted from :class:`fabrikant.server.handler.FabrikantHandler` (issue: split the god
 class): the handler composes this mixin, so ``ROUTES`` references keep
@@ -8,14 +8,12 @@ resolving unchanged. ``RunStartResult``, ``_chains_or_empty`` and
 from __future__ import annotations
 
 import contextlib
-import threading
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime
 from typing import Any, NamedTuple
 
 from .. import (
-    auth,
     cancellation,
     config,
     costs,
@@ -29,7 +27,7 @@ from .. import (
     schedule,
 )
 from .. import llm as llm_registry
-from ..chat import _cancel_chat, _chat, _finish_chat, _register_chat, decide_run_gate
+from ..chat import decide_run_gate
 from ..decisions import api as decision_api
 from ..decisions import service as decision_service
 from ..decisions.model import DecisionError
@@ -82,7 +80,7 @@ def _waiting_decision(record: dict) -> dict | None:
 
 
 class RunEndpointsMixin(HandlerBase):
-    """Run lifecycle (start/run/chat/approvals), schedule/onetime, LLM selection, retry chains and reports."""
+    """Run lifecycle (start/run/approvals), schedule/onetime, LLM selection, retry chains and reports."""
 
     def _start_run(
         self,
@@ -307,58 +305,6 @@ class RunEndpointsMixin(HandlerBase):
             self._json({"error": str(e)}, 400)
             return
         self._json({"ok": True, "onetime": entry})
-
-    def _post_chat(self) -> None:
-        """POST /api/chat"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        msg = str(payload.get("message", "")).strip()
-        if not msg:
-            self._json({"error": t("api.message_required")}, 400)
-            return
-        # The client may send its own req_id (so it can cancel immediately
-        # before the response is there); otherwise we generate one.
-        req_id = str(payload.get("req_id", "")).strip() or config.now_id()
-        project = str(payload.get("project", ""))
-        cancel_event = _register_chat(req_id)  # cancellable immediately, even before the LLM start
-        reply: str | None = None
-        who = self._who
-        # The copilot's tools only for a logged-in user (ADR 0064 "Profiles", ADR 0078 "Chat copilot"): a session,
-        # never auth mode `none`, never the shared API token.
-        tool_user = who if auth.mode() != auth.MODE_NONE and not self._via_token else None
-        done = threading.Event()
-
-        def work():
-            nonlocal reply
-            try:
-                reply = _chat(msg, project, req_id=req_id, who=who, tool_user=tool_user)
-            except Exception as e:
-                reply = f"✖ {e}"
-            finally:
-                done.set()
-                _finish_chat(req_id)
-
-        threading.Thread(target=work, daemon=True).start()
-        # Wait for the worker, but exit immediately if the user cancels.
-        # (The LLM call runs to completion in the background — daemon thread, result discarded.)
-        while not done.wait(timeout=0.2):
-            if cancel_event.is_set():
-                self._json({"reply": t("chat.cancelled"), "req_id": req_id})
-                return
-        self._json({"reply": reply, "req_id": req_id})
-
-    def _post_chat_cancel(self) -> None:
-        """POST /api/chat/cancel"""
-        payload = self._read_json()
-        if payload is None:
-            return
-        rid = str(payload.get("req_id", "")).strip()
-        if not rid:
-            self._json({"error": t("api.req_id_required")}, 400)
-            return
-        ok = _cancel_chat(rid)
-        self._json({"ok": ok, "cancelled": ok})
 
     def _decide_approval(self, approved: bool) -> None:
         """Approve or reject the gate of a run: a thin wrapper over its ``step_run`` request (ADR 0078, "Stage 2:

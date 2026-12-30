@@ -16,6 +16,7 @@ from fabrikant import server
 from fabrikant.decisions.model import DecisionError
 from fabrikant.server import ROUTES, FabrikantHandler
 from fabrikant.server.endpoints_auth import INTAKE_PATH_PREFIXES, AuthEndpointsMixin
+from fabrikant.server.endpoints_chat import ChatEndpointsMixin
 from fabrikant.server.endpoints_connections import ConnectionEndpointsMixin
 from fabrikant.server.endpoints_decisions import DecisionEndpointsMixin
 from fabrikant.server.endpoints_projects import ProjectEndpointsMixin
@@ -71,6 +72,13 @@ EXPECTED = {
         "_post_state",
         "_post_branch",
     ],
+    ChatEndpointsMixin: [
+        "_post_chat",
+        "_post_chat_cancel",
+        "_list_chat_sessions",
+        "_get_chat_session",
+        "_delete_chat_session",
+    ],
     RunEndpointsMixin: [
         "_start_run",
         "_run_log",
@@ -84,8 +92,6 @@ EXPECTED = {
         "_get_retry_chains",
         "_post_run",
         "_post_onetime",
-        "_post_chat",
-        "_post_chat_cancel",
         "_decide_approval",
         "_post_approve",
         "_post_reject",

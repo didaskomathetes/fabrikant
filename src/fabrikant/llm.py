@@ -48,7 +48,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -308,6 +308,7 @@ def complete(
     session_id: str | None = None,
     mcp: llm_cli.McpAccess | None = None,
     chat_sandbox: bool = False,
+    history: Sequence[dict] = (),
 ) -> dict:
     """One chat-completion call against ``prov`` (HTTP or CLI).
 
@@ -323,7 +324,8 @@ def complete(
     caching); without it a fresh ID is generated per call.
     ``mcp``: a CLI provider gets the chat copilot's MCP endpoint (ADR 0078, "Chat copilot") and runs only in
     the sandbox, behind the chat egress proxy. ``chat_sandbox``: the same sandbox without tools (a chat request
-    without a login).
+    without a login). ``history``: earlier messages of the conversation, sent before ``user`` (HTTP providers only;
+    a CLI takes them as part of its prompt).
     """
     model = model or prov["model"]
     if prov.get("cli"):
@@ -340,7 +342,7 @@ def complete(
         }
     payload = {
         "model": model,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "messages": [{"role": "system", "content": system}, *history, {"role": "user", "content": user}],
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
