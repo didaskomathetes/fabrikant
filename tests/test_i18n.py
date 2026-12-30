@@ -2,8 +2,8 @@
 
 Static checks of the web files (no browser):
 - de.json and en.json have exactly the same keys
-- every t("…") key used in web/app.js exists in both catalogs
-- every data-i18n* attribute in web/index.html exists in both catalogs
+- every t("…") key used in the UI scripts exists in both catalogs
+- every data-i18n* attribute in web/index.html and web/api-docs.html exists in both catalogs
 - no hard-coded locale strings (de-DE) in web/
 """
 
@@ -25,14 +25,21 @@ def _catalog(lang: str) -> dict[str, str]:
 
 
 def _app_js() -> str:
-    """All first-party scripts in the load order of index.html (without vendor/)."""
-    html = _index_html()
-    srcs = re.findall(r'<script src="/([^"]+)"></script>', html)
-    return "\n".join((WEB_DIR / s).read_text(encoding="utf-8") for s in srcs if not s.startswith("vendor/"))
+    """All first-party scripts loaded by the web UI pages (index.html and api-docs.html, without vendor/)."""
+    srcs = []
+    for page in _html_pages().values():
+        srcs.extend(re.findall(r'<script src="/([^"]+)"></script>', page))
+    return "\n".join(
+        (WEB_DIR / s).read_text(encoding="utf-8") for s in dict.fromkeys(srcs) if not s.startswith("vendor/")
+    )
+
+
+def _html_pages() -> dict[str, str]:
+    return {name: (WEB_DIR / name).read_text(encoding="utf-8") for name in ("index.html", "api-docs.html")}
 
 
 def _index_html() -> str:
-    return (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    return _html_pages()["index.html"]
 
 
 def test_catalogs_exist_and_are_valid_json():
@@ -98,24 +105,24 @@ def test_all_t_keys_exist_in_both_catalogs():
     assert not missing, "t() keys without a catalog entry: " + ", ".join(missing)
 
 
-def _data_i18n_keys_in_index_html() -> set[str]:
-    src = _index_html()
+def _data_i18n_keys_in_html() -> set[str]:
     keys: set[str] = set()
     for attr in ("data-i18n", "data-i18n-ph", "data-i18n-title", "data-i18n-aria"):
-        keys.update(re.findall(rf'{attr}="([^"]+)"', src))
+        for src in _html_pages().values():
+            keys.update(re.findall(rf'{attr}="([^"]+)"', src))
     return keys
 
 
 def test_all_data_i18n_keys_exist_in_both_catalogs():
     de, en = _catalog("de"), _catalog("en")
-    missing = [k for k in sorted(_data_i18n_keys_in_index_html()) if k not in de or k not in en]
+    missing = [k for k in sorted(_data_i18n_keys_in_html()) if k not in de or k not in en]
     assert not missing, "data-i18n keys without a catalog entry: " + ", ".join(missing)
 
 
 def test_no_unused_catalog_keys():
-    """Every catalog key is used in app.js (t()) or index.html (data-i18n*)."""
+    """Every catalog key is used in the UI scripts (t()) or pages (data-i18n*)."""
     de = _catalog("de")
-    used = _t_keys_in_app_js() | _data_i18n_keys_in_index_html()
+    used = _t_keys_in_app_js() | _data_i18n_keys_in_html()
     unused = []
     for key in sorted(de):
         if key in used:
@@ -163,12 +170,13 @@ def test_catalog_placeholders_match(lang):
         assert de_ph == en_ph, f"{key}: placeholders de={sorted(de_ph)} ≠ en={sorted(en_ph)}"
 
 
-def test_document_language_matches_the_static_fallback_text():
+@pytest.mark.parametrize("page", ["index.html", "api-docs.html"])
+def test_document_language_matches_the_static_fallback_text(page):
     """Before (or without) JavaScript, assistive technology reads the static labels in the language of
     `<html lang>`: it must name the language those labels are written in (the runtime switch sets it later)."""
     import html
 
-    src = _index_html()
+    src = _html_pages()[page]
     lang = re.search(r'<html lang="([^"]+)"', src)
     assert lang is not None
     catalog = _catalog(lang.group(1))
