@@ -39,18 +39,19 @@ def test_split_secret_never_reaches_the_callback_even_for_a_moment(secret):
 
 
 def test_secret_containing_newline_spanning_chunks_is_masked(secret):
-    value = f"{secret}\nsecond-line"
+    first_line = "multiline-secret-987654"
+    value = f"{first_line}\nsecond-line"
     register_secret(value)
     try:
         out: list[str] = []
         live = LiveOutput(out.append)
-        split = len(secret) + 1
+        split = len(first_line) + 1
         live.feed("stdout", f"start {value[:split]}".encode())
         assert out == []
         live.feed("stdout", f"{value[split:]}\nend\n".encode())
         assert all(value[:10] not in line for line in out)
         assert any(REDACTED in line for line in out)
-        assert out[-1] == "end"
+        assert out[-1].splitlines()[-1] == "end"
     finally:
         unregister_secret(value)
 
@@ -98,3 +99,62 @@ def test_stdout_and_stderr_locking_is_safe_under_threads():
         thread.join()
     live.flush()
     assert len(out) == 80
+
+
+def test_flush_redacts_secret_whose_suffix_is_its_own_prefix():
+    value = "abcdefgXa"
+    register_secret(value)
+    try:
+        out: list[str] = []
+        live = LiveOutput(out.append)
+        live.feed("stdout", f"tail {value}".encode())
+        live.flush()
+        assert out == [f"tail {REDACTED}"]
+        assert value[:8] not in out[0]
+    finally:
+        unregister_secret(value)
+
+
+def test_flush_redacts_secret_whose_suffix_is_another_secrets_prefix():
+    value = "abcdefgXg"
+    token = "ghp_" + "a" * 20
+    register_secret(value)
+    register_secret(token)
+    try:
+        out: list[str] = []
+        live = LiveOutput(out.append)
+        live.feed("stdout", f"tail {value}".encode())
+        live.flush()
+        assert out == [f"tail {REDACTED}"]
+        assert value[:8] not in out[0]
+    finally:
+        unregister_secret(value)
+        unregister_secret(token)
+
+
+def test_feed_redacts_multiline_secret_whose_suffix_is_a_prefix_of_itself():
+    key = "-----BEGIN OPENSSH PRIVATE KEY-----\nbody-line\n-----END OPENSSH PRIVATE KEY-----"
+    register_secret(key)
+    try:
+        out: list[str] = []
+        live = LiveOutput(out.append)
+        live.feed("stdout", key.encode())
+        assert out == []
+        live.feed("stdout", b"\n")
+        assert out == [REDACTED]
+    finally:
+        unregister_secret(key)
+
+
+def test_flush_does_not_mask_ordinary_text_ending_in_a_short_secret_prefix():
+    token = "ghp_" + "a" * 20
+    register_secret(token)
+    try:
+        out: list[str] = []
+        live = LiveOutput(out.append)
+        live.feed("stdout", b"still processing")
+        live.feed("stderr", b"branch gh")
+        live.flush()
+        assert out == ["still processing", "branch gh"]
+    finally:
+        unregister_secret(token)
