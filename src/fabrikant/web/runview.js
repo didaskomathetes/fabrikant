@@ -100,7 +100,8 @@ class RunLogView {
     const seg = target || this.current;
     seg.pre.appendChild(document.createTextNode(line));
     seg.empty = false;
-    if (target?.open) this.closeSegment(target, LOG_END_STATES[end[1]]);
+    // A gate that failed and is then canceled in a fix round gets a second end: the cancel decides.
+    if (target?.open || (target && end[1] === "⊘")) this.closeSegment(target, LOG_END_STATES[end[1]]);
     if (LOG_RUN_END.test(body)) this.finish();
   }
   // Run finished: a still "running" step (abort/timeout without ✔/✖) is no longer active.
@@ -144,6 +145,7 @@ class RunLogView {
       if (segs[i].state === "running") return "running";
     }
     if (!segs.length) return "pending";
+    if (segs.some((s) => s.state === "canceled")) return "canceled"; // as in chainEffectiveState
     const own = item && item.type ? segs.filter((s) => s.type === item.type) : [];
     const last = own.length ? own[own.length - 1] : segs[segs.length - 1];
     return last.state || "pending";

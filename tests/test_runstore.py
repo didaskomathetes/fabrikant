@@ -622,6 +622,23 @@ def test_book_canceled_ends_run(store):
     assert rec["status"] == "canceled"
 
 
+def test_book_canceled_ends_the_steps_a_dead_worker_left_running(store):
+    done = {"name": "c · check 1", "type": "shell", "status": "fail", "duration_s": 1.0}
+    fix = {"name": "c · fix 1", "type": "agent", "status": "running", "duration_s": 0.0}
+    steps = [
+        {"name": "a", "type": "shell", "status": "fail", "failure_kind": "outcome"},
+        {"name": "b", "type": "shell", "status": "running"},
+        {"name": "c", "type": "shell", "status": "fail", "failure_kind": "outcome", "extra_records": [done, fix]},
+    ]
+    store.create("p", "r1", _rec(id="r1", status="running", steps=steps))
+    store.book_canceled("p", "r1")
+    first, second, third = _stored(store)["steps"]
+    assert (first["status"], first["failure_kind"]) == ("fail", "outcome")  # ended before the cancel
+    assert (second["status"], second.get("failure_kind")) == ("canceled", None)
+    assert (third["status"], third.get("failure_kind")) == ("canceled", None)
+    assert [extra["name"] for extra in third["extra_records"]] == ["c · check 1"]
+
+
 def test_book_canceled_from_queued_and_needs_approval(store):
     store.create("p", "r1", _rec(id="r1", status="queued"))
     assert store.book_canceled("p", "r1")["status"] == "canceled"

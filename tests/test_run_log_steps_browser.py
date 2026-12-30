@@ -439,3 +439,25 @@ def test_a_canceled_step_looks_the_same_in_both_views(page):
         }"""
     )
     assert page.locator(".logchip.canceled .rsicon").all_inner_texts() == ["⊘"]
+
+
+@pytest.mark.parametrize("extra", [("gate · fix 1", "agent"), ("gate · retry 1", "shell")], ids=["fix", "retry"])
+def test_a_gate_canceled_in_a_fix_round_is_canceled_in_both_views(page, extra):
+    name, step_type = extra
+    states = page.evaluate(
+        """([name, type]) => {
+            openRunPanel('uitest / two', 'canceled');
+            const gate = {name: 'gate', type: 'shell'};
+            runPanelRec = {
+                id: 'r-cancel-fix', project: 'uitest', loop: 'two', status: 'canceled', trigger: 'manual',
+                chain: [{...gate, repeat: true}],
+                steps: [{...gate, status: 'canceled', extra_records: [{name, type, status: 'error'}]}],
+            };
+            window.v = new RunLogView(document.querySelector('#runlog'));
+            v.append('[00:00:00] ▶ gate [shell]\\n[00:00:01] ✖ gate failed (exit 1)\\n');
+            v.append(`[00:00:01] ▶ ${name} [${type}]\\n[00:00:02] ✖ ${name} aborted\\n[00:00:02] ⊘ gate cancelled\\n`);
+            return [resolveRunChain(runPanelRec)[0].state, v.chipPlan().filter((c) => !c.prelude).map((c) => c.state)];
+        }""",
+        [name, step_type],
+    )
+    assert states == ["canceled", ["canceled"]]

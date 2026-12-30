@@ -481,17 +481,29 @@ def _keep_push_branch(raw: Mapping[str, Any], record: dict) -> None:
         raise PreconditionError(t("runstore.push_branch_immutable", run_id=raw.get("id") or "?", bound=bound, new=new))
 
 
-def _end_running_steps(raw: dict, failure: Failure) -> None:
-    """End the steps and extra records of an aborted run that are still stored as running (live progress)."""
+def _running(record: Any) -> bool:
+    return isinstance(record, dict) and record.get("status") == StepStatus.RUNNING.value
+
+
+def _end_running_steps(raw: dict, status: StepStatus, failure: Failure | None = None) -> None:
+    """End the steps and extra records of an ended run that are still stored as running (live progress).
+
+    A cancel does what the engine does (ADR 0098): a running extra record is dropped, and a step canceled in one (a
+    gate's fix round) is canceled as a whole, without the failure fields of its first execution."""
     for step in raw.get("steps") or []:
         if not isinstance(step, dict):
             continue
-        for extra in step.get(EXTRA_RECORDS_KEY) or []:
-            if isinstance(extra, dict) and extra.get("status") == StepStatus.RUNNING.value:
-                extra["status"] = StepStatus.ERROR.value
-        if step.get("status") == StepStatus.RUNNING.value:
-            step["status"] = StepStatus.ERROR.value
-            step.update(failure.fields())
+        open_extras = [extra for extra in step.get(EXTRA_RECORDS_KEY) or [] if _running(extra)]
+        canceled = status is StepStatus.CANCELED
+        if open_extras and canceled:
+            step[EXTRA_RECORDS_KEY] = [extra for extra in step[EXTRA_RECORDS_KEY] if not _running(extra)]
+        for extra in open_extras:
+            extra["status"] = status.value
+        if _running(step) or (open_extras and canceled):
+            step["status"] = status.value
+            for key in ("failure_kind", "retry_after", "retry_blocked", "timeout_reason"):
+                step.pop(key, None)
+            step.update(failure.fields() if failure else {})
 
 
 def _existing(raw: dict | None, run_id: str) -> dict:
@@ -872,7 +884,7 @@ class BaseRunStore(ABC):
             raw["error"] = error
             raw.update(failure.fields())
             raw["finished"] = config.utcnow().isoformat()
-            _end_running_steps(raw, failure)
+            _end_running_steps(raw, StepStatus.ERROR, failure)
             return raw
 
         return self._modify(project, run_id, mutate)
@@ -919,6 +931,7 @@ class BaseRunStore(ABC):
             raw["status"] = RunStatus.CANCELED.value
             raw["finished"] = config.utcnow().isoformat()
             raw.pop("approval_queued", None)
+            _end_running_steps(raw, StepStatus.CANCELED)
             return raw
 
         return self._modify(project, run_id, mutate)
