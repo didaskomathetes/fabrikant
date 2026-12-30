@@ -329,6 +329,14 @@ ROUTES: tuple[Route, ...] = (
         "Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence",
         query="project=",
     ),
+    Route(
+        "GET",
+        f"{_PROJECT}/model-stats",
+        _H._get_model_stats,
+        "Run outcome statistics per loop and builder model: pass rate excluding environment/transient "
+        "failures, failures by step and kind, review/fix rounds, cost/tokens and duration percentiles",
+        query="loop=&since=",
+    ),
     Route("GET", f"{_PROJECT}/branches", _H._get_branches, "Available branches + current branch (ADR 0004)"),
     Route(
         "POST",
