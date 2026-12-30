@@ -229,6 +229,11 @@ def test_project_overview_panel_and_run_location_summary(page):
     assert "uitest.fabrikant.yaml" in panel
     assert "main" in panel
     assert "uitest" in panel
+    # All three sections show for a local-only spec (no github repository).
+    assert "Identität" in panel
+    assert "Ausführung" in panel
+    assert "Rollen und Modelle" in panel
+    assert "develop/changes" in panel and "opencode" in panel
     _open_run(page, RUN_ID)
     page.wait_for_selector("#runlog .projectsummary a[data-act='open-project']")
     summary = page.locator("#runlog .projectsummary").inner_text()

@@ -34,6 +34,126 @@ def _spec(tmp_path, **extra):
     return base
 
 
+def test_overview_path_vars_never_expand_server_env_or_urls(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / "cache").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:secret-pw@db.internal/app")
+    monkeypatch.setenv("SLASH_SECRET", "/run/secrets/token")
+    monkeypatch.setenv("OTHER_PATH", str(tmp_path / "other"))
+    spec = _spec(
+        tmp_path,
+        vars={
+            "db": "$DATABASE_URL",
+            "db_url": "postgres://user:secret-pw@db.internal/app",
+            "repo": "didaskomathetes/fabrikant",
+            "builder_model": "llama/ukisai_Swift-1.5-Qwen3.8-27b-IQ4_XS",
+            "reviewer_backend": "llama/provider",
+            "harmless_dir": "$SLASH_SECRET",
+            "harmless_path": "$SLASH_SECRET/sub",
+            "other_path": "$OTHER_PATH/sub",
+            "home_file": "$HOME/cache",
+            "cache_dir": "relative/sub",
+        },
+    )
+    ov = project_overview(spec, name="demo")
+    names = {p["name"] for p in ov["path_vars"]}
+    assert names == {"home_file", "cache_dir"}
+    by_name = {p["name"]: p for p in ov["path_vars"]}
+    assert by_name["home_file"]["value"] == str(home / "cache")
+    assert by_name["home_file"]["exists"] is True
+    assert by_name["cache_dir"]["value"] == str(tmp_path / "relative/sub")
+    assert "secret-pw" not in str(ov)
+
+
+def test_overview_roles_from_models_connections_and_literal_steps(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fabrikant.server import overview
+
+    monkeypatch.setattr(
+        overview,
+        "list_connections",
+        lambda *a, **k: [
+            SimpleNamespace(name="cc", driver="claude_code", model="conn-model"),
+            SimpleNamespace(name="ops_conn", driver="opencode", model="ops-model"),
+        ],
+    )
+    spec = _spec(
+        tmp_path,
+        vars={
+            "builder_model": "m-builder",
+            "reviewer_model": "m-reviewer",
+            "ops_connection": "ops_conn",
+        },
+        loops={
+            "dev": {
+                "steps": [
+                    {"type": "agent", "name": "build", "backend": "claude_code", "model": "m-builder"},
+                    {
+                        "type": "agent",
+                        "name": "review",
+                        "connection": "cc",
+                        "backend": "claude_code",
+                        "model": "m-step",
+                    },
+                    {"type": "agent", "name": "literal", "backend": "opencode", "model": "m-literal"},
+                ]
+            }
+        },
+    )
+    roles = {r["role"]: r for r in project_overview(spec, name="demo")["roles"]}
+    assert roles["builder"]["backend"] == "claude_code"
+    assert roles["builder"]["model"] == "m-builder"
+    assert roles["reviewer"]["model"] == "m-reviewer"
+    assert roles["ops"]["backend"] == "opencode"
+    assert roles["ops"]["model"] == "ops-model"
+    assert roles["ops"]["connection"] == "ops_conn"
+    # Step fields win over the named connection's model/backend.
+    assert roles["dev/review"]["model"] == "m-step"
+    assert roles["dev/review"]["backend"] == "claude_code"
+    assert roles["dev/literal"] == {
+        "role": "dev/literal",
+        "backend": "opencode",
+        "model": "m-literal",
+        "connection": "",
+    }
+
+
+def test_overview_sandbox_uses_installation_defaults_and_guards_invalid_pids(tmp_path, monkeypatch):
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE", "registry/agent:custom")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_CPUS", "4")
+    monkeypatch.setenv("FABRIKANT_SANDBOX_MEMORY", "8g")
+    spec = _spec(tmp_path, sandbox={})
+    sandbox_ = project_overview(spec, name="demo")["execution"]["sandbox"]
+    assert sandbox_["image"] == "registry/agent:custom"
+    assert sandbox_["cpus"] == "4"
+    assert sandbox_["memory"] == "8g"
+    monkeypatch.setenv("FABRIKANT_SANDBOX_PIDS_LIMIT", "not-a-number")
+    sandbox_ = project_overview(spec, name="demo")["execution"]["sandbox"]
+    assert sandbox_["image"] == "registry/agent:custom"
+    assert sandbox_["cpus"] == "4"
+    assert sandbox_["memory"] == "8g"
+
+
+def test_overview_local_only_spec_without_repo(tmp_path):
+    path = tmp_path / "local.fabrikant.yaml"
+    path.write_text("name: local\n")
+    spec = {
+        "name": "local",
+        "_path": str(path),
+        "root": str(tmp_path),
+        "loops": {"dev": {"steps": [{"type": "agent", "name": "a", "backend": "opencode", "model": "m"}]}},
+    }
+    ov = project_overview(spec, name="local")
+    assert ov["identity"]["repo"] == ""
+    assert ov["identity"]["repo_url"] == ""
+    assert ov["identity"]["branch"] == "-"
+    assert ov["identity"]["spec"]["kind"] == "file"
+    assert ov["execution"]["sandbox"]["image"]
+    assert ov["roles"] == [{"role": "dev/a", "backend": "opencode", "model": "m", "connection": ""}]
+
+
 def test_overview_identity_execution_and_roles(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

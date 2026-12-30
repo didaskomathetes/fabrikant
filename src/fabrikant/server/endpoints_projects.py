@@ -29,6 +29,8 @@ from ..specs import (
 )
 from .handler_base import HandlerBase
 
+_UNKNOWN_PROJECT = "api.unknown_project"
+
 
 class ProjectEndpointsMixin(HandlerBase):
     """Projects, specs, templates, branches and loop state endpoints."""
@@ -62,7 +64,7 @@ class ProjectEndpointsMixin(HandlerBase):
         """GET /api/projects/<name>: project overview (identity, execution, roles, path vars)."""
         spec = load_projects().get(name)
         if not spec or spec.get("_error"):
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
         from .overview import project_overview
 
@@ -82,13 +84,13 @@ class ProjectEndpointsMixin(HandlerBase):
             with contextlib.suppress(BrokenPipeError, ConnectionResetError):
                 self.wfile.write(body)
         else:
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
 
     def _get_spec(self, name: str) -> None:
         """GET /api/projects/<name>/spec[?raw=1]"""
         specs = load_projects()
         if name not in specs:
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
         # The path comes from the loaded project, never from the request.
         p = Path(specs[name]["_path"])
@@ -97,7 +99,7 @@ class ProjectEndpointsMixin(HandlerBase):
             # UI graph editor: vars literal, use:/insert: un-inlined, all
             # loop keys preserved. + _hash for the optimistic lock.
             if not p.is_file():
-                self._json({"error": t("api.unknown_project")}, 404)
+                self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
                 return
             raw = load_spec_raw(p)
             raw["_hash"] = spec_hash(p)
@@ -111,7 +113,7 @@ class ProjectEndpointsMixin(HandlerBase):
         """GET /api/projects/<name>/flow: the flow map of the expanded spec, with the project's memories (ADR 0092)."""
         spec = load_projects().get(name)
         if not spec or spec.get("_error"):
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
         fmap = flowmap.build_flow_map(spec)
         loops = [n.loop for n in fmap.nodes.values() if n.kind is flowmap.NodeKind.LOOP]
@@ -123,7 +125,7 @@ class ProjectEndpointsMixin(HandlerBase):
         """GET /api/projects/<name>/branches"""
         spec = load_projects().get(name)
         if not spec or spec.get("_error"):
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
         repo = spec.get("repo") or {}
         b = branches.list_branches(spec["root"]) if repo else []
@@ -138,7 +140,7 @@ class ProjectEndpointsMixin(HandlerBase):
         q = self._query_params()
         proj = q.get("project")
         if proj and proj not in load_projects():
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
         proj_path = spec_path(proj) if proj else None
         try:
@@ -180,7 +182,7 @@ class ProjectEndpointsMixin(HandlerBase):
         branch = str(payload.get("branch", "")).strip()
         spec = load_projects().get(name)
         if not spec or spec.get("_error"):
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
         if not spec.get("repo"):
             self._json({"error": t("api.no_repo")}, 400)
@@ -210,7 +212,7 @@ class ProjectEndpointsMixin(HandlerBase):
             update = SpecUpdate.from_payload({k: v for k, v in payload.items() if k != "base_hash"})
             saved = save_spec(name, update, base_hash=base_hash)
         except KeyError:
-            self._json({"error": t("api.unknown_project")}, 404)
+            self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
         except SpecConflict as e:
             self._json({"error": str(e)}, 409)
