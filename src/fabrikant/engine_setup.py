@@ -508,6 +508,25 @@ def _set_branch_ctx(rn: _Run, base: Path, ctx: dict) -> None:
         rn.emit(f"workdir: {base}")
 
 
+def _selected_note(rn: _Run, note: str, resume: bool, operator_note: str | None) -> str:
+    """Choose the run note: resume record, operator note, or the given default."""
+    if resume:
+        stored_vars = rn.record.get("vars") or {}
+        if isinstance(stored_vars, dict) and "note" in stored_vars:
+            return str(stored_vars["note"] or "")
+        return str(rn.record.get("note") or "")
+    if operator_note is not None:
+        return operator_note
+    return note
+
+
+def _warn_ignored_root(rn: _Run, initial_vars: dict | None) -> None:
+    """Warn when a start variable tries to override the spec's project root."""
+    root = str(rn.spec["root"])
+    if initial_vars and str(initial_vars.get(PROJECT_ROOT_VAR, root)) != root:
+        rn.emit(_t("engine.start_var_root_ignored"), Level.WARNING)
+
+
 def _build_ctx(
     rn: _Run,
     loop_name: str,
@@ -524,20 +543,12 @@ def _build_ctx(
     assert base is not None  # nosec B101 # internal invariant, not input validation
     # Freshly derived values (base keys, env, workdir, branch, head) deliberately win over resume vars.
     ctx: dict = _resume_vars(rn) if resume else {}
-    if resume:
-        stored_vars = rn.record.get("vars") or {}
-        if isinstance(stored_vars, dict) and "note" in stored_vars:
-            note = str(stored_vars["note"] or "")
-        else:
-            note = str(rn.record.get("note") or "")
-    elif operator_note is not None:
-        note = operator_note
+    note = _selected_note(rn, note, resume, operator_note)
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(_base_ctx(rn, loop_name, note, base))
     ctx.update(_spec_env_vars(spec))
     ctx[PROJECT_ROOT_VAR] = str(spec["root"])  # a spec `env.root` never moves the project root (path checks use it)
-    if initial_vars and PROJECT_ROOT_VAR in initial_vars:
-        rn.emit(_t("engine.start_var_root_ignored"), Level.WARNING)
+    _warn_ignored_root(rn, initial_vars)
     ctx.update(_caller_vars(initial_vars))
     if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
         # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the
