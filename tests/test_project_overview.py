@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from fabrikant.server.overview import project_overview
 
 
@@ -229,3 +231,20 @@ def test_overview_missing_spec_file_has_empty_hash(tmp_path, monkeypatch):
     spec = _spec(tmp_path, _path=str(tmp_path / "gone.yaml"))
     ov = project_overview(spec, name="demo")
     assert ov["identity"]["spec"]["hash"] == ""
+
+
+@pytest.mark.parametrize(
+    ("repo", "shown", "link"),
+    [
+        ("https://u:s3cret@git.example/o/r?t=s3cret#s3cret", "https://git.example/o/r", "https://git.example/o/r"),
+        ("https://s3cret@git.example", "https://git.example", "https://git.example"),
+        ("ssh://git@git.example/o/r", "ssh://git.example/o/r", ""),
+        ("git@git.example:o/r.git", "git@git.example:o/r.git", ""),
+        ("javascript://x/%0aalert(1)", "javascript://x/%0aalert(1)", ""),
+        ("javascript:alert(1)//x", "javascript:alert(1)//x", ""),
+        ("owner/repo", "owner/repo", "https://github.com/owner/repo"),
+    ],
+)
+def test_overview_repo_shows_no_credentials_and_links_only_http(tmp_path, repo, shown, link):
+    identity = project_overview(_spec(tmp_path, github="", vars={"repo": repo}), name="demo")["identity"]
+    assert (identity["repo"], identity["repo_url"]) == (shown, link)

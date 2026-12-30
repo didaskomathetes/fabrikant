@@ -22,22 +22,28 @@ _PATH_PREFIXES = ("/", "~/", "./", "../", "$HOME", "${HOME}")
 _PATH_NAME_SUFFIXES = ("_dir", "_path", "_file", "_root")
 _NON_PATH_NAME_SUFFIXES = ("_model", "_backend")
 _SECRET_NAME_WORDS = ("secret", "token", "password", "passwd", "key")
+_REPO_SLUG_RE = re.compile(r"[\w.-]+/[\w.-]+")
 _HOME_VAR_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")
 
 
 def _repo_ref(spec: dict[str, Any], vars_: dict[str, Any]) -> str:
-    """Repository slug/URL (`github:` first, then the `repo` variable)."""
-    raw = spec.get("github") or vars_.get("repo") or ""
-    return str(raw).strip()
+    """Repository slug/URL (`github:` first, then the `repo` variable), without credentials in the URL."""
+    raw = str(spec.get("github") or vars_.get("repo") or "").strip()
+    scheme, sep, rest = raw.partition("://")
+    if not sep:
+        return raw
+    # User info, query and fragment can all carry a token.
+    authority, slash, path = re.split(r"[?#]", rest, maxsplit=1)[0].partition("/")
+    return f"{scheme}://{authority.rpartition('@')[2]}{slash}{path}"
 
 
 def _repo_url(ref: str) -> str:
-    """Browsable URL for a repository reference; bare ``owner/name`` targets github.com."""
-    if not ref:
-        return ""
-    if "://" in ref or ref.startswith("git@"):
+    """Browsable URL for a repository reference ("" when there is none); bare ``owner/name`` targets github.com.
+
+    Only http(s) becomes a link: the value comes from the spec, and the page renders it as ``href``."""
+    if ref.lower().startswith(("https://", "http://")):
         return ref
-    return f"https://github.com/{ref}"
+    return f"https://github.com/{ref}" if _REPO_SLUG_RE.fullmatch(ref) else ""
 
 
 def _spec_source(path: Path, spec: dict[str, Any]) -> dict[str, str]:
