@@ -98,7 +98,8 @@
       Object.keys(doc.paths[path]).forEach(function (method) {
         var op = doc.paths[path][method];
         var tag = (op.tags && op.tags[0]) || "other";
-        (groups[tag] = groups[tag] || []).push({ method: method, path: path, op: op });
+        if (!groups[tag]) groups[tag] = [];
+        groups[tag].push({ method: method, path: path, op: op });
       });
     });
     Object.keys(groups).sort().forEach(function (tag) {
