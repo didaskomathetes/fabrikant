@@ -12,6 +12,10 @@ All notable changes to fabrikant are documented here. The format follows
   `FABRIKANT_CHAT_MCP_CA`, in the charts `chatMcp.tls.secretName` and `chat.mcpCa`. The chat token is then encrypted from
   the chat container to the server, and the CLI and the chat pod's isolation gate verify the certificate. A renewed
   certificate needs no restart. Off by default.
+- HTTP API docs (issue #634): `GET /api/openapi.json` publishes an OpenAPI 3.1 document generated from the
+  route table (method, path, description, query/body schemas and session-cookie + CSRF-header / bearer-token
+  auth), and `GET /api/docs` serves a small self-hosted interactive explorer (no CDN) that the footer's
+  **api** link now opens instead of `/api/health`.
 - The run overview and the log tab's step bar show the run's full planned step chain from its stored spec snapshot: pending future steps, repeated steps collapsed into one step with their current round, a pulsing running step, and pass/fail/skipped states (#259).
 - Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
   `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show
@@ -105,6 +109,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A start variable named `root` no longer replaces the project root: the engine keeps the spec's root for fresh runs and resumes and logs that the variable was ignored (#1134).
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no

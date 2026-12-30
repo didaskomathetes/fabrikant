@@ -5,6 +5,10 @@
 Served by `fabrikant serve` (default `127.0.0.1:8321`). The table is generated from the server's route table
 (`fabrikant.server.handler.ROUTES`). Every other `GET` path serves a file of the web UI.
 
+The same route table is published as an OpenAPI 3.1 document at `GET /api/openapi.json`; the footer's **api**
+link opens the self-hosted interactive API explorer at `GET /api/docs` (no CDN, works under the server's CSP).
+Both are ordinary read routes (`viewer` with login on, not public).
+
 **Role** is the minimum role with login on (`FABRIKANT_AUTH=local` or `oidc`, [auth.md](auth.md)): `viewer` <
 `operator` < `admin`. `public` needs no login. `signature` routes ignore session and token: they verify an HMAC
 signature of the raw body ([triggers.md](triggers.md)).
@@ -14,6 +18,8 @@ signature of the raw body ([triggers.md](triggers.md)).
 | Route | Method | JSON body | Role | Description |
 |---|---|---|---|---|
 | `/api/health` | GET | — | public | Liveness |
+| `/api/openapi.json` | GET | — | viewer | OpenAPI 3.1 document of this HTTP API |
+| `/api/docs` | GET | — | viewer | Interactive API documentation |
 | `/api/session` | GET | — | public | Auth mode and, when logged in, user, role and CSRF token |
 | `/api/login` | POST | `{"user","password"}` | public | Log in with a local user; sets the session cookie (`FABRIKANT_AUTH=local`) |
 | `/api/logout` | POST | — | viewer | End the session |

@@ -265,6 +265,8 @@ _ONETIME = "/api/schedule/onetime"
 ROUTES: tuple[Route, ...] = (
     # Login and liveness
     Route("GET", "/api/health", _H._get_health, "Liveness"),
+    Route("GET", "/api/openapi.json", _H._get_openapi, "OpenAPI 3.1 document of this HTTP API"),
+    Route("GET", "/api/docs", _H._get_api_docs, "Interactive API documentation"),
     Route("GET", "/api/session", _H._get_session, "Auth mode and, when logged in, user, role and CSRF token"),
     Route(
         "POST",
