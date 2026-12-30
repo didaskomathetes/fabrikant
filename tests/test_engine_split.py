@@ -273,7 +273,7 @@ def test_cancel_check_patch_on_engine_reaches_moved_code(monkeypatch):
         "_copy_cancel_request_fields",
         lambda project, run_id, record: calls.append((project, run_id, record)),
     )
-    rn = SimpleNamespace(project="p", run_id="r1", record={})
+    rn: Any = SimpleNamespace(project="p", run_id="r1", record={})
     assert engine_step._cancel_requested(rn) is True
     assert calls == [("p", "r1", {})]
 
@@ -391,15 +391,45 @@ def test_step_error_traceback_reaches_the_failing_function(monkeypatch):
 
     monkeypatch.setattr(engine, "_step_git", failing_git_step)
     lines = []
-    rn = SimpleNamespace(
+    rn: Any = SimpleNamespace(
         spec={},
         project="p",
         run_id="r1",
         ctx={},
         record={"steps": []},
         agent_sessions=[],
+        step_offset=0,
         log=SimpleNamespace(event=lambda *a, **k: None),
         emit=lambda msg, *a: lines.append(msg),
     )
     assert engine_step._execute_step(rn, {"name": "ship", "type": "git"}, 1) == "error"
     assert any("failing_git_step" in line and "Traceback" in line for line in lines)
+
+
+def test_setup_error_traceback_reaches_the_failing_function(monkeypatch):
+    def failing_git_remote():
+        raise ValueError("boom")
+
+    def failing_fetch():
+        failing_git_remote()
+
+    def failing_ensure_worktree(_spec, _run_id):
+        failing_fetch()
+
+    monkeypatch.setattr(engine, "ensure_worktree", failing_ensure_worktree)
+    lines: list[str] = []
+    rn: Any = SimpleNamespace(
+        spec={"root": "/tmp", "repo": "", "loops": {}},
+        project="p",
+        trigger="manual",
+        run_id="r1",
+        record={"steps": []},
+        ctx={},
+        worktree=True,
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda msg, *a: lines.append(msg),
+    )
+    start = engine.RunStart(project_name="p", loop_name="loop")
+    assert engine._execute_run(rn, {"steps": []}, start, 0, rn.record, rn.log, rn.emit) is None
+    assert rn.record["status"] == "error"
+    assert any("failing_git_remote" in line and "Traceback" in line for line in lines)
