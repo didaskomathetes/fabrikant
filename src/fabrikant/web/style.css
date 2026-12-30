@@ -670,7 +670,8 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .logchip.active { color: var(--text); border-color: var(--acc); }
 .logchip.pass .rsicon { color: var(--ok); }
 .logchip.fail .rsicon, .logchip.error .rsicon, .logchip.timeout .rsicon { color: var(--err); }
-.logchip.skipped .rsicon, .logchip.waiting .rsicon, .logchip.pending .rsicon { color: var(--dim); }
+.logchip.skipped .rsicon, .logchip.waiting .rsicon, .logchip.pending .rsicon,
+.logchip.canceled .rsicon { color: var(--dim); }
 .logchip .rsicon { margin-right: 4px; }
 .logchip .chainround { color: var(--acc); margin-left: 4px; font-size: 11px; }
 .logchip.pending { color: var(--dim); border-style: dashed; opacity: 0.75; cursor: default; }

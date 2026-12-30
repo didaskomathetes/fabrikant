@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from fabrikant import config, engine
+from fabrikant.messages import de, en
 
 pytestmark = pytest.mark.browser
 
@@ -389,3 +390,52 @@ def test_step_bar_keeps_two_finished_steps_of_the_same_name_apart(page):
         }"""
     )
     assert page.evaluate(_RESUMED_STATES) == [["same", "pass", 1], ["same", "running", 1]]
+
+
+@pytest.mark.parametrize("messages", [de.MESSAGES, en.MESSAGES], ids=["de", "en"])
+@pytest.mark.parametrize(
+    ("key", "state"),
+    [
+        ("engine.step_timeout", "fail"),
+        ("engine.step_idle_timeout", "fail"),
+        ("engine.step_idle_timeout_tests", "fail"),
+        ("engine.error", "fail"),
+        ("engine.extra_aborted", "fail"),
+        ("engine.step_canceled", "canceled"),
+    ],
+)
+def test_step_bar_reads_every_end_message_of_the_engine(page, messages, key, state):
+    """The step bar takes results from translated log lines: a new wording must still close the step."""
+    line = messages[key].format(sname="b", name="b", timeout=5, stale_after=5, tests="t", e="boom")
+    page.evaluate(
+        """(line) => {
+            openRunPanel('uitest / two', 'running');
+            window.v = new RunLogView(document.querySelector('#runlog'));
+            v.append(`[00:00:00] ▶ b [shell]\n[00:00:05] ${line}\n[00:00:05] ▶ after [shell]\n`);
+        }""",
+        line,
+    )
+    assert page.evaluate("() => v.segs.slice(1).map((s) => [s.name, s.state])") == [["b", state], ["after", "running"]]
+
+
+def test_a_canceled_step_looks_the_same_in_both_views(page):
+    page.evaluate(
+        """() => {
+            openRunPanel('uitest / two', 'canceled');
+            const step = {name: 'b', type: 'shell'};
+            runPanelRec = {
+                id: 'r-cancel', project: 'uitest', loop: 'two', status: 'canceled', trigger: 'manual',
+                chain: [{...step, repeat: false}], steps: [{...step, status: 'canceled'}],
+            };
+            showRunTab('overview');
+        }"""
+    )
+    icons = page.locator("#runlog .rsicon").all_inner_texts()
+    assert icons == ["⊘", "⊘"]  # the chain and the step list
+    page.evaluate(
+        """() => {
+            window.v = new RunLogView(document.querySelector('#runlog'));
+            v.append('[00:00:00] ▶ b [shell]\\n[00:00:05] ⊘ b cancelled\\n[00:00:05] ■ CANCELED\\n');
+        }"""
+    )
+    assert page.locator(".logchip.canceled .rsicon").all_inner_texts() == ["⊘"]

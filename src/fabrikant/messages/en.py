@@ -447,6 +447,7 @@ MESSAGES: dict[str, str] = {
     "engine.step_artifacts_cleanup_failed": "⚠ step artifact cleanup failed for run {run_id}: {e}",
     "engine.run_aborted": "✖ Run aborted: {e}",
     "engine.run_canceled": "✖ Run cancelled by a human (ADR 0098)",
+    "engine.extra_aborted": "✖ {name} aborted",
     "engine.step_canceled": "⊘ {sname} cancelled",
     "engine.step_timeout": "✖ {sname} timed out after {timeout}s",
     "engine.run_record_not_written_run": "⚠ Run record not written, run was ended externally: {e}",

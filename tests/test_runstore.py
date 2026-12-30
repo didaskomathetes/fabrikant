@@ -534,6 +534,22 @@ def test_reap_running_run_sets_error(store):
     assert on_disk["status"] == "error" and on_disk["failure_kind"] == "interrupted" and on_disk["finished"]
 
 
+def test_reap_ends_the_step_the_dead_worker_left_running(store):
+    """The live progress stores running steps: a reaped run must not show one as running forever."""
+    running = {"name": "b", "type": "shell", "status": "running"}
+    fix = {"name": "c · fix 1", "type": "agent", "status": "running", "duration_s": 0.0}
+    steps = [
+        {"name": "a", "type": "shell", "status": "pass"},
+        {**running, "extra_records": [{**fix, "name": "b · fix 1", "status": "pass"}, fix]},
+    ]
+    store.create("p", "r1", _rec(id="r1", status="running", steps=steps))
+    store.reap("p", "r1", error="stale")
+    first, second = _stored(store)["steps"]
+    assert (first["status"], first.get("failure_kind")) == ("pass", None)
+    assert (second["status"], second["failure_kind"]) == ("error", "interrupted")
+    assert [extra["status"] for extra in second["extra_records"]] == ["pass", "error"]
+
+
 def test_reap_preserves_concurrent_checkpoint(store):
     """Reap is read-modify-write: an intervening engine checkpoint is not lost."""
     steps = [{"name": "a", "type": "shell", "status": "pass"}]

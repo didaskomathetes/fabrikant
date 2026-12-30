@@ -481,6 +481,19 @@ def _keep_push_branch(raw: Mapping[str, Any], record: dict) -> None:
         raise PreconditionError(t("runstore.push_branch_immutable", run_id=raw.get("id") or "?", bound=bound, new=new))
 
 
+def _end_running_steps(raw: dict, failure: Failure) -> None:
+    """End the steps and extra records of an aborted run that are still stored as running (live progress)."""
+    for step in raw.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        for extra in step.get(EXTRA_RECORDS_KEY) or []:
+            if isinstance(extra, dict) and extra.get("status") == StepStatus.RUNNING.value:
+                extra["status"] = StepStatus.ERROR.value
+        if step.get("status") == StepStatus.RUNNING.value:
+            step["status"] = StepStatus.ERROR.value
+            step.update(failure.fields())
+
+
 def _existing(raw: dict | None, run_id: str) -> dict:
     if raw is None:
         raise PreconditionError(t("runstore.run_does_not_exist", run_id=run_id))
@@ -847,8 +860,8 @@ class BaseRunStore(ABC):
     def abort(self, project: str, run_id: str, *, error: str, failure: Failure) -> dict:
         """End a running run as ``error`` without writing its record as a whole.
 
-        Read-modify-write: only the error fields are applied to the current stored state,
-        an intermediate engine checkpoint is not lost. Only from
+        Read-modify-write: only the error fields are applied to the current stored state (also to a
+        step it still holds as running), an intermediate engine checkpoint is not lost. Only from
         ``running`` — a run the engine has already ended is not overwritten
         (otherwise :class:`PreconditionError`)."""
 
@@ -859,6 +872,7 @@ class BaseRunStore(ABC):
             raw["error"] = error
             raw.update(failure.fields())
             raw["finished"] = config.utcnow().isoformat()
+            _end_running_steps(raw, failure)
             return raw
 
         return self._modify(project, run_id, mutate)

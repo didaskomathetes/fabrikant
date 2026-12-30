@@ -87,6 +87,12 @@ def _log_extra_done(rn: Any, extra: ExtraRecord) -> None:
     )
 
 
+def _log_extra_aborted(rn: Any, name: str, step_type: str) -> None:
+    """End an extra visible execution whose record was dropped, so neither log keeps it open."""
+    rn.emit(_t("engine.extra_aborted", name=name), Level.WARNING)
+    rn.log.event("step_done", step_name=name, step_type=step_type, status=StepStatus.ERROR.value)
+
+
 def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
     """Emit and log one extra visible execution as its own step block in the run trace."""
     _log_extra_start(rn, extra)
@@ -122,8 +128,13 @@ class _LiveExtras:
         _log_extra_done(self.rn, extra)
 
     def publish(self, extras: list[ExtraRecord]) -> None:
-        """Sync ``extras`` into the step record after stored ones, log transitions and persist."""
+        """Sync ``extras`` into the step record after stored ones, log transitions and persist.
+
+        A record that was running and is missing now was dropped by its step: its end is logged."""
         self.step_record[EXTRA_RECORDS_KEY] = [*self.existing, *(extra.to_dict() for extra in extras)]
+        for name, step_type in self._started - self._done - {self._key(extra) for extra in extras}:
+            self._started.discard((name, step_type))
+            _log_extra_aborted(self.rn, name, step_type)
         for extra in extras:
             self._start(extra)
             if extra.status != StepStatus.RUNNING.value:
@@ -614,14 +625,17 @@ def _drop_running_fix_extras(rn: Any, step_record: dict, existing: int) -> None:
     records = step_record.get(EXTRA_RECORDS_KEY)
     if not isinstance(records, list):
         return
-    kept = [
+    dropped = [
         item
-        for i, item in enumerate(records)
-        if i < existing or not (isinstance(item, Mapping) and item.get("status") == StepStatus.RUNNING.value)
+        for item in records[existing:]
+        if isinstance(item, Mapping) and item.get("status") == StepStatus.RUNNING.value
     ]
-    if len(kept) != len(records):
-        step_record[EXTRA_RECORDS_KEY] = kept
-        _persist_steps(rn)
+    if not dropped:
+        return
+    step_record[EXTRA_RECORDS_KEY] = [item for item in records if not any(item is gone for gone in dropped)]
+    _persist_steps(rn)
+    for item in dropped:
+        _log_extra_aborted(rn, str(item.get("name") or ""), str(item.get("type") or ""))
 
 
 def _start_fix_extra(rn: Any, step_record: dict, name: str, step_type: str, existing: int = 0) -> None:

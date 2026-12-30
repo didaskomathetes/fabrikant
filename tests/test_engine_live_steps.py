@@ -231,3 +231,37 @@ def test_upsert_extra_skips_stored_records_when_no_live_copy_exists():
         ("review · check 1", None),
         ("review · fix 1", "new"),
     ]
+
+
+def test_a_dropped_running_extra_gets_an_end_in_both_logs(monkeypatch):
+    """Its start is logged already: without an end the step bar and the trace keep it running."""
+    monkeypatch.setattr(engine_step, "_persist_steps", lambda _rn: None)
+    step_record: dict[str, Any] = {"name": "review"}
+    rn = _fake_run({"steps": [step_record]})
+    lines: list[str] = []
+    rn.emit = lambda message, *_level: lines.append(message)
+    live = engine_step._LiveExtras(rn, step_record)
+    first = ExtraRecord(name="review · round 2", type="pr_review", status="running", duration_s=0.0)
+
+    live.publish([first])
+    live.publish([])
+    live.publish([])
+    assert lines == ["▶ review · round 2 [pr_review]", engine_step._t("engine.extra_aborted", name=first.name)]
+    assert [(kind, data.get("status")) for kind, data in rn.log.events] == [
+        ("step_start", None),
+        ("step_done", "error"),
+    ]
+
+    live.publish([first])  # the same round again: a new start
+    assert lines[2:] == ["▶ review · round 2 [pr_review]"]
+
+
+def test_dropping_an_aborted_gate_fix_round_logs_its_end_and_keeps_stored_records(monkeypatch):
+    monkeypatch.setattr(engine_step, "_persist_steps", lambda _rn: None)
+    stored = {"name": "gate · fix 1", "type": "agent", "status": "running"}  # before this invocation
+    step_record = {"name": "gate", EXTRA_RECORDS_KEY: [stored, dict(stored)]}
+    rn = _fake_run({"steps": [step_record]})
+    rn.emit = lambda *_args: None
+    engine_step._drop_running_fix_extras(rn, step_record, 1)
+    assert step_record[EXTRA_RECORDS_KEY] == [stored]
+    assert [(kind, data["step_name"]) for kind, data in rn.log.events] == [("step_done", "gate · fix 1")]

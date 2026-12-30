@@ -6,22 +6,13 @@ var runStream;
 var runLogPoll;
 var runLogView;
 // ---- Step-aware log view ----
-// The engine writes per step `[HH:MM:SS] ▶ <name> [<type>]` and at the end `✔|✖ <name> …`.
+// The engine writes per step `[HH:MM:SS] ▶ <name> [<type>]` and at the end `✔|✖|⊘ <name> …`.
 // From that, segment live: step bar (running step highlighted) + click = only
 // that step's log. Lines before the first step (run context) belong to segment 0 ("run").
 const LOG_STEP_START = /^\[[\d:]{8}\] ▶ (.+) \[([^\[\]]+)\]$/;
-const LOG_STEP_END = /^\[[\d:]{8}\] ([✔✖]) /;
+const LOG_STEP_END = /^\[[\d:]{8}\] ([✔✖⊘]) /;
+const LOG_END_STATES = { "✔": "pass", "✖": "fail", "⊘": "canceled" };
 const LOG_RUN_END = /^\[[\d:]{8}\] ■ /;
-
-function logChipIcon(state) {
-  if (state === "running") return "▶";
-  if (state === "pass") return "✔";
-  if (state === "skipped") return "–";
-  if (state === "waiting") return "⏸";
-  if (state === "pending") return "○";
-  if (state === "canceled") return "⊘";
-  return "✖";
-}
 
 function logGroupRound(item, segs, recordRound) {
   let n = recordRound || 0;
@@ -82,7 +73,7 @@ class RunLogView {
     for (const seg of this.segs) {
       if (!seg.name || seg.prelude || !rest.startsWith(seg.name)) continue;
       const next = rest.charAt(seg.name.length);
-      if (next && next !== " " && next !== "(") continue;
+      if (next && !" (:".includes(next)) continue;
       if (!match || seg.name.length >= match.name.length) match = seg;
     }
     return match;
@@ -109,7 +100,7 @@ class RunLogView {
     const seg = target || this.current;
     seg.pre.appendChild(document.createTextNode(line));
     seg.empty = false;
-    if (target?.open) this.closeSegment(target, end[1] === "✔" ? "pass" : "fail");
+    if (target?.open) this.closeSegment(target, LOG_END_STATES[end[1]]);
     if (LOG_RUN_END.test(body)) this.finish();
   }
   // Run finished: a still "running" step (abort/timeout without ✔/✖) is no longer active.
@@ -164,7 +155,7 @@ class RunLogView {
       type: s.type,
       state,
       segs: [i],
-      icon: s.prelude ? "" : logChipIcon(state),
+      icon: s.prelude ? "" : stepIcon(state),
       prelude: !!s.prelude,
       traceName: s.prelude ? "" : s.name,
       round: 0,
@@ -212,7 +203,7 @@ class RunLogView {
       }
       if (!idxs.length) {
         chips.push({
-          name: item.name, type: item.type, state: entry.state, segs: [], icon: logChipIcon(entry.state),
+          name: item.name, type: item.type, state: entry.state, segs: [], icon: stepIcon(entry.state),
           prelude: false, traceName: entry.traceName, round: item.repeat ? entry.round : 0,
         });
         continue;
@@ -227,7 +218,7 @@ class RunLogView {
         type: item.type,
         state,
         segs: idxs,
-        icon: logChipIcon(state),
+        icon: stepIcon(state),
         prelude: false,
         traceName: latest ? latest.name : entry.traceName,
         round: item.repeat ? logGroupRound(item, segs, entry.round) : 0,
@@ -507,7 +498,7 @@ function traceBlock(b, verdicts = {}, index = 0) {
     return `<div class="trace-entry trace-warning"><span class="trace-icon">⚠</span> ${esc(t("run.trace.warning"))}${msg ? `: ${esc(msg)}` : ""}</div>`;
   }
   // step block: a collapsible step header (summary) with its events inside; the running step starts open
-  const icon = STEP_ICONS[b.status] || "✖";
+  const icon = stepIcon(b.status);
   const { base, round } = splitTraceStepName(b.name);
   const roundBadge = round != null ? `<span class="trace-round">${esc(t("run.trace.round", { n: round }))}</span>` : "";
   const dur = b.durationS != null ? `<span class="trace-dur">${fmtDur(Math.round(b.durationS))}</span>` : "";

@@ -304,12 +304,12 @@ def _escalate_fix_failure(
 def _run_fix_checks_and_escalate(
     ctx: dict,
     step: dict,
-    emit,
+    emit: Callable[[str], None],
     provider: Provider | None,
     repo: str,
     pr_number: int,
     findings: list[dict],
-    outcome,
+    outcome: Callable[[str, str], None],
 ) -> dict | None:
     """Run ``fix_checks``, record a red result, escalate an ``outcome`` failure when enabled, and return it."""
     bad = _pr()._run_fix_checks(ctx, step, emit)
@@ -358,7 +358,7 @@ def _commit_and_push_fix(
     step: dict,
     base: str,
     dirty: bool,
-    outcome,
+    outcome: Callable[[str, str], None],
 ) -> dict:
     """Commit the fix round's remaining changes and push the branch through the push policy."""
     if dirty:

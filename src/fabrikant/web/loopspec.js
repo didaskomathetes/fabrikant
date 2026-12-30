@@ -229,7 +229,10 @@ function formatRunCost(cost) {
   return `<div class="runmetabox"><div class="appr-row"><span class="appr-k">${esc(t("run.cost"))}</span><span class="appr-v">${esc(total)}</span></div>${rows}</div>`;
 }
 
-const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶" };
+const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶", pending: "○", canceled: "⊘" };
+function stepIcon(state) {
+  return STEP_ICONS[state] || "✖";
+}
 const CHAIN_EXTRA_RE = /^(.*?) · (round|fix|retry|check) (\d+)$/;
 
 // A repeated step's extra record name ("review · round 2", "gate · retry 1"): base name, kind and iteration.
@@ -298,11 +301,10 @@ function formatRunChain(rec) {
   const entries = resolveRunChain(rec);
   if (!entries.length) return "";
   const rows = entries.map(({ item, state, round, traceName }) => {
-    const icon = state === "pending" ? "○" : STEP_ICONS[state] || "✖";
     const roundBadge = item.repeat && round ? `<span class="chainround">${esc(t("run.trace.round", { n: round }))}</span>` : "";
     const trace = traceName ? ` data-trace-step="${esc(traceName)}" title="${esc(t("run.tab.trace"))}"` : "";
     return `<div class="chainstep ${esc(state)}${item.repeat ? " repeat" : ""}"${trace}>
-      <span class="rsicon">${icon}</span>
+      <span class="rsicon">${stepIcon(state)}</span>
       <span class="rsname">${esc(item.name)}</span>
       <span class="rstype">[${esc(item.type)}]</span>${roundBadge}
     </div>`;
@@ -346,7 +348,7 @@ function formatRun(rec) {
   // A step's extra visible records (ADR 0097: a gate's "· fix N" / "· retry N") follow it as rows of their own.
   for (const s of (rec.steps || []).flatMap((st) => [st, ...(st.extra_records || [])])) {
     out += `<div class="runstep ${esc(s.status)}" data-trace-step="${esc(s.name)}" title="${esc(t("run.tab.trace"))}">
-      <span class="rsicon">${STEP_ICONS[s.status] || "✖"}</span>
+      <span class="rsicon">${stepIcon(s.status)}</span>
       <span class="rsname">${esc(s.name)}</span>
       <span class="rstype">[${esc(s.type)}]</span>${kindBadge(s, FAILED_STEP_STATUSES)}${timeoutReasonBadge(s)}${verdictBadge(s)}
       ${s.duration_s ? `<span class="rsdur">${s.duration_s}s</span>` : ""}
