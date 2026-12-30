@@ -38,9 +38,10 @@ from ..engine import start_priority_run
 from ..i18n import t
 from ..i18n import t as _t
 from ..observability import mask_run_state
+from ..run_chain import chain_from_snapshot
 from ..runmeta import run_meta
 from ..runs import get_run, get_run_log, is_queued_resume, load_records, parse_runs, queued_resumes
-from ..runstore import PreconditionError
+from ..runstore import STORE, PreconditionError, RunStoreError
 from ..specs import load_project, run_var_conflict
 from . import payloads as server_payloads
 from .handler_base import HandlerBase
@@ -56,6 +57,16 @@ class RunStartResult(NamedTuple):
 def _chains_or_empty() -> list[retry_chains.RetryChain]:
     """All retry chains for the overview (delegates to :func:`fabrikant.server.payloads.chains_or_empty`)."""
     return server_payloads.chains_or_empty()
+
+
+def _with_planned_chain(record: dict[str, Any], run_id: str) -> dict[str, Any]:
+    """``record`` plus the planned step ``chain`` of its stored spec snapshot; unchanged without a readable one."""
+    try:
+        snapshot = STORE.get_spec_snapshot(str(record.get("id") or run_id))
+    except (RunStoreError, OSError):
+        return record
+    chain = chain_from_snapshot(snapshot, str(record.get("loop") or ""))
+    return {**record, "chain": chain} if chain else record
 
 
 def _waiting_decision(record: dict) -> dict | None:
@@ -154,7 +165,7 @@ class RunEndpointsMixin(HandlerBase):
             if is_queued_resume(r):
                 line = queued_resumes(load_records(project), {project: spec or {}})
                 r = {**r, "queued_resume": next((e for e in line if e["id"] == r.get("id")), None)}
-            r = mask_run_state(r)
+            r = mask_run_state(_with_planned_chain(r, rid))
         self._json(r, 200 if r else 404)
 
     def _report_response(self, report: Callable[..., Any]) -> None:

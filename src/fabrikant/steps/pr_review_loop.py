@@ -337,15 +337,24 @@ def _record_review(
         }
         return
     step_name = str(step.get("name") or step.get("type") or "pr_review")
-    _pr()._extras(ctx).append(
-        ExtraRecord.from_result(
-            review_round_record_name(step_name, round_i + 1),
-            "agent",
-            {**res, "summary": summary},
-            duration,
-            kind=RecordKind.REVIEW_ROUND,
-        )
+    name = review_round_record_name(step_name, round_i + 1)
+    record = ExtraRecord.from_result(
+        name,
+        "agent",
+        {**res, "summary": summary},
+        duration,
+        kind=RecordKind.REVIEW_ROUND,
     )
+    extras = _pr()._extras(ctx)
+    idx = next(
+        (i for i, extra in enumerate(extras) if extra.name == name and extra.kind == RecordKind.REVIEW_ROUND),
+        None,
+    )
+    if idx is None:
+        extras.append(record)
+    else:
+        extras[idx] = record
+    _pr()._publish_extras(ctx)
 
 
 def _review_round(
@@ -386,8 +395,16 @@ def _review_round(
     )
     step_name = str(step.get("name") or step.get("type") or "pr_review")
     record_name = review_round_record_name(step_name, round_i + 1) if round_i > 0 else None
+    placeholder_idx = (
+        _pr()._add_running_extra(ctx, record_name, "agent", RecordKind.REVIEW_ROUND) if record_name is not None else -1
+    )
     t0 = time.monotonic()
-    verdict, res = _pr()._review_diff(diff, ctx, step, emit, state.previous, record_name=record_name)
+    try:
+        verdict, res = _pr()._review_diff(diff, ctx, step, emit, state.previous, record_name=record_name)
+    except BaseException:
+        if placeholder_idx >= 0:
+            _pr()._drop_extra(ctx, placeholder_idx)
+        raise
     duration = time.monotonic() - t0
     summary = _review_record_summary(round_i, verdict, res)
     _pr()._record_review(ctx, step, round_i, verdict, res, duration, summary)

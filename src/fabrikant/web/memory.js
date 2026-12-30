@@ -314,6 +314,79 @@ async function prefetchLoopSpecs(name) {
   } catch (e) { /* ignore */ }
 }
 
+// Model outcome statistics table (issue #939), sorted client-side by any column.
+const MODEL_STATS_COLUMNS = [
+  { key: "loop", text: (r) => r.loop, sort: (r) => r.loop },
+  { key: "backend", text: (r) => r.backend, sort: (r) => r.backend },
+  { key: "model", text: (r) => r.model, sort: (r) => r.model },
+  { key: "runs", text: (r) => r.runs, sort: (r) => r.runs },
+  { key: "passed", text: (r) => r.passed, sort: (r) => r.passed },
+  { key: "passRate", text: (r) => (r.pass_rate === null ? "—" : `${Math.round(r.pass_rate * 100)} %`), sort: (r) => r.pass_rate },
+  { key: "env", text: (r) => r.environment_failures, sort: (r) => r.environment_failures },
+  { key: "transient", text: (r) => r.transient_failures, sort: (r) => r.transient_failures },
+  { key: "failures", text: (r) => Object.entries(r.failures_by_step).flatMap(([s, ks]) => Object.entries(ks).map(([k, n]) => `${s}:${k}=${n}`)).join(", ") || "—", sort: (r) => Object.values(r.failures_by_step).reduce((n, ks) => n + Object.values(ks).reduce((a, b) => a + b, 0), 0) },
+  { key: "reviewRounds", text: (r) => fmtRounds(r.review_rounds, r.review_rounds_avg), sort: (r) => r.review_rounds_avg },
+  { key: "reviewers", text: (r) => (r.reviewers || []).map((v) => `${v.backend}/${v.model} (${v.review_rounds})`).join(", ") || "—", sort: (r) => (r.reviewers || []).reduce((n, v) => n + v.review_rounds, 0) },
+  { key: "fixRounds", text: (r) => fmtRounds(r.fix_rounds, r.fix_rounds_avg), sort: (r) => r.fix_rounds_avg },
+  { key: "costPerRun", text: (r) => fmtMetricUsd(r.cost_usd_per_run), sort: (r) => r.cost_usd_per_run },
+  { key: "costPerPassed", text: (r) => fmtMetricUsd(r.cost_usd_per_passed_run), sort: (r) => r.cost_usd_per_passed_run },
+  { key: "tokensPerRun", text: (r) => fmtMetricNum(r.tokens_per_run), sort: (r) => r.tokens_per_run },
+  { key: "tokensPerPassed", text: (r) => fmtMetricNum(r.tokens_per_passed_run), sort: (r) => r.tokens_per_passed_run },
+  { key: "builderDur", text: (r) => fmtPercentiles(r.builder_duration_s), sort: (r) => r.builder_duration_s.median },
+  { key: "runDur", text: (r) => fmtPercentiles(r.run_duration_s), sort: (r) => r.run_duration_s.median },
+];
+const MODEL_STATS_REFRESH_MS = 60000;
+const modelStatsState = { project: "", rows: [], error: "", sort: "runs", desc: true, since: "", loadedAt: 0, seq: 0 };
+
+const fmtRounds = (total, avg) => (total ? `${total} (${avg === null ? "—" : avg.toFixed(2)})` : "0");
+const fmtMetricNum = (n) => (n === null || n === undefined ? "—" : fmtTokens(Math.round(n)));
+const fmtMetricUsd = (n) => (n === null || n === undefined ? "—" : `$${n.toFixed(4)}`);
+const fmtPercentiles = (d) => (d.median === null ? "—" : `${d.median.toFixed(1)} / ${d.p95.toFixed(1)} s`);
+
+function renderModelStats() {
+  const el = $("#modelstats");
+  if (!el) return;
+  const active = el.contains(document.activeElement) ? document.activeElement : null;
+  const activeId = active?.id || "";
+  const activeSort = active?.dataset?.msSort || "";
+  const s = modelStatsState;
+  const col = MODEL_STATS_COLUMNS.find((c) => c.key === s.sort) || MODEL_STATS_COLUMNS[0];
+  const rows = [...s.rows].sort((a, b) => {
+    const av = col.sort(a);
+    const bv = col.sort(b);
+    const cmp = typeof av === "string" ? av.localeCompare(String(bv)) : (av ?? -1) - (bv ?? -1);
+    return s.desc ? -cmp : cmp;
+  });
+  const head = MODEL_STATS_COLUMNS.map((c) => `<th><button class="ghost" data-ms-sort="${esc(c.key)}">${esc(t(`modelStats.${c.key}`))}${c.key === s.sort ? (s.desc ? " ▾" : " ▴") : ""}</button></th>`).join("");
+  const body = rows.map((r) => `<tr>${MODEL_STATS_COLUMNS.map((c) => `<td>${esc(String(c.text(r)))}</td>`).join("")}</tr>`).join("");
+  el.innerHTML = `<h4>${esc(t("modelStats.title"))}</h4>
+    <div class="histfilters"><label>${esc(t("modelStats.since"))} <input id="ms-since" type="date" value="${esc(s.since)}"></label></div>
+    ${s.error ? `<div class="proposal-err">${esc(s.error)}</div>` : ""}
+    <div class="tablewrap"><table class="conntable"><thead><tr>${head}</tr></thead>
+    <tbody>${body || `<tr><td colspan="${MODEL_STATS_COLUMNS.length}">${esc(t("modelStats.empty"))}</td></tr>`}</tbody></table></div>`;
+  if (activeId) document.getElementById(activeId)?.focus();
+  else if (activeSort) el.querySelector(`[data-ms-sort="${activeSort}"]`)?.focus();
+}
+
+async function loadModelStats(name) {
+  const seq = ++modelStatsState.seq;
+  const since = modelStatsState.since;
+  const query = since ? `?since=${encodeURIComponent(since)}` : "";
+  modelStatsState.loadedAt = Date.now();
+  try {
+    const data = await api(`/api/projects/${encodeURIComponent(name)}/model-stats${query}`);
+    if (modelStatsState.project !== name || modelStatsState.seq !== seq) return;
+    modelStatsState.rows = data.rows || [];
+    modelStatsState.error = "";
+  } catch (e) {
+    if (modelStatsState.project !== name || modelStatsState.seq !== seq) return;
+    modelStatsState.rows = [];
+    modelStatsState.error = e.detail || e.message;
+  }
+  modelStatsState.loadedAt = Date.now();
+  renderModelStats();
+}
+
 // Detail view = re-rendered header/loops (#detail-main) + run history
 // (#histview). The history is only rebuilt on project switch, so that
 // auto-refresh renders neither discard the filter focus nor the loaded pages.
@@ -322,6 +395,11 @@ function renderDetail(name) {
   const p = state.projects.find((x) => x.name === name);
   const el = $("#detail");
   if (!p || p.error) { el.innerHTML = `<div class="placeholder">${esc(p ? p.error : t("detail.notFound"))}</div>`; return; }
+  const sameProject = Boolean($("#detail-main") && $("#histview")?.dataset.project === name);
+  const oldStats = sameProject && modelStatsState.project === name ? $("#modelstats") : null;
+  const statsFocus = oldStats?.contains(document.activeElement)
+    ? { id: document.activeElement.id || "", sort: document.activeElement.dataset?.msSort || "" }
+    : null;
   if (!$("#detail-main") || $("#histview").dataset.project !== name) {
     el.innerHTML = `<div id="detail-main"></div><div id="histview" class="histview"></div>`;
     openHistory(name);
@@ -343,6 +421,7 @@ function renderDetail(name) {
       <span class="seg" role="group" aria-label="${esc(t("detail.viewMode"))}">${modeButton("list", t("detail.list"))}${modeButton("graph", t("detail.graph"))}${modeButton("flow", t("detail.flow"), t("detail.flowTitle"))}</span>
     </div>
     <div id="project-overview" class="projectoverview" data-project="${esc(p.name)}">${overviewCache[p.name] ? projectOverviewHtml(overviewCache[p.name]) : esc(t("overview.loading"))}</div>
+    <div id="modelstats" class="modelstats"></div>
     <div id="specview" class="specview hidden"></div>
     ${flowMode
       ? `<div id="flowhost" class="flowhost"></div>`
@@ -375,6 +454,13 @@ function renderDetail(name) {
         <div class="loopspec hidden" id="loopspec-${esc(l.name)}"></div>
       </div>`).join("")}`;
   ensureProjectOverview(name);
+  // Keep the model stats table (and its focus/filter state) across auto-refresh renders.
+  if (oldStats) {
+    const slot = $("#modelstats");
+    if (slot) slot.replaceWith(oldStats);
+    if (statsFocus?.id) document.getElementById(statsFocus.id)?.focus();
+    else if (statsFocus?.sort) oldStats.querySelector(`[data-ms-sort="${statsFocus.sort}"]`)?.focus();
+  }
   // Restore the kept-open loop spec after a re-render (auto-refresh).
   if (state.openLoop) void openLoopSpec(name, state.openLoop);
   // Restore the open graph after a (forced) re-render
@@ -385,5 +471,37 @@ function renderDetail(name) {
   // #graphnode is re-created on every renderDetail → exactly one listener.
   const gn = $("#graphnode");
   if (gn) gn.addEventListener("input", graphNodeInput);
+  const projectChanged = modelStatsState.project !== name;
+  if (projectChanged) {
+    modelStatsState.project = name;
+    modelStatsState.rows = [];
+    modelStatsState.error = "";
+    modelStatsState.sort = "runs";
+    modelStatsState.desc = true;
+    modelStatsState.since = "";
+    modelStatsState.loadedAt = 0;
+    modelStatsState.seq++;
+  }
+  if (projectChanged || !oldStats) {
+    renderModelStats();
+    const ms = $("#modelstats");
+    if (ms) {
+      ms.addEventListener("click", (e) => {
+        const btn = e.target.closest("[data-ms-sort]");
+        if (!btn) return;
+        const key = btn.dataset.msSort;
+        if (modelStatsState.sort === key) modelStatsState.desc = !modelStatsState.desc;
+        else { modelStatsState.sort = key; modelStatsState.desc = true; }
+        renderModelStats();
+      });
+      ms.addEventListener("change", (e) => {
+        if (e.target.id !== "ms-since") return;
+        modelStatsState.since = e.target.value;
+        modelStatsState.loadedAt = 0;
+        void loadModelStats(name);
+      });
+    }
+  }
+  if (projectChanged || Date.now() - modelStatsState.loadedAt > MODEL_STATS_REFRESH_MS) void loadModelStats(name);
 }
 

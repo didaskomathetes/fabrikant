@@ -337,6 +337,14 @@ ROUTES: tuple[Route, ...] = (
         "Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence",
         query="project=",
     ),
+    Route(
+        "GET",
+        f"{_PROJECT}/model-stats",
+        _H._get_model_stats,
+        "Run outcome statistics per loop and builder model: pass rate excluding environment/transient "
+        "failures, failures by step and kind, review/fix rounds, cost/tokens and duration percentiles",
+        query="loop=&since=",
+    ),
     Route("GET", f"{_PROJECT}/branches", _H._get_branches, "Available branches + current branch (ADR 0004)"),
     Route(
         "POST",
@@ -376,8 +384,10 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>",
         _H._get_run,
         "Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and "
-        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). An approved run "
-        "waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`)",
+        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). When the run's "
+        "spec snapshot is available, `chain` lists the loop's planned steps in order (`name`, `type`, `repeat`). "
+        "An approved run waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of "
+        "`queue.queued_resumes`)",
         query="project=",
     ),
     Route(
