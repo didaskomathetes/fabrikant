@@ -158,3 +158,34 @@ def test_flush_does_not_mask_ordinary_text_ending_in_a_short_secret_prefix():
         assert out == ["still processing", "branch gh"]
     finally:
         unregister_secret(token)
+
+
+def test_feed_redacts_split_long_secret_starting_with_a_shorter_secret():
+    short, long = "abcdefgh", "abcdefghSECRETTAIL"
+    register_secret(short)
+    register_secret(long)
+    try:
+        out: list[str] = []
+        live = LiveOutput(out.append)
+        live.feed("stdout", b"abcdefghSEC")
+        assert out == []
+        live.feed("stdout", b"RETTAIL\n")
+        assert out == [REDACTED]
+    finally:
+        unregister_secret(short)
+        unregister_secret(long)
+
+
+def test_flush_redacts_split_long_secret_starting_with_a_shorter_secret():
+    short, long = "abcdefgh", "abcdefghSECRETTAIL"
+    register_secret(short)
+    register_secret(long)
+    try:
+        out: list[str] = []
+        live = LiveOutput(out.append)
+        live.feed("stdout", b"done abcdefghSEC")
+        live.flush()
+        assert out == [f"done {REDACTED}"]
+    finally:
+        unregister_secret(short)
+        unregister_secret(long)

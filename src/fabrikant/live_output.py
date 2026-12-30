@@ -35,12 +35,22 @@ def _partial_secret_prefix(text: str, secrets: list[str]) -> int:
     return 0
 
 
-def _mask_pending_prefix(text: str, secrets: list[str]) -> str:
-    """Mask a trailing partial secret prefix before the final flush; ordinary text is redacted as usual."""
-    hold = _partial_secret_prefix(text, secrets)
-    if hold >= _MIN_FLUSH_HOLD:
-        return text[: len(text) - hold] + REDACTED
-    return text
+def _safe_cut(raw: str, secrets: list[str]) -> int:
+    """Index up to which ``raw`` can be redacted without cutting a complete or still incomplete secret."""
+    cut = len(raw) - _partial_secret_prefix(raw, secrets)
+    moved = True
+    while moved:
+        moved = False
+        for value in secrets:
+            start = raw.find(value, max(0, cut - len(value) + 1)) if value else -1
+            if 0 <= start < cut:  # a complete secret straddles the cut: hold it back as a whole
+                cut, moved = start, True
+    return cut
+
+
+def _redact(text: str, secrets: list[str]) -> str:
+    """Redact values longest first so a shorter contained secret cannot split a longer one."""
+    return _redact_values(text, sorted(secrets, key=len, reverse=True))
 
 
 class LiveOutput:
@@ -72,19 +82,15 @@ class LiveOutput:
             if not text:
                 return
             secrets = _secrets()
-            # Redact complete values before holding a trailing prefix: a secret's tail can itself
-            # be the proper prefix of a secret (e.g. a key ending in ``-----``) and must not be cut.
-            buf = _redact_values(self._pending.get(stream, "") + text, secrets)
-            hold = _partial_secret_prefix(buf, secrets)
-            safe = buf[: len(buf) - hold]
-            held = buf[len(buf) - hold :]
-            cut = safe.rfind("\n")
-            if cut < 0:
-                self._pending[stream] = buf
+            raw = self._pending.get(stream, "") + text
+            cut = _safe_cut(raw, secrets)
+            safe, held = _redact(raw[:cut], secrets), raw[cut:]
+            newline = safe.rfind("\n")
+            if newline < 0:
+                self._pending[stream] = raw
                 return
-            complete = safe[: cut + 1]
-            self._pending[stream] = safe[cut + 1 :] + held
-            self._emit("\n".join(complete.splitlines()))
+            self._pending[stream] = safe[newline + 1 :] + held
+            self._emit("\n".join(safe[: newline + 1].splitlines()))
 
     def flush(self) -> None:
         """Emit whatever is pending (end, timeout, cancel, ADR 0081) and close the sink."""
@@ -99,7 +105,9 @@ class LiveOutput:
                 buf += self._decoders[stream].decode(b"", final=True)
                 if not buf:
                     continue
-                buf = _mask_pending_prefix(_redact_values(buf, secrets), secrets)
+                cut = _safe_cut(buf, secrets)
+                tail = buf[cut:]
+                buf = _redact(buf[:cut], secrets) + (REDACTED if len(tail) >= _MIN_FLUSH_HOLD else tail)
                 for line in buf.splitlines() or [buf]:
                     self._emit(line)
                 self._pending[stream] = ""
