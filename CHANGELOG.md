@@ -8,6 +8,16 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- HTTP API docs (issue #634): `GET /api/openapi.json` publishes an OpenAPI 3.1 document generated from the
+  route table (method, path, description, query/body schemas and session-cookie + CSRF-header / bearer-token
+  auth), and `GET /api/docs` serves a small self-hosted interactive explorer (no CDN) that the footer's
+  **api** link now opens instead of `/api/health`.
+- The run overview and the log tab's step bar show the run's full planned step chain from its stored spec snapshot: pending future steps, repeated steps collapsed into one step with their current round, a pulsing running step, and pass/fail/skipped states (#259).
+- Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
+  `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show
+  runs/passed runs, pass rate over decided runs excluding `environment`/`transient` failures, failures by step and
+  `failure_kind`, review and fix rounds with reviewer attribution, cost/tokens per run and per passed run, and
+  median/p95 builder-step and run durations, attributed to the builder step's recorded usage.
 - Trusted kill-switch signal sources share a dedicated sample pipeline (`emit_kill_switch_sample`,
   `KILL_SWITCH_PIPELINE`, `register_kill_switch_source`) consumed by the orchestrator switch, kept
   separate from the alert tail and event counters so sample traffic cannot feed the error rate it
@@ -100,6 +110,7 @@ All notable changes to fabrikant are documented here. The format follows
   agent merges the tip of that ref or fast-forwards to it, the host records the published commit as the merge parent.
 - A sandboxed step no longer fails in a shallow clone that cuts off the merge-base with the default branch, and a default
   branch without shared history no longer brings its whole history into the container: only its current files travel.
+- A start variable named `root` no longer replaces the project root: the engine keeps the spec's root for fresh runs and resumes and logs that the variable was ignored (#1134).
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no

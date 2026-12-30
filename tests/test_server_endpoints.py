@@ -39,6 +39,8 @@ EXPECTED = {
         "_get_oidc_login",
         "_get_oidc_callback",
         "_get_health",
+        "_get_openapi",
+        "_get_api_docs",
     ],
     DecisionEndpointsMixin: [
         "_read_intake",
@@ -62,6 +64,7 @@ EXPECTED = {
         "_get_spec_file",
         "_get_spec",
         "_get_flow",
+        "_get_model_stats",
         "_get_branches",
         "_get_template_params",
         "_put_spec",
@@ -205,6 +208,71 @@ def test_get_run_loads_only_run_project_spec_once(monkeypatch):
     assert retry_args == [(spec, {"spec_loaded": True})]
     assert seen == {"p": spec}
     assert sent and sent[0][1] == 200
+
+
+def _get_run_handler(monkeypatch, record, snapshot=None, snapshot_error=None):
+    from fabrikant.server import endpoints_runs as runs_mod
+
+    monkeypatch.setattr(runs_mod, "get_run", lambda rid, proj=None: record)
+    monkeypatch.setattr(runs_mod, "load_project", lambda name: {"loops": {}})
+    monkeypatch.setattr(runs_mod, "parse_runs", lambda runs, project: [])
+    monkeypatch.setattr(runs_mod, "_waiting_decision", lambda r: None)
+    monkeypatch.setattr(runs_mod, "is_queued_resume", lambda r: False)
+
+    class FakeStore:
+        def get_spec_snapshot(self, run_id):
+            assert run_id == record["id"]
+            if snapshot_error is not None:
+                raise snapshot_error
+            return snapshot
+
+    monkeypatch.setattr(runs_mod, "STORE", FakeStore())
+    handler = object.__new__(FabrikantHandler)
+    sent = []
+    handler._json = lambda obj, code=200: sent.append((obj, code))  # type: ignore[method-assign]
+    handler._query_param = lambda name: None
+    handler._run_retry_info = lambda r, loaded=None, **kw: None  # type: ignore[method-assign]
+    handler._get_run(record["id"])
+    assert sent and sent[0][1] == 200
+    return sent[0][0]
+
+
+def test_get_run_attaches_chain_from_spec_snapshot(monkeypatch):
+    record = {"id": "r-chain", "project": "p", "loop": "develop", "trigger": "manual", "status": "running"}
+    snapshot = {
+        "spec": {
+            "loops": {
+                "develop": {
+                    "steps": [
+                        {"name": "prepare", "type": "git"},
+                        {"name": "review", "type": "pr_review", "max_rounds": 2},
+                    ]
+                }
+            }
+        }
+    }
+    payload = _get_run_handler(monkeypatch, record, snapshot=snapshot)
+    assert payload["chain"] == [
+        {"name": "prepare", "type": "git", "repeat": False},
+        {"name": "review", "type": "pr_review", "repeat": True},
+    ]
+
+
+def test_get_run_omits_chain_without_snapshot_or_loop(monkeypatch):
+    record = {"id": "r-no-chain", "project": "p", "loop": "develop", "trigger": "manual", "status": "pass"}
+    assert "chain" not in _get_run_handler(monkeypatch, record, snapshot=None)
+    assert "chain" not in _get_run_handler(monkeypatch, record, snapshot={"spec": {"loops": {}}})
+
+
+@pytest.mark.parametrize("error_cls", ["RunStoreError", "OSError"])
+def test_get_run_ignores_snapshot_read_errors(monkeypatch, error_cls):
+    from fabrikant.runstore import RunStoreError
+
+    record = {"id": "r-broken-snapshot", "project": "p", "loop": "develop", "trigger": "manual", "status": "pass"}
+    error = (RunStoreError if error_cls == "RunStoreError" else OSError)("cannot read snapshot")
+    payload = _get_run_handler(monkeypatch, record, snapshot_error=error)
+    assert payload["id"] == record["id"]
+    assert "chain" not in payload
 
 
 def test_handler_still_serves_via_mixin_delegates():

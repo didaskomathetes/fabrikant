@@ -30,10 +30,13 @@ EXPECTED_ACCESS = {
     ],
     VIEW: [
         "POST /api/logout",
+        "GET /api/openapi.json",
+        "GET /api/docs",
         "GET /api/projects",
         "GET /api/projects/<name>/spec",
         "GET /api/projects/<name>/spec.yaml",
         "GET /api/projects/<name>/flow",
+        "GET /api/projects/<name>/model-stats",
         "GET /api/templates/<name>/params",
         "GET /api/projects/<name>/branches",
         "GET /api/runs",
