@@ -44,15 +44,7 @@ TOKEN_USER = "token"  # Principal name for FABRIKANT_TOKEN callers  # nosec B105
 
 # Routes without login (login form, liveness, session status). Static UI files
 # (everything outside /api/) are also public and contain no data.
-PUBLIC_API = (
-    "/api/health",
-    "/api/openapi.json",
-    "/api/docs",
-    "/api/login",
-    "/api/session",
-    "/api/login/oidc",
-    "/api/oidc/callback",
-)
+PUBLIC_API = ("/api/health", "/api/login", "/api/session", "/api/login/oidc", "/api/oidc/callback")
 PUBLIC_API_PREFIXES = ("/api/webhook/",)
 CONNECTIONS_PREFIX = "/api/connections"  # writes (PUT/DELETE) admin only (ADR 0052)
 # Per-user API tokens (ADR 0064 hosted profile): every user manages their own, so every method is viewer; the

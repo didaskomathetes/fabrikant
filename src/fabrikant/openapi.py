@@ -13,16 +13,19 @@ from collections.abc import Iterable
 from typing import Any
 
 from . import auth
+from .memory.gateway import RUN_TOKEN_HEADER
 from .routes import Route
 
 _PARAMETER = re.compile(r"<([a-z_]+)>")
 _BODY_FIELD = re.compile(r'"([^"]+)"(\?)?(\|)?')
 _QUERY_FIELD = re.compile(r"^[a-z_][a-z0-9_]*$")
 _CSRF_HEADER = auth.CSRF_HEADER
-_SESSION_COOKIE = auth.COOKIE_NAME
-_BEARER = "bearerAuth"
 _SESSION = "sessionCookie"
 _CSRF = "csrfHeader"
+_MACHINE = "machineToken"
+_USER_API = "userApiToken"
+_GATEWAY = "memoryGatewayToken"
+_GATEWAY_DOCS_AUTH = "gateway credential + run token"
 
 
 def _version() -> str:
@@ -70,14 +73,21 @@ def _role(route: Route) -> str:
     return auth.required_role(route.method, route.path) or "public"
 
 
+def _bearer_scheme(route: Route) -> str:
+    """Bearer scheme for a route that checks its own credential: MCP or the memory gateway."""
+    if route.docs_auth == _GATEWAY_DOCS_AUTH:
+        return _GATEWAY
+    return _USER_API
+
+
 def _security(route: Route) -> list[dict[str, list[str]]]:
     if route.signed or _role(route) == "public":
         return []
     if route.bearer:
-        return [{_BEARER: []}]
+        return [{_bearer_scheme(route): []}]
     if route.method in ("GET", "HEAD"):
-        return [{_SESSION: []}, {_BEARER: []}]
-    return [{_SESSION: [], _CSRF: []}, {_BEARER: []}]
+        return [{_SESSION: []}, {_MACHINE: []}]
+    return [{_SESSION: [], _CSRF: []}, {_MACHINE: []}]
 
 
 def _operation(route: Route) -> dict[str, Any]:
@@ -128,24 +138,43 @@ def build_document(routes: Iterable[Route]) -> dict[str, Any]:
             "description": (
                 "HTTP API of `fabrikant serve`. Browser sessions use the session cookie and, on state-changing "
                 f"requests, the `{_CSRF_HEADER}` header with the token from `GET /api/session` or `POST /api/login`. "
-                "Automation can use `Authorization: Bearer` with `FABRIKANT_TOKEN` or a per-user API token. "
+                "Ordinary `/api/*` routes accept `Authorization: Bearer` with `FABRIKANT_TOKEN`; `/api/mcp` accepts "
+                "only per-user API tokens (`fbk_…`, not `FABRIKANT_TOKEN`); `/api/memory-gateway` requires "
+                f"`FABRIKANT_MEMORY_GATEWAY_TOKEN` plus the session's run token in `{RUN_TOKEN_HEADER}`. "
                 "Webhook/alert intake routes verify an HMAC signature of the raw body instead."
             ),
         },
         "paths": paths,
         "components": {
             "securitySchemes": {
-                _SESSION: {"type": "apiKey", "in": "cookie", "name": _SESSION_COOKIE, "description": "Session cookie"},
+                _SESSION: {
+                    "type": "apiKey",
+                    "in": "cookie",
+                    "name": auth.session_cookie_name(),
+                    "description": "Session cookie",
+                },
                 _CSRF: {
                     "type": "apiKey",
                     "in": "header",
                     "name": _CSRF_HEADER,
                     "description": "CSRF token of the current browser session",
                 },
-                _BEARER: {
+                _MACHINE: {
                     "type": "http",
                     "scheme": "bearer",
-                    "description": "`FABRIKANT_TOKEN` or a per-user API token",
+                    "description": "`FABRIKANT_TOKEN` shared machine token (ordinary `/api/*` routes only)",
+                },
+                _USER_API: {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": "Per-user API token `fbk_…` with its user's role (`/api/mcp` only)",
+                },
+                _GATEWAY: {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": (
+                        f"`FABRIKANT_MEMORY_GATEWAY_TOKEN` plus the session's run token in `{RUN_TOKEN_HEADER}`"
+                    ),
                 },
             },
             "schemas": {
