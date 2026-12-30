@@ -303,7 +303,7 @@ ROUTES: tuple[Route, ...] = (
         _PROJECT,
         _H._get_project,
         "Project overview: spec source (path, kind, hash), repo/branch/root/folder, sandbox, worktree root, "
-        "egress profile, max_parallel, roles/models from vars and named connections, path vars with an "
+        "egress profile, max_parallel, roles/models from vars and agent steps (with the connection a run would use), path vars with an "
         "existence hint, and env variable names (never secret values)",
     ),
     Route(
