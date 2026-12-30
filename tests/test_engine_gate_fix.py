@@ -120,6 +120,81 @@ def test_gate_fixed_in_one_round_continues_to_ship(runs_dir, projects_dir, tmp_p
     assert [e["name"] for e in next(s for s in stored["steps"] if s["name"] == "test")[EXTRA_RECORDS_KEY]] == _names(1)
 
 
+def test_gate_fix_rounds_publish_running_extras_to_the_store(runs_dir, projects_dir, tmp_path, fake_agent, monkeypatch):
+    """The stored record shows the active fix/retry round as running before the round finishes."""
+    from fabrikant.runstore import STORE
+
+    _spec(projects_dir, tmp_path, "gf_live")
+    snapshots = []
+
+    def snapshot(ctx, label):
+        stored = STORE.get_record(ctx["run_id"], ctx["project"])
+        test = next(s for s in stored["steps"] if s["name"] == "test")
+        snapshots.append((label, [(e["name"], e["status"]) for e in test.get(EXTRA_RECORDS_KEY, [])]))
+
+    def live_fix(label, fix):
+        def run(ctx):
+            snapshot(ctx, label)
+            return fix(ctx)
+
+        return run
+
+    fake_agent["fixes"] = [live_fix("fix 1", _noop_fix), live_fix("fix 2", _write_fix)]
+    dispatch = engine._dispatch_step
+    retries = 0
+
+    def spy(ctx, step, emit):
+        nonlocal retries
+        if step["type"] == "shell" and step.get("name") == "test" and "fix_round" not in step:
+            retries += 1
+            snapshot(ctx, f"retry {retries}")
+        return dispatch(ctx, step, emit)
+
+    monkeypatch.setattr(engine, "_dispatch_step", spy)
+    rec = run_loop("gf_live", "s")
+    assert rec["status"] == "pass"
+    assert snapshots == [
+        ("fix 1", [("test · fix 1", "running")]),
+        ("retry 1", [("test · fix 1", "pass"), ("test · retry 1", "running")]),
+        ("fix 2", [("test · fix 1", "pass"), ("test · retry 1", "fail"), ("test · fix 2", "running")]),
+        (
+            "retry 2",
+            [
+                ("test · fix 1", "pass"),
+                ("test · retry 1", "fail"),
+                ("test · fix 2", "pass"),
+                ("test · retry 2", "running"),
+            ],
+        ),
+    ]
+    stored = stored_run(rec["id"], "gf_live")
+    test = next(s for s in stored["steps"] if s["name"] == "test")
+    assert [(e["name"], e["status"]) for e in test[EXTRA_RECORDS_KEY]] == [
+        ("test · fix 1", "pass"),
+        ("test · retry 1", "fail"),
+        ("test · fix 2", "pass"),
+        ("test · retry 2", "pass"),
+    ]
+
+
+def test_cancel_during_fix_rounds_drops_the_running_placeholder_from_the_store(
+    runs_dir, projects_dir, tmp_path, fake_agent
+):
+    _spec(projects_dir, tmp_path, "gf_cancel_live")
+
+    def cancel_fix(ctx):
+        raise cancellation.RunCanceled("fix-part")
+
+    fake_agent["fixes"] = [cancel_fix]
+    rec = run_loop("gf_cancel_live", "s")
+    test = next(s for s in rec["steps"] if s["name"] == "test")
+    assert test["status"] == "canceled"
+    assert test.get(EXTRA_RECORDS_KEY, []) == []
+    stored = stored_run(rec["id"], "gf_cancel_live")
+    stored_test = next(s for s in stored["steps"] if s["name"] == "test")
+    assert stored_test.get(EXTRA_RECORDS_KEY, []) == []
+
+
 def test_second_failure_fails_the_run_as_today(runs_dir, projects_dir, tmp_path, fake_agent):
     _spec(projects_dir, tmp_path, "gf_two")
     fake_agent["fixes"] = [_noop_fix, _noop_fix]

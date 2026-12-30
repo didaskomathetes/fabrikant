@@ -8,6 +8,7 @@ keep reaching the moved code.
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import time
 import traceback
@@ -28,10 +29,11 @@ from .step_progress import CURRENT_STEP_CTX
 from .step_resources import StepResources, StepUsage, collect_usage, current_usage
 from .steprecords import (
     EXTRA_RECORDS_KEY,
+    LIVE_EXTRAS_CTX,
     RUNNING_STEP_CTX,
     ExtraRecord,
     RunningStep,
-    append_extra,
+    clear_failure_fields,
 )
 from .steps import gate_fix
 from .steps import registry as step_registry
@@ -60,10 +62,20 @@ def _eng() -> Any:
     return engine
 
 
-def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
-    """Emit and log one extra visible execution as its own step block in the run trace."""
+def _persist_steps(rn: Any) -> None:
+    """Best-effort store update of the current step records (live progress in the overview)."""
+    with contextlib.suppress(RunStoreError):
+        _eng().STORE.update_fields(rn.project, rn.run_id, {"steps": rn.record["steps"]})
+
+
+def _log_extra_start(rn: Any, extra: ExtraRecord) -> None:
+    """Emit and log the start of one extra visible execution."""
     rn.emit(f"▶ {extra.name} [{extra.type}]")
     rn.log.event("step_start", step_name=extra.name, step_type=extra.type)
+
+
+def _log_extra_done(rn: Any, extra: ExtraRecord) -> None:
+    """Emit and log the end of one extra visible execution."""
     rn.emit(f"{'✔' if extra.status == 'pass' else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
     data = {"usage": extra.usage} if extra.usage else {}
     rn.log.event(
@@ -76,12 +88,90 @@ def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
     )
 
 
-def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
-    """Move a step result's declared extra records into ``step_record`` (append-only).
+def _log_extra_aborted(rn: Any, name: str, step_type: str) -> None:
+    """End an extra visible execution whose record was dropped, so neither log keeps it open."""
+    rn.emit(_t("engine.extra_aborted", name=name), Level.WARNING)
+    rn.log.event("step_done", step_name=name, step_type=step_type, status=StepStatus.ERROR.value)
+
+
+def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
+    """Emit and log one extra visible execution as its own step block in the run trace."""
+    _log_extra_start(rn, extra)
+    _log_extra_done(rn, extra)
+
+
+class _LiveExtras:
+    """Publishes a step's extra records while it runs: syncs the record, logs transitions once, persists."""
+
+    def __init__(self, rn: Any, step_record: dict) -> None:
+        self.rn = rn
+        self.step_record = step_record
+        self.existing = list(step_record.get(EXTRA_RECORDS_KEY) or [])
+        self._started: set[tuple[str, str]] = set()
+        self._done: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _key(extra: ExtraRecord) -> tuple[str, str]:
+        return (extra.name, extra.type)
+
+    def _start(self, extra: ExtraRecord) -> None:
+        key = self._key(extra)
+        if key in self._started:
+            return
+        self._started.add(key)
+        _log_extra_start(self.rn, extra)
+
+    def _finish(self, extra: ExtraRecord) -> None:
+        key = self._key(extra)
+        if key in self._done:
+            return
+        self._done.add(key)
+        _log_extra_done(self.rn, extra)
+
+    def publish(self, extras: list[ExtraRecord]) -> None:
+        """Sync ``extras`` into the step record after stored ones, log transitions and persist.
+
+        A record that was running and is missing now was dropped by its step: its end is logged."""
+        self.step_record[EXTRA_RECORDS_KEY] = [*self.existing, *(extra.to_dict() for extra in extras)]
+        for name, step_type in self._started - self._done - {self._key(extra) for extra in extras}:
+            self._started.discard((name, step_type))
+            _log_extra_aborted(self.rn, name, step_type)
+        for extra in extras:
+            self._start(extra)
+            if extra.status != StepStatus.RUNNING.value:
+                self._finish(extra)
+        _persist_steps(self.rn)
+
+    def log(self, extra: ExtraRecord) -> None:
+        """Log a returned extra record once, without repeating transitions already published live."""
+        self._start(extra)
+        if extra.status != StepStatus.RUNNING.value:
+            self._finish(extra)
+
+
+def _upsert_extra(step_record: dict, extra: ExtraRecord, *, existing: int = 0) -> None:
+    """Store ``extra`` by name/type among this invocation's records (``existing`` stored records stay).
+
+    Searches from the end so a live-published slot of this invocation is replaced, and skips the first
+    ``existing`` records so a record stored before a pause is never overwritten or duplicated."""
+    records = step_record.setdefault(EXTRA_RECORDS_KEY, [])
+    data = extra.to_dict()
+    for i in range(len(records) - 1, existing - 1, -1):
+        item = records[i]
+        if isinstance(item, Mapping) and item.get("name") == extra.name and item.get("type") == extra.type:
+            records[i] = data
+            return
+    records.append(data)
+
+
+def _apply_extra_records(step_record: dict, res: dict, *, existing: int = 0) -> list[ExtraRecord]:
+    """Move a step result's declared extra records into ``step_record`` (upsert by name/type).
 
     Generic ADR 0097 mechanism: the handler returns records in execution order under ``extra_records``;
-    the engine appends them (never overwriting stored ones, e.g. after a resume). Logging is deferred
-    to :func:`_log_extra_records` after the base record's trace block (or before pausing)."""
+    the engine upserts them (among records after the ``existing`` stored ones) so live-published records
+    are replaced rather than duplicated, while stored records of an earlier invocation (e.g. after a
+    resume) stay. Logging is deferred to :func:`_log_extra_records` (or routed through the live
+    publisher) after the base record's block."""
     raw = res.pop(EXTRA_RECORDS_KEY, None)
     records: list[ExtraRecord] = []
     if not isinstance(raw, list):
@@ -89,14 +179,18 @@ def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
     for item in raw:
         if isinstance(item, Mapping):
             extra = ExtraRecord.from_dict(item)
-            append_extra(step_record, extra)
+            _upsert_extra(step_record, extra, existing=existing)
             records.append(extra)
     return records
 
 
 def _log_extra_records(rn: Any, records: list[ExtraRecord]) -> None:
+    live = rn.ctx.get(LIVE_EXTRAS_CTX)
     for extra in records:
-        _eng()._log_extra_record(rn, extra)
+        if live is not None:
+            live.log(extra)
+        else:
+            _eng()._log_extra_record(rn, extra)
 
 
 def _stored_base_record(step_record: dict, reused_waiting: bool) -> dict | None:
@@ -136,6 +230,7 @@ def _dispatch_step_with_extras(rn: Any, eff: dict, step_record: dict) -> dict:
     rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
     rn.ctx[RUNNING_STEP_CTX] = RunningStep.last_of(rn.record["steps"], save_output)
     rn.ctx[CURRENT_STEP_CTX] = str(step_record.get("name") or "")
+    rn.ctx[LIVE_EXTRAS_CTX] = _LiveExtras(rn, step_record)
     try:
         return _eng()._dispatch_step(rn.ctx, eff, rn.emit)
     finally:
@@ -292,10 +387,7 @@ def _step_canceled(
     step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
     # A cancel is no failure (ADR 0098): a step canceled after a recorded failure (gate-fix round,
     # timeout) must not keep its class — the store allows `failure_kind` only on fail/timeout/error.
-    step_record.pop("failure_kind", None)
-    step_record.pop("retry_after", None)
-    step_record.pop("retry_blocked", None)
-    step_record.pop("timeout_reason", None)
+    clear_failure_fields(step_record)
     if partial:
         step_record["output"] = cap_output(partial)
         rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
@@ -324,7 +416,9 @@ def _prepare_step_record(rn: Any, step: dict, i: int, sname: str) -> tuple[dict,
 def _dispatch_and_collect(rn: Any, eff: dict, step_record: dict) -> tuple[dict, list[ExtraRecord]]:
     """Dispatch once, apply its extra records and track its agent session."""
     res = _eng()._dispatch_step_with_extras(rn, eff, step_record)
-    extra_records = _eng()._apply_extra_records(step_record, res)
+    live = rn.ctx.get(LIVE_EXTRAS_CTX)
+    existing = len(live.existing) if live is not None else 0
+    extra_records = _eng()._apply_extra_records(step_record, res, existing=existing)
     _track_agent_session(rn, res)
     return res, extra_records
 
@@ -357,9 +451,10 @@ def _maybe_wait_for_approval(
     approval = eng._resolve_gate_head(rn, approval)
     if (reused := eng._reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
         eng._apply_reused_approval(rn, reused, approval)
-        res, new_extras = _dispatch_and_collect(rn, eff, step_record)
+        # The second dispatch has a publisher of its own, which would log the first one's records again.
+        eng._log_extra_records(rn, extra_records)
+        res, extra_records = _dispatch_and_collect(rn, eff, step_record)
         dur = round(time.time() - t0, 2)
-        extra_records = extra_records + new_extras
     if res.get("needs_approval"):
         eng._apply_base_record(step_record, res, stored_base=stored_base)
         eng._log_extra_records(rn, extra_records)
@@ -465,6 +560,7 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
     rn.emit(f"▶ {sname} [{step['type']}]")
     rn.log.event("step_start", step_name=sname, step_type=step["type"])
     step_record, stored_base = _prepare_step_record(rn, step, i, sname)
+    _persist_steps(rn)
     with collect_usage(sname, StepResources.from_dict(step_record.get("resources"))) as usage:
         t0 = time.time()
         eff = step
@@ -491,6 +587,8 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
             return _handle_step_error(rn, step, step_record, sname, e, t0)
         finally:
             _store_step_usage(step_record, usage)
+            _persist_steps(rn)
+            rn.ctx.pop(LIVE_EXTRAS_CTX, None)
 
 
 def _store_step_usage(step_record: dict, usage: StepUsage) -> None:
@@ -520,23 +618,35 @@ def _skip_remaining(rn: Any, loop: dict, done_i: int) -> None:
         rn.emit(_t("engine.nothing_left_to_do_step", by=by, v2=len(loop["steps"]) - done_i))
 
 
-def _start_fix_extra(rn: Any, name: str, step_type: str) -> None:
-    rn.emit(f"▶ {name} [{step_type}]")
-    rn.log.event("step_start", step_name=name, step_type=step_type)
+def _drop_running_fix_extras(rn: Any, step_record: dict, existing: int) -> None:
+    """Drop this invocation's aborted running extra placeholder(s) (cancel/timeout) and persist."""
+    records = step_record.get(EXTRA_RECORDS_KEY)
+    if not isinstance(records, list):
+        return
+    dropped = [
+        item
+        for item in records[existing:]
+        if isinstance(item, Mapping) and item.get("status") == StepStatus.RUNNING.value
+    ]
+    if not dropped:
+        return
+    step_record[EXTRA_RECORDS_KEY] = [item for item in records if not any(item is gone for gone in dropped)]
+    _persist_steps(rn)
+    for item in dropped:
+        _log_extra_aborted(rn, str(item.get("name") or ""), str(item.get("type") or ""))
 
 
-def _record_fix_extra(rn: Any, step_record: dict, extra: ExtraRecord) -> None:
-    append_extra(step_record, extra)
-    usage = {"usage": extra.usage} if extra.usage else {}
-    rn.log.event(
-        "step_done",
-        step_name=extra.name,
-        step_type=extra.type,
-        status=extra.status,
-        duration_s=extra.duration_s,
-        **usage,
-    )
-    rn.emit(f"{'✔' if extra.status == StepStatus.PASS else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
+def _start_fix_extra(rn: Any, step_record: dict, name: str, step_type: str, existing: int = 0) -> None:
+    extra = ExtraRecord(name=name, type=step_type, status=StepStatus.RUNNING.value, duration_s=0.0)
+    _log_extra_start(rn, extra)
+    _upsert_extra(step_record, extra, existing=existing)
+    _persist_steps(rn)
+
+
+def _record_fix_extra(rn: Any, step_record: dict, extra: ExtraRecord, existing: int = 0) -> None:
+    _upsert_extra(step_record, extra, existing=existing)
+    _persist_steps(rn)
+    _log_extra_done(rn, extra)
 
 
 def _rerun_fix_gate(rn: Any, gate_step: dict) -> dict:
@@ -566,15 +676,20 @@ def _gate_fix_rounds(
             step_record[extra] = res[extra]
     if not recorded:
         eng._step_fail(rn, step, step_record, res, dur)
+    existing = len(step_record.get(EXTRA_RECORDS_KEY) or [])
     hooks = gate_fix.RoundHooks(
-        start=lambda name, step_type: _start_fix_extra(rn, name, step_type),
+        start=lambda name, step_type: _start_fix_extra(rn, step_record, name, step_type, existing),
         run_fix=lambda agent_step, prompt: eng._run_fix_session(
             rn.ctx, eng.effective_step(rn.spec, agent_step), prompt, rn.emit
         ),
         rerun=lambda gate_step: _rerun_fix_gate(rn, gate_step),
-        record=lambda extra: _record_fix_extra(rn, step_record, extra),
+        record=lambda extra: _record_fix_extra(rn, step_record, extra, existing),
     )
-    final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
+    try:
+        final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
+    except BaseException:
+        _drop_running_fix_extras(rn, step_record, existing)
+        raise
     if final is None or not final.get("ok", True):
         return "fail"
     return "done" if final.get("done") else "pass"

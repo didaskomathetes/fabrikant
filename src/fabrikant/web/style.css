@@ -399,6 +399,26 @@ button.ghost.danger:hover:not(:disabled) { color: var(--err); border-color: var(
 
 /* ---- Run-Log (gerendert) ---- */
 .runmeta { color: var(--dim); margin-bottom: 10px; }
+/* Planned step chain from the run's spec snapshot: pending/future steps grey, repeated steps one box,
+   running step pulses, finished steps pass/fail/skipped. */
+.runchain { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 0 0 12px; }
+.chainstep {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 12px;
+}
+.chainstep[data-trace-step] { cursor: pointer; }
+.chainstep .rsname { font-weight: 700; }
+.chainstep .rstype { color: var(--dim); font-size: 11px; }
+.chainstep .chainround { color: var(--acc); font-size: 11px; margin-left: 2px; }
+.chainstep.pass .rsicon { color: var(--ok); }
+.chainstep.fail .rsicon, .chainstep.error .rsicon, .chainstep.timeout .rsicon { color: var(--err); }
+.chainstep.skipped .rsicon, .chainstep.skipped .rsname { color: var(--dim); }
+.chainstep.canceled .rsicon { color: var(--dim); }
+.chainstep.waiting .rsicon, .chainstep.waiting .chainround { color: var(--warn); }
+.chainstep.pending { color: var(--dim); border-style: dashed; opacity: 0.7; }
+.chainstep.pending .rsname, .chainstep.pending .chainround { color: var(--dim); }
+.chainstep.running { color: var(--text); border-color: var(--acc); animation: logpulse 1.4s ease-in-out infinite; }
+.chainstep.running .rsicon { color: var(--acc); }
 .runstep { margin-bottom: 8px; }
 .runstep .rsicon { margin-right: 6px; }
 .runstep.pass .rsicon { color: var(--ok); }
@@ -653,8 +673,13 @@ a.linkbtn { display: inline-block; padding: 4px 10px; border-radius: 6px; text-d
 .runstep[data-trace-step] { cursor: pointer; }
 .logchip.active { color: var(--text); border-color: var(--acc); }
 .logchip.pass .rsicon { color: var(--ok); }
-.logchip.fail .rsicon { color: var(--err); }
+.logchip.fail .rsicon, .logchip.error .rsicon, .logchip.timeout .rsicon { color: var(--err); }
+.logchip.skipped .rsicon, .logchip.waiting .rsicon, .logchip.pending .rsicon,
+.logchip.canceled .rsicon { color: var(--dim); }
 .logchip .rsicon { margin-right: 4px; }
+.logchip .chainround { color: var(--acc); margin-left: 4px; font-size: 11px; }
+.logchip.pending { color: var(--dim); border-style: dashed; opacity: 0.75; cursor: default; }
+.logchip.pending .chainround { color: var(--dim); }
 .logchip.running { color: var(--text); border-color: var(--acc); animation: logpulse 1.4s ease-in-out infinite; }
 .logchip.running .rsicon { color: var(--acc); }
 @keyframes logpulse { 50% { opacity: 0.55; } }
