@@ -31,6 +31,7 @@ EXPECTED_ACCESS = {
     VIEW: [
         "POST /api/logout",
         "GET /api/projects",
+        "GET /api/projects/<name>",
         "GET /api/projects/<name>/spec",
         "GET /api/projects/<name>/spec.yaml",
         "GET /api/projects/<name>/flow",
