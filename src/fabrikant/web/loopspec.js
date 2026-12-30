@@ -229,7 +229,88 @@ function formatRunCost(cost) {
   return `<div class="runmetabox"><div class="appr-row"><span class="appr-k">${esc(t("run.cost"))}</span><span class="appr-v">${esc(total)}</span></div>${rows}</div>`;
 }
 
-const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶" };
+const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶", pending: "○", canceled: "⊘" };
+function stepIcon(state) {
+  return STEP_ICONS[state] || "✖";
+}
+const CHAIN_EXTRA_RE = /^(.*?) · (round|fix|retry|check) (\d+)$/;
+
+// A repeated step's extra record name ("review · round 2", "gate · retry 1"): base name, kind and iteration.
+// A fix check is not a round of its step (n = 0) and never advances the round badge.
+function splitChainExtraName(name) {
+  const m = CHAIN_EXTRA_RE.exec(typeof name === "string" ? name : "");
+  return m ? { base: m[1], kind: m[2], n: m[2] === "check" ? 0 : Number(m[3]) } : null;
+}
+
+// Effective status like steprecords.effective_status: a same-type extra record (gate retry) decides the
+// outcome, except a canceled base record; a fix-session extra never turns a failed gate green, but a
+// running extra marks the step as running.
+function chainEffectiveState(base, extras) {
+  if (!base) return "pending";
+  if (base.status === "canceled") return "canceled";
+  let state = base.status || "pending";
+  for (const extra of extras) {
+    if (!extra || !extra.status) continue;
+    if (extra.type === base.type) state = extra.status;
+    else if (extra.status === "running") state = "running";
+  }
+  return state;
+}
+
+// Chain entries joined with the run's recorded executions: base record, extras, effective state, round
+// number (for repeatable steps, 1 after the base record and the highest suffix seen so far).
+function resolveRunChain(rec) {
+  const chain = Array.isArray(rec?.chain) ? rec.chain : [];
+  if (!chain.length) return [];
+  const steps = Array.isArray(rec?.steps) ? rec.steps : [];
+  const used = new Set();
+  const out = [];
+  for (const raw of chain) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = { name: String(raw.name || ""), type: String(raw.type || "?"), repeat: !!raw.repeat };
+    let idx = steps.findIndex((s, i) => !used.has(i) && s && s.name === item.name && s.type === item.type);
+    if (idx < 0) idx = steps.findIndex((s, i) => !used.has(i) && s && s.name === item.name);
+    const base = idx >= 0 ? steps[idx] : null;
+    if (idx >= 0) used.add(idx);
+    const extras = base && Array.isArray(base.extra_records)
+      ? base.extra_records.filter((x) => x && typeof x === "object")
+      : [];
+    const records = base ? [base, ...extras] : [];
+    let round = 0;
+    if (item.repeat && base) {
+      round = 1;
+      for (const r of records) {
+        const suffix = splitChainExtraName(r.name);
+        if (suffix && suffix.base === item.name) round = Math.max(round, suffix.n);
+      }
+    }
+    const latest = records.length ? records[records.length - 1] : null;
+    out.push({
+      item,
+      base,
+      extras,
+      state: chainEffectiveState(base, extras),
+      round,
+      traceName: latest && latest.name ? latest.name : base ? item.name : "",
+    });
+  }
+  return out;
+}
+
+function formatRunChain(rec) {
+  const entries = resolveRunChain(rec);
+  if (!entries.length) return "";
+  const rows = entries.map(({ item, state, round, traceName }) => {
+    const roundBadge = item.repeat && round ? `<span class="chainround">${esc(t("run.trace.round", { n: round }))}</span>` : "";
+    const trace = traceName ? ` data-trace-step="${esc(traceName)}" title="${esc(t("run.tab.trace"))}"` : "";
+    return `<div class="chainstep ${esc(state)}${item.repeat ? " repeat" : ""}"${trace}>
+      <span class="rsicon">${stepIcon(state)}</span>
+      <span class="rsname">${esc(item.name)}</span>
+      <span class="rstype">[${esc(item.type)}]</span>${roundBadge}
+    </div>`;
+  });
+  return `<div class="runchain">${rows.join("")}</div>`;
+}
 
 function formatRun(rec) {
   if (!rec) return t("run.noRecord");
@@ -263,10 +344,11 @@ function formatRun(rec) {
     // else its run gate.
     out += `<div class="appr-inbox"><a href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
+  out += formatRunChain(rec);
   // A step's extra visible records (ADR 0097: a gate's "· fix N" / "· retry N") follow it as rows of their own.
   for (const s of (rec.steps || []).flatMap((st) => [st, ...(st.extra_records || [])])) {
     out += `<div class="runstep ${esc(s.status)}" data-trace-step="${esc(s.name)}" title="${esc(t("run.tab.trace"))}">
-      <span class="rsicon">${STEP_ICONS[s.status] || "✖"}</span>
+      <span class="rsicon">${stepIcon(s.status)}</span>
       <span class="rsname">${esc(s.name)}</span>
       <span class="rstype">[${esc(s.type)}]</span>${kindBadge(s, FAILED_STEP_STATUSES)}${timeoutReasonBadge(s)}${verdictBadge(s)}
       ${s.duration_s ? `<span class="rsdur">${s.duration_s}s</span>` : ""}
@@ -296,7 +378,25 @@ function setRunRecord(rec) {
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
-  else if (runTab === "overview") $("#runlog").innerHTML = formatRun(runPanelRec);
+  else if (runTab === "overview") updateRunOverview();
+  else if (runTab === "log" && runLogView) runLogView.render(); // chips without a log line (skipped) follow the record
+}
+
+// Refresh the open overview for a polled record without moving the reader: an unchanged overview stays as it is
+// (text selection), a changed one keeps the scroll position of the panel and of each step's output box.
+let runOverviewHtml = null;
+function updateRunOverview() {
+  const html = formatRun(runPanelRec);
+  if (html === runOverviewHtml) return;
+  const box = $("#runlog");
+  const outputs = () => [...box.querySelectorAll(".runstep .rsoutput")];
+  const key = (el) => el.parentElement.dataset.traceStep;
+  const top = box.scrollTop;
+  const tops = new Map(outputs().map((el) => [key(el), el.scrollTop]));
+  box.innerHTML = html;
+  runOverviewHtml = html;
+  for (const el of outputs()) el.scrollTop = tops.get(key(el)) || 0;
+  box.scrollTop = top;
 }
 
 let runTab = "overview";
@@ -304,10 +404,12 @@ let runTab = "overview";
 // (Sonar javascript:S2703); a second `let`/`const` across scripts would be a SyntaxError.
 var runStream = null; // EventSource of the log tab
 var runLogPoll = null; // polling fallback (timer id)
+var runLogView = null; // step bar and segments of the open log tab
 
 function stopRunStream() {
   if (runStream) runStream.close();
   runStream = null;
+  runLogView = null;
   clearTimeout(runLogPoll);
   runLogPoll = null;
 }
@@ -322,7 +424,12 @@ function showRunTab(tab) {
   $("#runfollowlabel").classList.toggle("hidden", tab !== "log");
   const box = $("#runlog");
   if (!runPanelRec) return;
-  if (tab === "overview") box.innerHTML = formatRun(runPanelRec);
+  if (tab === "overview") {
+    runOverviewHtml = null; // the box showed another tab or run
+    box.innerHTML = ""; // its output scroll positions do not apply here
+    updateRunOverview();
+    box.scrollTop = 0;
+  }
   else if (tab === "log") startRunLog(box);
   else if (tab === "trace") void loadTrace(box);
   else void loadTranscript(box);

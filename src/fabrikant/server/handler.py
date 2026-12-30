@@ -378,8 +378,10 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>",
         _H._get_run,
         "Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and "
-        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). An approved run "
-        "waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`)",
+        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). When the run's "
+        "spec snapshot is available, `chain` lists the loop's planned steps in order (`name`, `type`, `repeat`). "
+        "An approved run waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of "
+        "`queue.queued_resumes`)",
         query="project=",
     ),
     Route(
