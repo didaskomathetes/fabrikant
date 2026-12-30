@@ -101,6 +101,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- A start variable named `root` no longer replaces the project root: the engine keeps the spec's root for fresh runs and resumes and logs that the variable was ignored (#1134).
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no

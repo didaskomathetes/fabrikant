@@ -30,6 +30,7 @@ from .context import (
     NOTE_ORIGIN_MCP,
     NOTE_RESERVED_VARS,
     NOTE_UNTRUSTED_CTX,
+    PROJECT_ROOT_VAR,
     _cap,
     note_origin_for,
     note_origin_for_record,
@@ -149,6 +150,7 @@ def _caller_var_allowed(key: str) -> bool:
         and key != PENDING_FIX_CTX
         and key != connections.BUILDER_CONNECTION_VAR
         and key != QUEUED_OPERATOR_NOTE_KEY
+        and key != PROJECT_ROOT_VAR
         and key not in NOTE_RESERVED_VARS
     )
 
@@ -456,7 +458,7 @@ def _resume_vars(rn: _Run) -> dict:
     return {
         k: str(v)
         for k, v in (rn.record.get("vars") or {}).items()
-        if k not in checkpoint.ENGINE_ONLY_VARS and k not in NOTE_RESERVED_VARS
+        if k not in checkpoint.ENGINE_ONLY_VARS and k != PROJECT_ROOT_VAR and k not in NOTE_RESERVED_VARS
     }
 
 
@@ -465,7 +467,7 @@ def _base_ctx(rn: _Run, loop_name: str, note: str, base: Path) -> dict:
     spec = rn.spec
     return {
         "project": rn.project,
-        "root": str(spec["root"]),
+        PROJECT_ROOT_VAR: str(spec["root"]),
         "spec_path": spec.get("_path", ""),  # Base for spec-relative paths (prompt_file, ADR 0047)
         "workdir": str(base),
         "loop": loop_name,
@@ -533,7 +535,9 @@ def _build_ctx(
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(_base_ctx(rn, loop_name, note, base))
     ctx.update(_spec_env_vars(spec))
-    ctx["root"] = str(spec["root"])  # a spec `env.root` never moves the project root (path checks use it)
+    ctx[PROJECT_ROOT_VAR] = str(spec["root"])  # a spec `env.root` never moves the project root (path checks use it)
+    if initial_vars and PROJECT_ROOT_VAR in initial_vars:
+        rn.emit(_t("engine.start_var_root_ignored"), Level.WARNING)
     ctx.update(_caller_vars(initial_vars))
     if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
         # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the

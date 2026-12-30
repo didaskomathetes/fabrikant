@@ -78,6 +78,8 @@ def untrusted_blocks(items: list[tuple[str, str]]) -> str:
 
 #: Record field recording who supplied the run note: :data:`NOTE_ORIGIN_MCP` (an agent actor, untrusted) or
 #: :data:`NOTE_ORIGIN_OPERATOR` (an operator/API/CLI/scheduler/chat, trusted operator instructions).
+#: Engine-provided project root context variable; a start variable of this name is ignored.
+PROJECT_ROOT_VAR = "root"
 NOTE_ORIGIN_FIELD = "note_origin"
 NOTE_ORIGIN_MCP = "mcp"
 NOTE_ORIGIN_OPERATOR = "operator"
