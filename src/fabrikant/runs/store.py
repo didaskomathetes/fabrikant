@@ -57,6 +57,7 @@ from ..failures import Failure, parse_kind
 from ..i18n import t
 from ..steprecords import (
     EXTRA_RECORDS_KEY,
+    clear_failure_fields,
     effective_status,
     effective_summary,
     effective_timeout_reason,
@@ -293,6 +294,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
     own_timeout_reason = _timeout_reason(d)
     if own_timeout_reason is None and base_status is StepStatus.TIMEOUT:
         own_timeout_reason = TimeoutReason.DEADLINE  # records before #675 carry no reason
+    own_usage = _parse_usage(d.get("usage"))
     return Step(
         name=_text(d.get("name")),
         type=_text(d.get("type")),
@@ -300,7 +302,8 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         duration_s=_num(d.get("duration_s")),
         summary=effective_summary(d),
         output=_text(d.get("output")),
-        usage=_total_usage(_parse_usage(d.get("usage")), extras),
+        usage=_total_usage(own_usage, extras),
+        own_usage=own_usage,
         resources=StepResources.from_dict(d.get("resources")),
         review=_parse_review(d.get("review")),
         verify=tuple(
@@ -479,6 +482,41 @@ def _keep_push_branch(raw: Mapping[str, Any], record: dict) -> None:
     new = record.setdefault(PUSH_BRANCH_FIELD, bound)
     if new != bound:
         raise PreconditionError(t("runstore.push_branch_immutable", run_id=raw.get("id") or "?", bound=bound, new=new))
+
+
+def _running(record: Any) -> bool:
+    return isinstance(record, dict) and record.get("status") == StepStatus.RUNNING.value
+
+
+def _cancel_step(step: dict) -> None:
+    """End a step of a canceled run as the engine does (ADR 0098): a running extra record is dropped, and a step
+    canceled in one (a gate's fix round) is canceled as a whole, without the failure fields of its first execution."""
+    extras = step.get(EXTRA_RECORDS_KEY) or []
+    kept = [extra for extra in extras if not _running(extra)]
+    if len(kept) != len(extras):
+        step[EXTRA_RECORDS_KEY] = kept
+    elif not _running(step):
+        return
+    step["status"] = StepStatus.CANCELED.value
+    clear_failure_fields(step)
+
+
+def _abort_step(step: dict, failure: Failure) -> None:
+    """End a step of an aborted run: whatever still runs becomes an error, a step that already ended stays as it is."""
+    for extra in step.get(EXTRA_RECORDS_KEY) or []:
+        if _running(extra):
+            extra["status"] = StepStatus.ERROR.value
+    if _running(step):
+        step["status"] = StepStatus.ERROR.value
+        clear_failure_fields(step)
+        step.update(failure.fields())
+
+
+def _end_running_steps(raw: dict, end: Callable[[dict], None]) -> None:
+    """Apply ``end`` to the steps of an ended run; some may still be stored as running (live progress)."""
+    for step in raw.get("steps") or []:
+        if isinstance(step, dict):
+            end(step)
 
 
 def _existing(raw: dict | None, run_id: str) -> dict:
@@ -847,8 +885,8 @@ class BaseRunStore(ABC):
     def abort(self, project: str, run_id: str, *, error: str, failure: Failure) -> dict:
         """End a running run as ``error`` without writing its record as a whole.
 
-        Read-modify-write: only the error fields are applied to the current stored state,
-        an intermediate engine checkpoint is not lost. Only from
+        Read-modify-write: only the error fields are applied to the current stored state (also to a
+        step it still holds as running), an intermediate engine checkpoint is not lost. Only from
         ``running`` — a run the engine has already ended is not overwritten
         (otherwise :class:`PreconditionError`)."""
 
@@ -859,6 +897,7 @@ class BaseRunStore(ABC):
             raw["error"] = error
             raw.update(failure.fields())
             raw["finished"] = config.utcnow().isoformat()
+            _end_running_steps(raw, lambda step: _abort_step(step, failure))
             return raw
 
         return self._modify(project, run_id, mutate)
@@ -905,6 +944,7 @@ class BaseRunStore(ABC):
             raw["status"] = RunStatus.CANCELED.value
             raw["finished"] = config.utcnow().isoformat()
             raw.pop("approval_queued", None)
+            _end_running_steps(raw, _cancel_step)
             return raw
 
         return self._modify(project, run_id, mutate)

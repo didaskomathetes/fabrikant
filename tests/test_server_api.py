@@ -1520,6 +1520,36 @@ def test_get_kpis_costs_bad_date(fabrikant_url):
     assert status == 400
 
 
+def test_get_model_stats(fabrikant_url):
+    put_run(
+        "uitest",
+        {
+            "id": "20260103T000000Z-t-ms",
+            "project": "uitest",
+            "loop": "t",
+            "status": "pass",
+            "started": "2026-01-03T00:00:00Z",
+            "finished": "2026-01-03T00:01:00Z",
+            "steps": [
+                {
+                    "name": "build",
+                    "type": "agent",
+                    "status": "pass",
+                    "duration_s": 12.0,
+                    "usage": {"provider": "opencode", "model": "m1", "total_tokens": 10, "cost_usd": 0.5},
+                }
+            ],
+        },
+    )
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/uitest/model-stats?loop=t&since=2026-01-01")
+    assert status == 200
+    data = json.loads(body)
+    assert data["rows"][0]["model"] == "m1" and data["rows"][0]["runs"] == 1
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/uitest/model-stats?loop=other")
+    assert status == 200 and json.loads(body)["rows"] == []
+    assert _get(f"{fabrikant_url}/api/projects/uitest/model-stats?since=nope")[0] == 400
+
+
 def test_spec_file_stays_inside_the_projects_directory(fabrikant_url, fabrikant_home):
     (fabrikant_home / "outside.fabrikant.yaml").write_text("name: outside\n")
     assert _get(f"{fabrikant_url}/api/projects/uitest/spec.yaml")[0] == 200

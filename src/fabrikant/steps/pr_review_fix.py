@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -18,7 +19,8 @@ from typing import TYPE_CHECKING
 
 from .. import connections
 from ..context import TRUNCATED_MARKER
-from ..steprecords import ExtraRecord, RecordKind, extra_record_name, parse_record_kind
+from ..runmodel import StepStatus
+from ..steprecords import LIVE_EXTRAS_CTX, ExtraRecord, RecordKind, extra_record_name, parse_record_kind
 
 if TYPE_CHECKING:
     from ..hosting import Provider
@@ -67,6 +69,40 @@ def _next_extra_name(ctx: dict, step_name: str, kind: RecordKind) -> str:
     kinds = stored_kinds + [e.kind for e in _extras(ctx)]
     n = 1 + sum(record_kind == kind for record_kind in kinds)
     return extra_record_name(step_name, kind, n)
+
+
+def _publish_extras(ctx: dict) -> None:
+    """Publish the current extra records live to the engine when the step runs inside one."""
+    live = ctx.get(LIVE_EXTRAS_CTX)
+    if live is not None:
+        live.publish(_extras(ctx))
+
+
+def _add_running_extra(ctx: dict, name: str, step_type: str, kind: RecordKind) -> int:
+    """Add and publish a running placeholder extra record; returns its index."""
+    extras = _extras(ctx)
+    extras.append(ExtraRecord(name=name, type=step_type, status=StepStatus.RUNNING.value, duration_s=0.0, kind=kind))
+    idx = len(extras) - 1
+    _publish_extras(ctx)
+    return idx
+
+
+def _replace_extra(ctx: dict, idx: int, extra: ExtraRecord) -> None:
+    """Replace an extra record in place and publish it."""
+    extras = _extras(ctx)
+    if 0 <= idx < len(extras):
+        extras[idx] = extra
+    else:
+        extras.append(extra)
+    _publish_extras(ctx)
+
+
+def _drop_extra(ctx: dict, idx: int) -> None:
+    """Remove an aborted running placeholder extra and publish the remaining records."""
+    extras = _extras(ctx)
+    if 0 <= idx < len(extras):
+        extras.pop(idx)
+        _publish_extras(ctx)
 
 
 def _snapshot_files(ctx: dict, base: str) -> dict[str, tuple[str, str | None]]:
@@ -179,9 +215,15 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
     sandboxed = step.get(_pr().FIX_CHECKS_SANDBOXED_KEY) is True
     step_name = str(step.get("name") or step.get("type") or "pr_review")
     for cmd in step.get("fix_checks") or []:
+        check_name = _next_extra_name(ctx, step_name, RecordKind.CHECK)
         check = {"cmd": str(cmd), "timeout": timeout, "failure_kind": "outcome", _pr().SANDBOXED_KEY: sandboxed}
         t0 = time.monotonic()
-        res = _pr()._step_shell(ctx, check, emit)
+        idx = _add_running_extra(ctx, check_name, "shell", RecordKind.CHECK)
+        try:
+            res = _pr()._step_shell(ctx, check, emit)
+        except BaseException:
+            _drop_extra(ctx, idx)
+            raise
         dur = time.monotonic() - t0
         ok = bool(res.get("ok", True))
         status = (
@@ -192,14 +234,16 @@ def _run_fix_checks(ctx: dict, step: dict, emit) -> dict | None:
             check_summary = _pr().t(
                 "steps.pr_review.fix_check_summary_detail", summary=check_summary, detail=res["summary"]
             )
-        _extras(ctx).append(
+        _replace_extra(
+            ctx,
+            idx,
             ExtraRecord.from_result(
-                _next_extra_name(ctx, step_name, RecordKind.CHECK),
+                check_name,
                 "shell",
                 {**res, "summary": check_summary},
                 dur,
                 kind=RecordKind.CHECK,
-            )
+            ),
         )
         if not ok:
             tail = "\n".join(str(res.get("output") or "").strip().splitlines()[-_pr()._CHECK_TAIL_LINES :])
@@ -260,12 +304,12 @@ def _escalate_fix_failure(
 def _run_fix_checks_and_escalate(
     ctx: dict,
     step: dict,
-    emit,
+    emit: Callable[[str], None],
     provider: Provider | None,
     repo: str,
     pr_number: int,
     findings: list[dict],
-    outcome,
+    outcome: Callable[[str, str], None],
 ) -> dict | None:
     """Run ``fix_checks``, record a red result, escalate an ``outcome`` failure when enabled, and return it."""
     bad = _pr()._run_fix_checks(ctx, step, emit)
@@ -314,7 +358,7 @@ def _commit_and_push_fix(
     step: dict,
     base: str,
     dirty: bool,
-    outcome,
+    outcome: Callable[[str, str], None],
 ) -> dict:
     """Commit the fix round's remaining changes and push the branch through the push policy."""
     if dirty:
@@ -385,38 +429,60 @@ def _fix_round(
     base = ctx["workdir"]
     before = _snapshot_files(ctx, base)
     head_before = _pr()._git(ctx, base, "rev-parse", "HEAD")
+    placeholder_idx = _add_running_extra(ctx, extra_name, "agent", RecordKind.FIX) if extra_name is not None else -1
     t0 = time.monotonic()
-    res = _pr()._step_agent_backend(ctx, fix_step, emit, fix_step["backend"], prompt)
+    try:
+        res = _pr()._step_agent_backend(ctx, fix_step, emit, fix_step["backend"], prompt)
+    except BaseException:
+        if placeholder_idx >= 0:
+            _drop_extra(ctx, placeholder_idx)
+        raise
     agent_duration = time.monotonic() - t0
-    changed = _changed_files(before, _snapshot_files(ctx, base))
-    idx = -1
-    if extra_name is not None:
-        extras = _extras(ctx)
-        record = ExtraRecord.from_result(
-            extra_name,
-            "agent",
-            {
-                **res,
-                "output": _fix_record_output(str(res.get("output") or ""), changed, str(res.get("summary") or "")),
-                "summary": str(res.get("summary") or ""),
-            },
-            agent_duration,
-            kind=RecordKind.FIX,
-        )
-        extras.append(record)
-        idx = len(extras) - 1
+    changed: list[str] = []
+    settled = False
 
     def outcome(out: str, summary: str) -> None:
-        if idx >= 0:
-            _record_fix(
-                _extras(ctx),
-                idx,
-                res,
-                agent_duration,
-                _fix_record_output(str(res.get("output") or ""), changed, out),
-                summary,
-            )
+        nonlocal settled
+        if placeholder_idx < 0:
+            return
+        settled = True
+        record_output = _fix_record_output(str(res.get("output") or ""), changed, out)
+        _record_fix(_extras(ctx), placeholder_idx, res, agent_duration, record_output, summary)
+        _publish_extras(ctx)
 
+    # The record stays `running` until the outcome is known: the run log gets each end only once. If the rest
+    # raises, the finished session is recorded with an outcome that says so.
+    try:
+        changed = _changed_files(before, _snapshot_files(ctx, base))
+        session = _FixSession(base, head_before, res, findings)
+        return _settle_fix_round(ctx, step, emit, session, outcome, provider, repo, pr_number)
+    finally:
+        if not settled:
+            outcome(_pr().t("steps.pr_review.fix_outcome_aborted"), str(res.get("summary") or ""))
+
+
+@dataclass(frozen=True)
+class _FixSession:
+    """A finished fix session: where it worked, on which head and findings, and its step result."""
+
+    base: str
+    head_before: str
+    res: dict
+    findings: list[dict]
+
+
+def _settle_fix_round(
+    ctx: dict,
+    step: dict,
+    emit: Callable[[str], None],
+    session: _FixSession,
+    outcome: Callable[[str, str], None],
+    provider: Provider | None,
+    repo: str,
+    pr_number: int,
+) -> dict:
+    """After the fix session: check, commit and push its work; ``outcome`` records how it ended."""
+    base, head_before, res, findings = session.base, session.head_before, session.res, session.findings
     if not res.get("ok"):
         outcome(_pr().t("steps.pr_review.fix_outcome_agent_failed"), str(res.get("summary") or ""))
         return res

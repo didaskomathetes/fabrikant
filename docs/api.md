@@ -5,6 +5,10 @@
 Served by `fabrikant serve` (default `127.0.0.1:8321`). The table is generated from the server's route table
 (`fabrikant.server.handler.ROUTES`). Every other `GET` path serves a file of the web UI.
 
+The same route table is published as an OpenAPI 3.1 document at `GET /api/openapi.json`; the footer's **api**
+link opens the self-hosted interactive API explorer at `GET /api/docs` (no CDN, works under the server's CSP).
+Both are ordinary read routes (`viewer` with login on, not public).
+
 **Role** is the minimum role with login on (`FABRIKANT_AUTH=local` or `oidc`, [auth.md](auth.md)): `viewer` <
 `operator` < `admin`. `public` needs no login. `signature` routes ignore session and token: they verify an HMAC
 signature of the raw body ([triggers.md](triggers.md)).
@@ -14,6 +18,8 @@ signature of the raw body ([triggers.md](triggers.md)).
 | Route | Method | JSON body | Role | Description |
 |---|---|---|---|---|
 | `/api/health` | GET | — | public | Liveness |
+| `/api/openapi.json` | GET | — | viewer | OpenAPI 3.1 document of this HTTP API |
+| `/api/docs` | GET | — | viewer | Interactive API documentation |
 | `/api/session` | GET | — | public | Auth mode and, when logged in, user, role and CSRF token |
 | `/api/login` | POST | `{"user","password"}` | public | Log in with a local user; sets the session cookie (`FABRIKANT_AUTH=local`) |
 | `/api/logout` | POST | — | viewer | End the session |
@@ -26,12 +32,13 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/projects/<name>/spec.yaml` | GET | — | viewer | The spec file as it is on disk (YAML) |
 | `/api/projects/<name>/flow` | GET | — | viewer | Flow map (ADR 0092): how issues and PRs travel between the project's loops — nodes (loops, entries, exits), hand-off edges with certainty, and active memories by loop and by issue |
 | `/api/templates/<name>/params?project=` | GET | — | viewer | Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence |
+| `/api/projects/<name>/model-stats?loop=&since=` | GET | — | viewer | Run outcome statistics per loop and builder model: pass rate excluding environment/transient failures, failures by step and kind, review/fix rounds, cost/tokens and duration percentiles |
 | `/api/projects/<name>/branches` | GET | — | viewer | Available branches + current branch (ADR 0004) |
 | `/api/projects/<name>/branch` | POST | `{"branch"}` | admin | Switch the target branch (override, ADR 0004) |
 | `/api/projects/<name>/state` | POST | `{"state","loop"?,"until"?}` | operator | Set `active`/`paused`/`disabled` for a project (or loop) (ADR 0019) |
 | `/api/runs?project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=` | GET | — | viewer | Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or `cursor`, the history search: free text (run ID, loop, trigger, status, note, who started it, step summaries; not the log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` (ADR 0034, 0035) |
 | `/api/runs` | POST | `{"project","loop","note"?,"vars"?}` | operator | Start a run; if the project is running, it is queued (202, `queued: true`, record status `queued`) and starts with priority over trigger runs (ADR 0015). The response contains `run_id` |
-| `/api/run/<id>?project=` | GET | — | viewer | Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). An approved run waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`) |
+| `/api/run/<id>?project=` | GET | — | viewer | Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). When the run's spec snapshot is available, `chain` lists the loop's planned steps in order (`name`, `type`, `repeat`). An approved run waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`) |
 | `/api/run/<id>/log?project=&lines=` | GET | — | viewer | Raw run log as plain text (tail via `lines`) |
 | `/api/run/<id>/stream?project=&offset=` | GET | — | viewer | Live log + status changes as server-sent events (`log`/`status`/`end`); reconnect via `Last-Event-ID` (byte offset); secrets redacted (ADR 0038) |
 | `/api/run/<id>/transcript?project=&after=&limit=` | GET | — | viewer | Agent turns (prompt, tool calls, answers) from the SessionLog, paginated (ADR 0038) |

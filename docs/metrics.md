@@ -116,6 +116,42 @@ they restart at zero with the process):
 Together these answer *which model is slow, flaky or expensive*: compare p95 step duration,
 failure share and tokens per `backend`/`model`.
 
+## Model outcome metrics (issue #939)
+
+Derived from stored runs per `project`, `loop`, `backend`, `model` of the loop's builder agent
+step (the recorded usage of the last top-level `agent` step). Fix-round usage stays with the
+builder step's model; review rounds are additionally attributed to the reviewer's
+`backend`/`model` (`reviewers` in the JSON row and the reviewer gauges below). Infrastructure
+failures (`failure_kind` `environment` or `transient`) are excluded from the pass-rate
+denominator and counted separately; the denominator contains only decided runs (passed or
+failed), so runs that are still running, waiting for approval, canceled or rejected add to
+`runs` and the averages but not to the pass rate. The same table is served as JSON by
+`GET /api/projects/<name>/model-stats?loop=&since=` and shown sortable in the project view,
+with a date filter for the time window.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `fabrikant_model_runs_total` | gauge | `project`, `loop`, `backend`, `model` | Attributed stored runs |
+| `fabrikant_model_runs_passed_total` | gauge | `project`, `loop`, `backend`, `model` | Runs that passed |
+| `fabrikant_model_pass_rate` | gauge | `project`, `loop`, `backend`, `model` | Passed / eligible runs (infrastructure failures excluded) |
+| `fabrikant_model_environment_failures_total` | gauge | `project`, `loop`, `backend`, `model` | Failed runs with `failure_kind=environment` |
+| `fabrikant_model_transient_failures_total` | gauge | `project`, `loop`, `backend`, `model` | Failed runs with `failure_kind=transient` |
+| `fabrikant_model_failures_total` | gauge | `project`, `loop`, `backend`, `model`, `step`, `failure_kind` | Failures by decisive step and class |
+| `fabrikant_model_review_rounds_total` | gauge | `project`, `loop`, `backend`, `model` | Review rounds of `pr_review` steps (first round + later rounds) |
+| `fabrikant_model_review_rounds_avg` | gauge | `project`, `loop`, `backend`, `model` | Review rounds per run |
+| `fabrikant_model_reviewer_rounds_total` | gauge | `project`, `loop`, `backend`, `model`, `reviewer_backend`, `reviewer_model` | Review rounds per reviewer model for the builder row |
+| `fabrikant_model_reviewer_rounds_avg` | gauge | `project`, `loop`, `backend`, `model`, `reviewer_backend`, `reviewer_model` | Review rounds per run per reviewer model |
+| `fabrikant_model_fix_rounds_total` | gauge | `project`, `loop`, `backend`, `model` | Gate-fix and `pr_review` fix rounds |
+| `fabrikant_model_fix_rounds_avg` | gauge | `project`, `loop`, `backend`, `model` | Fix rounds per run |
+| `fabrikant_model_cost_usd_total` | gauge | `project`, `loop`, `backend`, `model` | Known run cost in USD |
+| `fabrikant_model_tokens_total` | gauge | `project`, `loop`, `backend`, `model` | Run tokens |
+| `fabrikant_model_cost_usd_per_run` | gauge | `project`, `loop`, `backend`, `model` | Known cost per run |
+| `fabrikant_model_tokens_per_run` | gauge | `project`, `loop`, `backend`, `model` | Tokens per run |
+| `fabrikant_model_cost_usd_per_passed_run` | gauge | `project`, `loop`, `backend`, `model` | Known cost per passed run |
+| `fabrikant_model_tokens_per_passed_run` | gauge | `project`, `loop`, `backend`, `model` | Tokens per passed run |
+| `fabrikant_model_builder_duration_median_seconds` / `_p95_seconds` | gauge | `project`, `loop`, `backend`, `model` | Builder step duration median and p95 |
+| `fabrikant_model_run_duration_median_seconds` / `_p95_seconds` | gauge | `project`, `loop`, `backend`, `model` | Whole-run duration median and p95 |
+
 ## Egress metrics
 
 | Metric | Type | Labels | Meaning |

@@ -171,6 +171,16 @@ class AuthEndpointsMixin(HandlerBase):
         else:
             self._static(oidc.CALLBACK_PATH.lstrip("/"))
 
+    def _get_openapi(self) -> None:
+        """GET /api/openapi.json — OpenAPI 3.1 document generated from ``ROUTES``."""
+        from ..openapi import document
+
+        self._json(document())
+
+    def _get_api_docs(self) -> None:
+        """GET /api/docs — self-hosted interactive API explorer over ``/api/openapi.json``."""
+        self._static("api-docs.html")
+
     def _get_health(self) -> None:
         """GET /api/health — liveness plus local egress-proxy state (``degraded`` while a sandboxed local proxy is down)."""
         if sandbox.sandbox_enabled() and configured_runtime() in egress.LOCAL_RUNTIMES:

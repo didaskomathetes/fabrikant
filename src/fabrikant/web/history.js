@@ -158,9 +158,10 @@ async function startRun(project, loop) {
     // to disk) → the panel follows exactly this run by id.
     // (Formerly: search for the "newest run of the loop" — in the race the panel found the
     // OLD run, whose terminal status stopped the polling immediately.)
+    const gen = nextRunPoll();
     if (r.run_id) {
       openRunPanel(`${project} / ${loop} · ${r.run_id}`, r.queued ? "queued" : "running");
-      void pollRunById(project, r.run_id);
+      void pollRunById(project, r.run_id, gen);
     } else {
       openRunPanel(`${project} / ${loop}`, "running");
     }
@@ -170,18 +171,21 @@ async function startRun(project, loop) {
 }
 
 // Polls a specific run by id (robust against the start race) until it leaves running/queued; a run that pauses at
-// a gate stops the polling: it waits for a human.
-async function pollRunById(project, runId) {
+// a gate stops the polling: it waits for a human. `gen` (nextRunPoll) ends it when the panel was closed or shows
+// another run, also for an answer still on its way.
+async function pollRunById(project, runId, gen = state.runPollGen) {
+  if (gen !== state.runPollGen) return;
   clearTimeout(state.runTimer);
   try {
     const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`);
+    if (gen !== state.runPollGen) return;
     openRunPanel(`${project} / ${rec.loop} · ${runId}`, rec.status);
     setRunRecord(rec);
-    if (runTab === "overview") $("#runlog").scrollTop = $("#runlog").scrollHeight;
   } catch (e) { /* ignore */ }
+  if (gen !== state.runPollGen) return;
   const st = $("#runstatus").dataset.status;
   // queued: a manual run waits with priority for the project lock (ADR 0015).
-  if (st === "running" || st === "queued") state.runTimer = setTimeout(() => void pollRunById(project, runId), 1500);
+  if (st === "running" || st === "queued") state.runTimer = setTimeout(() => void pollRunById(project, runId, gen), 1500);
   void refresh();
 }
 

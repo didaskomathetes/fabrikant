@@ -517,7 +517,19 @@ def render_prometheus(runs: Iterable[Run]) -> str:
     blocks += _profiling_families(runs)
     blocks += _resource_families(runs)
     blocks += _round_families(totals)
+    blocks += _model_stats_families(runs)
     return "\n".join(blocks)
+
+
+def _model_stats_families(runs: Iterable[Run]) -> list[str]:
+    """Run outcome statistics per loop and builder model (issue #939)."""
+    from . import model_stats
+
+    rows = model_stats.model_stats(runs)
+    return [
+        metrics.render_samples(name, help_text, "gauge", labels, samples)
+        for name, help_text, labels, samples in model_stats.prometheus_samples(rows)
+    ]
 
 
 # Scrapes would otherwise load the entire run store on every request; a short TTL cache caps the load.

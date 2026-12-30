@@ -2,21 +2,24 @@
 
 Dispatching steps (built-in and plugin handlers), recording pass/fail/timeout/cancel/error
 outcomes, extra execution records, gate-fix rounds and cancellation checks. Engine-level
-names are resolved lazily through :mod:`fabrikant.engine` so existing ``engine.*`` patches
-keep reaching the moved code.
+collaborators are resolved lazily through :mod:`fabrikant.engine`, so patching them there
+reaches the moved code. Names this module imports itself (``classify_exception``,
+``_substitute``, ``_redact``, …) are not forwarded: patch them here.
 """
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import time
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from . import cancellation, connections, sandbox
 from .context import _substitute
+from .engine_setup import _Run
 from .excerpt import cap_output, failure_excerpt
 from .failures import Failure, FailureKind, classify_exception, failed, from_result, parse_kind
 from .i18n import t as _t
@@ -28,10 +31,11 @@ from .step_progress import CURRENT_STEP_CTX
 from .step_resources import StepResources, StepUsage, collect_usage, current_usage
 from .steprecords import (
     EXTRA_RECORDS_KEY,
+    LIVE_EXTRAS_CTX,
     RUNNING_STEP_CTX,
     ExtraRecord,
     RunningStep,
-    append_extra,
+    clear_failure_fields,
 )
 from .steps import gate_fix
 from .steps import registry as step_registry
@@ -50,7 +54,8 @@ _ABORT_STATUS = {"fail": "fail", "timeout": "fail", "error": "error"}
 STEP_SKIPPED = StepStatus.SKIPPED.value
 # Step results that make a run `fail` when the step had `gate: false` (skipped steps behind `done` do not).
 _FAILED_STEP_STATUSES = frozenset({StepStatus.FAIL, StepStatus.TIMEOUT, StepStatus.ERROR})
-_MSG_RUN_CANCELED = "engine.run_canceled"
+# Frames kept for a step exception: enough to reach the step handler through the dispatch helpers.
+_TRACEBACK_LIMIT = 7
 
 
 def _eng() -> Any:
@@ -60,10 +65,20 @@ def _eng() -> Any:
     return engine
 
 
-def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
-    """Emit and log one extra visible execution as its own step block in the run trace."""
+def _persist_steps(rn: _Run) -> None:
+    """Best-effort store update of the current step records (live progress in the overview)."""
+    with contextlib.suppress(RunStoreError):
+        _eng().STORE.update_fields(rn.project, rn.run_id, {"steps": rn.record["steps"]})
+
+
+def _log_extra_start(rn: _Run, extra: ExtraRecord) -> None:
+    """Emit and log the start of one extra visible execution."""
     rn.emit(f"▶ {extra.name} [{extra.type}]")
     rn.log.event("step_start", step_name=extra.name, step_type=extra.type)
+
+
+def _log_extra_done(rn: _Run, extra: ExtraRecord) -> None:
+    """Emit and log the end of one extra visible execution."""
     rn.emit(f"{'✔' if extra.status == 'pass' else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
     data = {"usage": extra.usage} if extra.usage else {}
     rn.log.event(
@@ -76,12 +91,90 @@ def _log_extra_record(rn: Any, extra: ExtraRecord) -> None:
     )
 
 
-def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
-    """Move a step result's declared extra records into ``step_record`` (append-only).
+def _log_extra_aborted(rn: _Run, name: str, step_type: str) -> None:
+    """End an extra visible execution whose record was dropped, so neither log keeps it open."""
+    rn.emit(_t("engine.extra_aborted", name=name), Level.WARNING)
+    rn.log.event("step_done", step_name=name, step_type=step_type, status=StepStatus.ERROR.value)
+
+
+def _log_extra_record(rn: _Run, extra: ExtraRecord) -> None:
+    """Emit and log one extra visible execution as its own step block in the run trace."""
+    _log_extra_start(rn, extra)
+    _log_extra_done(rn, extra)
+
+
+class _LiveExtras:
+    """Publishes a step's extra records while it runs: syncs the record, logs transitions once, persists."""
+
+    def __init__(self, rn: _Run, step_record: dict) -> None:
+        self.rn = rn
+        self.step_record = step_record
+        self.existing = list(step_record.get(EXTRA_RECORDS_KEY) or [])
+        self._started: set[tuple[str, str]] = set()
+        self._done: set[tuple[str, str]] = set()
+
+    @staticmethod
+    def _key(extra: ExtraRecord) -> tuple[str, str]:
+        return (extra.name, extra.type)
+
+    def _start(self, extra: ExtraRecord) -> None:
+        key = self._key(extra)
+        if key in self._started:
+            return
+        self._started.add(key)
+        _log_extra_start(self.rn, extra)
+
+    def _finish(self, extra: ExtraRecord) -> None:
+        key = self._key(extra)
+        if key in self._done:
+            return
+        self._done.add(key)
+        _log_extra_done(self.rn, extra)
+
+    def publish(self, extras: list[ExtraRecord]) -> None:
+        """Sync ``extras`` into the step record after stored ones, log transitions and persist.
+
+        A record that was running and is missing now was dropped by its step: its end is logged."""
+        self.step_record[EXTRA_RECORDS_KEY] = [*self.existing, *(extra.to_dict() for extra in extras)]
+        for name, step_type in self._started - self._done - {self._key(extra) for extra in extras}:
+            self._started.discard((name, step_type))
+            _log_extra_aborted(self.rn, name, step_type)
+        for extra in extras:
+            self._start(extra)
+            if extra.status != StepStatus.RUNNING.value:
+                self._finish(extra)
+        _persist_steps(self.rn)
+
+    def log(self, extra: ExtraRecord) -> None:
+        """Log a returned extra record once, without repeating transitions already published live."""
+        self._start(extra)
+        if extra.status != StepStatus.RUNNING.value:
+            self._finish(extra)
+
+
+def _upsert_extra(step_record: dict, extra: ExtraRecord, *, existing: int = 0) -> None:
+    """Store ``extra`` by name/type among this invocation's records (``existing`` stored records stay).
+
+    Searches from the end so a live-published slot of this invocation is replaced, and skips the first
+    ``existing`` records so a record stored before a pause is never overwritten or duplicated."""
+    records = step_record.setdefault(EXTRA_RECORDS_KEY, [])
+    data = extra.to_dict()
+    for i in range(len(records) - 1, existing - 1, -1):
+        item = records[i]
+        if isinstance(item, Mapping) and item.get("name") == extra.name and item.get("type") == extra.type:
+            records[i] = data
+            return
+    records.append(data)
+
+
+def _apply_extra_records(step_record: dict, res: dict, *, existing: int = 0) -> list[ExtraRecord]:
+    """Move a step result's declared extra records into ``step_record`` (upsert by name/type).
 
     Generic ADR 0097 mechanism: the handler returns records in execution order under ``extra_records``;
-    the engine appends them (never overwriting stored ones, e.g. after a resume). Logging is deferred
-    to :func:`_log_extra_records` after the base record's trace block (or before pausing)."""
+    the engine upserts them (among records after the ``existing`` stored ones) so live-published records
+    are replaced rather than duplicated, while stored records of an earlier invocation (e.g. after a
+    resume) stay. Logging is deferred to :func:`_log_extra_records` (or routed through the live
+    publisher) after the base record's block."""
     raw = res.pop(EXTRA_RECORDS_KEY, None)
     records: list[ExtraRecord] = []
     if not isinstance(raw, list):
@@ -89,14 +182,18 @@ def _apply_extra_records(step_record: dict, res: dict) -> list[ExtraRecord]:
     for item in raw:
         if isinstance(item, Mapping):
             extra = ExtraRecord.from_dict(item)
-            append_extra(step_record, extra)
+            _upsert_extra(step_record, extra, existing=existing)
             records.append(extra)
     return records
 
 
-def _log_extra_records(rn: Any, records: list[ExtraRecord]) -> None:
+def _log_extra_records(rn: _Run, records: list[ExtraRecord]) -> None:
+    live = rn.ctx.get(LIVE_EXTRAS_CTX)
     for extra in records:
-        _eng()._log_extra_record(rn, extra)
+        if live is not None:
+            live.log(extra)
+        else:
+            _eng()._log_extra_record(rn, extra)
 
 
 def _stored_base_record(step_record: dict, reused_waiting: bool) -> dict | None:
@@ -125,7 +222,7 @@ def _apply_base_record(step_record: dict, res: dict, *, stored_base: dict | None
             step_record[key] = base[key]
 
 
-def _dispatch_step_with_extras(rn: Any, eff: dict, step_record: dict) -> dict:
+def _dispatch_step_with_extras(rn: _Run, eff: dict, step_record: dict) -> dict:
     """Dispatch a step with its stored extra record kinds visible (for numbering after a resume) and with
     :class:`RunningStep`, for a step whose output must be stored while it runs."""
 
@@ -136,6 +233,7 @@ def _dispatch_step_with_extras(rn: Any, eff: dict, step_record: dict) -> dict:
     rn.ctx[_EXISTING_EXTRAS_CTX] = list(step_record.get(EXTRA_RECORDS_KEY) or [])
     rn.ctx[RUNNING_STEP_CTX] = RunningStep.last_of(rn.record["steps"], save_output)
     rn.ctx[CURRENT_STEP_CTX] = str(step_record.get("name") or "")
+    rn.ctx[LIVE_EXTRAS_CTX] = _LiveExtras(rn, step_record)
     try:
         return _eng()._dispatch_step(rn.ctx, eff, rn.emit)
     finally:
@@ -170,7 +268,7 @@ def _set_step_record(record: dict, i: int, new: dict, *, offset: int = 0) -> dic
     return new
 
 
-def _step_pass(rn: Any, step: dict, step_record: dict, i: int, res: dict, dur: float) -> None:
+def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: float) -> None:
     """Record a successful step in the record/log."""
     sname = step_record["name"]
     step_record.update(status="pass", duration_s=dur, summary=res.get("summary", ""))
@@ -195,7 +293,7 @@ def _step_pass(rn: Any, step: dict, step_record: dict, i: int, res: dict, dur: f
     rn.log.checkpoint(i - 1, sname, "pass", duration_s=dur, **extra)
 
 
-def _step_fail(rn: Any, step: dict, step_record: dict, res: dict, dur: float) -> None:
+def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> None:
     """Record a failed step (ok=False) in the record/log."""
     sname = step_record["name"]
     step_record.update(status="fail", duration_s=dur, summary=res.get("summary", ""), output=res.get("output", ""))
@@ -281,7 +379,7 @@ def _as_text(value: object) -> str:
 
 
 def _step_canceled(
-    rn: Any, sname: str, step_type: str, step_record: dict, exc: cancellation.RunCanceled, t0: float
+    rn: _Run, sname: str, step_type: str, step_record: dict, exc: cancellation.RunCanceled, t0: float
 ) -> str:
     """Book a step canceled mid-execution (ADR 0098): the partial output at the cancel point
     (ADR 0081) stays in the record and the run log. Returns the ``canceled`` outcome — the run
@@ -292,10 +390,7 @@ def _step_canceled(
     step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
     # A cancel is no failure (ADR 0098): a step canceled after a recorded failure (gate-fix round,
     # timeout) must not keep its class — the store allows `failure_kind` only on fail/timeout/error.
-    step_record.pop("failure_kind", None)
-    step_record.pop("retry_after", None)
-    step_record.pop("retry_blocked", None)
-    step_record.pop("timeout_reason", None)
+    clear_failure_fields(step_record)
     if partial:
         step_record["output"] = cap_output(partial)
         rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
@@ -304,12 +399,12 @@ def _step_canceled(
     return "canceled"
 
 
-def _prepare_step_record(rn: Any, step: dict, i: int, sname: str) -> tuple[dict, dict | None]:
+def _prepare_step_record(rn: _Run, step: dict, i: int, sname: str) -> tuple[dict, dict | None]:
     """Reuse the waiting placeholder on resume, or append a fresh record; capture pre-pause base fields."""
     record = rn.record
     # On resume: reuse the waiting placeholder, do not duplicate. Name/type
     # from the current spec — it may have changed during the pause (PR #302).
-    slot = i - 1 + getattr(rn, "step_offset", 0)
+    slot = i - 1 + rn.step_offset
     reused_waiting = slot < len(record["steps"]) and record["steps"][slot].get("status") == "waiting"
     if reused_waiting:
         step_record = record["steps"][slot]
@@ -321,24 +416,25 @@ def _prepare_step_record(rn: Any, step: dict, i: int, sname: str) -> tuple[dict,
     return step_record, stored_base
 
 
-def _dispatch_and_collect(rn: Any, eff: dict, step_record: dict) -> tuple[dict, list[ExtraRecord]]:
+def _dispatch_and_collect(rn: _Run, eff: dict, step_record: dict) -> tuple[dict, list[ExtraRecord]]:
     """Dispatch once, apply its extra records and track its agent session."""
     res = _eng()._dispatch_step_with_extras(rn, eff, step_record)
-    extra_records = _eng()._apply_extra_records(step_record, res)
+    live = rn.ctx.get(LIVE_EXTRAS_CTX)
+    existing = len(live.existing) if live is not None else 0
+    extra_records = _eng()._apply_extra_records(step_record, res, existing=existing)
     _track_agent_session(rn, res)
     return res, extra_records
 
 
-def _track_agent_session(rn: Any, res: dict) -> None:
+def _track_agent_session(rn: _Run, res: dict) -> None:
     agent_session = res.get("agent_session")
     if agent_session and str(agent_session) not in rn.agent_sessions:
         rn.agent_sessions.append(str(agent_session))
 
 
 def _maybe_wait_for_approval(
-    rn: Any,
+    rn: _Run,
     eff: dict,
-    step: dict,
     step_record: dict,
     sname: str,
     res: dict,
@@ -357,9 +453,10 @@ def _maybe_wait_for_approval(
     approval = eng._resolve_gate_head(rn, approval)
     if (reused := eng._reused_gate_approval(rn, approval, step_index=i, when=None)) is not None:
         eng._apply_reused_approval(rn, reused, approval)
-        res, new_extras = _dispatch_and_collect(rn, eff, step_record)
+        # The second dispatch has a publisher of its own, which would log the first one's records again.
+        eng._log_extra_records(rn, extra_records)
+        res, extra_records = _dispatch_and_collect(rn, eff, step_record)
         dur = round(time.time() - t0, 2)
-        extra_records = extra_records + new_extras
     if res.get("needs_approval"):
         eng._apply_base_record(step_record, res, stored_base=stored_base)
         eng._log_extra_records(rn, extra_records)
@@ -372,7 +469,7 @@ def _maybe_wait_for_approval(
 
 
 def _finish_step_outcome(
-    rn: Any,
+    rn: _Run,
     step: dict,
     step_record: dict,
     i: int,
@@ -405,7 +502,7 @@ def _finish_step_outcome(
 
 
 def _handle_step_timeout(
-    rn: Any,
+    rn: _Run,
     step: dict,
     eff: dict,
     step_record: dict,
@@ -442,18 +539,18 @@ def _handle_step_timeout(
     return "timeout" if fixed is None else fixed
 
 
-def _handle_step_error(rn: Any, step: dict, step_record: dict, sname: str, e: Exception, t0: float) -> str:
+def _handle_step_error(rn: _Run, step: dict, step_record: dict, sname: str, e: Exception, t0: float) -> str:
     """Record an unexpected step exception as ``error`` and log it."""
     step_record.update(status="error", duration_s=round(time.time() - t0, 2), summary=str(e))
     step_record.update(classify_exception(e).fields())
     rn.log.event("step_done", step_name=sname, step_type=step["type"], status="error")
     rn.emit(_t("engine.error", sname=sname, e=e), Level.ERROR)
     # Traceback into the log: "Error: <msg>" alone does not say WHERE it hangs.
-    rn.emit(traceback.format_exc(limit=7), Level.ERROR)
+    rn.emit(traceback.format_exc(limit=_TRACEBACK_LIMIT), Level.ERROR)
     return "error"
 
 
-def _execute_step(rn: Any, step: dict, i: int) -> str:
+def _execute_step(rn: _Run, step: dict, i: int) -> str:
     """Execute a step and update record/log/emit.
 
     Returns `pass|fail|timeout|error`, `waiting` if the step demanded
@@ -465,6 +562,7 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
     rn.emit(f"▶ {sname} [{step['type']}]")
     rn.log.event("step_start", step_name=sname, step_type=step["type"])
     step_record, stored_base = _prepare_step_record(rn, step, i, sname)
+    _persist_steps(rn)
     with collect_usage(sname, StepResources.from_dict(step_record.get("resources"))) as usage:
         t0 = time.time()
         eff = step
@@ -474,7 +572,7 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
             res, extra_records = _dispatch_and_collect(rn, eff, step_record)
             dur = round(time.time() - t0, 2)
             waiting, res, extra_records, dur = _maybe_wait_for_approval(
-                rn, eff, step, step_record, sname, res, extra_records, i, stored_base, t0, dur
+                rn, eff, step_record, sname, res, extra_records, i, stored_base, t0, dur
             )
             if waiting is not None:
                 return waiting
@@ -491,6 +589,8 @@ def _execute_step(rn: Any, step: dict, i: int) -> str:
             return _handle_step_error(rn, step, step_record, sname, e, t0)
         finally:
             _store_step_usage(step_record, usage)
+            _persist_steps(rn)
+            rn.ctx.pop(LIVE_EXTRAS_CTX, None)
 
 
 def _store_step_usage(step_record: dict, usage: StepUsage) -> None:
@@ -499,7 +599,7 @@ def _store_step_usage(step_record: dict, usage: StepUsage) -> None:
         step_record["resources"] = values
 
 
-def _skip_remaining(rn: Any, loop: dict, done_i: int) -> None:
+def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
     """Write the steps after step done_i as `skipped` into the record (early run end)."""
     by = loop["steps"][done_i - 1].get("name", f"step-{done_i}")
     for j, step in enumerate(loop["steps"][done_i:], done_i + 1):
@@ -513,33 +613,45 @@ def _skip_remaining(rn: Any, loop: dict, done_i: int) -> None:
                 "status": STEP_SKIPPED,
                 "summary": _t("engine.skipped_ended_the_run", by=by),
             },
-            offset=getattr(rn, "step_offset", 0),
+            offset=rn.step_offset,
         )
         rn.log.event("step_done", step_name=name, step_type=step["type"], status=STEP_SKIPPED)
     if done_i < len(loop["steps"]):
         rn.emit(_t("engine.nothing_left_to_do_step", by=by, v2=len(loop["steps"]) - done_i))
 
 
-def _start_fix_extra(rn: Any, name: str, step_type: str) -> None:
-    rn.emit(f"▶ {name} [{step_type}]")
-    rn.log.event("step_start", step_name=name, step_type=step_type)
+def _drop_running_fix_extras(rn: _Run, step_record: dict, existing: int) -> None:
+    """Drop this invocation's aborted running extra placeholder(s) (cancel/timeout) and persist."""
+    records = step_record.get(EXTRA_RECORDS_KEY)
+    if not isinstance(records, list):
+        return
+    dropped = [
+        item
+        for item in records[existing:]
+        if isinstance(item, Mapping) and item.get("status") == StepStatus.RUNNING.value
+    ]
+    if not dropped:
+        return
+    step_record[EXTRA_RECORDS_KEY] = [item for item in records if not any(item is gone for gone in dropped)]
+    _persist_steps(rn)
+    for item in dropped:
+        _log_extra_aborted(rn, str(item.get("name") or ""), str(item.get("type") or ""))
 
 
-def _record_fix_extra(rn: Any, step_record: dict, extra: ExtraRecord) -> None:
-    append_extra(step_record, extra)
-    usage = {"usage": extra.usage} if extra.usage else {}
-    rn.log.event(
-        "step_done",
-        step_name=extra.name,
-        step_type=extra.type,
-        status=extra.status,
-        duration_s=extra.duration_s,
-        **usage,
-    )
-    rn.emit(f"{'✔' if extra.status == StepStatus.PASS else '✖'} {extra.name} ({extra.duration_s}s) {extra.summary}")
+def _start_fix_extra(rn: _Run, step_record: dict, name: str, step_type: str, existing: int = 0) -> None:
+    extra = ExtraRecord(name=name, type=step_type, status=StepStatus.RUNNING.value, duration_s=0.0)
+    _log_extra_start(rn, extra)
+    _upsert_extra(step_record, extra, existing=existing)
+    _persist_steps(rn)
 
 
-def _rerun_fix_gate(rn: Any, gate_step: dict) -> dict:
+def _record_fix_extra(rn: _Run, step_record: dict, extra: ExtraRecord, existing: int = 0) -> None:
+    _upsert_extra(step_record, extra, existing=existing)
+    _persist_steps(rn)
+    _log_extra_done(rn, extra)
+
+
+def _rerun_fix_gate(rn: _Run, gate_step: dict) -> dict:
     """Re-run a gate inside its fix rounds; another timeout yields the same failed result shape."""
     try:
         return _eng()._dispatch_step(rn.ctx, gate_step, rn.emit)
@@ -550,7 +662,7 @@ def _rerun_fix_gate(rn: Any, gate_step: dict) -> dict:
 
 
 def _gate_fix_rounds(
-    rn: Any, step: dict, step_record: dict, res: dict, dur: float, recorded: bool = False
+    rn: _Run, step: dict, step_record: dict, res: dict, dur: float, recorded: bool = False
 ) -> str | None:
     """Engine-driven gate-fix rounds (ADR 0097) for a failed gate that opts in; None if not applicable.
 
@@ -566,15 +678,20 @@ def _gate_fix_rounds(
             step_record[extra] = res[extra]
     if not recorded:
         eng._step_fail(rn, step, step_record, res, dur)
+    existing = len(step_record.get(EXTRA_RECORDS_KEY) or [])
     hooks = gate_fix.RoundHooks(
-        start=lambda name, step_type: _start_fix_extra(rn, name, step_type),
+        start=lambda name, step_type: _start_fix_extra(rn, step_record, name, step_type, existing),
         run_fix=lambda agent_step, prompt: eng._run_fix_session(
             rn.ctx, eng.effective_step(rn.spec, agent_step), prompt, rn.emit
         ),
         rerun=lambda gate_step: _rerun_fix_gate(rn, gate_step),
-        record=lambda extra: _record_fix_extra(rn, step_record, extra),
+        record=lambda extra: _record_fix_extra(rn, step_record, extra, existing),
     )
-    final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
+    try:
+        final = gate_fix.run_rounds(rn.ctx, step, res, rn.emit, hooks)
+    except BaseException:
+        _drop_running_fix_extras(rn, step_record, existing)
+        raise
     if final is None or not final.get("ok", True):
         return "fail"
     return "done" if final.get("done") else "pass"
@@ -615,7 +732,7 @@ def _copy_cancel_request_fields(project: str, run_id: str, record: dict) -> None
         record["cancel_requested_note"] = stored["cancel_requested_note"]
 
 
-def _cancel_requested(rn: Any) -> bool:
+def _cancel_requested(rn: _Run) -> bool:
     """Whether a human asked to cancel this run (ADR 0098): the stored record carries a
     ``cancel_requested_at`` the orchestrator has not acted on yet. Best effort — a store error
     must not fail the run, so it is treated as "no request"."""
@@ -635,7 +752,7 @@ def _cancel_requested(rn: Any) -> bool:
     return False
 
 
-def _builtin_handlers() -> dict[str, Any]:
+def _builtin_handlers() -> dict[str, Callable[[dict, dict, Callable[[str], None]], dict]]:
     """Built-in step type → handler with the uniform ``(ctx, step, emit)`` signature.
 
     Resolved per call from the engine module's globals (tests patch ``engine._step_*``). `report` is
