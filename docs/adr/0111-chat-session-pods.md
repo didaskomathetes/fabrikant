@@ -85,8 +85,9 @@ An ended session stays in the list and can be read. A new message in it starts a
 continues. fabrikant always replays the history itself; no CLI's own session resume is used. That works the same for
 every provider, survives the pod, and only masked text returns to the model.
 
-The replay is bounded: the newest turns within a token budget per session (`FABRIKANT_CHAT_CONTEXT_TOKENS`). Older turns
-drop out of the prompt, not out of the database, and the page marks where the model's view begins.
+The replay is bounded by a token budget per session (`FABRIKANT_CHAT_CONTEXT_TOKENS`). The database always keeps every
+turn; only the model's view shrinks, and the page marks where it begins. The first version sends the newest turns that
+fit. How older turns are compacted instead of dropped is open (question 1).
 
 ### 7. Session selector
 
@@ -102,8 +103,11 @@ request links back.
 
 ### 9. Tools, access, retention, audit
 
-- **Tools:** a session reaches the instance through the tool gateway (#724) with the user's role; the registry of ADR
-  0078 becomes a provider of that gateway. A write call becomes a decision request whose subject is exactly that call,
+- **Tools, first version:** today's registry (ADR 0078) on the chat listener: read tools, and two writes that only create
+  decision requests. The tool gateway (#724) is not a prerequisite: the pod knows one MCP address and one token, so
+  moving to the gateway changes what answers there, not the pod or the session.
+- **Tools, target:** a session reaches the instance through the tool gateway with the user's role; the registry becomes
+  a provider of that gateway. A write call becomes a decision request whose subject is exactly that call,
   and the gateway executes it after a human approves. `chat:<user>` never decides. Tools that reveal connections,
   providers or secrets are never offered.
 - **Stored tool output:** the gateway's recorded call, masked and with its size limits, not the full raw output.
@@ -140,7 +144,10 @@ request links back.
 
 ## Open questions
 
-1. **Does an ended session continue, or is it read-only?** Proposed: it continues in a new pod (section 6).
-2. **Order with the tool gateway.** #740 waits for #724. The pods could ship earlier with today's read-only registry and
-   move to the gateway later. Proposed: yes, because the chat does not work in dispatcher mode until then.
-3. **Defaults** for maximum age, live sessions and token budget. To be set after measuring the pod start and memory use.
+1. **Compaction of long conversations.** Dropping old turns loses early decisions; a summary costs an extra model call
+   and can be wrong or carry injected text from a tool result into every later turn. To settle: when it runs, which
+   model writes it, what must survive word for word (the user's messages, links to decision requests), and how the page
+   shows it. The summary would be stored next to the turns and never replace them.
+2. **Defaults** for maximum age, live sessions and token budget. To be set after measuring the pod start and memory use.
+
+Decided with the maintainer on 2026-12-30: an ended session continues in a new pod (section 6).
