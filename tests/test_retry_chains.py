@@ -2510,3 +2510,40 @@ def test_init_record_prefers_chain_key(runs_dir, projects_dir):
     assert rec["trigger_key"] == "cron:0 * * * *"
     rec, _, _ = engine._init_record(spec, {}, RunStart("p", "l", trigger="cron", run_id="r2"), runs_dir)
     assert rec["trigger_key"] == "cron:30 * * * *"
+
+
+def test_retry_attempt_carries_previous_note_and_origin(due_env, monkeypatch):
+    """A retry preserves the previous run's prompt note and origin (an MCP note stays untrusted)."""
+    from fabrikant.retry.attempts import _Attempt
+
+    store = due_env["store"]
+    previous = {
+        "id": "r1",
+        "project": "p",
+        "loop": "l",
+        "trigger": "mcp",
+        "started_by": "mcp",
+        "note": "DISPLAY",
+        "note_origin": "mcp",
+        "vars": {"note": "MCP NOTE"},
+    }
+    monkeypatch.setattr(retry_chains, "get_run", lambda rid, proj: previous if rid == "r1" else None)
+    monkeypatch.setattr(retry_chains, "_attempt_vars", lambda key, *a, **kw: _AttemptVars({"issue_number": 7}))
+    calls = []
+    monkeypatch.setattr("fabrikant.engine.run_loop", lambda *a, **k: calls.append(k) or {})
+    monkeypatch.setattr("fabrikant.runs.claim_run", lambda *a, **k: _FakeClaim())
+    _write_chain(store, key=CRON_KEY, last_run_id="r1", next_attempt_at=_PAST)
+    start_due_attempts()
+    due_env["submitted"][0]()
+    assert calls[0]["note"] == "DISPLAY"
+    assert calls[0]["operator_note"] == "MCP NOTE"
+    assert calls[0]["note_origin"] == "mcp"
+
+    # Dispatcher enqueue path records the same note and origin in the queued record.
+    queued = []
+    monkeypatch.setattr("fabrikant.engine._write_queued_record", lambda *a, **k: queued.append((a, k)) or None)
+    chain = RetryChain(project="p", loop="l", trigger_key=CRON_KEY, state=ChainState.PENDING, last_run_id="r1")
+    _Attempt(chain, "r2", 1).enqueue()
+    args, kwargs = queued[0]
+    assert args[3] == "cron" and args[4] == "DISPLAY"
+    assert kwargs["operator_note"] == "MCP NOTE" and kwargs["note_origin"] == "mcp"

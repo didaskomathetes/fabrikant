@@ -40,6 +40,7 @@ from ..context import (
     _cap,
     _substitute,
     neutralize_prompt_tags,
+    note_is_untrusted,
     prompt_block,
     step_workdir,
     unresolved_issue_vars,
@@ -243,20 +244,28 @@ def run_note_text(ctx: dict) -> str:
 
 
 def prompt_values(ctx: dict) -> dict:
-    """Substitution values for a prompt template: ``ctx`` with the neutralized operator note.
+    """Substitution values for a prompt template: ``ctx`` with the neutralized run note.
 
-    One helper for placeholder (``{note}``) and appended note delivery, so untrusted template
-    data can never re-expand the note and both paths carry the same neutralized text."""
+    A trusted note renders as its text (as before); an untrusted note renders as the marked
+    untrusted data block at the ``{note}`` position. One helper for placeholder and appended
+    note delivery, so untrusted template data can never re-expand the note and both paths
+    carry the same neutralized text."""
     values = dict(ctx)
-    values["note"] = run_note_text(ctx)
+    if note_is_untrusted(ctx):
+        values["note"] = render_run_note(ctx)
+    else:
+        values["note"] = run_note_text(ctx)
     return values
 
 
 def render_run_note(ctx: dict) -> str:
-    """The run-start note as a trusted operator-instructions section; empty for a missing/whitespace-only note."""
+    """The run-start note as prompt text: trusted operator-instructions section, or a marked untrusted block
+    when the note came from MCP. Empty for a missing/whitespace-only note."""
     note = run_note_text(ctx)
     if not note:
         return ""
+    if note_is_untrusted(ctx):
+        return untrusted_blocks([("note", note)])
     return RUN_NOTE_HEADER + note
 
 

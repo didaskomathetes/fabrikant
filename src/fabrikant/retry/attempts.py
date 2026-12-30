@@ -19,6 +19,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 from .. import config, pause
+from ..context import note_origin_for_record
 from ..gitops import SPEC_ENV_FILE_KEY, project_github
 from ..i18n import t as _t
 from ..runmodel import FAILED_RUN_STATUSES, InvalidTransition, RunStatus
@@ -161,6 +162,26 @@ class _Attempt:
         last = _rc().get_run(c.last_run_id, c.project) if c.last_run_id else None
         return _is_update_trigger(str((last or {}).get("trigger") or ""))
 
+    @staticmethod
+    def _original_note(record: dict) -> str:
+        """The note that reached the original run's prompts (``vars['note']`` when persisted, else ``note``)."""
+        variables = record.get("vars")
+        if isinstance(variables, dict) and "note" in variables:
+            return str(variables["note"] or "")
+        return str(record.get("note") or "")
+
+    def _previous_note(self) -> tuple[str, str, str]:
+        """``(display note, prompt note, recorded origin)`` of the previous attempt, for the new attempt."""
+        c = self.chain
+        last = _rc().get_run(c.last_run_id, c.project) if c.last_run_id else None
+        if not last:
+            return "", "", ""
+        return (
+            str(last.get("note") or ""),
+            self._original_note(last),
+            note_origin_for_record(last),
+        )
+
     def _record_not_started(self, reason: str) -> None:
         """``error`` record under the run id of a manual attempt that the
         UI has already received — otherwise it would point to a run that never exists.
@@ -240,11 +261,15 @@ class _Attempt:
         from ..engine import run_loop
 
         c = self.chain
+        note, operator_note, note_origin = self._previous_note()
         try:
             run_loop(
                 c.project,
                 c.loop,
                 trigger=_trigger_for_key(c.trigger_key, initial_vars, per_update=self._per_update()),
+                note=note,
+                operator_note=operator_note,
+                note_origin=note_origin,
                 initial_vars=initial_vars,
                 run_id=self.run_id,
                 attempt=self.attempt,
@@ -295,17 +320,20 @@ class _Attempt:
 
         c = self.chain
         trigger = _trigger_for_key(c.trigger_key, per_update=self._per_update())
+        note, operator_note, note_origin = self._previous_note()
         _write_queued_record(
             c.project,
             c.loop,
             self.run_id,
             trigger,
-            "",
+            note,
             _dedupe_vars(c.trigger_key) or {},
             self.actor,
             attempt=self.attempt,
             retry_of=c.last_run_id,
             chain_key=c.trigger_key,
+            operator_note=operator_note,
+            note_origin=note_origin,
         )
 
     def run(self) -> None:

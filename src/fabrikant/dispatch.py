@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import config, retry_attempts, runs
+from .context import note_origin_for_record
 from .engine_worker import _is_trigger_origin, _once_trigger_already_ran, _start_block_reason
 from .failures import Failure, classify_exception
 from .gitops import LeaseHeldError
@@ -102,6 +103,7 @@ class Dispatcher:
             replay_of=str(record.get("replay_of") or ""),
             note=str(record.get("note") or ""),
             operator_note=operator_note,
+            note_origin=note_origin_for_record(record),
             actor=record.get("started_by") or None,
             resume_id=run_id if resume else None,
             chain_key=str(record.get("trigger_key") or ""),

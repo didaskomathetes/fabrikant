@@ -473,10 +473,14 @@ doesn't fit is truncated or omitted (log warning). Checks in a `verify` step get
 top-level steps. The loop templates `develop` and `review-pr` pass it through to their LLM steps via the
 parameters `builder_context`/`review_context`.
 
-A non-empty run note (`note` at run start) is **always** appended to LLM prompts (`agent`, `review`, `pr_review`
-review and fix rounds, `llm` and gate-fix sessions) as a trusted `## Operator instructions` section, regardless of
-`extra_context` settings (`extra_context: false` does not suppress it). Prompt tags in the note are neutralized.
-If the prompt template contains `{note}`, the note is rendered at that position once instead of being appended.
+A non-empty run note (`note` at run start) is **always** delivered to LLM prompts (`agent`, `review`, `pr_review`
+review and fix rounds, `llm` and gate-fix sessions), regardless of `extra_context` settings (`extra_context: false`
+does not suppress it). Prompt tags in the note are neutralized. A note from the run API, the CLI, the scheduler or
+chat is appended as a trusted `## Operator instructions` section. A note from an MCP `start_run` is untrusted data
+(an MCP client is an agent actor) and is delivered as a marked `<untrusted name="note">` block with the warning
+notice, like an untrusted `extra_context` source — never as operator instructions. If the prompt template contains
+`{note}`, the note is rendered at that position once instead of being appended (for an MCP note, as the marked
+untrusted block); a start variable named `note` cannot change that trust.
 
 For the `sonar-scan.sh --pr` quality report used above see [sonarqube.md](sonarqube.md#pr-mode-quality-report-in-the-review).
 
@@ -628,6 +632,7 @@ scripts shipped in the package, e.g. `python3 "{fabrikant_scripts}/pr-status.py"
 read-only into the agent sandbox), `{fabrikant_python}` (the server's Python interpreter, for helper scripts that
 import `fabrikant`) + all `env:` variables of the spec. `{branch}` is the project's `repo.branch` (or its override) while the run
 worktree is detached, the checked-out branch if the worktree is on one when the run starts or resumes, and `-`
-without a worktree. It does not follow a later `git` step. The older spelling
-`{fabrikant_home}/scripts/pr-status.py` works only where the home is a source checkout. Trigger variables are listed
-in [triggers.md](triggers.md).
+without a worktree. It does not follow a later `git` step. The older spellings `{fabrikant_home}/scripts/…` and
+`{fabrikant_home}/.venv/…` work only where the home is a source checkout, not in the container image; `fabrikant
+validate` warns about them and points at `{fabrikant_scripts}` and `{fabrikant_python}`. Trigger variables are
+listed in [triggers.md](triggers.md).

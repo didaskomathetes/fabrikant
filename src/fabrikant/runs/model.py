@@ -446,6 +446,7 @@ class Run:
     finished: str = ""
     trigger: str = ""
     note: str = ""
+    note_origin: str = ""
     spec_hash: str = ""
     steps: tuple[Step, ...] = ()
     approval: Approval | None = None

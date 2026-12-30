@@ -261,7 +261,8 @@ def _assert_refused(spec: dict, keys: set[str]) -> None:
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("memory", v) for v in ("lots", "-1g", "4g!", "4 cores")] + [("cpus", v) for v in ("two", "-1", "2 cores", "2g")],
+    [("memory", v) for v in ("lots", "-1g", "4g!", "4 cores", "1e99999999999999999999")]
+    + [("cpus", v) for v in ("two", "-1", "2 cores", "2g")],
 )
 def test_malformed_limits_are_refused(key, value):
     with pytest.raises(jsonschema.ValidationError):
@@ -282,7 +283,15 @@ def test_limits_a_runtime_accepts_stay_valid(key, value):
 
 @pytest.mark.parametrize(
     ("memory", "work_size", "warned"),
-    [("1g", "2g", True), ("1.5g", "2g", True), ("2g", "2g", False), ("1g", "512m", False), ("1g", "bad", False)],
+    [
+        ("1g", "2g", True),
+        ("1.5g", "2g", True),
+        ("2g", "2g", False),
+        ("1G", "2g", True),
+        ("2G", "2g", False),  # Docker reads 2G as 2 GiB
+        ("1g", "512m", False),
+        ("1g", "bad", False),
+    ],
 )
 def test_memory_below_the_work_tmpfs_is_a_warning(monkeypatch, tmp_path, memory, work_size, warned):
     monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", work_size)

@@ -56,7 +56,7 @@ from ..steps import ci_run, extra_context
 from ..steps import registry as step_registry
 from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
 from ..steps.review import _same_model
-from . import schema, snapshot, sources
+from . import checkout_paths, schema, snapshot, sources
 
 
 def _validate_approval_when(st: dict, where: str) -> list[str]:
@@ -437,7 +437,8 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     pair of role tokens (one set, the other falling back to the general token) and a sandboxed step opting into a
     static GitLab token (:func:`_gitlab_identity_warnings`); settings left unset although their
     default changed or will change (:mod:`fabrikant.specs.changing_defaults`); a ``sandbox.memory`` below the size
-    of the ``/work`` tmpfs (:func:`_sandbox_memory_warnings`). Warnings only, never validation errors.
+    of the ``/work`` tmpfs (:func:`_sandbox_memory_warnings`); checkout-only ``{fabrikant_home}/scripts`` and
+    ``{fabrikant_home}/.venv`` paths (:mod:`fabrikant.specs.checkout_paths`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -468,6 +469,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         + _gitlab_identity_warnings(spec)
         + changing_default_warnings(spec)
         + _sandbox_memory_warnings(spec)
+        + checkout_paths.checkout_path_warnings(spec)
     )
 
 
@@ -956,7 +958,8 @@ def _sandbox_memory_warnings(spec: dict) -> list[str]:
     if not memory or configured_runtime() == KUBERNETES_RUNTIME:
         return []
     work_size = os.environ.get(sandbox.WORK_SIZE_VAR) or sandbox.DEFAULT_WORK_SIZE
-    limit_bytes, work_bytes = _memory_bytes(memory), _memory_bytes(work_size)
+    # Docker ignores the case of the unit: ``2G`` is 2 GiB there, not the decimal SI of Kubernetes.
+    limit_bytes, work_bytes = _memory_bytes(memory.lower()), _memory_bytes(work_size.lower())
     if limit_bytes is None or work_bytes is None or limit_bytes >= work_bytes:
         return []
     return [_t("specs.sandbox_memory_below_work_size", memory=memory, work_size=work_size)]

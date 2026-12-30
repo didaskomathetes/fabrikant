@@ -18,8 +18,10 @@ All notable changes to fabrikant are documented here. The format follows
   measures; samples are aggregated per interval and every trusted source must sample in each one (#609).
 - The `issue` step's `create` action accepts an optional `dedup_key` (substituted, empty/whitespace = off): an open issue in the same repository carrying that hidden key and written by the step's own login gets one comment with this run's title and body instead of a duplicate, and the emit variables name the existing issue; lookup/comment failures or an unknown own login fail the step without creating anything, and a truncated lookup creates the issue with a warning (#82).
 - Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
-  rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
-  `{note}` itself; `extra_context: false` does not suppress it (#597).
+  rounds, `llm` and gate-fix sessions) unless the template places `{note}` itself; `extra_context: false` does not
+  suppress it. A note from the run API, the CLI, the scheduler or chat is a trusted operator-instructions section; a
+  note from an MCP `start_run` is delivered as marked untrusted data, and its origin is recorded with the run so it
+  stays untrusted across queueing, requeue, resume, retry and replay (#597, #1197).
 
 - CI check for dead code paths and Markdown links in accepted, non-superseded ADRs (`scripts/check-adr-links.py`,
   run as an ADR invariant in `tests/test_adr_index.py`); existing dead references on main are listed in
@@ -73,6 +75,7 @@ All notable changes to fabrikant are documented here. The format follows
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
 - The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
+- `fabrikant validate` and spec loading warn when a spec uses a checkout-only path under `{fabrikant_home}`: `{fabrikant_home}/scripts/…` points at `{fabrikant_scripts}` and `{fabrikant_home}/.venv/…` at `{fabrikant_python}`, both of which also exist in the container image; existing checkout deployments keep working (warning only, no error) (#572).
 
 ### Changed
 
@@ -93,6 +96,15 @@ All notable changes to fabrikant are documented here. The format follows
   once, capped at 64 MiB); an over-cap file keeps its leading bytes up to the cap even when the new append is
   rejected; once a database log exists it is authoritative and the file is no longer consulted. This supersedes
   the 0.4.0 warning that existing file logs are not migrated or shown (#533).
+
+### Fixed
+
+- Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
+  uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
+- Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
+  longer ends in a rejected non-fast-forward push: the branch merges the remote work branch without rewriting its
+  commits, keeps the checkpoint's unpushed work and, when the checkpoint had uncommitted changes, turns its snapshot
+  back into uncommitted changes (#1198).
 
 ### Breaking changes
 
@@ -217,6 +229,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Git network commands whose TLS handshake fails or is aborted (GnuTLS and OpenSSL wordings) are classified
+  `transient` and retried instead of failing the run at once; certificate problems keep the `environment` class
+  (#1199).
 - Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
   `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
   `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably

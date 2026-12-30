@@ -25,7 +25,15 @@ from . import (
     retry_chains,
     sandbox,
 )
-from .context import _cap
+from .context import (
+    NOTE_ORIGIN_FIELD,
+    NOTE_ORIGIN_MCP,
+    NOTE_RESERVED_VARS,
+    NOTE_UNTRUSTED_CTX,
+    _cap,
+    note_origin_for,
+    note_origin_for_record,
+)
 from .decisions import step_run
 from .decisions.runlink import DECISION_VAR_PREFIX
 from .failures import Failure, SetupError
@@ -65,7 +73,7 @@ def _persist_vars(record: dict, ctx: dict) -> None:
         for k, v in ctx.items()
         # `checkpoint*` are engine-only (a recovered checkpoint): a stale value in the record
         # must not override a later git step's start point on resume.
-        if isinstance(v, (str, int, float, bool)) and k not in checkpoint.ENGINE_ONLY_VARS
+        if isinstance(v, (str, int, float, bool)) and k not in checkpoint.ENGINE_ONLY_VARS and k != NOTE_UNTRUSTED_CTX
     }
     if claim_key is not None:
         record["vars"][CLAIM_KEY_VAR] = claim_key
@@ -93,6 +101,7 @@ class RunStart:
     claim_held: bool = False
     nested_under: str = ""
     operator_note: str | None = None
+    note_origin: str = ""
 
 
 @dataclass
@@ -140,6 +149,7 @@ def _caller_var_allowed(key: str) -> bool:
         and key != PENDING_FIX_CTX
         and key != connections.BUILDER_CONNECTION_VAR
         and key != QUEUED_OPERATOR_NOTE_KEY
+        and key not in NOTE_RESERVED_VARS
     )
 
 
@@ -180,6 +190,7 @@ def _new_record(spec: dict, loop: dict, start: RunStart, run_id: str) -> dict:
         "loop": start.loop_name,
         "trigger": start.trigger,
         "note": start.note,
+        NOTE_ORIGIN_FIELD: note_origin_for(start.trigger, start.actor, start.note_origin),
         "spec_hash": _spec_hash(spec),
         "started": config.utcnow().isoformat(),
         "status": "running",
@@ -230,6 +241,7 @@ def _resume_record(
     record.setdefault("started_by", None)
     record.setdefault("approved_by", None)
     record.setdefault("rejected_by", None)
+    record[NOTE_ORIGIN_FIELD] = note_origin_for_record(record)
     record["status"] = "running"
     record["resumed"] = True
     # The queued-approval marker belonged to this resume only; `approved_by` stays as audit.
@@ -441,7 +453,11 @@ def _resume_vars(rn: _Run) -> dict:
 
     ``checkpoint*`` are engine-only (a recovered checkpoint): never from the record — a stale
     value must not override a later git step's start point."""
-    return {k: str(v) for k, v in (rn.record.get("vars") or {}).items() if k not in checkpoint.ENGINE_ONLY_VARS}
+    return {
+        k: str(v)
+        for k, v in (rn.record.get("vars") or {}).items()
+        if k not in checkpoint.ENGINE_ONLY_VARS and k not in NOTE_RESERVED_VARS
+    }
 
 
 def _base_ctx(rn: _Run, loop_name: str, note: str, base: Path) -> dict:
@@ -534,6 +550,9 @@ def _build_ctx(
     # A list is never persisted into the record (_persist_vars keeps scalars only) and wins over any
     # same-named start variable set above.
     ctx["_loop_steps"] = (spec.get("loops") or {}).get(loop_name, {}).get("steps") or []
+    # Trust of the run note comes only from the recorded origin (never from a start variable): an MCP
+    # note is untrusted data, an operator/API/CLI/scheduler/chat note stays trusted.
+    ctx[NOTE_UNTRUSTED_CTX] = note_origin_for_record(rn.record) == NOTE_ORIGIN_MCP
     return ctx
 
 

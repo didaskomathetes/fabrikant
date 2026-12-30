@@ -273,7 +273,7 @@
         },
         "memory": {
           "type": "string",
-          "pattern": "^$|^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][0-9]+| ?([kKmMgGtTpPeE]([iI]?[bB]?)|[bB]))?$",
+          "pattern": "^$|^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][0-9]{1,2}| ?([kKmMgGtTpPeE]([iI]?[bB]?)|[bB]))?$",
           "description": "Memory limit for this project's executions (e.g. \"8g\"). A limit below the size of the /work tmpfs is reported as a warning."
         },
         "cpus": {

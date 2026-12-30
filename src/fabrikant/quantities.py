@@ -10,7 +10,8 @@ from decimal import Decimal
 
 _NUMBER = r"(?P<value>[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
 _MEMORY_RE = re.compile(
-    _NUMBER + r"(?:(?P<exp>[eE][0-9]+)| ?(?:(?P<unit>[kKmMgGtTpPeE])(?P<binary>[iI])?(?P<byte>[bB])?|[bB]))?", re.ASCII
+    _NUMBER + r"(?:(?P<exp>[eE][0-9]{1,2})| ?(?:(?P<unit>[kKmMgGtTpPeE])(?P<binary>[iI])?(?P<byte>[bB])?|[bB]))?",
+    re.ASCII,
 )
 _CPU_RE = re.compile(_NUMBER + r"(?P<milli>m)?", re.ASCII)
 

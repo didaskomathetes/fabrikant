@@ -553,10 +553,20 @@ def list_approvals(project: _OptProject = None) -> ApprovalList:
 def start_run(
     project: _Project,
     loop: Annotated[str, Field(min_length=1, description="Loop name")],
-    note: str = "",
+    note: Annotated[
+        str,
+        Field(
+            description=(
+                "Optional run note; an MCP note is delivered to the run's prompts as marked untrusted data "
+                "(never as operator instructions)"
+            )
+        ),
+    ] = "",
     vars: Annotated[dict[str, str | int | float | bool] | None, Field(description="Initial variables (K=V)")] = None,
 ) -> StartedRun:
-    """Start a loop run (mirrors ``POST /api/runs``); queued if at the parallel limit."""
+    """Start a loop run (mirrors ``POST /api/runs``); queued if at the parallel limit.
+
+    The note and every start variable are untrusted data in the run's prompts (an MCP client is an agent actor)."""
     actor = _acting(Gate.MUTATING, "start_run")
     loops = _known_project(project).get("loops", {})
     if loop not in loops:
