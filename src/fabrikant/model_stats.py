@@ -2,13 +2,13 @@
 
 Read-only, derived from the run store without a schema change. A run is attributed to the
 ``backend``/``model`` recorded in the usage of the loop's builder agent step (the last top-level
-``agent`` step with recorded usage). Fix-round or review-step models never change that
-attribution.
+``agent`` step with recorded usage). Fix-round usage stays on the builder step's row; review
+rounds also carry the reviewer's ``backend``/``model``.
 
-Per row: runs and passed runs, the pass rate excluding infrastructure failures
-(``failure_kind`` ``environment``/``transient``) with those counted separately, failures by
-step and ``failure_kind``, review and gate-fix rounds, cost/tokens per run and per passed run,
-and median/p95 durations of the builder step and the whole run.
+Per row: runs and passed runs, the pass rate over decided runs excluding infrastructure
+failures (``failure_kind`` ``environment``/``transient``) with those counted separately,
+failures by step and ``failure_kind``, review and gate-fix rounds, cost/tokens per run and per
+passed run, and median/p95 durations of the builder step and the whole run.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from typing import Any
 
 from .costs import CostTotals, run_cost, runs_in_range
 from .kpis import RATE_DIGITS, SECONDS_DIGITS, runtime_s
-from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, Step
+from .runmodel import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, FailureKind, Run, RunStatus, Step, StepStatus
 from .steprecords import RecordKind, step_rounds
 
 EXCLUDED_FAILURE_KINDS = frozenset({FailureKind.ENVIRONMENT, FailureKind.TRANSIENT})
@@ -70,14 +70,35 @@ def _decisive_step(run: Run) -> Step | None:
     return failed[-1] if failed else None
 
 
+def _reviewer_identity(step: Step, *, from_review: bool) -> tuple[str, str]:
+    """``(backend, model)`` of a review round's reviewer from its recorded review/usage fields."""
+    model = step.review.model if from_review and step.review is not None else ""
+    usage = step.usage
+    if not model and usage is not None:
+        model = usage.model
+    backend = usage.provider if usage is not None and usage.provider else UNKNOWN_BACKEND
+    return backend, model
+
+
+def _review_rounds_by_reviewer(run: Run) -> dict[tuple[str, str], int]:
+    """Review rounds executed by the run's non-skipped ``pr_review`` steps, per reviewer identity."""
+    rounds: dict[tuple[str, str], int] = {}
+    for step in run.steps:
+        if step.type != "pr_review" or step.status is StepStatus.SKIPPED:
+            continue
+        identity = _reviewer_identity(step, from_review=True)
+        rounds[identity] = rounds.get(identity, 0) + 1
+        for extra in step.extra_records:
+            if extra.kind != RecordKind.REVIEW_ROUND or extra.status is StepStatus.SKIPPED:
+                continue
+            identity = _reviewer_identity(extra, from_review=False)
+            rounds[identity] = rounds.get(identity, 0) + 1
+    return rounds
+
+
 def _review_rounds(run: Run) -> int:
     """Number of review rounds executed by the run's ``pr_review`` steps (first own round + extras)."""
-    rounds = 0
-    for step in run.steps:
-        if step.type != "pr_review":
-            continue
-        rounds += 1 + sum(1 for extra in step.extra_records if extra.kind == RecordKind.REVIEW_ROUND)
-    return rounds
+    return sum(_review_rounds_by_reviewer(run).values())
 
 
 def _fix_rounds(run: Run) -> int:
@@ -95,10 +116,12 @@ class ModelRow:
     model: str
     runs: int = 0
     passed: int = 0
+    failed: int = 0
     environment_failures: int = 0
     transient_failures: int = 0
     failures: dict[str, dict[str, int]] = field(default_factory=dict)
     review_rounds: int = 0
+    reviewers: dict[tuple[str, str], int] = field(default_factory=dict)
     fix_rounds: int = 0
     cost: CostTotals = field(default_factory=CostTotals)
     passed_cost: CostTotals = field(default_factory=CostTotals)
@@ -107,8 +130,8 @@ class ModelRow:
 
     @property
     def eligible_runs(self) -> int:
-        """Runs in the pass-rate denominator (excludes environment/transient failures)."""
-        return self.runs - self.environment_failures - self.transient_failures
+        """Decided runs in the pass-rate denominator (excludes environment/transient failures)."""
+        return self.passed + self.failed - self.environment_failures - self.transient_failures
 
     @property
     def pass_rate(self) -> float | None:
@@ -121,7 +144,10 @@ class ModelRow:
         self.runs += 1
         cost = run_cost(run).totals
         self.cost.merge(cost)
-        self.review_rounds += _review_rounds(run)
+        review_rounds = _review_rounds_by_reviewer(run)
+        self.review_rounds += sum(review_rounds.values())
+        for identity, count in review_rounds.items():
+            self.reviewers[identity] = self.reviewers.get(identity, 0) + count
         self.fix_rounds += _fix_rounds(run)
         step = builder_step(run)
         if step is not None and (dur := _valid_duration(step.duration_s)) is not None:
@@ -134,6 +160,7 @@ class ModelRow:
             return
         if run.status not in FAILED_RUN_STATUSES:
             return
+        self.failed += 1
         if run.failure_kind is FailureKind.ENVIRONMENT:
             self.environment_failures += 1
         elif run.failure_kind is FailureKind.TRANSIENT:
@@ -164,6 +191,15 @@ class ModelRow:
             "failures_by_step": {step: dict(sorted(kinds.items())) for step, kinds in sorted(self.failures.items())},
             "review_rounds": self.review_rounds,
             "review_rounds_avg": round(self.review_rounds / self.runs, RATE_DIGITS) if self.runs else None,
+            "reviewers": [
+                {
+                    "backend": backend,
+                    "model": model,
+                    "review_rounds": count,
+                    "review_rounds_avg": round(count / self.runs, RATE_DIGITS) if self.runs else None,
+                }
+                for (backend, model), count in sorted(self.reviewers.items())
+            ],
             "fix_rounds": self.fix_rounds,
             "fix_rounds_avg": round(self.fix_rounds / self.runs, RATE_DIGITS) if self.runs else None,
             "cost_usd": round(self.cost.cost_usd, 6),
@@ -239,6 +275,8 @@ def prometheus_samples(
         "fabrikant_model_run_duration_p95_seconds": [],
     }
     failures: list[tuple[tuple, float | int]] = []
+    reviewer_rounds: list[tuple[tuple, float | int]] = []
+    reviewer_avg: list[tuple[tuple, float | int]] = []
     for row in rows:
         d = row.as_dict()
         values = {
@@ -268,6 +306,11 @@ def prometheus_samples(
         for step, kinds in sorted(row.failures.items()):
             for kind, count in sorted(kinds.items()):
                 failures.append((key(row, [step, kind]), count))
+        for (reviewer_backend, reviewer_model), count in sorted(row.reviewers.items()):
+            labels = key(row, [reviewer_backend, reviewer_model])
+            reviewer_rounds.append((labels, count))
+            if row.runs:
+                reviewer_avg.append((labels, round(count / row.runs, RATE_DIGITS)))
     out = [
         (name, f"Model outcome statistics: {name.removeprefix('fabrikant_model_')}", base, samples)
         for name, samples in scalars.items()
@@ -278,6 +321,22 @@ def prometheus_samples(
             "Failed runs by decisive step and failure_kind",
             [*base, "step", "failure_kind"],
             failures,
+        )
+    )
+    out.append(
+        (
+            "fabrikant_model_reviewer_rounds_total",
+            "Review rounds per reviewer model",
+            [*base, "reviewer_backend", "reviewer_model"],
+            reviewer_rounds,
+        )
+    )
+    out.append(
+        (
+            "fabrikant_model_reviewer_rounds_avg",
+            "Review rounds per run per reviewer model",
+            [*base, "reviewer_backend", "reviewer_model"],
+            reviewer_avg,
         )
     )
     return out

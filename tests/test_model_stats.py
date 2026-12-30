@@ -6,7 +6,7 @@ import pytest
 from helpers import put_run
 
 from fabrikant import model_stats
-from fabrikant.runmodel import FailureKind, Run, RunStatus, Step, StepStatus, Usage
+from fabrikant.runmodel import FailureKind, ReviewResult, Run, RunStatus, Step, StepStatus, Usage
 from fabrikant.steprecords import RecordKind
 
 USAGE_A = Usage(provider="opencode", model="m-a", prompt_tokens=10, completion_tokens=5, total_tokens=15, cost_usd=0.5)
@@ -101,6 +101,7 @@ def test_prompt_and_rounds_and_failures():
 
 
 def test_duration_edges_and_empty_percentiles():
+    assert model_stats._percentile([], 95) is None
     assert model_stats.duration_summary([]) == {"median": None, "p95": None}
     row = model_stats.ModelRow("p", "l", "b", "m")
     d = row.as_dict()
@@ -115,12 +116,59 @@ def test_duration_edges_and_empty_percentiles():
     assert got.builder_durations == [] and got.run_durations == []
 
 
+def test_pass_rate_counts_only_decided_runs():
+    runs = [
+        _run("pass", steps=[_agent(USAGE_A)]),
+        _run("fail", status=RunStatus.FAIL, kind=FailureKind.OUTCOME, steps=[_agent(USAGE_A)]),
+        _run("env", status=RunStatus.FAIL, kind=FailureKind.ENVIRONMENT, steps=[_agent(USAGE_A)]),
+        _run("running", status=RunStatus.RUNNING, steps=[_agent(USAGE_A)]),
+        _run("approval", status=RunStatus.NEEDS_APPROVAL, steps=[_agent(USAGE_A)]),
+        _run("canceled", status=RunStatus.CANCELED, steps=[_agent(USAGE_A)]),
+        _run("rejected", status=RunStatus.REJECTED, steps=[_agent(USAGE_A)]),
+    ]
+    row = model_stats.model_stats(runs)[0]
+    assert row.runs == 7 and row.passed == 1 and row.failed == 2
+    assert row.eligible_runs == 2
+    assert row.pass_rate == 0.5
+    assert row.as_dict()["failures_by_step"] == {"run": {"environment": 1, "outcome": 1}}
+
+
 def test_review_only_loop_has_no_fix_rounds():
     review = Step(name="pr", type="pr_review", status=StepStatus.PASS)
     run = _run("r", steps=[_agent(USAGE_A), review])
     assert model_stats._review_rounds(run) == 1
     assert model_stats._fix_rounds(run) == 0
     assert model_stats._decisive_step(run) is None
+
+
+def test_skipped_review_step_counts_no_rounds():
+    review = Step(name="pr", type="pr_review", status=StepStatus.SKIPPED)
+    run = _run("r", steps=[_agent(USAGE_A), review])
+    assert model_stats._review_rounds(run) == 0
+    row = model_stats.model_stats([run])[0]
+    assert row.review_rounds == 0 and row.reviewers == {}
+
+
+def test_review_rounds_attributed_to_reviewer_model():
+    reviewer = ReviewResult(verdict="approved", model="rev-m")
+    round_usage = Usage(provider="codex", model="rev-m")
+    extra_review = Step(
+        name="pr · round 2", type="agent", status=StepStatus.PASS, kind=RecordKind.REVIEW_ROUND, usage=round_usage
+    )
+    fix = Step(name="pr · fix 1", type="agent", status=StepStatus.PASS, kind=RecordKind.FIX, usage=USAGE_B)
+    review = Step(
+        name="pr",
+        type="pr_review",
+        status=StepStatus.PASS,
+        usage=round_usage,
+        review=reviewer,
+        extra_records=(extra_review, fix),
+    )
+    row = model_stats.model_stats([_run("r", steps=[_agent(USAGE_A), review])])[0]
+    d = row.as_dict()
+    assert (row.backend, row.model) == ("opencode", "m-a")
+    assert d["review_rounds"] == 2
+    assert d["reviewers"] == [{"backend": "codex", "model": "rev-m", "review_rounds": 2, "review_rounds_avg": 2.0}]
 
 
 def test_report_filters_since_and_bad_date(runs_dir):
@@ -168,8 +216,10 @@ def test_report_filters_since_and_bad_date(runs_dir):
 
 
 def test_prometheus_model_families():
-    row = model_stats.ModelRow("p", "l", "b", "m", runs=2, passed=1)
+    row = model_stats.ModelRow("p", "l", "b", "m", runs=2, passed=1, failed=1)
     row.environment_failures = 1
+    row.review_rounds = 2
+    row.reviewers = {("codex", "rev-m"): 2}
     row.failures = {"test": {"outcome": 1}}
     row.cost = model_stats.CostTotals(total_tokens=20, cost_usd=1.0)
     row.passed_cost = model_stats.CostTotals(total_tokens=10, cost_usd=0.5)
@@ -179,6 +229,9 @@ def test_prometheus_model_families():
     assert ("p", "l", "b", "m", "test", "outcome") in dict(fams["fabrikant_model_failures_total"][1])
     # pass_rate is 1/1 = 1.0 (environment excluded)
     assert dict(fams["fabrikant_model_pass_rate"][1])[("p", "l", "b", "m")] == 1.0
+    reviewer_labels = ("p", "l", "b", "m", "codex", "rev-m")
+    assert dict(fams["fabrikant_model_reviewer_rounds_total"][1])[reviewer_labels] == 2
+    assert dict(fams["fabrikant_model_reviewer_rounds_avg"][1])[reviewer_labels] == 1.0
     empty = {
         name: samples
         for name, _h, _l, samples in model_stats.prometheus_samples([model_stats.ModelRow("p", "l", "b", "m")])

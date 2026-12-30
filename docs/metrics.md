@@ -119,11 +119,15 @@ failure share and tokens per `backend`/`model`.
 ## Model outcome metrics (issue #939)
 
 Derived from stored runs per `project`, `loop`, `backend`, `model` of the loop's builder agent
-step (the recorded usage of the last top-level `agent` step). Fix-round and reviewer models do
-not change the row: fix-round usage is attributed to the builder step's model. Infrastructure
+step (the recorded usage of the last top-level `agent` step). Fix-round usage stays with the
+builder step's model; review rounds are additionally attributed to the reviewer's
+`backend`/`model` (`reviewers` in the JSON row and the reviewer gauges below). Infrastructure
 failures (`failure_kind` `environment` or `transient`) are excluded from the pass-rate
-denominator and counted separately. The same table is served as JSON by
-`GET /api/projects/<name>/model-stats?loop=&since=` and shown sortable in the project view.
+denominator and counted separately; the denominator contains only decided runs (passed or
+failed), so runs that are still running, waiting for approval, canceled or rejected add to
+`runs` and the averages but not to the pass rate. The same table is served as JSON by
+`GET /api/projects/<name>/model-stats?loop=&since=` and shown sortable in the project view,
+with a date filter for the time window.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -135,6 +139,8 @@ denominator and counted separately. The same table is served as JSON by
 | `fabrikant_model_failures_total` | gauge | `project`, `loop`, `backend`, `model`, `step`, `failure_kind` | Failures by decisive step and class |
 | `fabrikant_model_review_rounds_total` | gauge | `project`, `loop`, `backend`, `model` | Review rounds of `pr_review` steps (first round + later rounds) |
 | `fabrikant_model_review_rounds_avg` | gauge | `project`, `loop`, `backend`, `model` | Review rounds per run |
+| `fabrikant_model_reviewer_rounds_total` | gauge | `project`, `loop`, `backend`, `model`, `reviewer_backend`, `reviewer_model` | Review rounds per reviewer model for the builder row |
+| `fabrikant_model_reviewer_rounds_avg` | gauge | `project`, `loop`, `backend`, `model`, `reviewer_backend`, `reviewer_model` | Review rounds per run per reviewer model |
 | `fabrikant_model_fix_rounds_total` | gauge | `project`, `loop`, `backend`, `model` | Gate-fix and `pr_review` fix rounds |
 | `fabrikant_model_fix_rounds_avg` | gauge | `project`, `loop`, `backend`, `model` | Fix rounds per run |
 | `fabrikant_model_cost_usd_total` | gauge | `project`, `loop`, `backend`, `model` | Known run cost in USD |

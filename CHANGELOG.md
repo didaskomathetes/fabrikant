@@ -9,10 +9,10 @@ All notable changes to fabrikant are documented here. The format follows
 ### Added
 
 - Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
-  `fabrikant_model_*` gauges on `/api/metrics`, and a sortable table in the project view show runs/passed runs,
-  pass rate excluding `environment`/`transient` failures, failures by step and `failure_kind`, review and fix
-  rounds, cost/tokens per run and per passed run, and median/p95 builder-step and run durations, attributed to the
-  builder step's recorded usage.
+  `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show
+  runs/passed runs, pass rate over decided runs excluding `environment`/`transient` failures, failures by step and
+  `failure_kind`, review and fix rounds with reviewer attribution, cost/tokens per run and per passed run, and
+  median/p95 builder-step and run durations, attributed to the builder step's recorded usage.
 - Trusted kill-switch signal sources share a dedicated sample pipeline (`emit_kill_switch_sample`,
   `KILL_SWITCH_PIPELINE`, `register_kill_switch_source`) consumed by the orchestrator switch, kept
   separate from the alert tail and event counters so sample traffic cannot feed the error rate it
