@@ -57,6 +57,7 @@ from ..failures import Failure, parse_kind
 from ..i18n import t
 from ..steprecords import (
     EXTRA_RECORDS_KEY,
+    clear_failure_fields,
     effective_status,
     effective_summary,
     effective_timeout_reason,
@@ -485,25 +486,35 @@ def _running(record: Any) -> bool:
     return isinstance(record, dict) and record.get("status") == StepStatus.RUNNING.value
 
 
-def _end_running_steps(raw: dict, status: StepStatus, failure: Failure | None = None) -> None:
-    """End the steps and extra records of an ended run that are still stored as running (live progress).
+def _cancel_step(step: dict) -> None:
+    """End a step of a canceled run as the engine does (ADR 0098): a running extra record is dropped, and a step
+    canceled in one (a gate's fix round) is canceled as a whole, without the failure fields of its first execution."""
+    extras = step.get(EXTRA_RECORDS_KEY) or []
+    kept = [extra for extra in extras if not _running(extra)]
+    if len(kept) != len(extras):
+        step[EXTRA_RECORDS_KEY] = kept
+    elif not _running(step):
+        return
+    step["status"] = StepStatus.CANCELED.value
+    clear_failure_fields(step)
 
-    A cancel does what the engine does (ADR 0098): a running extra record is dropped, and a step canceled in one (a
-    gate's fix round) is canceled as a whole, without the failure fields of its first execution."""
+
+def _abort_step(step: dict, failure: Failure) -> None:
+    """End a step of an aborted run: whatever still runs becomes an error, a step that already ended stays as it is."""
+    for extra in step.get(EXTRA_RECORDS_KEY) or []:
+        if _running(extra):
+            extra["status"] = StepStatus.ERROR.value
+    if _running(step):
+        step["status"] = StepStatus.ERROR.value
+        clear_failure_fields(step)
+        step.update(failure.fields())
+
+
+def _end_running_steps(raw: dict, end: Callable[[dict], None]) -> None:
+    """Apply ``end`` to the steps of an ended run; some may still be stored as running (live progress)."""
     for step in raw.get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        open_extras = [extra for extra in step.get(EXTRA_RECORDS_KEY) or [] if _running(extra)]
-        canceled = status is StepStatus.CANCELED
-        if open_extras and canceled:
-            step[EXTRA_RECORDS_KEY] = [extra for extra in step[EXTRA_RECORDS_KEY] if not _running(extra)]
-        for extra in open_extras:
-            extra["status"] = status.value
-        if _running(step) or (open_extras and canceled):
-            step["status"] = status.value
-            for key in ("failure_kind", "retry_after", "retry_blocked", "timeout_reason"):
-                step.pop(key, None)
-            step.update(failure.fields() if failure else {})
+        if isinstance(step, dict):
+            end(step)
 
 
 def _existing(raw: dict | None, run_id: str) -> dict:
@@ -884,7 +895,7 @@ class BaseRunStore(ABC):
             raw["error"] = error
             raw.update(failure.fields())
             raw["finished"] = config.utcnow().isoformat()
-            _end_running_steps(raw, StepStatus.ERROR, failure)
+            _end_running_steps(raw, lambda step: _abort_step(step, failure))
             return raw
 
         return self._modify(project, run_id, mutate)
@@ -931,7 +942,7 @@ class BaseRunStore(ABC):
             raw["status"] = RunStatus.CANCELED.value
             raw["finished"] = config.utcnow().isoformat()
             raw.pop("approval_queued", None)
-            _end_running_steps(raw, StepStatus.CANCELED)
+            _end_running_steps(raw, _cancel_step)
             return raw
 
         return self._modify(project, run_id, mutate)

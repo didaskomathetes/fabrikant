@@ -24,6 +24,16 @@ from .runmodel import FAILED_STEP_STATUSES, Step, StepStatus, TimeoutReason
 EXTRA_RECORDS_KEY = "extra_records"  # step record key: list of extra record dicts (store: table step_records)
 
 
+# Failure fields of a step record: only on a failed step (the store refuses them on other statuses).
+FAILURE_FIELDS = ("failure_kind", "retry_after", "retry_blocked", "timeout_reason")
+
+
+def clear_failure_fields(step_record: dict) -> None:
+    """Remove the failure fields of an earlier execution from a step record."""
+    for key in FAILURE_FIELDS:
+        step_record.pop(key, None)
+
+
 class RecordKind(StrEnum):
     """Stable machine-readable kind of an extra step record."""
 

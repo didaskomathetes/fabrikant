@@ -33,6 +33,7 @@ from .steprecords import (
     RUNNING_STEP_CTX,
     ExtraRecord,
     RunningStep,
+    clear_failure_fields,
 )
 from .steps import gate_fix
 from .steps import registry as step_registry
@@ -386,10 +387,7 @@ def _step_canceled(
     step_record.update(status="canceled", duration_s=round(time.time() - t0, 2))
     # A cancel is no failure (ADR 0098): a step canceled after a recorded failure (gate-fix round,
     # timeout) must not keep its class — the store allows `failure_kind` only on fail/timeout/error.
-    step_record.pop("failure_kind", None)
-    step_record.pop("retry_after", None)
-    step_record.pop("retry_blocked", None)
-    step_record.pop("timeout_reason", None)
+    clear_failure_fields(step_record)
     if partial:
         step_record["output"] = cap_output(partial)
         rn.emit("  " + "\n  ".join(partial.splitlines()[-20:]))
