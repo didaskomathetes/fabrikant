@@ -23,6 +23,8 @@ VIEW, OPER, ADM = auth.ROLES
 EXPECTED_ACCESS = {
     PUBLIC: [
         "GET /api/health",
+        "GET /api/openapi.json",
+        "GET /api/docs",
         "GET /api/session",
         "POST /api/login",
         "GET /api/login/oidc",

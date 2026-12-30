@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- HTTP API docs (issue #634): `GET /api/openapi.json` publishes an OpenAPI 3.1 document generated from the
+  route table (method, path, description, query/body schemas and session-cookie + CSRF-header / bearer-token
+  auth), and `GET /api/docs` serves a small self-hosted interactive explorer (no CDN) that the footer's
+  **api** link now opens instead of `/api/health`.
 - Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
   `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show
   runs/passed runs, pass rate over decided runs excluding `environment`/`transient` failures, failures by step and
