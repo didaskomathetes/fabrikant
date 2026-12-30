@@ -240,6 +240,12 @@ def test_project_overview_panel_and_run_location_summary(page):
     assert "uitest" in summary and "@main" in summary and "uitest.fabrikant.yaml" in summary
     page.click("#runlog .projectsummary a[data-act='open-project']")
     page.wait_for_selector("#detail:not(.hidden) #project-overview .overviewcard")
+    # The graph needs the height: the card starts collapsed there, and is open again in the list.
+    page.click("button[data-mode='graph']")
+    page.wait_for_selector("#graphcanvas")
+    assert page.locator("#project-overview .overviewcard").get_attribute("open") is None
+    page.click("button[data-mode='list']")
+    page.wait_for_selector("#project-overview .overviewcard[open]")
 
 
 def test_project_view_shows_approval_count_badge(page):

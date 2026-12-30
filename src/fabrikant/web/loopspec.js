@@ -398,7 +398,9 @@ function projectOverviewHtml(ov) {
   const envNames = (ov.env_names || []).length
     ? `<div class="appr-row"><span class="appr-k">${esc(t("overview.envNames"))}</span><span class="appr-v">${esc((ov.env_names || []).join(", "))}</span></div>`
     : "";
-  return `<details open class="overviewcard"><summary>${esc(t("overview.title"))}</summary>
+  // Graph and flow need the height: there the card starts collapsed, or it pushes the canvas out of view.
+  const open = state.graphOpen === ov.project || state.flowOpen === ov.project ? "" : " open";
+  return `<details${open} class="overviewcard"><summary>${esc(t("overview.title"))}</summary>
     <div class="overviewgrid">
       <div class="runmetabox"><div class="appr-title">${esc(t("overview.identity"))}</div>${identity}</div>
       <div class="runmetabox"><div class="appr-title">${esc(t("overview.execution"))}</div>${execution}</div>
