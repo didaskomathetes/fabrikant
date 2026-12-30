@@ -107,7 +107,7 @@ def test_builtin_opencode_connection_answers_through_the_cli(agent_runtime, temp
 
     answer = res["text"]
     assert "system=be-brief user=hello " in answer
-    assert "model=opencode/deepseek-v4.1-flash-free agent=fabrikant-chat denied=all" in answer
+    assert "model=opencode/deepseek-v4.1-flash-free agent=fabrikant-chat denied=all skills=none" in answer
     assert (CONTAINER_CWD in answer) is (agent_runtime != "host")
     assert res["usage"]["prompt_tokens"] == 7 and res["usage"]["completion_tokens"] == 3
     assert list(temp_root.iterdir()) == []
@@ -123,6 +123,6 @@ def test_opencode_chat_runs_in_the_chat_sandbox_without_tools(agent_runtime, tem
 
     answer = llm.complete(provider, "be-brief", "hello", timeout=120, chat_sandbox=True)["text"]
 
-    assert "system=be-brief user=hello " in answer and "denied=all" in answer
+    assert "system=be-brief user=hello " in answer and "denied=all skills=none" in answer
     assert CONTAINER_CWD in answer
     assert list(temp_root.iterdir()) == []

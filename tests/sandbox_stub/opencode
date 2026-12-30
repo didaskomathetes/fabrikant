@@ -17,8 +17,13 @@ case "$OPENCODE_CONFIG_CONTENT" in
 *'"action": "*", "resource": "*", "effect": "deny"'*) denied=all ;;
 *) denied=none ;;
 esac
+skills=none
+for d in "$OPENCODE_CONFIG_DIR/skills" "$OPENCODE_CONFIG_DIR/skill" "$HOME/.agents/skills" "$HOME/.claude/skills" \
+    "$PWD/.opencode/skills" "$PWD/.agents/skills" "$PWD/.claude/skills" "$PWD/.opencode/skill" "$PWD/.agents/skill"; do
+    if [ -d "$d" ] && find "$d" -name SKILL.md 2>/dev/null | grep -q .; then skills=present; fi
+done
 echo "written during an LLM call" > leftover.txt
 printf '{"type": "step_start", "timestamp": 1, "sessionID": "ses_1", "part": {"type": "step-start"}}\n'
-printf '{"type": "text", "timestamp": 2, "sessionID": "ses_1", "part": {"type": "text", "text": "system=%s user=%s cwd=%s model=%s agent=%s denied=%s"}}\n' \
-    "$system" "$prompt" "$(pwd)" "$model" "$agent" "$denied"
+printf '{"type": "text", "timestamp": 2, "sessionID": "ses_1", "part": {"type": "text", "text": "system=%s user=%s cwd=%s model=%s agent=%s denied=%s skills=%s"}}\n' \
+    "$system" "$prompt" "$(pwd)" "$model" "$agent" "$denied" "$skills"
 printf '{"type": "step_finish", "timestamp": 3, "sessionID": "ses_1", "part": {"type": "step-finish", "reason": "stop", "cost": 0, "tokens": {"input": 7, "output": 3, "reasoning": 0, "cache": {"read": 0, "write": 0}}}}\n'

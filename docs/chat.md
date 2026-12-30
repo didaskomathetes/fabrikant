@@ -173,9 +173,17 @@ model request before the server is connected; the fabrikant tools appear from th
 so a chat answer would almost never use them. Checked against opencode 2.2.5 with a stand-in model and MCP server:
 a remote `mcp.servers.fabrikant` entry (`headers` with `{file:…}`, `oauth: false`, `codemode: false`) and the chat
 agent's rules "deny `*`, then allow `fabrikant_<tool>`" do narrow the second request to exactly those tools (plus
-opencode's `skill` tool, which deny-all does not remove either); the first request had none. The chat runs in the
-chat sandbox like the other CLIs, every permission denied; the built-in provider's host `opencode.ai` is on the chat
-allowlist (its model gets the chat's system prompt and summary, as any chat provider does).
+opencode's `skill` tool); the first request had none. opencode 2.2.5 also offers the built-in `skill` tool when
+every permission is denied, and neither a `skill` permission rule, nor `policies` (`skill.use` deny), nor a `tools`
+entry or a `skills` config entry removes it (checked against 2.2.5 with a stand-in model); the `skill` tool only
+loads the skills opencode discovers from its search paths (`<OPENCODE_CONFIG_DIR>/skills`, `~/.agents/skills` and,
+unless `OPENCODE_DISABLE_CLAUDE_CODE` is set, `~/.claude/skills`; project config is off). Fabrikant closes those
+paths: host calls run with an empty `HOME` (the XDG data/state/cache directories stay so the login and sessions
+still work) and an empty `OPENCODE_CONFIG_DIR`; the sandbox's `HOME` is an empty tmpfs and the Claude Code skill
+loader is switched off. What remains is opencode's bundled `skill` tool itself, which can still load the built-in
+skill embedded in the binary. The chat runs in the chat sandbox like the other CLIs, every permission denied; the
+built-in provider's host `opencode.ai` is on the chat allowlist (its model gets the chat's system prompt and
+summary, as any chat provider does).
 
 The container does not see the host's CLI login, so set the credential in `fabrikant.env`: `ANTHROPIC_API_KEY` or
 `CLAUDE_CODE_OAUTH_TOKEN` for `claude`, `COPILOT_GITHUB_TOKEN` for `copilot`. The sandbox image must be set up as for
