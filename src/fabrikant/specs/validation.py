@@ -56,7 +56,7 @@ from ..steps import ci_run, extra_context
 from ..steps import registry as step_registry
 from ..steps.pr_merge import UPDATE_CHECKS_TIMEOUT_KEY
 from ..steps.review import _same_model
-from . import schema, snapshot, sources
+from . import checkout_paths, schema, snapshot, sources
 
 
 def _validate_approval_when(st: dict, where: str) -> list[str]:
@@ -436,7 +436,9 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     known model as the last ``agent`` step before it (:func:`_review_model_warnings`); on GitLab, an unbalanced
     pair of role tokens (one set, the other falling back to the general token) and a sandboxed step opting into a
     static GitLab token (:func:`_gitlab_identity_warnings`); settings left unset although their
-    default changed or will change (:mod:`fabrikant.specs.changing_defaults`). Warnings only, never validation errors.
+    default changed or will change (:mod:`fabrikant.specs.changing_defaults`); checkout-only
+    ``{fabrikant_home}/scripts`` and ``{fabrikant_home}/.venv`` paths (:mod:`fabrikant.specs.checkout_paths`).
+    Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -466,6 +468,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         + _review_model_warnings(spec)
         + _gitlab_identity_warnings(spec)
         + changing_default_warnings(spec)
+        + checkout_paths.checkout_path_warnings(spec)
     )
 
 
