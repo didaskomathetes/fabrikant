@@ -8,6 +8,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Project overview panel (`GET /api/projects/<name>`): shows spec source/path/hash, repository/branch/root/folder,
+  sandbox image and resources, worktree root, egress profile, `max_parallel`, role backends/models from vars and
+  named connections, path variables with an exists/missing hint (warning only), and environment variable names
+  (never secrets); runs and decision requests link to it and show a one-line project · repo@branch · folder · spec
+  summary (#642).
 - Trusted kill-switch signal sources share a dedicated sample pipeline (`emit_kill_switch_sample`,
   `KILL_SWITCH_PIPELINE`, `register_kill_switch_source`) consumed by the orchestrator switch, kept
   separate from the alert tail and event counters so sample traffic cannot feed the error rate it

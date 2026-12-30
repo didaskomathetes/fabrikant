@@ -58,6 +58,16 @@ class ProjectEndpointsMixin(HandlerBase):
             return
         self._json({"ok": True, "project": name, "spec": str(spec_file), "paused": paused})
 
+    def _get_project(self, name: str) -> None:
+        """GET /api/projects/<name>: project overview (identity, execution, roles, path vars)."""
+        spec = load_projects().get(name)
+        if not spec or spec.get("_error"):
+            self._json({"error": t("api.unknown_project")}, 404)
+            return
+        from .overview import project_overview
+
+        self._json(project_overview(spec, name=name))
+
     def _get_spec_file(self, name: str) -> None:
         """GET /api/projects/<name>/spec.yaml"""
         # The path comes from the loaded project, never from the request.

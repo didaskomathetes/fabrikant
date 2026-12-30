@@ -221,6 +221,22 @@ def _zindex(page, sel):
     return int(page.eval_on_selector(sel, "el => getComputedStyle(el).zIndex"))
 
 
+def test_project_overview_panel_and_run_location_summary(page):
+    """Issue #642: the project page shows the overview and the run view links to it."""
+    _select_project(page)
+    page.wait_for_selector("#project-overview .overviewcard")
+    panel = page.locator("#project-overview").inner_text()
+    assert "uitest.fabrikant.yaml" in panel
+    assert "main" in panel
+    assert "uitest" in panel
+    _open_run(page, RUN_ID)
+    page.wait_for_selector("#runlog .projectsummary a[data-act='open-project']")
+    summary = page.locator("#runlog .projectsummary").inner_text()
+    assert "uitest" in summary and "@main" in summary and "uitest.fabrikant.yaml" in summary
+    page.click("#runlog .projectsummary a[data-act='open-project']")
+    page.wait_for_selector("#detail:not(.hidden) #project-overview .overviewcard")
+
+
 def test_project_view_shows_approval_count_badge(page):
     """The project view shows the number of open approval requests as a badge."""
     badge = page.locator("#projects .project .apprbadge")

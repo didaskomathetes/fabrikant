@@ -300,6 +300,14 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         "GET",
+        _PROJECT,
+        _H._get_project,
+        "Project overview: spec source (path, kind, hash), repo/branch/root/folder, sandbox, worktree root, "
+        "egress profile, max_parallel, roles/models from vars and named connections, path vars with an "
+        "existence hint, and env variable names (never secret values)",
+    ),
+    Route(
+        "GET",
         f"{_PROJECT}/spec",
         _H._get_spec,
         "Full (expanded) spec + `_hash` (optimistic lock). With `raw=1` the unexpanded spec (vars verbatim, "

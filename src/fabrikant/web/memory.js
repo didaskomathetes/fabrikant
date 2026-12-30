@@ -342,6 +342,7 @@ function renderDetail(name) {
       <button class="ghost" data-act="toggle-spec" data-name="${esc(p.name)}">${esc(t("detail.spec"))}</button>
       <span class="seg" role="group" aria-label="${esc(t("detail.viewMode"))}">${modeButton("list", t("detail.list"))}${modeButton("graph", t("detail.graph"))}${modeButton("flow", t("detail.flow"), t("detail.flowTitle"))}</span>
     </div>
+    <div id="project-overview" class="projectoverview" data-project="${esc(p.name)}">${overviewCache[p.name] ? projectOverviewHtml(overviewCache[p.name]) : esc(t("overview.loading"))}</div>
     <div id="specview" class="specview hidden"></div>
     ${flowMode
       ? `<div id="flowhost" class="flowhost"></div>`
@@ -373,6 +374,7 @@ function renderDetail(name) {
         </div>
         <div class="loopspec hidden" id="loopspec-${esc(l.name)}"></div>
       </div>`).join("")}`;
+  ensureProjectOverview(name);
   // Restore the kept-open loop spec after a re-render (auto-refresh).
   if (state.openLoop) void openLoopSpec(name, state.openLoop);
   // Restore the open graph after a (forced) re-render
