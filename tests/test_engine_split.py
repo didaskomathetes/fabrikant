@@ -289,6 +289,7 @@ def test_caller_vars_filter_engine_only_keys():
             engine_only: "abc",
             PENDING_FIX_CTX: "fix",
             connections.BUILDER_CONNECTION_VAR: "conn",
+            "root": "/elsewhere",
             "issue_number": 42,
         }
     ) == {"issue_number": "42"}
@@ -319,6 +320,67 @@ def test_spec_env_root_does_not_move_the_project_root(monkeypatch, tmp_path, res
     ctx = engine_setup._build_ctx(rn, "l", "", resume, None)
     assert ctx["root"] == str(project_root)  # the report and state steps check their paths against it
     assert ctx["OTHER"] == "1"
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_start_var_root_is_ignored_and_logged(monkeypatch, tmp_path, resume):
+    from fabrikant import engine_setup
+
+    monkeypatch.setattr(engine_setup.config, "SCRATCH_DIR", tmp_path / "scratch")
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: None)
+    project_root = tmp_path / "project"
+    spec = {
+        "root": project_root,
+        "env": {},
+        "loops": {"l": {"steps": []}},
+    }
+    emitted: list[tuple[str, object]] = []
+    rn: Any = SimpleNamespace(
+        spec=spec,
+        project="p",
+        run_id="r1",
+        trigger="manual",
+        record={"vars": {"root": str(tmp_path / "stale")}},
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda msg, *a, **k: emitted.append((msg, a[0] if a else k.get("level"))),
+        worktree=False,
+    )
+    ctx = engine_setup._build_ctx(rn, "l", "", resume, {"root": str(tmp_path / "forged"), "OTHER": "1"})
+    assert ctx["root"] == str(project_root)
+    assert ctx["OTHER"] == "1"
+    warnings = [(message, level) for message, level in emitted if level is engine_setup.Level.WARNING]
+    assert len(warnings) == 1
+    message, level = warnings[0]
+    assert "root" in message and "ignor" in message.lower()
+    assert level is engine_setup.Level.WARNING
+    assert engine_setup._caller_vars({"root": "/forged", "OTHER": "1"}) == {"OTHER": "1"}
+
+
+def test_resume_with_spec_root_var_does_not_warn(monkeypatch, tmp_path):
+    from fabrikant import engine_setup
+
+    monkeypatch.setattr(engine_setup.config, "SCRATCH_DIR", tmp_path / "scratch")
+    monkeypatch.setattr(engine, "_restore_pause_artifacts", lambda rn: None)
+    project_root = tmp_path / "project"
+    spec = {
+        "root": project_root,
+        "env": {},
+        "loops": {"l": {"steps": []}},
+    }
+    emitted: list[tuple[str, object]] = []
+    rn: Any = SimpleNamespace(
+        spec=spec,
+        project="p",
+        run_id="r1",
+        trigger="manual",
+        record={"vars": {"root": str(project_root)}},
+        log=SimpleNamespace(event=lambda *a, **k: None),
+        emit=lambda msg, *a, **k: emitted.append((msg, a[0] if a else k.get("level"))),
+        worktree=False,
+    )
+    ctx = engine_setup._build_ctx(rn, "l", "", True, {"root": str(project_root)})
+    assert ctx["root"] == str(project_root)
+    assert not [message for message, level in emitted if level is engine_setup.Level.WARNING]
 
 
 def test_step_error_traceback_reaches_the_failing_function(monkeypatch):

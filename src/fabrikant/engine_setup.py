@@ -30,6 +30,7 @@ from .context import (
     NOTE_ORIGIN_MCP,
     NOTE_RESERVED_VARS,
     NOTE_UNTRUSTED_CTX,
+    PROJECT_ROOT_VAR,
     _cap,
     note_origin_for,
     note_origin_for_record,
@@ -149,6 +150,7 @@ def _caller_var_allowed(key: str) -> bool:
         and key != PENDING_FIX_CTX
         and key != connections.BUILDER_CONNECTION_VAR
         and key != QUEUED_OPERATOR_NOTE_KEY
+        and key != PROJECT_ROOT_VAR
         and key not in NOTE_RESERVED_VARS
     )
 
@@ -456,7 +458,7 @@ def _resume_vars(rn: _Run) -> dict:
     return {
         k: str(v)
         for k, v in (rn.record.get("vars") or {}).items()
-        if k not in checkpoint.ENGINE_ONLY_VARS and k not in NOTE_RESERVED_VARS
+        if k not in checkpoint.ENGINE_ONLY_VARS and k != PROJECT_ROOT_VAR and k not in NOTE_RESERVED_VARS
     }
 
 
@@ -465,7 +467,7 @@ def _base_ctx(rn: _Run, loop_name: str, note: str, base: Path) -> dict:
     spec = rn.spec
     return {
         "project": rn.project,
-        "root": str(spec["root"]),
+        PROJECT_ROOT_VAR: str(spec["root"]),
         "spec_path": spec.get("_path", ""),  # Base for spec-relative paths (prompt_file, ADR 0047)
         "workdir": str(base),
         "loop": loop_name,
@@ -506,6 +508,25 @@ def _set_branch_ctx(rn: _Run, base: Path, ctx: dict) -> None:
         rn.emit(f"workdir: {base}")
 
 
+def _selected_note(rn: _Run, note: str, resume: bool, operator_note: str | None) -> str:
+    """Choose the run note: resume record, operator note, or the given default."""
+    if resume:
+        stored_vars = rn.record.get("vars") or {}
+        if isinstance(stored_vars, dict) and "note" in stored_vars:
+            return str(stored_vars["note"] or "")
+        return str(rn.record.get("note") or "")
+    if operator_note is not None:
+        return operator_note
+    return note
+
+
+def _warn_ignored_root(rn: _Run, initial_vars: dict | None) -> None:
+    """Warn when a start variable tries to override the spec's project root."""
+    root = str(rn.spec["root"])
+    if initial_vars and str(initial_vars.get(PROJECT_ROOT_VAR, root)) != root:
+        rn.emit(_t("engine.start_var_root_ignored"), Level.WARNING)
+
+
 def _build_ctx(
     rn: _Run,
     loop_name: str,
@@ -522,18 +543,12 @@ def _build_ctx(
     assert base is not None  # nosec B101 # internal invariant, not input validation
     # Freshly derived values (base keys, env, workdir, branch, head) deliberately win over resume vars.
     ctx: dict = _resume_vars(rn) if resume else {}
-    if resume:
-        stored_vars = rn.record.get("vars") or {}
-        if isinstance(stored_vars, dict) and "note" in stored_vars:
-            note = str(stored_vars["note"] or "")
-        else:
-            note = str(rn.record.get("note") or "")
-    elif operator_note is not None:
-        note = operator_note
+    note = _selected_note(rn, note, resume, operator_note)
     rn.ctx = ctx  # bind early: the final record write persists ctx even on errors
     ctx.update(_base_ctx(rn, loop_name, note, base))
     ctx.update(_spec_env_vars(spec))
-    ctx["root"] = str(spec["root"])  # a spec `env.root` never moves the project root (path checks use it)
+    ctx[PROJECT_ROOT_VAR] = str(spec["root"])  # a spec `env.root` never moves the project root (path checks use it)
+    _warn_ignored_root(rn, initial_vars)
     ctx.update(_caller_vars(initial_vars))
     if restored_checkpoints := getattr(rn, "restored_checkpoints", None):
         # Checkpoint context variables restored from the agent-state artifact survive a pause; never persisted in the

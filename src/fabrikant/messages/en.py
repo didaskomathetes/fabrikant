@@ -453,6 +453,7 @@ MESSAGES: dict[str, str] = {
     "engine.run_record_not_written_run": "⚠ Run record not written, run was ended externally: {e}",
     "engine.run_record_not_written": "⚠ Run record not written: {e}",
     "engine.blocked_report_path_is_outside": "BLOCKED: report path {p} is outside the project root {root_res} (path traversal protection)",
+    "engine.start_var_root_ignored": "⚠ start variable 'root' ignored: the project root comes from the spec",
     "engine.criticality_check_human_approval_if": "Criticality check (human approval if critical)",
     "excerpt.gap": "… ({n} lines)",
     "excerpt.note": "[excerpt: {shown} of {total} lines; full output in the run record]",
