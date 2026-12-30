@@ -39,6 +39,8 @@ EXPECTED = {
         "_get_oidc_login",
         "_get_oidc_callback",
         "_get_health",
+        "_get_openapi",
+        "_get_api_docs",
     ],
     DecisionEndpointsMixin: [
         "_read_intake",
