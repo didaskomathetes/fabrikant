@@ -97,6 +97,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
+  uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
   longer ends in a rejected non-fast-forward push: the branch merges the remote work branch without rewriting its
   commits, keeps the checkpoint's unpushed work and, when the checkpoint had uncommitted changes, turns its snapshot
@@ -225,6 +227,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Git network commands whose TLS handshake fails or is aborted (GnuTLS and OpenSSL wordings) are classified
+  `transient` and retried instead of failing the run at once; certificate problems keep the `environment` class
+  (#1199).
 - Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
   `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
   `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably

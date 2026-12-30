@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+import fabrikant.steps.gate_fix as gate_fix
 from fabrikant.i18n import t
 from fabrikant.steps.gate_fix import (
     DEFAULT_FIX_TIMEOUT_S,
@@ -253,6 +254,22 @@ def test_run_rounds_commits_only_the_session_delta_on_a_dirty_path(repo):
     assert _status(repo) == ""
     rec = h.records[0]
     assert "a" in rec.output and rec.summary == t("gate_fix.committed", summary="fixed", n=1)
+
+
+def test_builder_commit_message_falls_back_when_a_placeholder_is_unresolved():
+    """A builder message with a variable not yet in ctx would commit literal placeholders; use the fallback."""
+    step = {"name": "gate", "type": "shell"}
+    ctx = {
+        "gate": "g",
+        "_loop_steps": [
+            {"name": "ship", "type": "git", "commit": {"message": "{commit_head}: {commit_subject} (auto)"}}
+        ],
+    }
+    ctx["_loop_steps"].insert(0, step)
+    assert gate_fix._builder_commit_message(ctx, step, "g") == gate_fix.BUILDER_COMMIT_FALLBACK.format(gate="g")
+    ctx["commit_head"] = "abc123"
+    ctx["commit_subject"] = "feat: title"
+    assert gate_fix._builder_commit_message(ctx, step, "g") == "abc123: feat: title (auto)"
 
 
 def test_run_rounds_no_changes_keeps_builder_work_uncommitted(repo):

@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import sandbox
-from ..context import _cap, _substitute, step_workdir
+from ..context import _cap, _substitute, missing_vars, step_workdir
 from ..failures import FailureKind, failed, from_result
 from ..i18n import t
 from ..steprecords import ExtraRecord, RecordKind, fix_record_name, retry_record_name
@@ -242,6 +242,9 @@ def _builder_commit_message(ctx: Mapping[str, object], step: Mapping[str, object
             if isinstance(candidate, Mapping) and candidate.get("type") == "git" and isinstance(commit, Mapping):
                 message = commit.get("message")
                 if isinstance(message, str) and message.strip():
+                    # An unresolved placeholder would be committed literally: use the neutral fallback instead.
+                    if missing_vars(message, ctx):
+                        return BUILDER_COMMIT_FALLBACK.format(gate=gate)
                     return _substitute(message, ctx)
     return BUILDER_COMMIT_FALLBACK.format(gate=gate)
 
