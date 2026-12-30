@@ -64,7 +64,10 @@ class LiveOutput:
     def __init__(self, emit: Callable[[str], object] | None):
         self._emit = emit
         self._lock = threading.RLock()
-        self._pending: dict[str, str] = {"stdout": "", "stderr": ""}
+        # Per stream: the unfinished line as far as it is redacted, and the raw rest that may still become a secret.
+        # Only the rest is looked at again, so a long line without a newline costs no more than any other output.
+        self._line: dict[str, list[str]] = {"stdout": [], "stderr": []}
+        self._held: dict[str, str] = {"stdout": "", "stderr": ""}
         self._decoders = {
             "stdout": codecs.getincrementaldecoder("utf-8")("replace"),
             "stderr": codecs.getincrementaldecoder("utf-8")("replace"),
@@ -82,15 +85,16 @@ class LiveOutput:
             if not text:
                 return
             secrets = _secrets()
-            raw = self._pending.get(stream, "") + text
+            raw = self._held[stream] + text
             cut = _safe_cut(raw, secrets)
-            safe, held = _redact(raw[:cut], secrets), raw[cut:]
-            newline = safe.rfind("\n")
-            if newline < 0:
-                self._pending[stream] = raw
+            self._held[stream] = raw[cut:]
+            lines, newline, rest = _redact(raw[:cut], secrets).rpartition("\n")
+            if not newline:
+                self._line[stream].append(rest)
                 return
-            self._pending[stream] = safe[newline + 1 :] + held
-            self._emit("\n".join(safe[: newline + 1].splitlines()))
+            complete = "".join([*self._line[stream], lines, newline])
+            self._line[stream] = [rest]
+            self._emit("\n".join(complete.splitlines()))
 
     def flush(self) -> None:
         """Emit whatever is pending (end, timeout, cancel, ADR 0081) and close the sink."""
@@ -101,13 +105,10 @@ class LiveOutput:
                 return
             self._closed = True
             secrets = _secrets()
-            for stream, buf in self._pending.items():
-                buf += self._decoders[stream].decode(b"", final=True)
-                if not buf:
-                    continue
-                cut = _safe_cut(buf, secrets)
-                tail = buf[cut:]
-                buf = _redact(buf[:cut], secrets) + (REDACTED if len(tail) >= _MIN_FLUSH_HOLD else tail)
-                for line in buf.splitlines() or [buf]:
+            for stream, held in self._held.items():
+                raw = held + self._decoders[stream].decode(b"", final=True)
+                cut = _safe_cut(raw, secrets)
+                tail = raw[cut:]
+                masked = REDACTED if len(tail) >= _MIN_FLUSH_HOLD else tail
+                for line in "".join([*self._line[stream], _redact(raw[:cut], secrets), masked]).splitlines():
                     self._emit(line)
-                self._pending[stream] = ""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from fabrikant import live_output
 from fabrikant.live_output import LiveOutput
 from fabrikant.secrets import REDACTED, register_secret, unregister_secret
 
@@ -189,3 +190,16 @@ def test_flush_redacts_split_long_secret_starting_with_a_shorter_secret():
     finally:
         unregister_secret(short)
         unregister_secret(long)
+
+
+def test_a_long_line_is_redacted_once_not_again_with_every_chunk(monkeypatch):
+    seen: list[int] = []
+    redact = live_output._redact
+    monkeypatch.setattr(live_output, "_redact", lambda text, secrets: seen.append(len(text)) or redact(text, secrets))
+    out: list[str] = []
+    live = LiveOutput(out.append)
+    for _ in range(50):
+        live.feed("stdout", b"x" * 100)
+    live.flush()
+    assert out == ["x" * 5000]
+    assert sum(seen) == 5000
