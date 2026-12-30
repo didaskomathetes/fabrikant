@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Shell steps and one-shot CLI agents stream their stdout/stderr into the run log while the command runs, through the run-log port (ADR 0075/0083, #532), on the host, Docker and Kubernetes; output is redacted safely across chunk boundaries (a secret split between reads never reaches the log) and partial output survives timeout and cancel (ADR 0081).
 - The run overview and the log tab's step bar show the run's full planned step chain from its stored spec snapshot: pending future steps, repeated steps collapsed into one step with their current round, a pulsing running step, and pass/fail/skipped states (#259).
 - Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
   `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show

@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import select
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -25,10 +26,12 @@ from sandbox_runtimes import HOST_EXCHANGE_RUNTIME, TARGETS, HostExchangeRuntime
 
 from fabrikant import procs, sandbox
 from fabrikant.backends import OneShotCliBackend
+from fabrikant.cancellation import RunCanceled
 from fabrikant.execution import ExecutionRequest, SandboxRuntime, create_runtime, runtime_for
 from fabrikant.execution import registry as runtime_registry
 from fabrikant.execution.port import EX_UNAVAILABLE
 from fabrikant.execution.runner import run
+from fabrikant.live_output import LiveOutput
 from fabrikant.runmodel import FailureKind
 
 _POLL_DEADLINE_S = 120.0
@@ -77,9 +80,9 @@ def _request(session_id: str, cmd: str, workdir: Path, env: dict[str, str] | Non
     )
 
 
-def _run(target: Target, session_id: str, cmd: str, workdir: Path, timeout: float = 0, **kw):
+def _run(target: Target, session_id: str, cmd: str, workdir: Path, timeout: float = 0, output=None, **kw):
     req = _request(session_id, cmd, workdir, **kw)
-    return run(_runtime(target), req, timeout or target.startup_s + 60, stdin=subprocess.DEVNULL)
+    return run(_runtime(target), req, timeout or target.startup_s + 60, stdin=subprocess.DEVNULL, output=output)
 
 
 def _no_exchange_left(repo: Path) -> bool:
@@ -189,11 +192,13 @@ def test_output_is_forwarded_while_the_command_runs(target, repo):
 
 def test_output_before_a_timeout_is_kept(target, repo):
     cmd = f"echo before; echo err-before >&2; touch started; {_SLEEP_LONG}"
+    streamed: list[str] = []
     with pytest.raises(subprocess.TimeoutExpired) as exc:
-        _run(target, "contract-timeout", cmd, repo, timeout=target.timeout_probe_s)
+        _run(target, "contract-timeout", cmd, repo, timeout=target.timeout_probe_s, output=LiveOutput(streamed.append))
     assert b"before" in (exc.value.output or b"") and b"err-before" in (exc.value.stderr or b""), (
         f"no output within timeout_probe_s={target.timeout_probe_s}: output lost, or the start was slower than that"
     )
+    assert "before" in streamed and "err-before" in streamed  # live sink keeps partial output too (ADR 0081)
     _assert_stopped(target, "contract-timeout")
     assert _no_exchange_left(repo)
     # An isolated execution's changes are discarded on timeout; on the host they are already there.
@@ -222,6 +227,79 @@ def _poll_until_done(be: OneShotCliBackend, sid: str, repo: Path) -> dict:
         time.sleep(0.1)
         res = be.poll(sid, str(repo))
     return res
+
+
+def test_output_is_streamed_to_the_run_log_while_running_and_on_cancel(target, repo):
+    """The run-log sink receives lines while the command runs, and a cancel flushes what remains."""
+    streamed: list[str] = []
+    ready = threading.Event()
+
+    def emit(line: str) -> None:
+        streamed.append(line)
+        if line == "started":
+            ready.set()
+
+    cancelled = threading.Event()
+    error: list[BaseException] = []
+
+    def live_worker() -> None:
+        try:
+            run(
+                _runtime(target),
+                _request("contract-live-log", f"echo started; {_SLEEP_LONG}", repo),
+                target.startup_s + 60,
+                stdin=subprocess.DEVNULL,
+                cancel=cancelled.is_set,
+                output=LiveOutput(emit),
+            )
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            error.append(exc)
+
+    thread = threading.Thread(target=live_worker, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(target.startup_s + 30), "no output reached the live sink while the command was running"
+        assert thread.is_alive(), "the command had already ended when its first line arrived"
+        cancelled.set()
+        thread.join(target.startup_s + 30)
+        assert not thread.is_alive()
+        assert any(isinstance(exc, RunCanceled) for exc in error), error
+        assert "started" in streamed
+    finally:
+        if thread.is_alive():
+            cancelled.set()
+            thread.join(5)
+        _runtime(target).stop("contract-live-log")
+    _assert_stopped(target, "contract-live-log")
+
+
+def test_agent_output_is_streamed_while_running(target, repo):
+    """A one-shot CLI agent's stdout reaches the live sink before the process ends, also on cancel."""
+
+    class _Streaming(_CatBackend):
+        def _build_cmd(self) -> list[str]:
+            return ["sh", "-c", f"cat >/dev/null; echo ready; {_SLEEP_LONG}"]
+
+    streamed: list[str] = []
+    ready = threading.Event()
+
+    def emit(line: str) -> None:
+        streamed.append(line)
+        if line == "ready":
+            ready.set()
+
+    be = _Streaming()
+    sid = be.create_task(str(repo), "t")
+    be.set_output_sink(sid, LiveOutput(emit))
+    try:
+        be.send_prompt(sid, "x", str(repo))
+        assert ready.wait(target.startup_s + 30), "no agent output reached the live sink while running"
+        assert be.poll(sid, str(repo))["status"] == "running"
+    finally:
+        be.cancel(sid, str(repo))
+    assert "ready" in streamed
+    _assert_stopped(target, sid)
+    assert _no_exchange_left(repo)
 
 
 def test_agent_stdin_stdout_and_result(target, repo):

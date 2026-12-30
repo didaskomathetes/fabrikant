@@ -129,6 +129,7 @@ def run_group(
     cancel: Callable[[], bool] | None = None,
     text: bool = True,
     activity=None,
+    output=None,
     stale_grace: float = 5.0,
     **kwargs,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
@@ -142,7 +143,10 @@ def run_group(
     killed and :class:`~fabrikant.cancellation.RunCanceled` is raised.
 
     ``activity`` (optional): a step-progress sampler notified with ``started(pid)`` and
-    ``record_output(stream, bytes)`` as output arrives; only then are the pipes read incrementally."""
+    ``record_output(stream, bytes)`` as output arrives. ``output`` (optional): a live-output sink
+    (ADR 0075/0083) whose ``feed(stream, bytes)`` receives each chunk as it arrives and whose
+    ``flush()`` is called when the execution ends, times out or is cancelled. When either is given
+    the pipes are read incrementally."""
     deadline = None if timeout is None else time.monotonic() + timeout
     with subprocess.Popen(
         argv,
@@ -154,15 +158,18 @@ def run_group(
     ) as proc:
         track(proc)
         try:
-            if activity is not None:
-                activity.started(proc.pid)
-                out, err = _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text, stale_grace)
+            if activity is not None or output is not None:
+                if activity is not None:
+                    activity.started(proc.pid)
+                out, err = _run_with_activity(
+                    proc, argv, timeout, deadline, cancel, activity, text, stale_grace, output=output
+                )
             else:
                 out, err = _run_with_communicate(proc, deadline, cancel)
         except BaseException as exc:
             # Timeout, cancel, KeyboardInterrupt: leave no orphans behind. A cancel carries the
             # partial output read so far (ADR 0081) — kill the group, then collect what the pipes held.
-            if activity is None:
+            if activity is None and output is None:
                 _collect_failed(proc, exc)
             raise
         finally:
@@ -206,16 +213,16 @@ _PUMP_POLL_S = 0.05
 _READER_JOIN_S = 0.5
 
 
-def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text, stale_grace=5.0):
-    """Stream the pipes while the process runs, feeding ``activity`` and preserving partial output."""
+def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text, stale_grace=5.0, output=None):
+    """Stream the pipes while the process runs, feeding ``activity``/``output`` and preserving partial output."""
     chunks: dict[str, list[bytes]] = {"stdout": [], "stderr": []}
     stop_readers = threading.Event()
     readers = [
         threading.Thread(
-            target=_pump_stream, args=(proc.stdout, "stdout", chunks, activity, stop_readers), daemon=True
+            target=_pump_stream, args=(proc.stdout, "stdout", chunks, activity, output, stop_readers), daemon=True
         ),
         threading.Thread(
-            target=_pump_stream, args=(proc.stderr, "stderr", chunks, activity, stop_readers), daemon=True
+            target=_pump_stream, args=(proc.stderr, "stderr", chunks, activity, output, stop_readers), daemon=True
         ),
     ]
     for reader in readers:
@@ -236,9 +243,18 @@ def _run_with_activity(proc, argv, timeout, deadline, cancel, activity, text, st
     except BaseException as exc:
         kill_group(proc)
         _stop_readers(readers, stop_readers)
-        _attach_partial_output(exc, *_collect(chunks, text))
+        if output is not None:
+            output.flush()
+        # Without an activity sampler the result keeps subprocess.communicate()'s bytes on a
+        # TimeoutExpired; a streaming activity caller expects decoded text as before.
+        if isinstance(exc, subprocess.TimeoutExpired) and activity is None and text:
+            _attach_partial_output(exc, *_collect(chunks, False))
+        else:
+            _attach_partial_output(exc, *_collect(chunks, text))
         raise
     _stop_readers(readers, stop_readers)
+    if output is not None:
+        output.flush()
     return _collect(chunks, text)
 
 
@@ -262,7 +278,9 @@ def _check_stale(proc, argv, timeout, activity, stale_grace: float) -> None:
     raise exc
 
 
-def _pump_stream(stream, key: str, chunks: dict[str, list[bytes]], activity, stop_readers: threading.Event) -> None:
+def _pump_stream(
+    stream, key: str, chunks: dict[str, list[bytes]], activity, output, stop_readers: threading.Event
+) -> None:
     """Read raw bytes from ``stream`` until EOF or ``stop_readers``; decode happens once in ``_collect``."""
     fd = stream.fileno()
     poller = select.poll()
@@ -283,7 +301,10 @@ def _pump_stream(stream, key: str, chunks: dict[str, list[bytes]], activity, sto
         if not data:
             break
         chunks[key].append(data)
-        activity.record_output(key, len(data))
+        if activity is not None:
+            activity.record_output(key, len(data))
+        if output is not None:
+            output.feed(key, data)
 
 
 def _stop_readers(readers: list[threading.Thread], stop_readers: threading.Event) -> None:
