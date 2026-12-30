@@ -74,6 +74,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Changed
 
+- Self-improve exports now include a step's extra records (fix/review rounds, gate retries and fix checks) in
+  `runs.json` (`extra_records`) and in the step/model aggregates, grouped without round numbers (e.g.
+  `review · check`); base and extra tokens/cost are counted once (#1200).
 - Approving an irreversible merge in the inbox UI, with `fabrikant approve` or with `fabrikant requests approve` now
   asks for explicit confirmation naming the merge action and head commit; the confirmation is skipped by `--yes`
   (`-y`) and when stdin is not a terminal, so scripts keep working. In the inbox, reject comes before approve and no

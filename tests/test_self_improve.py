@@ -10,6 +10,7 @@ import yaml
 from helpers import put_run
 
 from fabrikant import config, self_improve
+from fabrikant.runmodel import Step, StepStatus, Usage
 from fabrikant.runstore import sql_store
 
 
@@ -314,3 +315,149 @@ def test_project_info_with_spec_and_running_events(tmp_path, monkeypatch):
         self_improve, "memory_store", lambda: type("S", (), {"active": lambda self, _p: [FakeVersion()]})()
     )
     assert self_improve._active_memories("p")[0]["memory_id"] == "mem_1"
+
+
+def test_export_includes_extra_records_and_aggregates_without_double_count(tmp_path):
+    _seed(
+        "p",
+        "r-extras",
+        steps=[
+            {
+                "name": "review",
+                "type": "pr_review",
+                "status": "fail",
+                "duration_s": 95,
+                "usage": {
+                    "model": "base-model",
+                    "provider": "b1",
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                    "cost_usd": 0.5,
+                },
+                "extra_records": [
+                    {
+                        "name": "review · fix 1",
+                        "type": "agent",
+                        "status": "pass",
+                        "duration_s": 100,
+                        "usage": {
+                            "model": "fix-model",
+                            "prompt_tokens": 6,
+                            "completion_tokens": 4,
+                            "total_tokens": 10,
+                            "cost_usd": 0.25,
+                        },
+                    },
+                    {
+                        "name": "review · check 1",
+                        "type": "shell",
+                        "status": "fail",
+                        "failure_kind": "outcome",
+                        "duration_s": 2,
+                        "usage": {"model": "check-model", "total_tokens": 4, "cost_usd": 0.1},
+                    },
+                    {
+                        "name": "review · check 7",
+                        "type": "shell",
+                        "status": "pass",
+                        "duration_s": 3,
+                        "usage": {"model": "check-model", "total_tokens": 6, "cost_usd": 0.2},
+                    },
+                ],
+            },
+            {
+                "name": "build",
+                "type": "shell",
+                "status": "pass",
+                "duration_s": 5,
+            },
+            {
+                "name": "orphan",
+                "type": "agent",
+                "status": "pass",
+                "duration_s": 1,
+                "extra_records": [
+                    {
+                        "name": "orphan · round",
+                        "type": "agent",
+                        "status": "pass",
+                        "duration_s": 4,
+                        "usage": {"model": "extra-only", "total_tokens": 2},
+                    }
+                ],
+            },
+        ],
+    )
+    out = tmp_path / "export"
+    self_improve.export_project("p", out, data_dir=tmp_path / "data", private_dir=tmp_path / "private")
+    runs = json.loads((out / self_improve.EXPORT_RUNS).read_text())["runs"]
+    steps = {s["name"]: s for s in runs[0]["steps"]}
+    review = steps["review"]
+    assert review["tokens"] == 15 and review["cost_usd"] == 0.5
+    extras = review["extra_records"]
+    assert [e["name"] for e in extras] == ["review · fix 1", "review · check 1", "review · check 7"]
+    assert set(extras[0]) == {
+        "name",
+        "type",
+        "status",
+        "duration_s",
+        "failure_kind",
+        "tokens",
+        "cost_usd",
+    }
+    assert extras[0]["tokens"] == 10 and extras[0]["cost_usd"] == 0.25
+    assert extras[1]["status"] == "fail" and extras[1]["failure_kind"] == "outcome"
+    assert extras[1]["duration_s"] == 2
+    assert "extra_records" not in steps["build"]
+    assert steps["build"]["tokens"] == 0 and steps["build"]["cost_usd"] is None
+    # A base record without usage reports no base tokens even when its extras carry usage.
+    assert steps["orphan"]["tokens"] == 0 and steps["orphan"]["cost_usd"] is None
+    assert steps["orphan"]["extra_records"][0]["tokens"] == 2
+
+    aggs = json.loads((out / self_improve.EXPORT_AGGREGATES).read_text())
+    assert aggs["steps"]["review"]["tokens"] == 15
+    assert aggs["steps"]["review"]["cost_usd"] == 0.5
+    assert aggs["steps"]["review · fix"]["tokens"] == 10
+    check = aggs["steps"]["review · check"]
+    assert check["count"] == 2 and check["failed"] == 1 and check["tokens"] == 10
+    assert check["failure_kinds"] == {"outcome": 1}
+    assert check["duration_s"]["max"] == 3.0
+    assert "review · check 1" not in aggs["steps"] and "review · check 7" not in aggs["steps"]
+    assert aggs["steps"]["orphan"]["tokens"] == 0
+    assert aggs["steps"]["orphan · round"]["tokens"] == 2
+    assert sum(entry["tokens"] for entry in aggs["steps"].values()) == 37
+    assert aggs["loops"]["develop"]["tokens"] == 37
+    assert aggs["models"]["base-model"]["tokens"] == 15
+    assert aggs["models"]["fix-model"]["tokens"] == 10
+    assert aggs["models"]["check-model"]["tokens"] == 10
+    assert aggs["models"]["extra-only"]["count"] == 1
+    assert sum(entry["tokens"] for entry in aggs["models"].values()) == 37
+
+
+def test_base_usage_edge_cases():
+    assert self_improve._extra_group_name("review · check 12") == "review · check"
+    assert self_improve._extra_group_name("review · check") == "review · check"
+    base = Step(name="x", type="shell", status=StepStatus.PASS)
+    assert self_improve._base_usage(base) == (0, None, False)
+    shared = Usage(total_tokens=5, cost_usd=None)
+    extra = Step(
+        name="x · check 1",
+        type="shell",
+        status=StepStatus.PASS,
+        usage=shared,
+    )
+    with_extra = Step(
+        name="x",
+        type="shell",
+        status=StepStatus.PASS,
+        usage=shared,
+        extra_records=(extra,),
+    )
+    assert self_improve._base_usage(with_extra) == (0, None, False)
+    priced = Usage(total_tokens=9, cost_usd=0.7)
+    priced_extra = Step(
+        name="x · check 1", type="shell", status=StepStatus.PASS, usage=Usage(total_tokens=4, cost_usd=0.2)
+    )
+    with_cost = Step(name="x", type="shell", status=StepStatus.PASS, usage=priced, extra_records=(priced_extra,))
+    assert self_improve._base_usage(with_cost) == (5, 0.5, True)
