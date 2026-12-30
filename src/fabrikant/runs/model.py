@@ -271,6 +271,7 @@ class Step:
     summary: str = ""
     output: str = ""
     usage: Usage | None = None
+    own_usage: Usage | None = None  # base record's own usage before extra records are summed
     resources: StepResources | None = None
     review: ReviewResult | None = None
     verify: tuple[VerifyCheck, ...] = ()

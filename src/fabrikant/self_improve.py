@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -109,6 +110,62 @@ def _step_failed(step: Step) -> bool:
     return step.status in FAILED_STEP_STATUSES or step.failure_kind is not None
 
 
+_EXTRA_NUMBER_RE = re.compile(r" \d+$")
+
+
+def _extra_group_name(name: str) -> str:
+    """Aggregate group of an extra record name: drop its trailing round/check number (``review · check 1``)."""
+    return _EXTRA_NUMBER_RE.sub("", name) or name
+
+
+def _usage_tokens(usage: Any) -> int:
+    return usage.total_tokens or usage.prompt_tokens + usage.completion_tokens
+
+
+def _base_usage(step: Step) -> tuple[int, float | None, bool]:
+    """The base record's own ``(tokens, cost_usd, present)``, excluding its extra records.
+
+    The read model stores the summed usage in ``step.usage`` (see ``runs.store._total_usage``)
+    and keeps the parsed base record in ``step.own_usage`` so an unknown base cost stays unknown
+    even when an extra record has a known cost. Steps built without ``own_usage`` fall back to
+    subtracting the extras from the summed usage."""
+    extras = [e.usage for e in step.extra_records if e.usage is not None]
+    if step.own_usage is not None:
+        tokens = _usage_tokens(step.own_usage) if extras else step.own_usage.total_tokens
+        return tokens, step.own_usage.cost_usd, True
+    if step.usage is None:
+        return 0, None, False
+    if not extras:
+        return step.usage.total_tokens, step.usage.cost_usd, True
+    extra_tokens = sum(_usage_tokens(u) for u in extras)
+    extra_costs = [u.cost_usd for u in extras if u.cost_usd is not None]
+    tokens = _usage_tokens(step.usage) - extra_tokens
+    cost = None if step.usage.cost_usd is None else (round(step.usage.cost_usd - sum(extra_costs), 6) or None)
+    if tokens <= 0 and not cost:
+        return 0, None, False
+    return max(tokens, 0), cost, True
+
+
+def _record_summary(step: Step) -> dict[str, Any]:
+    tokens, cost, _ = _base_usage(step)
+    return {
+        "name": step.name,
+        "type": step.type,
+        "status": step.status.value,
+        "duration_s": step.duration_s,
+        "failure_kind": step.failure_kind.value if step.failure_kind else None,
+        "tokens": tokens,
+        "cost_usd": cost,
+    }
+
+
+def _step_summary(step: Step) -> dict[str, Any]:
+    out = _record_summary(step)
+    if step.extra_records:
+        out["extra_records"] = [_record_summary(extra) for extra in step.extra_records]
+    return out
+
+
 def _event_times(run_id: str) -> list[datetime]:
     events = sessionlog.session_log_dump(run_id).get("events") or []
     times: list[datetime] = []
@@ -144,18 +201,7 @@ def _run_summary(run: Run) -> dict[str, Any]:
         "tokens": run_cost(run).totals.total_tokens,
         "cost_usd": _round(run_cost(run).totals.cost_usd, 6),
         "longest_event_gap_s": longest_event_gap(run.id),
-        "steps": [
-            {
-                "name": s.name,
-                "type": s.type,
-                "status": s.status.value,
-                "duration_s": s.duration_s,
-                "failure_kind": s.failure_kind.value if s.failure_kind else None,
-                "tokens": s.usage.total_tokens if s.usage else 0,
-                "cost_usd": s.usage.cost_usd if s.usage else None,
-            }
-            for s in run.steps
-        ],
+        "steps": [_step_summary(s) for s in run.steps],
     }
 
 
@@ -195,6 +241,31 @@ def _running_entry(run: Run, now: datetime) -> dict[str, Any]:
     }
 
 
+def _aggregate_record(step: Step, tokens: int, cost_usd: float | None) -> dict[str, Any]:
+    return {
+        "failed": _step_failed(step),
+        "failure_kind": step.failure_kind.value if step.failure_kind else None,
+        "duration": step.duration_s,
+        "tokens": tokens,
+        "cost_usd": cost_usd or 0.0,
+    }
+
+
+def _aggregate_step(step: Step, steps: dict[str, list[dict[str, Any]]], models: dict[str, list[dict[str, Any]]]):
+    """Add the base record and each extra record to the step and model aggregates, counting each once."""
+    tokens, cost_usd, present = _base_usage(step)
+    steps.setdefault(step.name, []).append(_aggregate_record(step, tokens, cost_usd))
+    if present and step.usage is not None:
+        models.setdefault(step.usage.model or "unknown", []).append(_aggregate_record(step, tokens, cost_usd))
+    for extra in step.extra_records:
+        extra_tokens, extra_cost, _ = _base_usage(extra)
+        steps.setdefault(_extra_group_name(extra.name), []).append(_aggregate_record(extra, extra_tokens, extra_cost))
+        if extra.usage is not None:
+            models.setdefault(extra.usage.model or "unknown", []).append(
+                _aggregate_record(extra, extra_tokens, extra_cost)
+            )
+
+
 def _aggregates(runs: list[Run]) -> dict[str, Any]:
     loops: dict[str, list[dict[str, Any]]] = {}
     steps: dict[str, list[dict[str, Any]]] = {}
@@ -211,25 +282,7 @@ def _aggregates(runs: list[Run]) -> dict[str, Any]:
             }
         )
         for step in run.steps:
-            steps.setdefault(step.name, []).append(
-                {
-                    "failed": _step_failed(step),
-                    "failure_kind": step.failure_kind.value if step.failure_kind else None,
-                    "duration": step.duration_s,
-                    "tokens": step.usage.total_tokens if step.usage else 0,
-                    "cost_usd": step.usage.cost_usd if step.usage else 0.0,
-                }
-            )
-            if step.usage is not None:
-                models.setdefault(step.usage.model or "unknown", []).append(
-                    {
-                        "failed": _step_failed(step),
-                        "failure_kind": step.failure_kind.value if step.failure_kind else None,
-                        "duration": step.duration_s,
-                        "tokens": step.usage.total_tokens,
-                        "cost_usd": step.usage.cost_usd,
-                    }
-                )
+            _aggregate_step(step, steps, models)
     return {
         "loops": {key: _aggregate(entries) for key, entries in sorted(loops.items())},
         "steps": {key: _aggregate(entries) for key, entries in sorted(steps.items())},
