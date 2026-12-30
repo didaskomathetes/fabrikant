@@ -8,6 +8,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Helm chart: the bundled PostgreSQL pod has its own `postgresql.nodeSelector`, `postgresql.tolerations` and
+  `postgresql.affinity` values (empty by default); the top-level scheduling values still apply to the server and
+  dispatcher only (#1149).
 - HTTP API docs (issue #634): `GET /api/openapi.json` publishes an OpenAPI 3.1 document generated from the
   route table (method, path, description, query/body schemas and session-cookie + CSRF-header / bearer-token
   auth), and `GET /api/docs` serves a small self-hosted interactive explorer (no CDN) that the footer's
