@@ -690,5 +690,18 @@
   "overview.missing": "fehlt",
   "overview.none": "keine",
   "overview.badConnection": "Verbindung nicht nutzbar",
-  "overview.failed": "Projektübersicht konnte nicht geladen werden: {error}"
+  "overview.failed": "Projektübersicht konnte nicht geladen werden: {error}",
+  "apiDocs.title": "Fabrikant-API",
+  "apiDocs.heading": "Fabrikant HTTP-API",
+  "apiDocs.back": "Zurück zum Dashboard",
+  "apiDocs.endpoints": "Endpunkte",
+  "apiDocs.select": "Endpunkt auswählen.",
+  "apiDocs.role": "Mindestrolle / Auth",
+  "apiDocs.security": "Sicherheit",
+  "apiDocs.parameters": "Parameter",
+  "apiDocs.requiredParam": "{param} (erforderlich)",
+  "apiDocs.requestBody": "Request-Body",
+  "apiDocs.responses": "Antworten",
+  "apiDocs.other": "sonstiges",
+  "apiDocs.loadFailed": "Konnte /api/openapi.json nicht laden: {error}"
 }

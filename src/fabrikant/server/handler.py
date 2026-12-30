@@ -265,6 +265,8 @@ _ONETIME = "/api/schedule/onetime"
 ROUTES: tuple[Route, ...] = (
     # Login and liveness
     Route("GET", "/api/health", _H._get_health, "Liveness"),
+    Route("GET", "/api/openapi.json", _H._get_openapi, "OpenAPI 3.1 document of this HTTP API"),
+    Route("GET", "/api/docs", _H._get_api_docs, "Interactive API documentation"),
     Route("GET", "/api/session", _H._get_session, "Auth mode and, when logged in, user, role and CSRF token"),
     Route(
         "POST",
@@ -303,8 +305,8 @@ ROUTES: tuple[Route, ...] = (
         _PROJECT,
         _H._get_project,
         "Project overview: spec source (path, kind, hash), repo/branch/root/folder, sandbox, worktree root, "
-        "egress profile, max_parallel, roles/models from vars and agent steps (with the connection a run would use), path vars with an "
-        "existence hint, and env variable names (never secret values)",
+        "egress profile, max_parallel, roles/models from vars and agent steps (with the connection a run would "
+        "use), path vars with an existence hint, and env variable names (never secret values)",
     ),
     Route(
         "GET",

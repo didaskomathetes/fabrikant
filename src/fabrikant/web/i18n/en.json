@@ -690,5 +690,18 @@
   "overview.missing": "missing",
   "overview.none": "none",
   "overview.badConnection": "connection not usable",
-  "overview.failed": "Project overview could not be loaded: {error}"
+  "overview.failed": "Project overview could not be loaded: {error}",
+  "apiDocs.title": "Fabrikant API",
+  "apiDocs.heading": "Fabrikant HTTP API",
+  "apiDocs.back": "Back to dashboard",
+  "apiDocs.endpoints": "Endpoints",
+  "apiDocs.select": "Select an endpoint.",
+  "apiDocs.role": "Minimum role / auth",
+  "apiDocs.security": "Security",
+  "apiDocs.parameters": "Parameters",
+  "apiDocs.requiredParam": "{param} (required)",
+  "apiDocs.requestBody": "Request body",
+  "apiDocs.responses": "Responses",
+  "apiDocs.other": "other",
+  "apiDocs.loadFailed": "Could not load /api/openapi.json: {error}"
 }
