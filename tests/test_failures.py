@@ -228,6 +228,28 @@ def test_typed_errors_keep_their_base_types():
         ),
         ("error: RPC failed; curl 56 GnuTLS recv error\nfatal: early EOF", K.TRANSIENT),
         ("fatal: unable to access '…': The requested URL returned error: 502", K.TRANSIENT),
+        # Real (issue #1199): dropped TLS handshake, GnuTLS and OpenSSL wordings
+        (
+            "git fetch (token) failed: fatal: unable to access 'https://github.com/o/r/': "
+            "GnuTLS, handshake failed: Internal error",
+            K.TRANSIENT,
+        ),
+        ("fatal: unable to access '…': gnutls_handshake() failed: Error in the pull function.", K.TRANSIENT),
+        (
+            "fatal: unable to access '…': OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to github.com:443",
+            K.TRANSIENT,
+        ),
+        ("fatal: unable to access '…': OpenSSL SSL_connect: SSL_ERROR_ZERO_RETURN", K.TRANSIENT),
+        (
+            "fatal: unable to access '…': error:0A000126:SSL routines::unexpected eof while reading",
+            K.TRANSIENT,
+        ),
+        (
+            "fatal: unable to access '…': TLS connect error: error:0A000126:SSL routines::unexpected eof while reading",
+            K.TRANSIENT,
+        ),
+        ("fatal: unable to access '…': SSL connection timeout", K.TRANSIENT),
+        ("error:0A000410:SSL routines::sslv3 alert handshake failure", K.TRANSIENT),
         # Real: expired/wrong token
         (
             "remote: Invalid username or token. Password authentication is not supported for Git operations.\n"
@@ -242,6 +264,36 @@ def test_typed_errors_keep_their_base_types():
         ("remote: 401 Unauthorized", K.ENVIRONMENT),
         # TLS/proxy configuration: permanent, needs a human
         ("fatal: unable to access '…': SSL certificate problem: self-signed certificate", K.ENVIRONMENT),
+        ("fatal: unable to access '…': SSL certificate problem: certificate has expired", K.ENVIRONMENT),
+        ("fatal: unable to access '…': SSL certificate problem: unable to get local issuer certificate", K.ENVIRONMENT),
+        (
+            "fatal: unable to access '…': SSL: no alternative certificate subject name matches target host name",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': gnutls_handshake() failed: Error in the certificate verification.",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': The certificate is not trusted. The certificate issuer is unknown.",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': SSL: certificate subject name 'x' does not match target hostname 'y'",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': certificate subject name 'x' (does not match target hostname 'y')",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': OpenSSL SSL_read: error:0A000418:SSL routines::tlsv1 alert unknown ca",
+            K.ENVIRONMENT,
+        ),
+        (
+            "fatal: unable to access '…': OpenSSL SSL_read: error:0A000416:SSL routines::tlsv13 alert certificate required",
+            K.ENVIRONMENT,
+        ),
         ("fatal: unable to access '…': Could not resolve proxy: proxy.local", K.ENVIRONMENT),
         # "unable to access" alone (prefix of every https error) decides nothing
         ("fatal: unable to access '…': something unexpected", K.UNKNOWN),

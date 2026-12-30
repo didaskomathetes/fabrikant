@@ -787,6 +787,7 @@ MESSAGES: dict[str, str] = {
     "specs.agent_tool_list_empty": "{where}: agent {key} must not be empty (omit the key for the backend default)",
     "specs.agent_tool_list_must_be": "{where}: agent {key} must be a string or a list of strings (is {v2!r})",
     "specs.github_identity_must_be_one": "{where}: github_identity must be one of {v2} (is {gid!r})",
+    "specs.checkout_only_path_warning": "{where}: {path} only exists in a source checkout, not in the container image — use {replacement} instead (see docs/steps.md)",
     "specs.step_protected_deprecated": "{where}: `protected` is deprecated and has no effect: protected branches are a project setting ({key}, plus the default branch and main/master)",
     "specs.github_identity_requires_opt_in": "{where}: github_identity on an agent or sandboxed shell step requires allow_agent_token: true (the token is readable by the step); split the GitHub calls into a separate non-sandboxed shell step, or opt in explicitly",
     "specs.allow_agent_token_must_be_bool": "{where}: allow_agent_token must be a boolean (true/false)",  # nosec B105 # i18n message text, not a credential

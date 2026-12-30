@@ -9,6 +9,11 @@ All notable changes to fabrikant are documented here. The format follows
 ### Added
 
 - The run overview and the log tab's step bar show the run's full planned step chain from its stored spec snapshot: pending future steps, repeated steps collapsed into one step with their current round, a pulsing running step, and pass/fail/skipped states (#259).
+- Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
+  `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show
+  runs/passed runs, pass rate over decided runs excluding `environment`/`transient` failures, failures by step and
+  `failure_kind`, review and fix rounds with reviewer attribution, cost/tokens per run and per passed run, and
+  median/p95 builder-step and run durations, attributed to the builder step's recorded usage.
 - Trusted kill-switch signal sources share a dedicated sample pipeline (`emit_kill_switch_sample`,
   `KILL_SWITCH_PIPELINE`, `register_kill_switch_source`) consumed by the orchestrator switch, kept
   separate from the alert tail and event counters so sample traffic cannot feed the error rate it
@@ -72,6 +77,7 @@ All notable changes to fabrikant are documented here. The format follows
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
 - The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
+- `fabrikant validate` and spec loading warn when a spec uses a checkout-only path under `{fabrikant_home}`: `{fabrikant_home}/scripts/…` points at `{fabrikant_scripts}` and `{fabrikant_home}/.venv/…` at `{fabrikant_python}`, both of which also exist in the container image; existing checkout deployments keep working (warning only, no error) (#572).
 
 ### Changed
 
@@ -95,6 +101,8 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
+  uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
 - Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
   longer ends in a rejected non-fast-forward push: the branch merges the remote work branch without rewriting its
   commits, keeps the checkpoint's unpushed work and, when the checkpoint had uncommitted changes, turns its snapshot
@@ -223,6 +231,9 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Git network commands whose TLS handshake fails or is aborted (GnuTLS and OpenSSL wordings) are classified
+  `transient` and retried instead of failing the run at once; certificate problems keep the `environment` class
+  (#1199).
 - Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
   `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
   `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably

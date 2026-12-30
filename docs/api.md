@@ -26,6 +26,7 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/projects/<name>/spec.yaml` | GET | — | viewer | The spec file as it is on disk (YAML) |
 | `/api/projects/<name>/flow` | GET | — | viewer | Flow map (ADR 0092): how issues and PRs travel between the project's loops — nodes (loops, entries, exits), hand-off edges with certainty, and active memories by loop and by issue |
 | `/api/templates/<name>/params?project=` | GET | — | viewer | Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence |
+| `/api/projects/<name>/model-stats?loop=&since=` | GET | — | viewer | Run outcome statistics per loop and builder model: pass rate excluding environment/transient failures, failures by step and kind, review/fix rounds, cost/tokens and duration percentiles |
 | `/api/projects/<name>/branches` | GET | — | viewer | Available branches + current branch (ADR 0004) |
 | `/api/projects/<name>/branch` | POST | `{"branch"}` | admin | Switch the target branch (override, ADR 0004) |
 | `/api/projects/<name>/state` | POST | `{"state","loop"?,"until"?}` | operator | Set `active`/`paused`/`disabled` for a project (or loop) (ADR 0019) |
