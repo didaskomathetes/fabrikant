@@ -223,6 +223,7 @@ class Exchange:
     ref: str  # Host ref to `base` (bundle ref, in the container the base ref)
     session_id: str = ""  # to stop the execution (runtime `stop`) before reading in the result
     anchors: tuple[str, ...] = ()  # further commits the result may descend from (#581, `_result_history_is_sound`)
+    rebuilt: tuple[tuple[str, str], ...] = ()  # (rebuilt tip in the bundle, host commit it stands for) per extra ref
 
     @property
     def in_bundle(self) -> Path:
@@ -466,7 +467,7 @@ def _rebuild_chain(workdir: str, commits: str, boundary: str) -> str:
     return tip
 
 
-def _graft(workdir: str, state: str, extra_refs: tuple[str, ...]) -> tuple[str, list[tuple[str, str]]]:
+def _graft(workdir: str, state: str, extra_refs: tuple[str, ...]) -> tuple[str, list[tuple[str, str, str]]]:
     """The base commit and the rebuilt extra refs of a shallow exchange (#148).
 
     With extra refs (the diff base of the step's scripts) the state stays connected to the real
@@ -476,29 +477,33 @@ def _graft(workdir: str, state: str, extra_refs: tuple[str, ...]) -> tuple[str, 
     stays on the host. A ref that shares no history with the state cannot be grafted; it is not
     rebuilt (it travels as it is).
 
-    Returns: (base commit, [(ref name, rebuilt tip), ...] for the rebuilt refs)."""
+    Returns: (base commit, [(ref name, rebuilt tip, host commit), ...] for the rebuilt refs)."""
     if not extra_refs:
         return _s()._shallow_base(workdir, state), []
-    merge_bases: dict[str, str] = {}
+    merge_bases: dict[str, tuple[str, str]] = {}  # ref -> (host commit, merge-base with the state)
     for ref in extra_refs:
-        p = _s()._run_git(workdir, "merge-base", ref, state)
+        # Pinned once: another run may fetch in the same repository and move the ref meanwhile.
+        tip = _s()._git(workdir, "rev-parse", "--verify", f"{ref}^{{commit}}").stdout.decode().strip()
+        p = _s()._run_git(workdir, "merge-base", tip, state)
         if p.returncode == 0 and (sha := p.stdout.decode().split()):
-            merge_bases[ref] = sha[0]
+            merge_bases[ref] = (tip, sha[0])
     if not merge_bases:
         return _s()._shallow_base(workdir, state), []
-    boundary_mb = next(iter(merge_bases.values()))
+    boundary_mb = next(iter(merge_bases.values()))[1]
     boundary = _s()._boundary_commit(workdir, boundary_mb)
 
     def chain(exclude: str, tip: str) -> str:
         return _s()._git(workdir, "rev-list", "--reverse", "--topo-order", f"{exclude}..{tip}").stdout.decode()
 
     base = _s()._rebuild_chain(workdir, chain(boundary_mb, state), boundary)
-    grafted = [(ref, _s()._rebuild_chain(workdir, chain(mb, ref), boundary)) for ref, mb in merge_bases.items()]
+    grafted = [
+        (ref, _s()._rebuild_chain(workdir, chain(mb, tip), boundary), tip) for ref, (tip, mb) in merge_bases.items()
+    ]
     return base, grafted
 
 
 def _bundle_exchange(
-    workdir: str, tmpdir: Path, ref: str, extra_refs: tuple[str, ...], grafted: list[tuple[str, str]]
+    workdir: str, tmpdir: Path, ref: str, extra_refs: tuple[str, ...], grafted: list[tuple[str, str, str]]
 ) -> None:
     """The exchange's input bundle: the base ref plus the extra refs under their own names.
 
@@ -510,12 +515,12 @@ def _bundle_exchange(
     if not grafted:
         _s()._git(workdir, "bundle", "create", "-q", path, ref, *extra_refs)
         return
-    grafted_refs = dict(grafted)
+    grafted_refs = [name for name, _, _ in grafted]
     as_is = [name for name in extra_refs if name not in grafted_refs]
     stage = tmpdir / "stage"
     stage.mkdir()
     _s()._git(str(stage), "init", "-q")
-    specs = [f"+{ref}:{ref}", *(f"+{tip}:{name}" for name, tip in grafted), *(f"+{name}:{name}" for name in as_is)]
+    specs = [f"+{ref}:{ref}", *(f"+{tip}:{name}" for name, tip, _ in grafted), *(f"+{name}:{name}" for name in as_is)]
     _s()._git(str(stage), "fetch", "-q", workdir, *specs)
     _s()._git(str(stage), "bundle", "create", "-q", path, ref, *grafted_refs, *as_is)
 
@@ -551,7 +556,8 @@ def prepare_exchange(
         _s().discard_exchange(_s().Exchange(tmpdir, "", ref), workdir)
         raise
     anchors = _s()._resolve_anchors(workdir, result_refs)
-    return _s().Exchange(tmpdir=tmpdir, base=base, ref=ref, session_id=session_id, anchors=anchors)
+    rebuilt = tuple((tip, commit) for _, tip, commit in grafted)
+    return _s().Exchange(tmpdir=tmpdir, base=base, ref=ref, session_id=session_id, anchors=anchors, rebuilt=rebuilt)
 
 
 def _reject_unsafe_paths(paths: list[str]) -> None:
@@ -626,7 +632,9 @@ def _result_merge_parents(ex: Exchange, workdir: str) -> tuple[str, ...]:
     collecting every published non-first parent of the merges along it. The walk stops at an ancestor of the
     base/anchors, when the chain leaves their ancestry (a checked-out branch outside it), or at a published
     commit (already on the remote). The synthetic base, unpublished parents, parents already contained in the
-    host ``HEAD`` (including ``HEAD`` itself) and duplicates are dropped."""
+    host ``HEAD`` (including ``HEAD`` itself) and duplicates are dropped. The rebuilt tip of an extra ref (the
+    container's ``origin/main``) counts as the host commit it stands for."""
+    rebuilt = dict(ex.rebuilt)
     accepted = (ex.base, *ex.anchors)
     head_proc = _s()._run_git(workdir, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     head = head_proc.stdout.decode().strip() if head_proc.returncode == 0 else ""
@@ -641,7 +649,11 @@ def _result_merge_parents(ex: Exchange, workdir: str) -> tuple[str, ...]:
         fields = _s()._git(workdir, "rev-list", "--parents", "-n", "1", current).stdout.decode().split()
         parents = fields[1:]
         for parent in parents[1:]:
-            if parent == ex.base or parent in seen or not _s()._is_published(workdir, parent):
+            if parent == ex.base:
+                continue
+            if parent in rebuilt:
+                parent = rebuilt[parent]
+            if parent in seen or not _s()._is_published(workdir, parent):
                 continue
             if head and _s()._is_ancestor(workdir, parent, head):
                 continue

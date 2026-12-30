@@ -341,7 +341,7 @@ Can be enabled individually; see the ADRs.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle —
-  shallow (#148): the worktree state instead of the repository history; a step that diffs against a ref gets
+  shallow (#148): the worktree state and the remote default branch (`origin/HEAD`, else `origin/main|master`) as
   a grafted history above one parentless boundary commit (the merge-base tree), so merge-base and three-dot
   diffs keep working in the container — deleted files and old secrets stay on the host — the result
   comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes

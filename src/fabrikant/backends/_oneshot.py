@@ -535,12 +535,19 @@ class OneShotCliBackend:
         # hardened container or pod; the worktree state goes in via git bundle and the result comes back
         # in poll() (no mount of the worktree).
         runtime = runtime_for(sandbox.sandbox_enabled())
+        extra_refs: tuple[str, ...] = ()
+        if runtime.isolated:
+            # Like sandboxed shell steps: the repo's own diff-based checks (`git merge-base origin/main HEAD`)
+            # and agent hooks need the default branch in the clone.
+            sandbox.reject_escaping_symlinks(directory)  # before git follows the path to a worktree
+            extra_refs = sandbox.default_branch_refs(directory)
         request = ExecutionRequest(
             session_id=session_id,
             cmd=tuple(self._build_cmd()),
             workdir=directory,
             env=env,
             egress=self.egress,
+            extra_refs=extra_refs,
             result_refs=self.result_refs,
         )
         execution = runtime.start(request)

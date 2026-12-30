@@ -358,3 +358,14 @@ so the push policy's existing own-base model treats published merged commits as 
 their changes out of the run's patch. Unpublished merge parents are not published commits: their
 changes stay part of the run's own net change and protected-path checks apply as before. Ordinary
 agent commits are still squashed; the content checks and host-computed diff are unchanged.
+
+## Amendment 2026-12-30: agent sessions get the default branch
+
+**Problem.** Only sandboxed shell steps got the remote default branch in the bundle. In an agent session, the
+repository's own diff-based checks and agent hooks (`git merge-base origin/main HEAD`) failed with exit 128, so the
+agent spent its time on an error it had not caused.
+
+**Decision.** Agent sessions get the same ref as shell steps, grafted above the merge-base (#148). The commits between
+the merge-base and the two tips therefore travel into the container; the history below still stays on the host. The
+exchange remembers which host commit the rebuilt tip stands for: when the agent merges it, `MERGE_HEAD` gets the
+published commit, so the rule from #832 holds. The result checks are unchanged.
