@@ -28,6 +28,7 @@ from ..specs import (
     spec_path,
 )
 from .handler_base import HandlerBase
+from .overview import project_overview
 
 _UNKNOWN_PROJECT = "api.unknown_project"
 
@@ -66,8 +67,6 @@ class ProjectEndpointsMixin(HandlerBase):
         if not spec or spec.get("_error"):
             self._json({"error": t(_UNKNOWN_PROJECT)}, 404)
             return
-        from .overview import project_overview
-
         self._json(project_overview(spec, name=name))
 
     def _get_spec_file(self, name: str) -> None:

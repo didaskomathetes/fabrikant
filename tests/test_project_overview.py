@@ -199,6 +199,7 @@ def test_overview_identity_execution_and_roles(tmp_path, connections):
     roles = {r["role"]: r for r in ov["roles"]}
     assert roles["builder"]["backend"] == "opencode"
     assert roles["builder"]["model"] == "m1"
+    assert roles["builder"]["connection_ok"] is False  # "cc" runs claude_code, not opencode
     assert roles["reviewer"]["backend"] == "copilot"
     assert "dev/a" in roles
     # Secret variables are never included in path vars.
@@ -254,6 +255,8 @@ def test_overview_missing_spec_file_has_empty_hash(tmp_path, monkeypatch):
         ("https://u:12?s3cret@git.example/o/r", "", ""),
         ("ssh://git@git.example/o/r", "ssh://git.example/o/r", "https://git.example/o/r"),
         ("git@git.example:o/r.git", "git@git.example:o/r.git", "https://git.example/o/r"),
+        ("u:s3cret@git.example/o/r", "", ""),
+        ("https:/u:s3cret@git.example/o/r", "", ""),
         ("javascript://x/%0aalert(1)", "javascript://x/%0aalert(1)", ""),
         ("javascript:alert(1)//x", "javascript:alert(1)//x", ""),
         ("owner/repo", "owner/repo", "https://github.com/owner/repo"),
@@ -288,6 +291,26 @@ def test_overview_path_vars_that_cannot_be_expanded_or_checked(tmp_path, monkeyp
     assert rows == [
         {"name": "a_dir", "value": "~no-such-user-x/y", "exists": False},
         {"name": "c_dir", "value": "/stale", "exists": False},
+    ]
+
+
+def test_overview_path_vars_leave_out_secrets_and_commands():
+    vars_ = {
+        "db_credential": "/s3cret",
+        "cmd": "/usr/bin/foo --token s3cret",
+        "keyboard_dir": "/no-such-dir",
+        "docs_dir": "/no such dir",
+    }
+    assert [row["name"] for row in overview._path_vars(vars_, "")] == ["docs_dir", "keyboard_dir"]
+
+
+def test_overview_lists_a_step_whose_connection_the_role_does_not_name(tmp_path, connections):
+    connections(Connection("main", ConnectionKind.AGENT, driver="opencode", model="dm", is_default=True))
+    steps = [{"type": "agent", "name": "a", "backend": "opencode", "model": "m1"}]
+    spec = _spec(tmp_path, vars={"builder_backend": "opencode", "builder_model": "m1"}, loops={"dev": {"steps": steps}})
+    assert project_overview(spec, name="demo")["roles"] == [
+        _role("builder", "opencode", "m1"),
+        _role("dev/a", "opencode", "m1", "main"),
     ]
 
 

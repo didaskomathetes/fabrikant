@@ -19,6 +19,7 @@ from .. import config, sandbox, spec_sources
 from ..connections import AGENT_STEP_TYPES, ConnectionKind, InvalidConnection, resolve_connection, resolve_step
 from ..hosting import HostingConfigError, get_provider
 from ..hosting.base import repo_host
+from ..secrets import is_secret_key
 from ..specs import snapshot, spec_hash
 from ..specs.expand import placeholders, resolve_vars
 
@@ -26,7 +27,6 @@ _ROLE_SUFFIXES = ("_backend", "_model", "_connection")
 _PATH_PREFIXES = ("/", "~/", "./", "../", "$HOME", "${HOME}")
 _PATH_NAME_SUFFIXES = ("_dir", "_path", "_file", "_root")
 _NON_PATH_NAME_SUFFIXES = ("_model", "_backend")
-_SECRET_NAME_WORDS = ("secret", "token", "password", "passwd", "key")
 _HOME_VAR_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")
 
 
@@ -41,9 +41,8 @@ class Role:
     connection_ok: bool = True  # False: the run would refuse the connection (unknown, or of another backend)
 
     def covers(self, other: Role) -> bool:
-        """Whether ``other`` runs on the same backend, model and connection (one this role leaves open fits any)."""
-        same = (self.backend, self.model) == (other.backend, other.model)
-        return same and other.connection_ok and self.connection in ("", other.connection)
+        """Whether ``other`` runs on the same backend, model and connection, so it needs no row of its own."""
+        return other.connection_ok and replace(other, role=self.role) == self
 
 
 def _steps(spec: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
@@ -67,10 +66,10 @@ def _repo_ref(spec: dict[str, Any], vars_: dict[str, Any]) -> str:
 
 
 def _shown_repo(ref: str) -> str:
-    """``ref`` as the page may show it: a URL without user info, query and fragment, "" when a password makes its
-    host unreadable."""
+    """``ref`` as the page may show it: a URL without user info, query and fragment, "" when it may hold a password
+    that cannot be told apart from the rest."""
     if "://" not in ref:
-        return ref
+        return ref if "@" not in ref or ref.startswith("git@") else ""
     try:
         host, parts = repo_host(ref), urlsplit(ref)
     except ValueError:  # includes HostingConfigError
@@ -135,7 +134,8 @@ def _var_role(name: str, vars_: dict[str, Any], steps: list[Role]) -> Role:
         backend, model = backend or conn.driver, model or conn.model
     if not backend and model:
         backend = next((s.backend for s in steps if s.model == model and s.backend), "")
-    return Role(name, backend, model, connection, connection_ok=conn is not None or not connection)
+    usable = conn is not None and backend == conn.driver
+    return Role(name, backend, model, connection, connection_ok=usable or not connection)
 
 
 def _roles(spec: dict[str, Any], vars_: dict[str, Any]) -> list[Role]:
@@ -150,12 +150,12 @@ def _looks_like_path(value: str, name: str = "") -> bool:
     """Whether a variable value looks like a filesystem path (not a URL, model or repo slug)."""
     if "://" in value:
         return False
+    lowered = name.lower()
+    if any(char.isspace() for char in value):  # a command line, unless the name says path
+        return value.startswith(_PATH_PREFIXES) and lowered.endswith(_PATH_NAME_SUFFIXES)
     if value.startswith(_PATH_PREFIXES):
         return True
-    lowered = name.lower()
-    if lowered.endswith(_NON_PATH_NAME_SUFFIXES) or " " in value:
-        return False
-    return lowered.endswith(_PATH_NAME_SUFFIXES)
+    return lowered.endswith(_PATH_NAME_SUFFIXES) and not lowered.endswith(_NON_PATH_NAME_SUFFIXES)
 
 
 def _path_var(name: str, raw: str, base: Path | None) -> dict[str, object] | None:
@@ -186,7 +186,7 @@ def _path_vars(vars_: dict[str, Any], root: str) -> list[dict[str, object]]:
     rows = (
         _path_var(name, value.strip(), base)
         for name, value in sorted(named, key=lambda item: item[0])
-        if isinstance(value, str) and not any(word in name.lower() for word in _SECRET_NAME_WORDS)
+        if isinstance(value, str) and not is_secret_key(name)
     )
     return [row for row in rows if row is not None]
 
@@ -227,6 +227,7 @@ def project_overview(spec: dict[str, Any], *, name: str) -> dict[str, Any]:
     raw_repo = spec.get("repo")
     repo_spec: dict[str, Any] = raw_repo if isinstance(raw_repo, dict) else {}
     ref = _repo_ref(spec, vars_)
+    shown_repo = _shown_repo(ref)
     root = str(spec.get("root") or "")
     raw_env = spec.get("env")
     env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
@@ -234,8 +235,8 @@ def project_overview(spec: dict[str, Any], *, name: str) -> dict[str, Any]:
         "project": name,
         "identity": {
             "spec": _spec_source(Path(str(spec.get("_path") or "")), spec),
-            "repo": _shown_repo(ref),
-            "repo_url": _repo_url(ref, spec),
+            "repo": shown_repo,
+            "repo_url": _repo_url(ref, spec) if shown_repo else "",
             "branch": str(repo_spec.get("branch") or "-"),
             "root": root,
             "folder": str(repo_spec.get("subpath") or ""),

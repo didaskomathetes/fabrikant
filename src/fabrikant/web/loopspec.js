@@ -351,16 +351,14 @@ function overviewOr(project, html) {
   return esc(t("overview.loading"));
 }
 
+// Updates the overview in place. It must not render the views around it: those call ensureProjectOverview, so a
+// failed request would start the next one at once.
 function refreshOverviewDisplays(project) {
   document.querySelectorAll("[data-project-summary]").forEach((el) => {
     if (el.dataset.projectSummary === project) el.innerHTML = overviewOr(project, projectSummaryHtml);
   });
   const box = $("#project-overview");
   if (box && box.dataset.project === project) box.innerHTML = overviewOr(project, projectOverviewHtml);
-  if (runPanelRec && runPanelRec.project === project && runTab === "overview") {
-    $("#runlog").innerHTML = formatRun(runPanelRec);
-  }
-  if (inbox.route && inbox.route.id && inbox.detail && inbox.detail.project === project) renderInboxDetail();
 }
 
 function projectSummaryHtml(ov) {
@@ -389,9 +387,9 @@ function projectOverviewHtml(ov) {
   const spec = id.spec || {};
   const ex = ov.execution || {};
   const sb = ex.sandbox || {};
-  const resources = [sb.cpus ? `${sb.cpus} cpu` : "", sb.memory ? `${sb.memory} mem` : "",
-    sb.cpu_request ? `req ${sb.cpu_request} cpu` : "", sb.memory_request ? `req ${sb.memory_request} mem` : ""]
-    .filter(Boolean).join(" · ");
+  const resources = [["cpus", sb.cpus], ["memory", sb.memory], ["cpuRequest", sb.cpu_request],
+    ["memoryRequest", sb.memory_request]]
+    .filter(([, n]) => n).map(([key, n]) => t(`overview.resource.${key}`, { n })).join(" · ");
   const identity = [
     apprRow(t("overview.specSource"), `${esc(spec.kind || "file")} · <span class="mono">${esc(spec.path || "—")}</span>`),
     apprRow(t("overview.specHash"), `<span class="mono" title="${esc(spec.hash || "")}">${esc(String(spec.hash || "").slice(0, 12) || "—")}</span>`),
