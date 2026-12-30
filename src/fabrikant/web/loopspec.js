@@ -231,9 +231,109 @@ function formatRunCost(cost) {
 
 const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶" };
 
+// ---- Project overview (issue #642): identity, execution, roles and path vars ----
+const overviewCache = {};
+const overviewPending = {};
+
+function ensureProjectOverview(project) {
+  if (!project || overviewCache[project] || overviewPending[project]) return;
+  overviewPending[project] = api(`/api/projects/${encodeURIComponent(project)}`)
+    .then((ov) => {
+      overviewCache[project] = ov;
+      delete overviewPending[project];
+      refreshOverviewDisplays(project);
+    })
+    .catch(() => { delete overviewPending[project]; });
+}
+
+function refreshOverviewDisplays(project) {
+  const ov = overviewCache[project];
+  if (!ov) return;
+  document.querySelectorAll("[data-project-summary]").forEach((el) => {
+    if (el.dataset.projectSummary === project) el.innerHTML = projectSummaryHtml(ov);
+  });
+  const box = $("#project-overview");
+  if (box && box.dataset.project === project) box.innerHTML = projectOverviewHtml(ov);
+  if (runPanelRec && runPanelRec.project === project && runTab === "overview") {
+    $("#runlog").innerHTML = formatRun(runPanelRec);
+  }
+  if (inbox.route && inbox.route.id && inbox.detail && inbox.detail.project === project) renderInboxDetail();
+}
+
+function projectSummaryHtml(ov) {
+  const id = ov.identity || {};
+  const spec = id.spec || {};
+  const repo = id.repo
+    ? (id.repo_url ? `<a href="${esc(id.repo_url)}" target="_blank" rel="noopener">${esc(id.repo)}</a>` : esc(id.repo))
+    : "—";
+  const folder = id.folder ? `${id.folder}/` : "./";
+  const specName = String(spec.path || "").split("/").pop();
+  const specLink = `<span title="${esc(spec.path || "")}">${esc(specName)}</span>`;
+  return `<a href="#/" data-act="open-project" data-name="${esc(ov.project)}">${esc(ov.project)}</a>
+    · ${repo}@${esc(id.branch || "-")} · <span title="${esc(t("overview.folderTitle"))}">${esc(folder)}</span> · ${specLink}`;
+}
+
+function locationSummaryHtml(project) {
+  const ov = overviewCache[project];
+  return `<div class="projectsummary" data-project-summary="${esc(project)}">${ov ? projectSummaryHtml(ov) : esc(t("overview.loading"))}</div>`;
+}
+
+function overviewKv(label, value) {
+  return apprRow(t(label), value);
+}
+
+function overviewLink(url, text) {
+  return url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>` : esc(text || "—");
+}
+
+function projectOverviewHtml(ov) {
+  const id = ov.identity || {};
+  const spec = id.spec || {};
+  const ex = ov.execution || {};
+  const sb = ex.sandbox || {};
+  const resources = [sb.cpus ? `${sb.cpus} cpu` : "", sb.memory ? `${sb.memory} mem` : "",
+    sb.cpu_request ? `req ${sb.cpu_request} cpu` : "", sb.memory_request ? `req ${sb.memory_request} mem` : ""]
+    .filter(Boolean).join(" · ");
+  const identity = [
+    overviewKv("overview.specSource", `${esc(spec.kind || "file")} · <span class="mono">${esc(spec.path || "—")}</span>`),
+    overviewKv("overview.specHash", `<span class="mono" title="${esc(spec.hash || "")}">${esc(String(spec.hash || "").slice(0, 12) || "—")}</span>`),
+    overviewKv("overview.repo", overviewLink(id.repo_url, id.repo)),
+    overviewKv("overview.branch", esc(id.branch || "-")),
+    overviewKv("overview.root", `<span class="mono">${esc(id.root || "—")}</span>`),
+    overviewKv("overview.folder", `<span class="mono">${esc(id.folder ? `${id.folder}/` : "./")}</span>`),
+  ].join("");
+  const execution = [
+    overviewKv("overview.sandboxImage", `<span class="mono">${esc(sb.image || "—")}</span>`),
+    overviewKv("overview.sandboxResources", esc(resources || "—")),
+    overviewKv("overview.worktrees", `<span class="mono">${esc(ex.worktrees_dir || "—")}</span>`),
+    overviewKv("overview.egress", esc(ex.egress || "—")),
+    overviewKv("overview.maxParallel", esc(ex.max_parallel == null ? "—" : ex.max_parallel)),
+  ].join("");
+  const roles = (ov.roles || []).length
+    ? (ov.roles || []).map((r) => overviewKv(`overview.role.${r.role}`, `${esc(r.role)}: ${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}`)).join("")
+    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
+  const pathVars = (ov.path_vars || []).length
+    ? (ov.path_vars || []).map((p) => `<div class="appr-row"><span class="appr-k">${esc(p.name)}</span>
+        <span class="appr-v"><span class="mono">${esc(p.value)}</span> ${p.exists
+          ? `<span class="badge pass">${esc(t("overview.exists"))}</span>`
+          : `<span class="badge warn">${esc(t("overview.missing"))}</span>`}</span></div>`).join("")
+    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
+  const envNames = (ov.env_names || []).length
+    ? `<div class="appr-row"><span class="appr-k">${esc(t("overview.envNames"))}</span><span class="appr-v">${esc((ov.env_names || []).join(", "))}</span></div>`
+    : "";
+  return `<details open class="overviewcard"><summary>${esc(t("overview.title"))}</summary>
+    <div class="overviewgrid">
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.identity"))}</div>${identity}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.execution"))}</div>${execution}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.roles"))}</div>${roles}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.pathVars"))}</div>${pathVars}${envNames}</div>
+    </div></details>`;
+}
+
 function formatRun(rec) {
   if (!rec) return t("run.noRecord");
   let out = `<div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)}${kindBadge(rec)}${verdictBadge(rec)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}</div>`;
+  out += locationSummaryHtml(rec.project || "");
   // Retry chain (ADR 0036, decision 6): "attempt n/max, next at …".
   if (rec.retry) {
     const st = rec.retry.state;
@@ -292,6 +392,7 @@ function timeoutReasonBadge(s) {
 function setRunRecord(rec) {
   const isNew = !runPanelRec || runPanelRec.id !== rec.id;
   runPanelRec = rec;
+  ensureProjectOverview(rec.project || "");
   setRunStatus(rec.status);
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
