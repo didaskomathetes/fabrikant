@@ -540,6 +540,20 @@ def rebase_onto(worktree: Path, tip: str, *, upstream: str, onto: str) -> str | 
     return _rev(worktree, "HEAD")
 
 
+def snapshot_parent(worktree: Path, commit: str = "HEAD") -> str | None:
+    """The parent ``commit``'s snapshot commit was built on, or ``None`` if ``commit`` is not a snapshot.
+
+    A snapshot is fabrikant's message and identity with one parent (:data:`SNAPSHOT_MESSAGE`); a rebase may have
+    dropped it, leaving a real commit."""
+    try:
+        subject, email, parents = git(worktree, "log", "-1", "--format=%s%n%ae%n%p", commit).split("\n")[:3]
+    except (*GIT_ERRORS, ValueError):
+        return None
+    if subject != SNAPSHOT_MESSAGE or email != LOCAL_IDENTITY["GIT_AUTHOR_EMAIL"] or len(parents.split()) != 1:
+        return None
+    return parents.split()[0]
+
+
 def unsnapshot(worktree: Path) -> bool:
     """Turn a snapshot commit at HEAD back into uncommitted changes (``reset --mixed HEAD^``); whether it did.
 
@@ -547,12 +561,12 @@ def unsnapshot(worktree: Path) -> bool:
     identity) never reaches a push: the next commit step commits the changes as usual. Only a HEAD that is a snapshot
     — fabrikant's message and identity, one parent — is reset; a rebase may have dropped the snapshot (its change
     already in the base), then HEAD is a real commit and stays."""
+    parent = snapshot_parent(worktree)
+    if parent is None:
+        return False
     try:
-        subject, email, parents = git(worktree, "log", "-1", "--format=%s%n%ae%n%p", "HEAD").split("\n")[:3]
-        if subject != SNAPSHOT_MESSAGE or email != LOCAL_IDENTITY["GIT_AUTHOR_EMAIL"] or len(parents.split()) != 1:
-            return False
-        git(worktree, "reset", "-q", "--mixed", "HEAD^")
-    except (*GIT_ERRORS, ValueError):
+        git(worktree, "reset", "-q", "--mixed", parent)
+    except GIT_ERRORS:
         return False
     return True
 

@@ -93,6 +93,13 @@ All notable changes to fabrikant are documented here. The format follows
   rejected; once a database log exists it is authoritative and the file is no longer consulted. This supersedes
   the 0.4.0 warning that existing file logs are not migrated or shown (#533).
 
+### Fixed
+
+- Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
+  longer ends in a rejected non-fast-forward push: the branch merges the remote work branch without rewriting its
+  commits, keeps the checkpoint's unpushed work and, when the checkpoint had uncommitted changes, turns its snapshot
+  back into uncommitted changes (#1198).
+
 ### Breaking changes
 
 - Changing a connection's driver while keeping its stored secret is now refused (HTTP 400), also for LLM
