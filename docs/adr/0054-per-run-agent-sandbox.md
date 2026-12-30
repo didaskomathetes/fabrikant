@@ -24,6 +24,8 @@ Clarified 2026-12-24: after an agent timeout the sandbox still hands over its re
 the host reads it, as after a normal end (ADR 0082, #1077).
 Addition 2026-12-28 to the same amendment: `sandbox.cpu_request` and `sandbox.memory_request` set the Kubernetes requests
 of the project's sandbox pods; the limits are unchanged.
+Amendment 2026-12-30: agent sessions get the remote default branch, as shell steps do; a ref without a visible merge-base
+travels as one parentless commit; see the amendment below.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -178,7 +180,8 @@ host.
 What the container gets, beyond the agent case:
 
 - **The remote default branch** (`origin/HEAD`, else `origin/main|master`) in the bundle, under the same
-  ref name, so diff-based scripts (`--base origin/main`) work in the clone.
+  ref name, so diff-based scripts (`--base origin/main`) work in the clone. Since 2026-12-30 agent sessions get it
+  too (see the amendment below).
 - **fabrikant's `scripts/`** (`FABRIKANT_HOME/scripts`) mounted read-only at its host path: specs call
   helpers as `{fabrikant_home}/scripts/…`, and the path must exist in the container too. Spec helpers
   named literally in `cmd` are mounted the same way; substituted context values never add mounts, and
@@ -376,6 +379,8 @@ it, `MERGE_HEAD` gets the published commit, so the rule from #832 holds. This co
 commit of the ref (`origin/main~1`), or one that reaches the branch through a side branch, is still flattened. The
 result checks are unchanged.
 
-**Consequence.** The container's `origin/main` is not the published commit. An unforced fetch into that ref is rejected
-(`+main:refs/remotes/origin/main` works, as does the default refspec of a configured remote), and a prompt that checks
-out the real PR branch must fetch the default branch before merging it.
+**Consequence.** The container's `origin/main` is not the published commit, and the branch the session starts on is
+rebuilt too. On that branch the ref must be used as it is: a freshly fetched default branch shares no history with it, so
+`git merge-base` and `git merge` fail. A prompt that checks out the real PR branch must do the opposite and fetch the
+default branch before diffing against it or merging it. An unforced fetch into the ref is rejected
+(`+main:refs/remotes/origin/main` works, as does the default refspec of a configured remote).
