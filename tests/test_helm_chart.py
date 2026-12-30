@@ -300,6 +300,19 @@ def test_chat_mcp_listener_has_its_own_port_service_and_policy(needs_helm):
     assert chat["ports"] == [{"protocol": "TCP", "port": 8766}]
 
 
+def test_chat_mcp_listener_over_tls(needs_helm):
+    values = K8S + ",chatMcp.enabled=true,chatMcp.tls.secretName=chat-tls"
+    by = {(o["kind"], o["metadata"]["name"]): o for o in _render_all("--set", values)}
+    spec = by["Deployment", "fabrikant"]["spec"]["template"]["spec"]
+    env = {e["name"]: e.get("value") for e in spec["containers"][0]["env"]}
+    assert env["FABRIKANT_CHAT_MCP_URL"] == "https://fabrikant-chat-mcp.default.svc:8766"
+    mount = next(m for m in spec["containers"][0]["volumeMounts"] if m["name"] == "chat-mcp-tls")
+    volume = next(v for v in spec["volumes"] if v["name"] == "chat-mcp-tls")["secret"]
+    files = {f"{mount['mountPath']}/{i['path']}" for i in volume["items"]}
+    assert volume["secretName"] == "chat-tls" and mount["readOnly"]
+    assert {env[f"FABRIKANT_CHAT_MCP_{n}"] for n in ("TLS_CERT", "TLS_KEY", "CA")} == files
+
+
 def test_chat_mcp_listener_needs_authentication(needs_helm):
     result = _helm("template", "fabrikant", str(CHART), "--set", K8S + ",chatMcp.enabled=true,auth.mode=none")
     assert result.returncode != 0

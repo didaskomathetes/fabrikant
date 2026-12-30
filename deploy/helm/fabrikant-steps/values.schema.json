@@ -102,6 +102,9 @@
       "properties": {
         "enabled": {},
         "mcpUrl": {},
+        "mcpCa": {
+          "type": "string"
+        },
         "mcpNamespaceSelector": {
           "properties": {
             "kubernetes.io/metadata.name": {}

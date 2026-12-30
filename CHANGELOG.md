@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- The chat MCP listener can speak TLS (#365): `FABRIKANT_CHAT_MCP_TLS_CERT`, `FABRIKANT_CHAT_MCP_TLS_KEY` and
+  `FABRIKANT_CHAT_MCP_CA`, in the charts `chatMcp.tls.secretName` and `chat.mcpCa`. The chat token is then encrypted from
+  the chat container to the server, and the CLI and the chat pod's isolation gate verify the certificate. A renewed
+  certificate needs no restart. Off by default.
 - The run overview and the log tab's step bar show the run's full planned step chain from its stored spec snapshot: pending future steps, repeated steps collapsed into one step with their current round, a pulsing running step, and pass/fail/skipped states (#259).
 - Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
   `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show

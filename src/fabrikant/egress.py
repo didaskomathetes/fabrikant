@@ -21,6 +21,7 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -82,6 +83,8 @@ CHAT_BUILTIN_ALLOWLIST: tuple[str, ...] = (
     OPENCODE_API_HOST,
 )
 CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
+# PEM file of the CA that signed the endpoint's certificate; public, handed to the chat containers.
+CHAT_MCP_CA_VAR = "FABRIKANT_CHAT_MCP_CA"
 
 PORT_VAR = "FABRIKANT_EGRESS_PORT"
 IMAGE_VAR = "FABRIKANT_EGRESS_IMAGE"
@@ -252,6 +255,7 @@ class EgressConfig:
     max_clients: int = DEFAULT_MAX_CLIENTS
     idle_timeout: int = DEFAULT_IDLE_TIMEOUT
     https_only: bool = False
+    connect_ports: tuple[int, ...] = ()  # CONNECT tunnels besides 443 and 80 (the chat MCP endpoint over TLS)
     conf_dir: Path = field(default_factory=lambda: config.STATE_DIR / "egress")
     profile: ProxyProfile = AGENT_PROFILE
 
@@ -271,6 +275,7 @@ class EgressConfig:
             max_clients=max_clients_from_env(env),
             idle_timeout=idle_timeout_from_env(env),
             https_only=https_only_from_env(env),
+            connect_ports=chat_mcp_connect_ports(env) if profile is CHAT_PROFILE else (),
             conf_dir=config.STATE_DIR / profile.conf_subdir,
             profile=profile,
         )
@@ -335,6 +340,29 @@ def chat_mcp_host(env: Mapping[str, str] | None = None) -> str:
     """Host of `FABRIKANT_CHAT_MCP_URL` ("" when unset): the chat proxy lets its containers reach it."""
     env = os.environ if env is None else env
     return (urlsplit(env.get(CHAT_MCP_URL_VAR, "").strip()).hostname or "").lower()
+
+
+def chat_mcp_connect_ports(env: Mapping[str, str] | None = None) -> tuple[int, ...]:
+    """The port of an ``https`` `FABRIKANT_CHAT_MCP_URL`: TLS goes through the proxy as a CONNECT tunnel, which needs
+    a ``ConnectPort`` of its own (plain HTTP is forwarded without one)."""
+    env = os.environ if env is None else env
+    parts = urlsplit(env.get(CHAT_MCP_URL_VAR, "").strip())
+    return (parts.port,) if parts.scheme == "https" and parts.port and parts.port != 443 else ()
+
+
+def chat_mcp_ca(env: Mapping[str, str] | None = None) -> str:
+    """Content of the CA file `FABRIKANT_CHAT_MCP_CA` ("" when unset). ``ValueError`` when it holds no certificate."""
+    env = os.environ if env is None else env
+    if not (path := env.get(CHAT_MCP_CA_VAR, "").strip()):
+        return ""
+    try:
+        pem = Path(path).read_text()
+        ssl.create_default_context(cadata=pem)
+    except (OSError, ValueError) as e:
+        raise ValueError(t("egress.bad_chat_mcp_ca", var=CHAT_MCP_CA_VAR, path=path, error=e)) from e
+    if "PRIVATE KEY" in pem:  # the file goes into every chat container
+        raise ValueError(t("egress.bad_chat_mcp_ca", var=CHAT_MCP_CA_VAR, path=path, error="PRIVATE KEY"))
+    return pem
 
 
 def _configured_port(env: Mapping[str, str], profile: ProxyProfile) -> int:
@@ -611,6 +639,7 @@ def render_proxy_config(
         f"MaxClients {cfg.max_clients}",
         "ConnectPort 443",
         *([] if cfg.https_only else ["ConnectPort 80"]),
+        *(f"ConnectPort {port}" for port in cfg.connect_ports),
     ]
     if subnets:
         lines += ["", t("egress.clients_only_the_pinned_bridge"), *(f"Allow {subnet}" for subnet in subnets)]

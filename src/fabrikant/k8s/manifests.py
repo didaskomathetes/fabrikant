@@ -256,6 +256,8 @@ def gate_container(settings: K8sSettings, req: PodRequest | None = None) -> dict
         env.append({"name": netcheck.UNREACHABLE_ENV, "value": f"{step_host}:{step_port}"})
         if req and req.mcp_url:
             env.append({"name": netcheck.MCP_ENV, "value": req.mcp_url})
+            if req.mcp_ca:
+                env.append({"name": netcheck.MCP_CA_ENV, "value": _env_value(req.mcp_ca)})
     return {
         "name": GATE,
         "image": settings.gate_image,

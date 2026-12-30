@@ -170,6 +170,12 @@ chatMcp:
   enabled: false
   # Port of the listener (FABRIKANT_CHAT_MCP_LISTEN) and of its Service.
   port: 8766
+  # TLS on the listener: the chat token is then encrypted from the chat pod to the server, through the chat proxy.
+  tls:
+    # Secret in the release namespace with `tls.crt`, `tls.key` and `ca.crt` (the shape cert-manager writes), issued for
+    # `<fullname>-chat-mcp.<namespace>.svc`. Empty: plain HTTP. Set `chat.mcpUrl` (https://) and `chat.mcpCa` of the
+    # fabrikant-steps release to match.
+    secretName: ""
   # The step namespace's chat proxy pods, the only peers of the listener.
   chatProxyPodSelector: {fabrikant.dev/component: chat-egress-proxy}
 

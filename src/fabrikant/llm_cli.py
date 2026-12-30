@@ -81,6 +81,9 @@ MCP_TOKEN_ENV = "FABRIKANT_CHAT_MCP_TOKEN"  # nosec B105 # env-var name that car
 MCP_SERVER_NAME = "fabrikant"
 #: Where the configuration is written in the container: its HOME, a tmpfs (``sandbox.SANDBOX_ENV_OVERRIDES``).
 MCP_CONFIG_PATH = f"{sandbox.SANDBOX_ENV_OVERRIDES['HOME']}/.fabrikant-mcp.json"
+#: Environment variable that carries the endpoint's CA (public) into the container, and the file it is written to.
+MCP_CA_ENV = "FABRIKANT_CHAT_MCP_CA_PEM"
+MCP_CA_PATH = f"{sandbox.SANDBOX_ENV_OVERRIDES['HOME']}/.fabrikant-mcp-ca.pem"
 _MCP_URL_SCHEMES = ("http", "https")
 _MCP_TOOL_NAME = re.compile(r"[A-Za-z0-9_]+")
 # printf formats (shell built-in: no exec, no argv): %s = the endpoint URL, then the token.
@@ -92,13 +95,21 @@ _COPILOT_MCP_FORMAT = (
     + MCP_SERVER_NAME
     + '":{"type":"http","url":"%s","headers":{"Authorization":"Bearer %s"},"tools":["*"]}}}'
 )
+# With a CA: the CLIs (Node) trust it in addition to their own list, and to an extra CA the image already sets.
+_MCP_TRUST_CA = (
+    f'if [ -n "${MCP_CA_ENV}" ]; then '
+    f'{{ cat "${{NODE_EXTRA_CA_CERTS:-/dev/null}}"; printf "\\n%s\\n" "${MCP_CA_ENV}"; }} > {MCP_CA_PATH} && '
+    f"export NODE_EXTRA_CA_CERTS={MCP_CA_PATH} || exit 1; fi"
+)
 # Writes the configuration (umask 077), drops the token from the environment and starts the CLI ("$@").
 _MCP_WRAPPER = (
     'umask 077 && printf "$1" "$2" "$'
     + MCP_TOKEN_ENV
     + '" > "$3" && unset '
     + MCP_TOKEN_ENV
-    + ' && shift 3 && exec "$@"'
+    + " && shift 3 || exit 1; "
+    + _MCP_TRUST_CA
+    + '; exec "$@"'
 )
 
 
@@ -111,6 +122,8 @@ class McpAccess:
     #: The copilot tools of this call (the scope's, already narrowed to the user's role): copilot's allowlist
     #: offers the model exactly these.
     tools: tuple[str, ...] = ()
+    #: PEM of the CA that signed the endpoint's certificate ("": plain HTTP, or a publicly trusted certificate).
+    ca: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         parts = urlsplit(self.url)
@@ -367,6 +380,8 @@ def _with_mcp(backend: OneShotCliBackend, mcp: McpAccess | None, chat: bool) -> 
     """A chat call: the chat egress profile; with tools also the token in the session's environment."""
     if mcp is not None:
         backend.extra_env[MCP_TOKEN_ENV] = mcp.token
+        if mcp.ca:
+            backend.extra_env[MCP_CA_ENV] = mcp.ca
     if mcp is not None or chat:
         backend.egress = sandbox.EGRESS_CHAT
     return backend

@@ -86,7 +86,10 @@ chat:
   enabled: false
   # The chat MCP listener as the chat proxy reaches it (FABRIKANT_CHAT_MCP_URL of the server), e.g.
   # http://fabrikant-chat-mcp.fabrikant.svc:8766. Required when enabled.
+  # With TLS on the listener (the server chart's chatMcp.tls): https://.
   mcpUrl: ""
+  # PEM of the CA that signed the listener's certificate (`ca.crt`, public): `helm test` verifies the listener with it.
+  mcpCa: ""
   # Where the listener runs: the server pods (NetworkPolicy peer of the chat proxy's egress).
   mcpNamespaceSelector: {kubernetes.io/metadata.name: fabrikant}
   # Labels of the server pods.

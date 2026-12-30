@@ -247,6 +247,14 @@
           "minimum": 1,
           "maximum": 65535
         },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "secretName": {
+              "type": "string"
+            }
+          }
+        },
         "chatProxyPodSelector": {
           "type": "object",
           "additionalProperties": {
@@ -353,7 +361,8 @@
               "enum": [
                 "data",
                 "tmp",
-                "db-ca"
+                "db-ca",
+                "chat-mcp-tls"
               ]
             }
           }

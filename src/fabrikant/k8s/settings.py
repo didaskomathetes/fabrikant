@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 from urllib.parse import urlsplit
 
+from .. import egress
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
 from ..config import GIT_PUSH_MAX_CHARS_ENV, STEP_PROGRESS_INTERVAL_ENV
 from ..decisions.runlink import PUBLIC_URL_ENV
@@ -188,6 +189,7 @@ class K8sSettings:
     gate_image: str = ""  # image with python3 for the isolation gate (required with isolation)
     chat_proxy_url: str = ""  # the chat egress proxy; empty: no chat executions on Kubernetes
     chat_mcp_url: str = ""  # the chat MCP endpoint (checked by a chat pod's gate)
+    chat_mcp_ca: str = ""  # PEM of the CA the gate verifies an https endpoint with (public)
     memory_gateway_url: str = ""  # the memory gateway base URL as the engine reaches it
     # Run orchestrator Jobs (ADR 0075 stage 3): rendered from configuration, never secret values.
     run_job_image: str = ""
@@ -248,6 +250,10 @@ class K8sSettings:
         _check_isolation_settings(isolation, proxy_url, gate_image)
         chat_proxy_url = _url_setting(env, CHAT_PROXY_URL_VAR)
         memory_gateway_url = _memory_gateway_url(env)
+        try:
+            chat_mcp_ca = egress.chat_mcp_ca(env)
+        except ValueError as e:
+            raise SettingsError(str(e)) from e
         pull_secrets = tuple(
             item.strip() for item in env.get(RUN_JOB_IMAGE_PULL_SECRETS_VAR, "").split(",") if item.strip()
         )
@@ -267,6 +273,7 @@ class K8sSettings:
         return cls(
             chat_proxy_url=chat_proxy_url,
             chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
+            chat_mcp_ca=chat_mcp_ca,
             memory_gateway_url=memory_gateway_url,
             run_job_image=env.get(RUN_JOB_IMAGE_VAR, "").strip(),
             run_job_service_account=env.get(RUN_JOB_SERVICE_ACCOUNT_VAR, "").strip() or DEFAULT_RUN_JOB_SERVICE_ACCOUNT,
