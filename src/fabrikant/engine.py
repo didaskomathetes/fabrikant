@@ -630,9 +630,8 @@ class _StepAction(Enum):
 
 
 _STEP_CONTINUE = _GateResult.CONTINUE  # sentinel: a gate check completed, continue with the step
-# Frames kept for a run-abort traceback: enough to reach the failing setup helper
-# (for example ensure_worktree) through the setup helpers.
-_SETUP_TRACEBACK_LIMIT = 5
+# Innermost frames kept for a run-abort traceback, so the failing function is always named.
+_SETUP_TRACEBACK_LIMIT = -7
 _MSG_RUN_CANCELED = "engine.run_canceled"
 _MSG_RUN_RECORD_NOT_WRITTEN = "engine.run_record_not_written"
 _MSG_RUN_RECORD_NOT_WRITTEN_RUN = "engine.run_record_not_written_run"

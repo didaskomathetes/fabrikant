@@ -404,7 +404,7 @@ def _prepare_step_record(rn: _Run, step: dict, i: int, sname: str) -> tuple[dict
     record = rn.record
     # On resume: reuse the waiting placeholder, do not duplicate. Name/type
     # from the current spec — it may have changed during the pause (PR #302).
-    slot = i - 1 + getattr(rn, "step_offset", 0)
+    slot = i - 1 + rn.step_offset
     reused_waiting = slot < len(record["steps"]) and record["steps"][slot].get("status") == "waiting"
     if reused_waiting:
         step_record = record["steps"][slot]
@@ -613,7 +613,7 @@ def _skip_remaining(rn: _Run, loop: dict, done_i: int) -> None:
                 "status": STEP_SKIPPED,
                 "summary": _t("engine.skipped_ended_the_run", by=by),
             },
-            offset=getattr(rn, "step_offset", 0),
+            offset=rn.step_offset,
         )
         rn.log.event("step_done", step_name=name, step_type=step["type"], status=STEP_SKIPPED)
     if done_i < len(loop["steps"]):

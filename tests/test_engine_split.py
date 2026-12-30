@@ -398,6 +398,7 @@ def test_step_error_traceback_reaches_the_failing_function(monkeypatch):
         ctx={},
         record={"steps": []},
         agent_sessions=[],
+        step_offset=0,
         log=SimpleNamespace(event=lambda *a, **k: None),
         emit=lambda msg, *a: lines.append(msg),
     )
@@ -406,8 +407,14 @@ def test_step_error_traceback_reaches_the_failing_function(monkeypatch):
 
 
 def test_setup_error_traceback_reaches_the_failing_function(monkeypatch):
-    def failing_ensure_worktree(_spec, _run_id):
+    def failing_git_remote():
         raise ValueError("boom")
+
+    def failing_fetch():
+        failing_git_remote()
+
+    def failing_ensure_worktree(_spec, _run_id):
+        failing_fetch()
 
     monkeypatch.setattr(engine, "ensure_worktree", failing_ensure_worktree)
     lines: list[str] = []
@@ -425,4 +432,4 @@ def test_setup_error_traceback_reaches_the_failing_function(monkeypatch):
     start = engine.RunStart(project_name="p", loop_name="loop")
     assert engine._execute_run(rn, {"steps": []}, start, 0, rn.record, rn.log, rn.emit) is None
     assert rn.record["status"] == "error"
-    assert any("failing_ensure_worktree" in line and "Traceback" in line for line in lines)
+    assert any("failing_git_remote" in line and "Traceback" in line for line in lines)
