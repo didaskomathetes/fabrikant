@@ -294,6 +294,7 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
     own_timeout_reason = _timeout_reason(d)
     if own_timeout_reason is None and base_status is StepStatus.TIMEOUT:
         own_timeout_reason = TimeoutReason.DEADLINE  # records before #675 carry no reason
+    own_usage = _parse_usage(d.get("usage"))
     return Step(
         name=_text(d.get("name")),
         type=_text(d.get("type")),
@@ -301,7 +302,8 @@ def _parse_step(d: Mapping[str, Any], index: int) -> Step:
         duration_s=_num(d.get("duration_s")),
         summary=effective_summary(d),
         output=_text(d.get("output")),
-        usage=_total_usage(_parse_usage(d.get("usage")), extras),
+        usage=_total_usage(own_usage, extras),
+        own_usage=own_usage,
         resources=StepResources.from_dict(d.get("resources")),
         review=_parse_review(d.get("review")),
         verify=tuple(

@@ -221,13 +221,8 @@ def _new_record(spec: dict, loop: dict, start: RunStart, run_id: str) -> dict:
     return record
 
 
-def _resume_record(
-    spec: dict, loop: dict, start: RunStart, *, restored_snapshot: bool = False
-) -> tuple[dict, int, RunStatus]:
-    """Load a ``needs_approval`` record for continuation; returns ``(record, start_i, expected_status)``.
-
-    ``restored_snapshot``: the loop comes from the run's stored spec snapshot, so its step indices
-    still match the record and duplicate step names need no name anchor."""
+def _resume_record(loop: dict, start: RunStart) -> tuple[dict, int, RunStatus]:
+    """Load a ``needs_approval`` record for continuation; returns ``(record, start_i, expected_status)``."""
     project_name = start.project_name
     resume_id = start.resume_id
     assert resume_id is not None  # nosec B101 # internal invariant, not input validation
@@ -251,8 +246,6 @@ def _resume_record(
     start_i = _eng()._resume_point(record["steps"])
     if record.get("waiting_step") == step_run.TIER_STEP:
         start_i = len(loop["steps"])  # synthetic tier gate: skip all real steps
-    elif not restored_snapshot:
-        start_i = _anchor_resume_index(loop, record, start_i, start.loop_name, spec)
     return record, start_i, expected_status
 
 
@@ -306,7 +299,10 @@ def _init_record(
     ``spec_snapshot`` (a fresh run's per-run snapshot, ADR 0075 stage 2) is written with the new
     record in the same store transaction, so the run never exists as ``running`` without it."""
     if start.resume_id:
-        record, start_i, expected_status = _resume_record(spec, loop, start, restored_snapshot=restored_snapshot)
+        record, start_i, expected_status = _resume_record(loop, start)
+        # A stored spec snapshot has matching step indices; only a legacy record needs a name anchor.
+        if record.get("waiting_step") != step_run.TIER_STEP and not restored_snapshot:
+            start_i = _anchor_resume_index(loop, record, start_i, start.loop_name, spec)
         run_id = record["id"]
     else:
         run_id = start.run_id or config.new_run_id(start.loop_name)
@@ -396,7 +392,9 @@ def _wait_for_pause_transition(rn: _Run, worktree_path: Path, *, resume: bool) -
     raise _PauseTransitionPending(message)
 
 
-def _prepare_worktree_dir(rn: _Run, loop_name: str, resume: bool, initial_vars: dict | None) -> tuple[Path, Any]:
+def _prepare_worktree_dir(
+    rn: _Run, loop_name: str, resume: bool, initial_vars: dict | None
+) -> tuple[Path, checkpoint.Recovery | None]:
     """Create/pick up the run worktree, lease it when the spec has a repo, and recover a checkpoint."""
     spec = rn.spec
     if spec.get("repo"):
@@ -433,7 +431,7 @@ def _prepare_scratch_dir(rn: _Run) -> Path:
     return base
 
 
-def _prepare_base_dir(rn: _Run, loop_name: str, resume: bool, initial_vars: dict | None) -> Any:
+def _prepare_base_dir(rn: _Run, loop_name: str, resume: bool, initial_vars: dict | None) -> checkpoint.Recovery | None:
     """Prepare the run's workdir, restore pause artifacts and seed the agent state; returns any recovery."""
     spec = rn.spec
     recovered: checkpoint.Recovery | None = None

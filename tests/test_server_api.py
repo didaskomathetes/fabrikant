@@ -85,6 +85,20 @@ def test_get_projects(fabrikant_url):
     assert data[0]["loops"][0]["name"] == "t"
 
 
+def test_get_project_overview(fabrikant_url, fabrikant_home):
+    """GET /api/projects/<name> exposes the project overview (issue #642)."""
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/uitest")
+    assert status == 200
+    data = json.loads(body)
+    assert data["project"] == "uitest"
+    assert data["identity"]["spec"]["path"].endswith("uitest.fabrikant.yaml")
+    assert data["identity"]["branch"] == "main"
+    assert "worktrees_dir" in data["execution"]
+    assert data["env_names"] == []
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/nope")
+    assert status == 404
+
+
 def test_get_projects_reports_degraded_trigger(fabrikant_url):
     """A rejected polling credential is visible in the project payload (ADR 0077)."""
     from fabrikant import trigger_health

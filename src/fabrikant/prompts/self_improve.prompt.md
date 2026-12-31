@@ -11,9 +11,17 @@ file `.fabrikant-session/memory/requests.json`.
 Read the export files in `.fabrikant-session/self-improve/export/`:
 
 - `runs.json` — the last N runs with per-step status, duration, failure kind, tokens and cost,
-  and the longest gap between run events
+  and the longest gap between run events. A step's status and failure kind are its final outcome:
+  a gate that failed and passed on a retry shows `pass`. Its duration, tokens and cost are those of
+  the first execution. A `· fix` or `· retry` record on a gate means that the first execution failed.
+  A step's `extra_records` list its hidden executions
+  (fix rounds, review rounds, gate retries, fix checks) with the same fields as a step. The step's
+  own tokens/cost cover only its base record; each extra record carries its own, so they add up
+  without double counting.
 - `running.json` — currently running runs (step, seconds in step, seconds since last event)
-- `aggregates.json` — aggregates per loop, per step and per model
+- `aggregates.json` — aggregates per loop, per step and per model. A step's extra records are
+  grouped by their kind without the round/check number (e.g. `review · check` combines
+  `review · check 1` and `review · check 7`), and each record's tokens and cost are counted once.
 - `kpis.json` — `fabrikant.kpis` report
 - `prometheus.txt` — the project's Prometheus lines
 - `memories.json` — active project memories
