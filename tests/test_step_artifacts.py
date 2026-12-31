@@ -206,7 +206,7 @@ def test_sandboxed_producer_captures_ignored_artifact(repo, monkeypatch):
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
     seen: list[str] = []
 
-    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None):
+    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None, progress=None, output=None):
         seen.append(cmd)
         proc = subprocess.run(["sh", "-c", cmd], cwd=workdir, capture_output=True, text=True)
         return proc
@@ -238,7 +238,7 @@ def test_sandboxed_consumer_receives_input_inside_container(repo, monkeypatch):
     (repo / "coverage.xml").unlink()
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
 
-    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None):
+    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None, progress=None, output=None):
         return subprocess.run(["sh", "-c", cmd], cwd=workdir, capture_output=True, text=True)
 
     monkeypatch.setattr("fabrikant.sandbox.run_shell", fake)
@@ -760,7 +760,7 @@ def test_branch_scope_sandboxed_consumer_receives_input(repo, monkeypatch):
     _put_branch(repo, "feature/branch", b"sandbox-branch")
     monkeypatch.setenv("FABRIKANT_SANDBOX", "1")
 
-    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None):
+    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None, progress=None, output=None):
         return subprocess.run(["sh", "-c", cmd], cwd=workdir, capture_output=True, text=True)
 
     monkeypatch.setattr("fabrikant.sandbox.run_shell", fake)

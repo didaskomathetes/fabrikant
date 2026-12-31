@@ -33,6 +33,7 @@ from ..failures import (
 from ..gitops import cleared_tokens, subprocess_env, token_expiry_problem, token_overrides
 from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
 from ..i18n import t as _t
+from ..live_output import LiveOutput
 from ..runmodel import FailureKind, StepStatus
 from ..secrets import _redact
 from ..validation import validate_branch_name
@@ -793,6 +794,9 @@ def _start_agent_attempt(run: _AgentRun, number: int) -> _AgentAttempt:
     started = time.time()
     title = f"fabrikant-{run.ctx['run_id']}-{run.sname}"
     sid = run.sid = run.be.create_task(run.workdir, title, run.permissions)
+    attach_sink = getattr(run.be, "set_output_sink", None)
+    if callable(attach_sink):
+        attach_sink(sid, LiveOutput(run.emit))
     run.emit(
         f"  agent({run.backend_name}): session {sid} model={run.model or '-'} cwd={run.workdir}"
         + (f" [attempt {number + 1}/{run.max_retries + 1}]" if run.max_retries else "")

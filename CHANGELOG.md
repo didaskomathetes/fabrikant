@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Shell steps and one-shot CLI agents stream their stdout/stderr into the run log while the command runs, through the run-log port (ADR 0075/0083, #532), on the host, Docker and Kubernetes; output is redacted safely across chunk boundaries (a secret split between reads never reaches the log) and partial output survives timeout and cancel (ADR 0081).
 - Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
   is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`
   tmpfs logs a warning. `cpus: "500m"` now works on Docker too. The `fabrikant-steps` chart has an optional

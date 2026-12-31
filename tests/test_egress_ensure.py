@@ -510,7 +510,7 @@ def test_agent_step_skips_proxy_when_sandbox_off(monkeypatch):
 def _fake_run_shell(monkeypatch):
     calls = []
 
-    def run(session_id, cmd, workdir, env, timeout, helper_files=()):
+    def run(session_id, cmd, workdir, env, timeout, helper_files=(), cancel=None, progress=None, output=None):
         calls.append(cmd)
         return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
 
