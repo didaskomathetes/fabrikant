@@ -175,6 +175,60 @@ def test_postgresql_container_declares_storage(needs_helm):
     assert resources["limits"]["ephemeral-storage"]
 
 
+def test_postgresql_scheduling_values(needs_helm, tmp_path):
+    """Each database scheduling value, when set, lands on the PostgreSQL pod spec."""
+    node_selector = {"disktype": "local"}
+    tolerations = [{"key": "dedicated", "operator": "Equal", "value": "database", "effect": "NoSchedule"}]
+    affinity = {
+        "nodeAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": {
+                "nodeSelectorTerms": [{"matchExpressions": [{"key": "database", "operator": "In", "values": ["true"]}]}]
+            }
+        }
+    }
+    values = tmp_path / "values.yaml"
+    values.write_text(
+        yaml.safe_dump(
+            {
+                "postgresql": {
+                    "nodeSelector": node_selector,
+                    "tolerations": tolerations,
+                    "affinity": affinity,
+                }
+            }
+        )
+    )
+    pod = _of_kind(_render_all("-f", str(values)), "StatefulSet")["fabrikant-postgresql"]["spec"]["template"]["spec"]
+    assert pod["nodeSelector"] == node_selector
+    assert pod["tolerations"] == tolerations
+    assert pod["affinity"] == affinity
+
+
+def test_postgresql_ignores_top_level_scheduling(needs_helm, tmp_path):
+    """The top-level scheduling values apply to the server and dispatcher, not to the database pod."""
+    values = tmp_path / "values.yaml"
+    values.write_text(
+        yaml.safe_dump(
+            {
+                "nodeSelector": {"disktype": "local"},
+                "tolerations": [{"key": "dedicated", "operator": "Exists", "effect": "NoSchedule"}],
+                "affinity": {
+                    "nodeAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [{"matchExpressions": [{"key": "server", "operator": "Exists"}]}]
+                        }
+                    }
+                },
+            }
+        )
+    )
+    for args in ((), ("-f", str(values))):
+        pod = _of_kind(_render_all(*args), "StatefulSet")["fabrikant-postgresql"]["spec"]["template"]["spec"]
+        assert "nodeSelector" not in pod
+        assert "tolerations" not in pod
+        assert "affinity" not in pod
+
+
 def test_database_pod_is_not_selected_by_the_server(needs_helm):
     objects = _render_all()
     server_selector = _of_kind(objects, "Deployment")["fabrikant"]["spec"]["selector"]["matchLabels"]

@@ -35,6 +35,8 @@ from typing import Any
 from . import config, egress
 from .config import HARNESS_DIR, HARNESS_LOCAL_FILE
 from .i18n import t
+from .quantities import cpu_cores, memory_bytes
+from .runcontext import current_spec
 
 
 def _s() -> ModuleType:
@@ -428,11 +430,8 @@ class SandboxConfig:
     def for_run(cls, env: Mapping[str, str] | None = None) -> SandboxConfig:
         """The env configuration plus the active run spec's `sandbox:` overrides (image and resources).
 
-        The engine binds the run spec for the whole run (``hosting.spec_context``); outside a run there is no
-        spec, so this equals :meth:`from_env`. The hosting import is local: hosting does not import sandbox,
-        so there is no import cycle."""
-        from .hosting import current_spec  # local: keeps sandbox importable without hosting at module load
-
+        The engine binds the run spec for the whole run (``runcontext.spec_context``); outside a run there is no
+        spec, so this equals :meth:`from_env`."""
         overrides = _s().SandboxOverrides.from_spec(current_spec())
         if step_image := _s()._step_image.get():
             overrides = replace(overrides, image=step_image)
@@ -449,7 +448,7 @@ class SandboxConfig:
 
 
 # Per-project execution overrides (image and resources) live under this top-level spec key; the engine binds the
-# active run spec for the whole run (`hosting.spec_context`), and `SandboxOverrides.from_spec` reads it.
+# active run spec for the whole run (`runcontext.spec_context`), and `SandboxOverrides.from_spec` reads it.
 SANDBOX_SPEC_KEY = "sandbox"
 
 
@@ -474,7 +473,7 @@ def step_image_name(step: Mapping[str, object]) -> str:
 def step_image_context(step: Mapping[str, object]) -> Iterator[None]:
     """Bind ``step``'s image name for :meth:`SandboxConfig.for_run` while the step executes.
 
-    Per thread like the run spec (``hosting.spec_context``); a step without ``image`` binds "" so the spec's
+    Per thread like the run spec (``runcontext.spec_context``); a step without ``image`` binds "" so the spec's
     ``sandbox.image`` or the default applies."""
     token = _s()._step_image.set(_s().step_image_name(step))
     try:
@@ -519,10 +518,16 @@ class SandboxOverrides:
         raw = (spec or {}).get(_s().SANDBOX_SPEC_KEY)
         if not isinstance(raw, Mapping):
             return cls()
+        memory = str(raw.get("memory") or "").strip()
+        cpus = str(raw.get("cpus") or "").strip()
+        if memory and memory_bytes(memory) is None:
+            raise ValueError(t("sandbox.invalid_resource_limit", key="memory", value=memory))
+        if cpus and cpu_cores(cpus) is None:
+            raise ValueError(t("sandbox.invalid_resource_limit", key="cpus", value=cpus))
         return cls(
             image=str(raw.get("image") or "").strip(),
-            memory=str(raw.get("memory") or "").strip(),
-            cpus=str(raw.get("cpus") or "").strip(),
+            memory=memory,
+            cpus=cpus,
             cpu_request=str(raw.get("cpu_request") or "").strip(),
             memory_request=str(raw.get("memory_request") or "").strip(),
         )

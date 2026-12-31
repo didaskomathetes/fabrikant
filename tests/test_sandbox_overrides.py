@@ -12,7 +12,7 @@ from pathlib import Path
 import jsonschema
 import pytest
 
-from fabrikant import sandbox, specs
+from fabrikant import quantities, sandbox, specs
 from fabrikant.hosting import spec_context
 
 _SCHEMA = json.loads((Path(sandbox.__file__).parent / "fabrikant-spec.schema.json").read_text(encoding="utf-8"))
@@ -257,3 +257,106 @@ def _assert_refused(spec: dict, keys: set[str]) -> None:
     with pytest.raises(ValueError) as exc:
         specs._validate_spec(spec)
     assert {key for key in _REQUEST_KEYS if f"sandbox.{key} '" in str(exc.value)} == keys
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("memory", v) for v in ("lots", "-1g", "4g!", "4 cores", "1e99999999999999999999")]
+    + [("cpus", v) for v in ("two", "-1", "2 cores", "2g")],
+)
+def test_malformed_limits_are_refused(key, value):
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
+    with pytest.raises(ValueError, match=key):
+        sandbox.SandboxOverrides.from_spec({"sandbox": {key: value}})
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("memory", v) for v in ("", "8g", "512m", "2Gi", "1.5g", "1.5Gi", "2 GiB", "1e9", "1073741824", "1024b")]
+    + [("cpus", v) for v in ("", "2", "0.5", ".5", "0.3333", "500m")],
+)
+def test_limits_a_runtime_accepts_stay_valid(key, value):
+    jsonschema.validate({key: value}, _SCHEMA["$defs"]["sandbox"])
+    assert getattr(sandbox.SandboxOverrides.from_spec({"sandbox": {key: value}}), key) == value
+
+
+@pytest.mark.parametrize(
+    ("memory", "work_size", "warned"),
+    [
+        ("1g", "2g", True),
+        ("1.5g", "2g", True),
+        ("2g", "2g", False),
+        ("1G", "2g", True),
+        ("2G", "2g", False),  # Docker reads 2G as 2 GiB
+        ("1g", "512m", False),
+        ("1g", "bad", False),
+    ],
+)
+def test_memory_below_the_work_tmpfs_is_a_warning(monkeypatch, tmp_path, memory, work_size, warned):
+    monkeypatch.setenv("FABRIKANT_SANDBOX_WORK_SIZE", work_size)
+    spec = _spec_with_sandbox({"memory": memory}, tmp_path)
+    specs._validate_spec(spec)
+    assert [f"'{memory}'" in w and "/work" in w for w in specs.identity_warnings(spec)] == [True] * warned
+    with spec_context(spec):
+        assert sandbox.SandboxConfig.for_run().memory == memory
+
+
+def test_no_memory_warning_on_kubernetes(monkeypatch, tmp_path):
+    """There ``/work`` is on disk and does not count against the limit."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX_RUNTIME", "kubernetes")
+    assert not [w for w in specs.identity_warnings(_spec_with_sandbox({"memory": "1g"}, tmp_path)) if "/work" in w]
+
+
+@pytest.mark.parametrize("block", [None, {"memory": "8g"}, {"memory": "lots"}, "junk"])
+def test_warnings_survive_a_bad_sandbox_environment(monkeypatch, tmp_path, block):
+    """They run for all projects on load: one unrelated bad value must not break every project."""
+    monkeypatch.setenv("FABRIKANT_SANDBOX_PIDS_LIMIT", "lots")
+    spec = _spec_with_sandbox({}, tmp_path)
+    spec["sandbox"] = block
+    assert not [w for w in specs.identity_warnings(spec) if "/work" in w]
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [("4g", 4 * 1024**3), ("2GB", 2 * 1024**3), ("1 GiB", 1024**3), (".5g", 1024**3 // 2), ("500M", 500 * 1000**2)]
+    + [("1e9", 10**9), ("1024b", 1024), ("7", 7), ("lots", None), ("", None)],
+)
+def test_memory_and_kubernetes_quantities_agree(size, expected):
+    assert quantities.memory_bytes(size) == expected
+    assert quantities.memory_bytes(quantities.kubernetes_memory(size)) == expected
+
+
+def test_a_limit_override_leaves_the_requests_alone():
+    out = sandbox.SandboxOverrides(memory="8g", cpus="4").apply(sandbox.SandboxConfig(memory="4g", cpus="2"))
+    assert (out.memory_request, out.cpu_request) == ("", "")
+
+
+def test_exchange_start_applies_bound_spec_to_docker_command_and_normalizes_cpus(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from fabrikant.execution import exchange
+    from fabrikant.execution.docker import DockerRuntime
+    from fabrikant.execution.port import ExecutionRequest
+
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/x", session_id="s")
+    monkeypatch.setattr(sandbox, "prepare_exchange", lambda *a, **k: ex)
+    monkeypatch.setenv("FABRIKANT_SANDBOX_IMAGE_GODOT", "registry.local/godot@sha256:abc")
+    spec = {"sandbox": {"image": "godot", "memory": "8g", "cpus": "500m"}}
+    with spec_context(spec):
+        execution = exchange.start(DockerRuntime(), ExecutionRequest(session_id="s", cmd=("agent",), workdir=str(cwd)))
+    argv = execution.argv
+    assert argv[argv.index("--memory") + 1] == "8g"
+    assert argv[argv.index("--cpus") + 1] == "0.5"  # Docker rejects Kubernetes's "500m"
+    assert "registry.local/godot@sha256:abc" in argv
+
+
+def test_docker_command_normalizes_milli_cpu_values_to_cores():
+    from pathlib import Path
+
+    ex = sandbox.Exchange(tmpdir=Path("/x/ex"), base="b", ref="refs/x", session_id="s")
+    for value, expected in (("500m", "0.5"), ("1500m", "1.5"), ("1000m", "1"), ("2", "2"), ("0.5", "0.5")):
+        argv = sandbox.render_docker_cmd(sandbox.SandboxConfig(cpus=value), "s", ["true"], ex, {})
+        assert argv[argv.index("--cpus") + 1] == expected

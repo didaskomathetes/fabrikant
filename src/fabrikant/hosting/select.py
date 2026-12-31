@@ -27,10 +27,10 @@ resolves a per-role project access token (``FABRIKANT_GITLAB_BUILDER_TOKEN`` /
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 
+from ..runcontext import _spec
+from ..runcontext import current_spec as current_spec
+from ..runcontext import spec_context as spec_context
 from .base import CiRunner, Provider, SignedPush, is_github_host, repo_host
 from .compat import as_provider
 from .gitlab import GITLAB_BASE_URL_KEY, GITLAB_HOST_ENV, GITLAB_HOST_KEY, gitlab_host
@@ -45,28 +45,6 @@ _SUBPROCESS_VARS = {
     GITLAB_HOST_KEY: GITLAB_HOST_ENV,
     GITLAB_BASE_URL_KEY: GITLAB_BASE_URL_ENV,
 }
-
-# Active run spec, set by the engine for the duration of a run (like ``gitops.project_github``).
-# Steps resolve the provider from it without the spec being threaded through every call.
-# NOTE: ContextVars are per-thread. ``engine.run_loop`` binds it inside the worker thread
-# that executes the run, so steps see it; any code that hands step work to *another*
-# thread must propagate it (``contextvars.copy_context().run``) or pass ``spec=`` explicitly.
-_spec: ContextVar[dict | None] = ContextVar("fabrikant_hosting_spec", default=None)
-
-
-@contextmanager
-def spec_context(spec: dict | None) -> Iterator[None]:
-    """Bind the active run spec for provider selection (entered by the engine per run)."""
-    token = _spec.set(spec)
-    try:
-        yield
-    finally:
-        _spec.reset(token)
-
-
-def current_spec() -> dict:
-    """The active run spec (``{}`` outside a run)."""
-    return _spec.get() or {}
 
 
 def resolve_kind(repo: str | None = None, spec: dict | None = None) -> str:

@@ -148,6 +148,27 @@ def test_executor_role_is_limited_to_pods_exec_and_the_allowlist(needs_helm):
     assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "fabrikant", "namespace": "srv"}]
 
 
+def test_optional_limit_range_caps_the_namespace(needs_helm):
+    assert "LimitRange" not in {o["kind"] for o in _render()}
+    objects = _render(
+        "--set",
+        "limitRange.enabled=true",
+        "--set",
+        "limitRange.max.cpu=2",
+        "--set",
+        "limitRange.max.memory=4Gi",
+    )
+    [limit_range] = _by_name(objects, "LimitRange").values()
+    assert limit_range["metadata"]["name"] == "steps-fabrikant-steps-limits"
+    assert limit_range["metadata"]["labels"][manifests.LABEL_INSTALLATION] == "inst"
+    assert limit_range["spec"]["limits"] == [{"type": "Container", "max": {"cpu": "2", "memory": "4Gi"}}]
+
+
+def test_a_limit_range_without_any_maximum_is_refused(needs_helm, tmp_path):
+    result = _render_raw({"limitRange": {"enabled": True, "max": {"cpu": "", "memory": ""}}}, tmp_path)
+    assert result.returncode != 0 and "limitRange.max.cpu or limitRange.max.memory" in result.stderr
+
+
 def test_image_digest_wins_over_the_tag(needs_helm):
     objects = _render("--set", "image.digest=sha256:abc", "--set", "image.tag=x")
     pod = _by_name(objects, "Pod")["steps-fabrikant-steps-netcheck"]["spec"]

@@ -118,6 +118,7 @@ from .sandbox_config import (
 from .sandbox_docker import (
     _DOCKER_CLI_ENV_NAMES,
     _DOCKER_CLI_ENV_PREFIXES,
+    _docker_cpus,
     _runtime,
     container_name,
     docker_cli_env,
@@ -271,6 +272,7 @@ __all__ = [
     "_ref_snapshot",
     "_bundle_exchange",
     "_carry_files",
+    "_docker_cpus",
     "_enclosing_worktree",
     "_git",
     "_graft",

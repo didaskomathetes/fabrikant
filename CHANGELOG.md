@@ -8,6 +8,18 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
+  is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`
+  tmpfs logs a warning. `cpus: "500m"` now works on Docker too. The `fabrikant-steps` chart has an optional
+  `LimitRange` (`limitRange.enabled`, off by default) that caps the resources of every container (#414).
+- Project overview panel (`GET /api/projects/<name>`): shows spec source/path/hash, repository/branch/root/folder,
+  sandbox image and resources, worktree root, egress profile, `max_parallel`, role backends/models from vars and
+  agent steps, path variables with an exists/missing hint (warning only), and environment variable names
+  (never secrets); runs and decision requests link to it and show a one-line project · repo@branch · folder · spec
+  summary (#642).
+- Helm chart: the bundled PostgreSQL pod has its own `postgresql.nodeSelector`, `postgresql.tolerations` and
+  `postgresql.affinity` values (empty by default); the top-level scheduling values still apply to the server and
+  dispatcher only (#1149).
 - HTTP API docs (issue #634): `GET /api/openapi.json` publishes an OpenAPI 3.1 document generated from the
   route table (method, path, description, query/body schemas and session-cookie + CSRF-header / bearer-token
   auth), and `GET /api/docs` serves a small self-hosted interactive explorer (no CDN) that the footer's
@@ -84,6 +96,13 @@ All notable changes to fabrikant are documented here. The format follows
 - `fabrikant validate` and spec loading warn when a spec uses a checkout-only path under `{fabrikant_home}`: `{fabrikant_home}/scripts/…` points at `{fabrikant_scripts}` and `{fabrikant_home}/.venv/…` at `{fabrikant_python}`, both of which also exist in the container image; existing checkout deployments keep working (warning only, no error) (#572).
 
 ### Changed
+
+- Self-improve exports now include a step's extra records (fix/review rounds, gate retries and fix checks) in
+  `runs.json` (`extra_records`) and in the step/model aggregates, grouped without round numbers (e.g.
+  `review · check`); base and extra tokens/cost are counted once (#1200).
+- Engine internals: step execution types its run bundle as `_Run`, gate/step outcomes are enums, and the
+  step/setup traceback limits are named constants; a setup error keeps naming its failing function in the
+  run log (no behaviour change).
 
 - Approving an irreversible merge in the inbox UI, with `fabrikant approve` or with `fabrikant requests approve` now
   asks for explicit confirmation naming the merge action and head commit; the confirmation is skipped by `--yes`
@@ -599,9 +618,7 @@ No env variable, API route, CLI command or flag, or Helm value was removed or re
   overrides the global `FABRIKANT_SANDBOX_*` deployment defaults for that project's sandboxed steps. `image` names an
   operator-configured image (#163): the deployment maps names to references (`FABRIKANT_SANDBOX_IMAGE_<NAME>`, ideally
   digest-pinned), never the other way round — a spec can come from a target repository (ADR 0047), so the image choice
-  stays with the operator. E.g. pinning a heavier Godot+MCP execution image (engine, MCP server, software rendering)
-  for a game project while every other project stays on the lightweight sandbox image, with the extra cores and memory
-  software rendering needs. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
+  stays with the operator. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
 
 - Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
   decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,

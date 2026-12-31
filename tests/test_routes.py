@@ -33,6 +33,7 @@ EXPECTED_ACCESS = {
         "GET /api/openapi.json",
         "GET /api/docs",
         "GET /api/projects",
+        "GET /api/projects/<name>",
         "GET /api/projects/<name>/spec",
         "GET /api/projects/<name>/spec.yaml",
         "GET /api/projects/<name>/flow",
