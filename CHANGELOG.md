@@ -261,6 +261,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The agent step `timeout` now covers the whole step instead of each attempt (#384). A stale or failed attempt
+  that restarted the session used to give the retry a fresh, full `timeout` budget, and the retry backoff was not
+  counted against the deadline, so attempts and their backoff could overrun the configured timeout by many minutes
+  before a final hung attempt reported it. Retries and their backoff now share one deadline, and no new session
+  starts once it is used up. A timed-out agent step now has the status `timeout` instead of `fail` in the run
+  record and the `step_done` event.
 - Git network commands whose TLS handshake fails or is aborted (GnuTLS and OpenSSL wordings) are classified
   `transient` and retried instead of failing the run at once; certificate problems keep the `environment` class
   (#1199).
