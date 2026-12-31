@@ -19,9 +19,14 @@
 
 ### 1. Session and turns
 
-- A **session** belongs to one user and one project scope. It has a title, a provider and model of its own, and a state.
+- A **session** belongs to one user and one project scope. An OIDC user is known by issuer and `sub`, not by the name,
+  which the identity provider can change or give to someone else. A session has a title, a provider and model of its own,
+  and a state.
 - A **turn** is one user message and its answer: `queued` → `running` → `done`, `failed` or `cancelled`. A session runs
   one turn at a time.
+- A `queued` turn was never handed out, so it can go to a new pod. A `running` turn whose pod is lost becomes `failed`
+  and is never retried automatically: it may already have created a decision request, and a retry would create it twice.
+  The user can send the message again.
 - Sessions and turns are rows in the run store (ADR 0034). Text is stored masked, with the redaction answers use today.
   Nothing chat-relevant lives only in process memory: running state and cancel requests are columns, so a server
   restart or a second replica loses nothing.
@@ -48,15 +53,28 @@ CLI and posts the answer. The listener gets these paths next to the MCP endpoint
 
 The dispatcher therefore needs `create`, `get`, `list`, `watch` and `delete` on pods in the step namespace, and **not**
 `pods/exec`. It gets a Role of its own; the executor Role stays with the run Jobs. Kubernetes cannot limit a Role to
-chat pods, so the dispatcher could also delete step pods. It can neither read their memory nor run commands in them.
+chat pods, so the dispatcher could also delete step pods; its code only touches pods with the component `chat-sandbox`,
+which a test checks. This gives a taken-over dispatcher little new: it already creates the run Jobs, whose account may
+create, delete and exec into step pods.
+
+**The long poll is the heartbeat.** While a turn runs, the runner keeps polling for a cancel. Each poll updates
+`last_seen` in the session row. When it is older than 60 s, the dispatcher deletes the pod and the session ends with
+`error`, so a hung runner does not stay `live` until the maximum age. The runner enforces the chat timeout of a turn;
+the server also fails a turn that is over it and has the pod deleted, in case the runner itself hangs.
 
 ### 4. Credentials
 
-- The pod spec carries a **one-time start code**: 256 random bits, stored as a hash, bound to the session, valid until
-  first use and for at most the pod's startup timeout.
+- The pod spec carries a **one-time start code**: 256 random bits, bound to the session, valid until first use and for at
+  most the pod's startup timeout. The dispatcher generates it when it claims the session and stores only its hash in the
+  session row. Whoever may read pods in the step namespace can read the code until it is used.
 - The runner exchanges it for the **session token** and the credential of the session's LLM provider, both kept in
   memory only. The pod gets no other credential. A second use of the code is refused and ends the session, so a stolen
-  code does not go unnoticed.
+  code does not go unnoticed. This also happens when the server's answer to the first use is lost: the session ends with
+  `error`, and the next message starts a new pod. A key made by the runner would avoid that, but is not worth the extra
+  protocol.
+- The LLM credential is the one the server uses for the session's provider. The runner can fetch it again with its
+  session token, and the server renews it as it does for its own calls. A credential that expires during the session is
+  replaced, and one that was removed or revoked is no longer handed out.
 - The session token replaces the token per request: bound to user, role and session, stored as a hash, revoked when the
   session ends. The user's role is checked on every call, so a removed user loses access at once. The cap of 64 tool
   calls stays, per turn.
@@ -70,7 +88,8 @@ chat pods, so the dispatcher could also delete step pods. It can neither read th
 | Idle: no turn queued or running | `FABRIKANT_CHAT_IDLE_TIMEOUT` (300 s) | The runner reports the end and exits |
 | Maximum age | `FABRIKANT_CHAT_MAX_AGE` (4 h) | `activeDeadlineSeconds` of the pod |
 | The user ends or deletes the session | – | The server records it, the dispatcher deletes the pod |
-| Crash, eviction, lost runner | – | The dispatcher sees it and records `error` |
+| Crash or eviction | – | The dispatcher sees it and records `error` |
+| Hung runner: no poll for 60 s | – | The dispatcher deletes the pod and records `error` |
 
 - A running turn is never idle; it has the chat timeout (180 s).
 - Ending on idle and queueing a new turn are decided in one database transaction, so a message sent in the last second
@@ -103,15 +122,29 @@ request links back.
 
 ### 9. Tools, access, retention, audit
 
-- **Tools, first version:** today's registry (ADR 0078) on the chat listener: read tools, and two writes that only create
-  decision requests. The tool gateway (#724) is not a prerequisite: the pod knows one MCP address and one token, so
-  moving to the gateway changes what answers there, not the pod or the session.
+- **What the chat reaches:** everything its user may read through the server's API, as tools on the chat listener.
+  The pod is isolated from the network, not from fabrikant: each tool runs in the server with the user's role. The CLI
+  gets no direct HTTP access to the API, because the tools mask, limit and record every result.
+- **Tools, first version:** today's registry (ADR 0078), extended until it covers the API's read routes: also the start
+  overview, step events and transcripts, retry chains, KPIs and costs, model statistics and the flow. The two writes only
+  create decision requests. A test compares the registry with the API routes, so a new read route gets a tool or is
+  listed as left out on purpose. The tool gateway (#724) is not a prerequisite: the pod knows one MCP address and one
+  token, so moving to the gateway changes what answers there, not the pod or the session.
 - **Tools, target:** a session reaches the instance through the tool gateway with the user's role; the registry becomes
   a provider of that gateway. A write call becomes a decision request whose subject is exactly that call,
   and the gateway executes it after a human approves. `chat:<user>` never decides. Tools that reveal connections,
   providers or secrets are never offered.
+- **Projects:** the session's project is the default of every tool, not a limit for reading: a chat may compare projects,
+  as its user can in the UI. A write names its project, and a write outside the session's project says so in the
+  request, so the human who decides sees it. Injected text in a log can therefore make the model read other projects,
+  but only what the user may read, and the answer goes to that user and the session's LLM provider. Roles per project
+  come with #367; the tools then follow them.
+- **Configurable scopes, later:** a deployment can set which tools a chat gets and which projects they reach, per role
+  and per project. A setting only narrows what the user's role allows, never widens it, and no setting lets a chat decide
+  a request. Without a setting the rules above apply. The first version has no such setting, but it already checks every
+  call in one place in the server against the session's scope (tools and projects), so the setting only fills that scope.
 - **Stored tool output:** the gateway's recorded call, masked and with its size limits, not the full raw output.
-- **Access:** only the owner lists, reads, continues and deletes a session. Sharing stays with #367.
+- **Access:** only the owner lists, reads, continues and deletes a session. Sharing is not part of this ADR.
 - **Retention:** configurable per deployment, with an admin purge (#742).
 - **Audit:** the session id is in the audit actor and in the requests a session creates.
 
@@ -129,7 +162,8 @@ request links back.
 - The chat works in dispatcher mode only while the dispatcher runs. A session that nobody claims within the startup
   timeout ends with `error` and says so.
 - A server restart does not end live sessions: the runner reconnects.
-- New code: two tables, listener paths, the runner, a chat launcher in the dispatcher, a Role, the selector.
+- New code: two tables, listener paths, the runner, a chat launcher in the dispatcher, a Role, the missing
+  read tools, the selector.
 
 ## Alternatives
 
@@ -138,6 +172,13 @@ request links back.
   holds all run credentials for as long as the chat is open.
 - **The dispatcher drives the pod over `pods/exec`.** Reuses today's client, but gives a long-running service exec into
   every step pod and routes every message through it.
+- **A namespace of its own for chat pods.** A mistake in the dispatcher could then not delete the pods of running agents,
+  and chats would have their own quota. But it is one more namespace to install, with its own proxy and NetworkPolicies,
+  and no barrier against a taken-over dispatcher (section 3). It can be added later without changing the design.
+- **Tools limited to the session's project.** Contains injected text better, but the chat could not answer questions
+  across projects, and it would be stricter than the UI for the same user.
+- **Direct access to the HTTP API from the pod.** Every route at once, but without masking, size limits and the record of
+  tool calls, and with a credential that also opens the write routes.
 - **A Secret per session.** Simpler than the start code, but puts credentials into the step namespace and needs rights
   on Secrets there.
 - **One pod for several sessions.** Cheaper, but users would share a file system and processes.
@@ -149,5 +190,7 @@ request links back.
    model writes it, what must survive word for word (the user's messages, links to decision requests), and how the page
    shows it. The summary would be stored next to the turns and never replace them.
 2. **Defaults** for maximum age, live sessions and token budget. To be set after measuring the pod start and memory use.
+3. **Form of the configurable scopes** (section 9): single tools or named groups, and where they are set (deployment,
+   project spec, or both). To be settled together with the roles per project (#367) and the tool gateway (#724).
 
 Decided with the maintainer on 2026-12-30: an ended session continues in a new pod (section 6).
