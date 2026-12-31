@@ -260,8 +260,9 @@ class FabrikantHandler(
 
 _H = FabrikantHandler
 _PROJECT = "/api/projects/<name>"
-_DECISION = DECISIONS_PATH + "/<id>"
-_CHAT_SESSION = CHAT_SESSIONS_PATH + "/<id>"
+_ID = "/<id>"
+_DECISION = DECISIONS_PATH + _ID
+_CHAT_SESSION = CHAT_SESSIONS_PATH + _ID
 _CONNECTION = auth.CONNECTIONS_PREFIX + "/<name>"
 _ONETIME = "/api/schedule/onetime"
 
@@ -752,7 +753,7 @@ ROUTES: tuple[Route, ...] = (
         "`user` other than the caller: admin",
         body='{"name"?,"expires_days"?,"user"?}',
     ),
-    Route("DELETE", TOKENS_PATH + "/<id>", _H._delete_token, "Revoke an API token (own; any as admin)"),
+    Route("DELETE", TOKENS_PATH + _ID, _H._delete_token, "Revoke an API token (own; any as admin)"),
 )
 
 

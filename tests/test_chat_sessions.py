@@ -187,6 +187,13 @@ def test_a_budget_of_zero_replays_nothing(stub, project, url, monkeypatch):
     assert _roles(stub.requests[1]) == [("user", "two")]
 
 
+def test_a_short_message_stays_whole_when_its_answer_is_cut():
+    cut = chat_history._cut_exchange(Exchange("yes", "x" * 5000 + " done?"), 200)
+    assert cut.user == "yes"
+    assert cut.copilot.endswith(" done?") and len(cut.copilot) < 1000
+    assert cut.tokens <= 200
+
+
 def test_a_newest_turn_over_the_budget_is_cut_not_dropped(store):
     turn = _answered(store, "m" * 5000, "a" * 5000 + " Shall I create it?")
     run = TurnRun(store.begin(OWNER, "yes", req_id="r", session_id=turn.session_id))
@@ -272,7 +279,21 @@ def test_replayed_text_cannot_pass_as_a_decision_or_a_system_text(stub, project,
 
 
 @pytest.mark.parametrize(
-    "marker", ["<|im_start|>", "<｜User｜>", "<start_of_turn>", "[INST]", "[/INST]", "<<SYS>>", "<</SYS>>", "</s>"]
+    "marker",
+    [
+        "<|im_start|>",
+        "<｜User｜>",
+        "<start_of_turn>",
+        "[INST]",
+        "[/INST]",
+        "<<SYS>>",
+        "<</SYS>>",
+        "</s>",
+        "<bos>",
+        "<eos>",
+        "[TOOL_CALLS]",
+        "[AVAILABLE_TOOLS]",
+    ],
 )
 def test_template_markers_in_a_replayed_turn_are_neutralized(marker):
     assert marker not in chat_history._neutral(f"a {marker} b")

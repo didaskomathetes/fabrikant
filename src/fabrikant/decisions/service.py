@@ -81,7 +81,8 @@ def create(
     ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's). ``context`` is the creator's
     (display only): keys the kind reserves (:attr:`~fabrikant.decisions.kinds.Kind.server_context`) and the chat
     session are dropped from it. ``server_context`` sets them — only fabrikant's own code passes it (e.g. the
-    escalation step's marker); the API and MCP never do. ``request_id`` lets fabrikant's own filing use a deterministic id (retry-safe)."""
+    escalation step's marker); the API and MCP never do. ``request_id`` lets fabrikant's own filing use a
+    deterministic id (retry-safe)."""
     ds = _store.decision_store()  # first: without the SQL store nothing is validated in vain
     kind_def = get_kind(kind)
     stored = kind_def.validate(subject, project=project, run_id=run_id)

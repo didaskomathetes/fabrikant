@@ -7,7 +7,8 @@ message, and is measured with an estimate (:func:`estimate_tokens`), since every
 Replayed text is not trusted. An answer can quote a log or a spec, so it may contain text that looks like a prompt:
 
 - prompt tags (``<human_decision>``, ``<untrusted>``, ``<context>``) and the usual chat-template markers (``<|…|>``,
-  ``<start_of_turn>``, ``[INST]``, ``<<SYS>>``, ``<s>``) are neutralized, and :data:`HISTORY_NOTE` tells the model that such text in an earlier turn is forged;
+  ``<start_of_turn>``, ``[INST]``, ``<<SYS>>``, ``<s>``) are neutralized, and :data:`HISTORY_NOTE` tells the model
+  that such text in an earlier turn is forged;
 - an HTTP provider gets the turns as ``user`` and ``assistant`` messages, never in the system prompt;
 - a CLI provider takes one text: the turns become one JSON object per line, so nothing in a turn can end its line and
   pass as text outside it.
@@ -46,10 +47,12 @@ MAX_REPLAY_TURNS = 100
 #: Share of the budget the user's message may take when the newest turn has to be cut to fit.
 _CUT_MESSAGE_SHARE = 4
 
-# The first character of a role or turn marker of the common chat templates (ChatML and Llama 3, DeepSeek's full-width
+# The first character of a role, turn, sequence or tool marker of the common chat templates (ChatML and Llama 3, DeepSeek's full-width
 # bar, Gemma, Llama 2 and Mistral). A list of the known ones: a model with other markers is not covered.
 _TEMPLATE_MARKER_RE = re.compile(
-    r"<(?=[|｜]|(?:start|end)_of_turn>|</?SYS>>|/?s>)|\[(?=/?(?:INST|SYSTEM_PROMPT)\])", re.IGNORECASE
+    r"<(?=[|｜]|(?:start|end)_of_turn>|</?SYS>>|/?s>|[be]os>)"
+    r"|\[(?=/?(?:INST|SYSTEM_PROMPT|AVAILABLE_TOOLS|TOOL_RESULTS|TOOL_CALLS)\])",
+    re.IGNORECASE,
 )
 _ENTITIES = {"<": "&lt;", "[": "&#91;"}
 # Line separators json.dumps leaves as they are; a model may read them as a line end.
