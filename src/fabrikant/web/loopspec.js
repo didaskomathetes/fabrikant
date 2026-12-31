@@ -318,10 +318,6 @@ const overviewCache = {};
 const overviewLoadedAt = {};
 const overviewPending = {};
 const overviewError = {};
-// The user's choice per kind of view. Graph and flow need the height: there the card starts collapsed.
-const overviewOpen = { list: true, canvas: false };
-
-const overviewView = (project) => (state.graphOpen === project || state.flowOpen === project ? "canvas" : "list");
 
 function ensureProjectOverview(project) {
   if (!project || overviewPending[project]) return;
@@ -357,6 +353,9 @@ function refreshOverviewDisplays(project) {
   document.querySelectorAll("[data-project-summary]").forEach((el) => {
     if (el.dataset.projectSummary === project) el.innerHTML = overviewOr(project, projectSummaryHtml);
   });
+  document.querySelectorAll("[data-project-repo]").forEach((el) => {
+    if (el.dataset.projectRepo === project) el.innerHTML = projectRepoHtml(project);
+  });
   const box = $("#project-overview");
   if (box && box.dataset.project === project) box.innerHTML = overviewOr(project, projectOverviewHtml);
 }
@@ -376,6 +375,13 @@ function projectSummaryHtml(ov) {
 
 function locationSummaryHtml(project) {
   return `<div class="projectsummary" data-project-summary="${esc(project)}">${overviewOr(project, projectSummaryHtml)}</div>`;
+}
+
+// Repository and branch behind the description in the page header; empty until the overview is loaded.
+function projectRepoHtml(project) {
+  const id = overviewCache[project]?.identity;
+  if (!id?.repo) return "";
+  return ` · ${overviewLink(id.repo_url, id.repo)} · ⎇ ${esc(id.branch || "-")}`;
 }
 
 function overviewLink(url, text) {
@@ -405,26 +411,22 @@ function projectOverviewHtml(ov) {
     apprRow(t("overview.egress"), esc(ex.egress || "—")),
     apprRow(t("overview.maxParallel"), esc(ex.max_parallel == null ? "—" : ex.max_parallel)),
   ].join("");
-  const roles = (ov.roles || []).length
-    ? (ov.roles || []).map((r) => apprRow(r.role, `${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}${r.connection_ok ? "" : ` <span class="badge warn">${esc(t("overview.badConnection"))}</span>`}`)).join("")
-    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
-  const pathVars = (ov.path_vars || []).length
-    ? (ov.path_vars || []).map((p) => `<div class="appr-row"><span class="appr-k">${esc(p.name)}</span>
-        <span class="appr-v"><span class="mono">${esc(p.value)}</span> ${p.exists
-          ? `<span class="badge pass">${esc(t("overview.exists"))}</span>`
-          : `<span class="badge warn">${esc(t("overview.missing"))}</span>`}</span></div>`).join("")
-    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
-  const envNames = (ov.env_names || []).length
-    ? `<div class="appr-row"><span class="appr-k">${esc(t("overview.envNames"))}</span><span class="appr-v">${esc((ov.env_names || []).join(", "))}</span></div>`
-    : "";
-  const view = overviewView(ov.project);
-  return `<details${overviewOpen[view] ? " open" : ""} class="overviewcard"><summary data-act="toggle-overview" data-view="${view}">${esc(t("overview.title"))}</summary>
-    <div class="overviewgrid">
-      <div class="runmetabox"><div class="appr-title">${esc(t("overview.identity"))}</div>${identity}</div>
-      <div class="runmetabox"><div class="appr-title">${esc(t("overview.execution"))}</div>${execution}</div>
-      <div class="runmetabox"><div class="appr-title">${esc(t("overview.roles"))}</div>${roles}</div>
-      <div class="runmetabox"><div class="appr-title">${esc(t("overview.pathVars"))}</div>${pathVars}${envNames}</div>
-    </div></details>`;
+  const none = `<div class="ovempty">${esc(t("overview.none"))}</div>`;
+  const roles = (ov.roles || []).map((r) => `<div class="ovrole">
+      <span class="ovrolename">${esc(r.role)}</span>
+      <span class="ovmodel">${esc(r.model || r.backend || "—")}</span>
+      <span class="ovbackend">${esc([r.model ? r.backend : "", r.connection].filter(Boolean).join(" · "))}${r.connection_ok ? "" : ` <span class="badge warn">${esc(t("overview.badConnection"))}</span>`}</span>
+    </div>`).join("");
+  const pathVars = (ov.path_vars || []).map((p) => apprRow(p.name, `<span class="mono">${esc(p.value)}</span>${p.exists
+    ? "" : ` <span class="badge warn">${esc(t("overview.missing"))}</span>`}`)).join("");
+  const envNames = (ov.env_names || []).length ? apprRow(t("overview.envNames"), esc(ov.env_names.join(", "))) : "";
+  const card = (key, html) => `<section class="ovcard"><h2 class="sectionhead">${esc(t(`overview.${key}`))}</h2>${html || none}</section>`;
+  return `<div class="overviewgrid">
+      ${card("roles", roles)}
+      ${card("identity", identity)}
+      ${card("execution", execution)}
+      ${card("pathVars", pathVars + envNames)}
+    </div>`;
 }
 
 function formatRun(rec) {

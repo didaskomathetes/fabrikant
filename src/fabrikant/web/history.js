@@ -1,6 +1,7 @@
 // Run history list. Split from app.js along the section seams; loaded after memory.js, shares its globals.
 // ---- History: searchable, paginated run list (issue #163) ----
 const HISTORY_STATUSES = ["running", "queued", "needs_approval", "approval_queued", "pass", "fail", "error", "rejected", "canceled"];
+const HISTORY_FIRST_PAGE_SIZE = 8; // short, so the loops below stay in reach
 const HISTORY_PAGE_SIZE = 20;
 const HISTORY_MAX_PAGE_SIZE = 200; // = runsearch.MAX_PAGE_SIZE (server truncates above this)
 const HISTORY_EMPTY_FILTER = { q: "", from: "", to: "", status: "", failure_kind: "", loop: "" };
@@ -23,16 +24,18 @@ function openHistory(name) {
   histRuns = [];
   histCursor = null;
   histHtml = "";
-  const opt = (label) => (v) => `<option value="${esc(v)}">${esc(v ? label(v) : t("history.all"))}</option>`;
+  const opt = (label, filter) => (v) => `<option value="${esc(v)}">${esc(v ? label(v) : `${t(filter)}: ${t("history.all")}`)}</option>`;
   el.innerHTML = `
-    <h4>${esc(t("history.title"))}</h4>
+    <h2 class="sectionhead">${esc(t("history.title"))}</h2>
     <div class="histfilters">
       <input id="h-q" type="search" placeholder="${esc(t("history.search"))}">
-      <label>${esc(t("history.from"))} <input id="h-from" type="date"></label>
-      <label>${esc(t("history.to"))} <input id="h-to" type="date"></label>
-      <select id="h-status" title="${esc(t("history.status"))}">${["", ...HISTORY_STATUSES].map(opt(statusLabel)).join("")}</select>
-      <select id="h-kind" title="${esc(t("history.kind"))}">${["", ...FAILURE_KINDS].map(opt(kindLabel)).join("")}</select>
-      <select id="h-loop" title="${esc(t("history.loop"))}">${["", ...p.loops.map((l) => l.name)].map(opt((n) => n)).join("")}</select>
+      <select id="h-status" title="${esc(t("history.status"))}">${["", ...HISTORY_STATUSES].map(opt(statusLabel, "history.status")).join("")}</select>
+      <select id="h-loop" title="${esc(t("history.loop"))}">${["", ...p.loops.map((l) => l.name)].map(opt((n) => n, "history.loop")).join("")}</select>
+      <details class="morefilters"><summary>${esc(t("history.moreFilters"))}</summary><div>
+        <label>${esc(t("history.from"))} <input id="h-from" type="date"></label>
+        <label>${esc(t("history.to"))} <input id="h-to" type="date"></label>
+        <select id="h-kind" title="${esc(t("history.kind"))}">${["", ...FAILURE_KINDS].map(opt(kindLabel, "history.kind")).join("")}</select>
+      </div></details>
     </div>
     <div id="h-list"></div>
     <button id="h-more" class="ghost hidden">${esc(t("history.more"))}</button>`;
@@ -58,7 +61,8 @@ async function loadHistory(name, mode) {
   const seq = isRefresh ? histSeq : ++histSeq;
   if (!isRefresh) histBusy = true;
   const loaded = histRuns.length;
-  const limit = isRefresh ? Math.min(Math.max(loaded, HISTORY_PAGE_SIZE), HISTORY_MAX_PAGE_SIZE) : HISTORY_PAGE_SIZE;
+  const limit = isRefresh ? Math.min(Math.max(loaded, HISTORY_FIRST_PAGE_SIZE), HISTORY_MAX_PAGE_SIZE)
+    : mode === "more" ? HISTORY_PAGE_SIZE : HISTORY_FIRST_PAGE_SIZE;
   const qs = new URLSearchParams({ project: name, ...histFilter, limit });
   if (mode === "more" && histCursor) qs.set("cursor", histCursor);
   // Drop empty filters, but always send "q": switches the API into search mode.
@@ -89,19 +93,54 @@ async function loadHistory(name, mode) {
   renderHistoryList();
 }
 
-function renderHistoryList() {
-  const html = histRuns.length ? histRuns.map((r) => `
+// Headline of a run row: the work item, else the first line of the note, else the loop.
+function runHeadline(r) {
+  const { item } = r;
+  if (item) return `${t(`history.item.${item.kind}`)} #${item.number}${item.title ? ` · ${item.title}` : ""}`;
+  return firstLine(r.note) || r.loop;
+}
+
+const firstLine = (text) => String(text || "").trim().split("\n")[0];
+
+// Wall-clock duration of a finished run, "" while it runs.
+function runDuration(r) {
+  const s = Math.round((Date.parse(r.finished) - Date.parse(r.started)) / 1000);
+  return s >= 0 ? fmtDur(s) : "";
+}
+
+// Second line of a run row: loop, where it failed, duration, who started it, cost and the note.
+function runDetailsHtml(r, headline) {
+  const note = firstLine(r.note);
+  return [
+    headline === r.loop ? "" : esc(r.loop),
+    r.failed_step ? esc(t("history.failedAt", { step: r.failed_step })) : "",
+    esc(runDuration(r)),
+    r.started_by ? `<span class="histby">${esc(fmtRunBy(r.started_by))}</span>` : "",
+    fmtCost(r.cost) ? `<span class="histcost">${esc(fmtCost(r.cost))}</span>` : "",
+    note && note !== headline ? `<span class="histnote">${esc(note)}</span>` : "",
+  ].filter(Boolean).join(" · ");
+}
+
+function historyRowHtml(r) {
+  const status = runStatusKey(r);
+  const headline = runHeadline(r);
+  return `
     <div class="histrow" data-run="${esc(r.id)}" data-project="${esc(r.project)}">
-      <span class="histmain" data-act="open">
-        <span class="histid">${esc(r.id)}</span> ${badge(statusLabel(runStatusKey(r)), runStatusKey(r))}${kindBadge(r)}${verdictBadge(r)}
-        <span class="histmeta">${esc(r.loop)} · ${esc(r.trigger)}${r.started_by ? ` · <span class="histby">${esc(fmtRunBy(r.started_by))}</span>` : ""} · ${esc(fmtDateTime(r.started))}</span>
-        ${fmtCost(r.cost) ? `<span class="histcost">${esc(fmtCost(r.cost))}</span>` : ""}
-        ${r.note ? `<span class="histnote">${esc(r.note)}</span>` : ""}
+      <span class="histmain" data-act="open" title="${esc(`${r.id} · ${r.trigger || ""}`)}">
+        <span class="histline"><span class="histtitle">${esc(headline)}</span>${badge(statusLabel(status), status)}${kindBadge(r)}${verdictBadge(r)}</span>
+        <span class="histmeta">${runDetailsHtml(r, headline)}</span>
       </span>
       ${awaitsHuman(r) ? `<span class="histactions">
         <a class="histdecide" href="${esc(decideHash(r))}" data-act="decide">${esc(t("run.decideInInbox"))} →</a>
       </span>` : ""}
-    </div>`).join("") : `<div class="histempty">${esc(t("history.empty"))}</div>`;
+      <span class="histtime">${esc(fmtDateTime(r.started))}</span>
+    </div>`;
+}
+
+function renderHistoryList() {
+  const html = histRuns.length
+    ? histRuns.map(historyRowHtml).join("")
+    : `<div class="histempty">${esc(t("history.empty"))}</div>`;
   // Don't rewrite an unchanged list (no flicker / hover loss on auto-refresh).
   if (html !== histHtml) $("#h-list").innerHTML = histHtml = html;
   $("#h-more").classList.toggle("hidden", !histCursor);
@@ -191,10 +230,16 @@ async function pollRunById(project, runId, gen = state.runPollGen) {
 
 const specCache = {};
 
+// Raw YAML in the setup tab. state.specOpen keeps it open when the page renders again.
 async function toggleSpec(name) {
+  state.specOpen = !state.specOpen;
+  if (state.specOpen) await showSpec(name);
+  else $("#specview")?.classList.add("hidden");
+}
+
+async function showSpec(name) {
   const el = $("#specview");
   if (!el) return;
-  if (!el.classList.contains("hidden")) { el.classList.add("hidden"); return; }
   el.classList.remove("hidden");
   if (!specCache[name]) {
     el.textContent = t("spec.loading");

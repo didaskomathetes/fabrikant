@@ -8,6 +8,10 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Project page in tabs: **Runs & loops** shows the latest runs first, titled by the issue or PR they work on, with the
+  failed step and the duration, then one compact row per loop. The project overview moved to **Setup**, the run outcome
+  statistics to **Models**, pause/disable into a "⋯" menu. The rows of `GET /api/runs` searches have `item` and
+  `failed_step`.
 - Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
   is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`
   tmpfs logs a warning. `cpus: "500m"` now works on Docker too. The `fabrikant-steps` chart has an optional

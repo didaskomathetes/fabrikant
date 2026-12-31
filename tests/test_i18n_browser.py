@@ -135,7 +135,7 @@ def test_detail_view_renders_in_active_language(i18n_page):
         pg.wait_for_selector("#detail .loop")
         # Detail-view buttons in English.
         assert pg.locator("#detail button:has-text('graph')").count() >= 1
-        assert pg.locator("#detail button:has-text('spec')").count() >= 1
+        assert pg.locator("#detail button:has-text('Setup')").count() == 1
         # Language switch → same view in German, buttons translated.
         pg.click("#langtoggle")
         pg.wait_for_function("document.documentElement.lang === 'de'")
