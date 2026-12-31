@@ -17,6 +17,8 @@ from .. import auth
 from ..runmodel import DecisionStatus
 
 ID_PREFIX = "dr_"
+#: ``context`` key only fabrikant sets: the chat session a request was created from.
+CHAT_SESSION_CONTEXT = "chat_session"
 ID_HEX_BYTES = 12  # 96 bit: opaque and unguessable, short enough for links
 OPEN_STATUSES = frozenset({DecisionStatus.PENDING})
 DONE_STATUSES = frozenset(DecisionStatus) - OPEN_STATUSES
@@ -69,7 +71,8 @@ class Actor:
 
     @classmethod
     def agent(cls, name: str) -> Actor:
-        """An agent: a run (``run:<id>``), an MCP session (``mcp:<session>``) or the chat copilot (``chat:<user>``)."""
+        """An agent: a run (``run:<id>``), an MCP session (``mcp:<session>``) or the chat copilot
+        (``chat:<user>``, with ``/<session id>`` when it answers a stored session)."""
         return cls(ActorKind.AGENT, name)
 
     @classmethod

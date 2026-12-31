@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import auth
 from .i18n import t
@@ -304,6 +304,8 @@ def validate_id_token(cfg: OidcConfig, doc: dict[str, Any], id_token: str, nonce
     aud, azp = claims["aud"], claims.get("azp")
     if (azp is not None or (isinstance(aud, list) and len(aud) > 1)) and azp != cfg.client_id:
         raise OidcError(t("oidc.id_token_invalid_azp_is"))
+    if not isinstance(claims["sub"], str) or not claims["sub"]:  # "require" only checks that it is there
+        raise OidcError(t("oidc.id_token_invalid", e="sub"))
     return claims
 
 
@@ -344,11 +346,18 @@ def _username(claims: dict[str, Any], cfg: OidcConfig) -> str:
     return str(claims["sub"])
 
 
-def complete_login(cfg: OidcConfig, code: str, state: str, browser_state: str | None) -> tuple[str, str]:
+class Login(NamedTuple):
+    """Who signed in: the display name, the mapped role and the permanent identity."""
+
+    name: str
+    role: str
+    subject: str  # issuer and ``sub``: only together unique and never reassigned (OIDC Core 5.7); the name can change
+
+
+def complete_login(cfg: OidcConfig, code: str, state: str, browser_state: str | None) -> Login:
     """Complete the callback: check state against browser, exchange code for token, verify ID token, map role.
 
-    ``browser_state`` is the value of :data:`STATE_COOKIE`. Returns ``(username, role)``;
-    errors as ``OidcError`` (``NoRoleError`` without a role)."""
+    ``browser_state`` is the value of :data:`STATE_COOKIE`. Errors as ``OidcError`` (``NoRoleError`` without a role)."""
     pending = _take_pending(state, browser_state)
     doc = discovery(cfg)
     tokens = _exchange_code(
@@ -366,4 +375,4 @@ def complete_login(cfg: OidcConfig, code: str, state: str, browser_state: str | 
         raise OidcError(t("oidc.token_response_without_id_token"))
     claims = validate_id_token(cfg, doc, id_token, pending.nonce)
     role = map_role(claims, cfg)
-    return _username(claims, cfg), role
+    return Login(_username(claims, cfg), role, f"{claims['iss']}|{claims['sub']}")

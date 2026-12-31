@@ -111,6 +111,7 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_LLM_URL` | — | Single unnamed provider: endpoint (older form) |
 | `FABRIKANT_LLM_MODEL` | — | Single unnamed provider: model |
 | `FABRIKANT_LLM_KEY` (secret) | — | Single unnamed provider: API key |
+| `FABRIKANT_CHAT_CONTEXT_TOKENS` | `8000` | Token budget (estimated) of the earlier turns a chat request sends to the model: the newest that fit; `0` sends none |
 | `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
 | `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
 | `FABRIKANT_CHAT_MCP_TLS_CERT` | — | PEM file with the chat MCP listener's certificate (chain): it then speaks TLS and `FABRIKANT_CHAT_MCP_URL` must be `https://`; a renewed file is picked up without a restart |

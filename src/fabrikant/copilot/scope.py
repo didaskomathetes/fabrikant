@@ -2,10 +2,11 @@
 
 Only a logged-in user's chat request gets tools (ADR 0064 "Profiles": no hosted MCP without authentication): the
 scope carries that user's name and role (ADR 0030), and the tools the role allows. A chat request acts as the chat
-agent ``chat:<user>`` (an agent actor: it reads and creates requests, never responds). For a CLI provider the server mints a token for the request: 256 random bits, kept only as a hash in
-this process, bound to the scope (principal, tools, expiry, call budget) and revoked when the request ends. While
-it is live the token is registered as a secret, so redaction masks it wherever it would appear; revoking it, or
-dropping it once expired, unregisters it again, so the secret list does not grow with every chat request.
+agent ``chat:<user>/<session id>`` (an agent actor: it reads and creates requests, never responds). For a CLI provider
+the server mints a token for the request: 256 random bits, kept only as a hash in this process, bound to the scope
+(principal, tools, expiry, call budget) and revoked when the request ends. While it is live the token is registered as
+a secret, so redaction masks it wherever it would appear; revoking it, or dropping it once expired, unregisters it
+again, so the secret list does not grow with every chat request.
 """
 
 from __future__ import annotations
@@ -18,10 +19,14 @@ import time
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from ..auth import VIEWER, Principal
 from ..decisions.model import Actor
 from ..secrets import register_secret, unregister_secret
+
+if TYPE_CHECKING:  # pragma: no cover
+    from ..chat_sessions import TurnRun
 
 TOKEN_BYTES = 32
 #: Tool calls one chat request may make (a model stuck in a loop stops here, not at the timeout).
@@ -44,10 +49,19 @@ class ChatScope:
     role: str = VIEWER
     expires_at: float = float("inf")
     max_calls: int = MAX_CALLS
+    #: The stored turn the request answers: its session is named in the audit, and it records the tool calls.
+    run: TurnRun | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def session_id(self) -> str:
+        """The chat session the request belongs to ("" without a stored one)."""
+        return self.run.session_id if self.run else ""
 
     @property
     def principal(self) -> str:
-        return f"{ACTOR_PREFIX}:{self.user}"
+        """The audit name: ``chat:<user>/<session id>`` (without a stored session ``chat:<user>``)."""
+        name = f"{ACTOR_PREFIX}:{self.user}"
+        return f"{name}/{self.session_id}" if self.session_id else name
 
     @property
     def actor(self) -> Actor:
@@ -58,10 +72,12 @@ class ChatScope:
         return tool in self.tools
 
 
-def for_user(user: Principal, chat_id: str, tools: frozenset[str], expires_at: float) -> ChatScope:
+def for_user(
+    user: Principal, chat_id: str, tools: frozenset[str], expires_at: float, run: TurnRun | None = None
+) -> ChatScope:
     """The scope of a logged-in user's chat request: their name and role; ``tools`` already narrowed to the role
-    (:func:`fabrikant.copilot.tools.tools_for`)."""
-    return ChatScope(user=user.name, chat_id=chat_id, tools=tools, role=user.role, expires_at=expires_at)
+    (:func:`fabrikant.copilot.tools.tools_for`); ``run``: the stored turn it answers."""
+    return ChatScope(user=user.name, chat_id=chat_id, tools=tools, role=user.role, expires_at=expires_at, run=run)
 
 
 @dataclass

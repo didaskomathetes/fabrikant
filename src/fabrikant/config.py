@@ -614,6 +614,26 @@ def configured_dispatch_poll_interval(environ: Mapping[str, str] | None = None) 
     return value
 
 
+CHAT_CONTEXT_TOKENS_ENV = "FABRIKANT_CHAT_CONTEXT_TOKENS"
+DEFAULT_CHAT_CONTEXT_TOKENS = 8000
+
+
+def configured_chat_context_tokens(environ: Mapping[str, str] | None = None) -> int:
+    """Token budget of a chat session's replayed turns (``FABRIKANT_CHAT_CONTEXT_TOKENS``); ``0`` replays none.
+
+    An invalid value logs a warning naming the setting and keeps the default instead of failing the chat."""
+    raw = (os.environ if environ is None else environ).get(CHAT_CONTEXT_TOKENS_ENV, "").strip()
+    if not raw:
+        return DEFAULT_CHAT_CONTEXT_TOKENS
+    if raw.isascii() and raw.isdigit():
+        return int(raw)
+    _logger.warning(
+        "%s",
+        t("config.chat_context_tokens_invalid", env=CHAT_CONTEXT_TOKENS_ENV, value=raw, d=DEFAULT_CHAT_CONTEXT_TOKENS),
+    )
+    return DEFAULT_CHAT_CONTEXT_TOKENS
+
+
 # Variables that bind a run to an issue/PR (dedup: one active run per loop + reference).
 DEDUPE_VARS = ("issue_number", "pr_number")
 
@@ -945,6 +965,13 @@ ENV_VARS: tuple[EnvVar, ...] = (
     EnvVar("FABRIKANT_LLM_URL", _L, "Single unnamed provider: endpoint (older form)"),
     EnvVar("FABRIKANT_LLM_MODEL", _L, "Single unnamed provider: model"),
     EnvVar("FABRIKANT_LLM_KEY", _L, "Single unnamed provider: API key", secret=True),
+    EnvVar(
+        "FABRIKANT_CHAT_CONTEXT_TOKENS",
+        _L,
+        "Token budget (estimated) of the earlier turns a chat request sends to the model: the newest that fit; `0` "
+        "sends none",
+        "`8000`",
+    ),
     EnvVar(
         "FABRIKANT_CHAT_MCP_URL",
         _L,

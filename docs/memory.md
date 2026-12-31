@@ -72,7 +72,7 @@ block and continue as instructions.
 
 - **MCP** ([mcp.md](mcp.md)): `propose_memory` (`op`, `memory`, `project`, `memory_id`, `base_version`, `base_hash`,
   `reason`, `run_id`), not offered with `--read-only`; `list_memories` and `get_memory` read.
-- **Chat** ([chat.md](chat.md)): `propose_memory` for a logged-in `operator` (or `admin`), as `chat:<user>`; a viewer
+- **Chat** ([chat.md](chat.md)): `propose_memory` for a logged-in `operator` (or `admin`), as `chat:<user>/<session id>`; a viewer
   reads with `list_memories` and `get_memory`.
 - **HTTP:** `POST /api/decision-requests` with `kind: memory_change`.
 

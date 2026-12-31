@@ -56,8 +56,11 @@ signature of the raw body ([triggers.md](triggers.md)).
 | `/api/retry-chains?project=&state=` | GET | — | viewer | Retry chains (ADR 0036), e.g. the shelved ones |
 | `/api/retry-chains/dismiss` | POST | `{"project","loop","trigger_key"}` | operator | Dismiss a retry chain |
 | `/api/retry-chains/retry-now` | POST | `{"project","loop","trigger_key"}` | operator | Start an exhausted retry chain again with a full budget |
-| `/api/chat` | POST | `{"message","project"?,"req_id"?}` | operator | Chat (command or LLM); answers with `req_id` |
-| `/api/chat/cancel` | POST | `{"req_id"}` | operator | Cancel a running chat request (UI button) |
+| `/api/chat` | POST | `{"message","project"?,"req_id"?,"session"?}` | operator | Chat (command or LLM): one turn of a stored chat session (#740). Without `session` a new one starts, with `project` as its scope; the answer has `session` and `req_id`. `404`: not one of the caller's sessions; `409`: the session is still answering, or belongs to another project |
+| `/api/chat/cancel` | POST | `{"req_id"}` | operator | Cancel the caller's running chat request (UI button); recorded in the store, so any server process stops it. The answer has `ok` and `session` |
+| `/api/chat/sessions?project=&limit=&cursor=` | GET | — | viewer | The caller's own chat sessions, last used first (`running`: a turn is being answered); keyset-paged → `{sessions, next_cursor}` |
+| `/api/chat/sessions/<id>` | GET | — | viewer | One of the caller's chat sessions with its `turns` (message, answer, status, tool calls), secrets masked; `404` for any other |
+| `/api/chat/sessions/<id>` | DELETE | — | operator | Delete one of the caller's chat sessions with its turns; a running turn is stopped |
 | `/api/llm` | GET | — | viewer | LLM providers (with their models, never the key) + active provider/model |
 | `/api/llm` | POST | `{"provider", "model"}` | admin | Set the active LLM provider and model (persisted) |
 | `/api/connections` | GET | — | viewer | Named connections without their secrets, plus the selectable drivers (ADR 0052) |

@@ -8,6 +8,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Stored chat sessions (#740): a chat in the web UI or through `POST /api/chat` keeps its earlier turns, so the
+  copilot knows what "yes" answers. A session belongs to one user and one project, survives a restart, and is listed,
+  opened and deleted through `/api/chat/sessions`; text and tool calls are stored masked. `FABRIKANT_CHAT_CONTEXT_TOKENS`
+  (default 8000) limits the earlier turns sent to the model. Cancelling works across server processes and only for the
+  user's own request. The chat agent's audit name is now `chat:<user>/<session id>`, and the requests it creates carry
+  the session id.
 - Start page (`#/`, shown while no project is selected) and `GET /api/start`: open decisions first, then what runs now,
   failed runs of the last 7 days that no later run took over or merged, the next planned runs and the last passed ones,
   over all projects. Projects, their tabs and an open run have a URL (`#/project/<name>?tab=&run=`) that survives a

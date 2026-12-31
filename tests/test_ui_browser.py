@@ -18,6 +18,7 @@ if no Chromium is installed.
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 from helpers import put_run, stored_run
@@ -591,6 +592,53 @@ def test_chat_does_not_block_detail_content(page):
     r = big.bounding_box()
     chat_top = page.eval_on_selector("#chatpanel", "el => el.getBoundingClientRect().top")
     assert r["y"] + r["height"] <= chat_top + 1, "last loop must lie above the chat panel"
+
+
+def _say(page, text):
+    """Send a chat message without waiting for its answer."""
+    page.fill("#chatinput", text)
+    page.press("#chatinput", "Enter")
+
+
+def test_chat_continues_its_stored_session(page, monkeypatch):
+    """Messages of one page go to one session per project, also after a cancelled one; a session that is gone is
+    replaced by a new one (#740)."""
+    from fabrikant import chat, chat_sessions
+
+    release = threading.Event()
+
+    def answer(message, cancel_event=None, req_id="", tool_user=None, run=None):
+        if message == "langsam":
+            release.wait(10)
+        return f"Antwort auf {message}"
+
+    def stored():
+        store = chat_sessions.store()
+        sessions = store.list(chat_sessions.LOCAL_OWNER).items
+        return [(s.id, [t.message for t in store.get(s.owner, s.id)[1]]) for s in sessions]
+
+    monkeypatch.setattr(chat, "_llm_chat", answer)
+    _open_chat(page)
+    _say(page, "langsam")
+    page.wait_for_selector("#chatlog .cancel")
+    page.fill("#chatinput", "zu früh")
+    page.press("#chatinput", "Enter")
+    assert page.input_value("#chatinput") == "zu früh"  # one message at a time: it waits in the input
+    with page.expect_response("**/api/chat/cancel"):
+        page.click("#chatlog .cancel")
+    release.set()
+    page.wait_for_function("chatAbort === null")
+    _say(page, "eins")
+    page.wait_for_selector("#chatlog :text('Antwort auf eins')")
+    [(first, messages)] = stored()
+    assert messages == ["langsam", "eins"]
+
+    chat_sessions.store().delete(chat_sessions.LOCAL_OWNER, first)
+    _say(page, "zwei")
+    page.wait_for_selector("#chatlog :text('404')")
+    _say(page, "drei")
+    page.wait_for_selector("#chatlog :text('Antwort auf drei')")
+    assert [messages for _, messages in stored()] == [["drei"]]
 
 
 def _chat_metrics(page):

@@ -41,7 +41,7 @@ signed out, or the retry fails again, it asks the user to reload the page.
 Run records contain `started_by`, `approved_by`, `rejected_by`.
 
 **The chat copilot's tools need a login** (ADR 0078 "Chat copilot", ADR 0064 "Profiles"): only a session user's
-chat request gets them, as `chat:<user>` with the user's role — read tools need `viewer`, a tool that asks for a
+chat request gets them, as `chat:<user>/<session id>` with the user's role — read tools need `viewer`, a tool that asks for a
 change `operator`, checked on every call. With `FABRIKANT_AUTH=none`, the API token or `fabrikant chat` the copilot
 has no tools. The chat MCP listener (`FABRIKANT_CHAT_MCP_LISTEN`, `FABRIKANT_CHAT_MCP_URL`) is refused at start
 without `local` or `oidc`, and accepts only the per-request tokens of logged-in users ([chat](chat.md#tools)).

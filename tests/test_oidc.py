@@ -19,7 +19,7 @@ from conftest import SERVER_POLL_INTERVAL_S
 from cryptography.hazmat.primitives.asymmetric import rsa
 from test_server_api import _req, fabrikant_home, fabrikant_url  # noqa: F401
 
-from fabrikant import auth, oidc
+from fabrikant import auth, chat_sessions, oidc
 
 CLIENT_ID = "fabrikant-client"
 KID = "test-key"
@@ -176,7 +176,7 @@ def _start(idp: FakeIdP) -> tuple[oidc.OidcConfig, str, str]:
 
 def _login(idp: FakeIdP) -> tuple[str, str]:
     cfg, code, state = _start(idp)
-    return oidc.complete_login(cfg, code, state, state)
+    return oidc.complete_login(cfg, code, state, state)[:2]
 
 
 # ---------------------------------------------------------------- configuration
@@ -339,7 +339,7 @@ def test_split_host_endpoints_come_from_discovery(idp):
     start = oidc.begin_login(cfg)
     assert start.url.startswith("http://localhost:9/oauth2/authorize?")
     code, state = idp.authorize(start.url)
-    assert oidc.complete_login(cfg, code, state, state) == ("anna", "operator")
+    assert oidc.complete_login(cfg, code, state, state)[:2] == ("anna", "operator")
 
 
 def test_expired_token_rejected(idp):
@@ -404,7 +404,7 @@ def test_state_from_other_browser_rejected(idp, browser_state):
     with pytest.raises(oidc.OidcError, match="Browser"):
         oidc.complete_login(cfg, code, state, browser_state)
     # a failed attempt does not consume the login attempt; the right browser can complete it
-    assert oidc.complete_login(cfg, code, state, state) == ("anna", "operator")
+    assert oidc.complete_login(cfg, code, state, state)[:2] == ("anna", "operator")
 
 
 def test_state_is_single_use(idp):
@@ -514,6 +514,26 @@ def test_http_flow_creates_session_with_role(oidc_url, idp):
     # the role also applies to protected routes; without a cookie 401
     assert _req(oidc_url + "/api/projects", headers={"Cookie": cookie})[0] == 200
     assert _req(oidc_url + "/api/projects")[0] == 401
+
+
+def test_chats_belong_to_the_permanent_id_not_to_the_name(oidc_url, idp):
+    def chats(**claims) -> list[str]:
+        cookie = _session_cookie(_callback(oidc_url, idp, **claims)[2])
+        status, body, _ = _req(oidc_url + "/api/chat/sessions", headers={"Cookie": cookie})
+        assert status == 200
+        return [session["id"] for session in json.loads(body)["sessions"]]
+
+    owner = f"oidc:{idp.issuer}|u-1"
+    mine = chat_sessions.store().begin(owner, "hi", req_id="r").session_id
+    assert chats(sub="u-1") == [mine]
+    assert chats(sub="u-1", preferred_username="anna.new") == [mine]  # renamed
+    assert chats(sub="u-2", preferred_username="anna") == []  # someone else got the old name
+
+
+def test_an_empty_sub_is_rejected(idp):
+    idp.claims = {"sub": ""}
+    with pytest.raises(oidc.OidcError, match="sub"):
+        _login(idp)
 
 
 def test_http_flow_custom_cookie_name_and_logout(oidc_url, idp, monkeypatch):

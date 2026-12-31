@@ -139,14 +139,14 @@ class AuthEndpointsMixin(HandlerBase):
         try:
             cfg = oidc.OidcConfig.from_env()
             browser_state = auth.cookie_value(self.headers.get("Cookie", ""), oidc.STATE_COOKIE)
-            name, role = oidc.complete_login(cfg, params.get("code", ""), params.get("state", ""), browser_state)
+            login = oidc.complete_login(cfg, params.get("code", ""), params.get("state", ""), browser_state)
         except oidc.NoRoleError as e:
             self._json({"error": str(e)}, 403)
             return
         except oidc.OidcError as e:
             self._json({"error": str(e)}, 401)
             return
-        sid, _ = auth.create_session(name, role)
+        sid, _ = auth.create_session(login.name, login.role, subject=login.subject)
         self._redirect("/", (auth.set_cookie_header(sid), oidc.clear_state_cookie()))
 
     def _logout(self):

@@ -68,6 +68,7 @@ class Principal:
     role: str
     csrf: str | None = None  # only with session auth; token callers are CSRF-immune
     external: bool = False  # OIDC session: the name is the IdP's and says nothing about a local account
+    subject: str | None = None  # OIDC session: the permanent identity (``oidc.Login.subject``); the name can change
 
     def allows(self, required: str) -> bool:
         return ROLES.index(self.role) >= ROLES.index(required)
@@ -257,6 +258,7 @@ class _Session:
     csrf: str
     expires: float
     role: str | None = None  # set for OIDC sessions (no entry in the user store)
+    subject: str | None = None  # as in Principal
 
 
 _sessions: dict[str, _Session] = {}
@@ -271,18 +273,18 @@ def login(name: str, password: str) -> tuple[str, Principal] | None:
     return create_session(name, user.get("role", VIEWER), stored=True)
 
 
-def create_session(name: str, role: str, *, stored: bool = False) -> tuple[str, Principal]:
+def create_session(name: str, role: str, *, stored: bool = False, subject: str | None = None) -> tuple[str, Principal]:
     """Create a session and return ``(session_id, principal)``.
 
     ``stored=True``: the user is in the local store, the role is looked up there per
-    request. Otherwise (OIDC) the role is fixed in the session."""
+    request. Otherwise (OIDC) the role is fixed in the session, with the ``subject`` of the login."""
     sid, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     now = time.time()
     with _sessions_lock:
         for key in [k for k, s in _sessions.items() if s.expires <= now]:
             del _sessions[key]
-        _sessions[sid] = _Session(name, csrf, now + session_ttl(), None if stored else role)
-    return sid, Principal(name, role, csrf, external=not stored)
+        _sessions[sid] = _Session(name, csrf, now + session_ttl(), None if stored else role, subject)
+    return sid, Principal(name, role, csrf, external=not stored, subject=subject)
 
 
 def session_principal(sid: str | None) -> Principal | None:
@@ -295,7 +297,7 @@ def session_principal(sid: str | None) -> Principal | None:
             del _sessions[sid]
             sess = None
     if sess and sess.role is not None:
-        return Principal(sess.user, sess.role, sess.csrf, external=True)
+        return Principal(sess.user, sess.role, sess.csrf, external=True, subject=sess.subject)
     user = load_users().get(sess.user) if sess else None
     if not (sess and user):
         return None

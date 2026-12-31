@@ -215,6 +215,7 @@ let oidcRedirected = false;
 
 function showLogin() {
   applySession({ mode: auth.mode, user: null, role: null, csrf: "" });
+  clearChatSessions(); // the next user has sessions of their own
   clearLlm(); // signed out: the previous user's model list must not stay visible
   // OIDC: no form, straight to the IdP (ADR 0046); on failure the callback shows an error page.
   if (auth.mode === "oidc" && !oidcRedirected) {

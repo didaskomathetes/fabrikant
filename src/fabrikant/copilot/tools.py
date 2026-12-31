@@ -14,6 +14,7 @@ calling (:mod:`.fncall`) alike. :func:`call` runs one tool in-process as a :clas
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import threading
@@ -30,7 +31,7 @@ from pydantic import Field
 from .. import auth, mcp_server, runs, schedule
 from ..decisions import memory_change
 from ..decisions import service as decision_service
-from ..decisions.model import DecisionError
+from ..decisions.model import CHAT_SESSION_CONTEXT, DecisionError
 from ..decisions.runlink import external_request_link
 from ..memory import api as memory_api
 from ..secrets import contains_masked_value, redact_for_agent, redact_text
@@ -248,7 +249,9 @@ def create_spec_change(
     chat = _acting_chat("create_spec_change")
     subject = {"base_hash": base_hash, "patch": patch.to_payload(), "reason": reason}
     try:
-        req = decision_service.create("spec_change", subject, actor=chat.actor, project=project)
+        req = decision_service.create(
+            "spec_change", subject, actor=chat.actor, project=project, server_context=_origin(chat)
+        )
     except DecisionError as e:
         raise ToolError(str(e)) from e
     pr = (req.context.get("pull_request") or {}).get("url", "")
@@ -307,6 +310,7 @@ def propose_memory(
             base_version=base_version,
             base_hash=base_hash,
             reason=reason,
+            server_context=_origin(chat),
         )
     except DecisionError as e:
         raise ToolError(str(e)) from e
@@ -335,6 +339,33 @@ def _acting_chat(tool: str) -> _scope.ChatScope:
     if not permitted(chat, tool):
         raise ToolError(TOOL_NOT_ALLOWED.format(tool=tool, allowed=", ".join(sorted(tools_for(chat.role)))))
     return chat
+
+
+def _origin(chat: _scope.ChatScope) -> dict[str, Any]:
+    """The server-set context of a request the chat creates: the session it came from."""
+    return {CHAT_SESSION_CONTEXT: chat.session_id} if chat.session_id else {}
+
+
+def _recorded(tool: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+    """``fn`` that stores each call with the chat turn it was made for. Around the function itself, so function calling
+    and the MCP endpoint record alike; a call that is refused before it runs (role, schema) is not recorded."""
+
+    @functools.wraps(fn)
+    def run(**arguments: Any) -> Any:
+        chat = _scope.current()
+        turn = chat.run if chat else None
+        if turn is None:
+            return fn(**arguments)
+        given = {name: _model(value) for name, value in arguments.items() if value is not None}
+        try:
+            result = fn(**arguments)
+        except Exception as e:
+            turn.record_call(tool, given, str(e), error=True)
+            raise
+        turn.record_call(tool, given, result)
+        return result
+
+    return run
 
 
 # --------------------------------------------------------------------------- registry
@@ -401,7 +432,7 @@ def server() -> MCPServer:
                     idempotent_hint=tool.read_only,
                     open_world_hint=False,
                 )
-                built.add_tool(tool.fn, name=tool.name, annotations=hints)
+                built.add_tool(_recorded(tool.name, tool.fn), name=tool.name, annotations=hints)
             _server = built
         return _server
 

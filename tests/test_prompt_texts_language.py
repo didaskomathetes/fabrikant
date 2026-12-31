@@ -269,7 +269,7 @@ def test_chat_system_prompt_is_fixed_english_and_passes_the_answer_language(monk
     def prompt_for(lang):
         captured = {}
 
-        def _ask(prov, sys_prompt, message, scope, cancel_event):
+        def _ask(prov, sys_prompt, message, scope, cancel_event, history=()):
             captured["prompt"] = sys_prompt
             return "ok", "stop"
 

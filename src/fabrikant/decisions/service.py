@@ -37,6 +37,7 @@ from . import staleness, step_run
 from . import store as _store
 from .kinds import CreationDeferred, EffectClass, Kind, SubjectStale, get_kind
 from .model import (
+    CHAT_SESSION_CONTEXT,
     Actor,
     ActorKind,
     DecisionRequest,
@@ -78,13 +79,14 @@ def create(
     """Validate ``subject`` with its kind and store a pending request; ``source`` defaults to the actor.
 
     ``blocks``: whether the run ``run_id`` waits on the request (default: the kind's). ``context`` is the creator's
-    (display only): keys the kind reserves (:attr:`~fabrikant.decisions.kinds.Kind.server_context`) are dropped
-    from it. ``server_context`` sets them — only fabrikant's own code passes it (e.g. the escalation step's marker);
-    the API and MCP never do. ``request_id`` lets fabrikant's own filing use a deterministic id (retry-safe)."""
+    (display only): keys the kind reserves (:attr:`~fabrikant.decisions.kinds.Kind.server_context`) and the chat
+    session are dropped from it. ``server_context`` sets them — only fabrikant's own code passes it (e.g. the
+    escalation step's marker); the API and MCP never do. ``request_id`` lets fabrikant's own filing use a
+    deterministic id (retry-safe)."""
     ds = _store.decision_store()  # first: without the SQL store nothing is validated in vain
     kind_def = get_kind(kind)
     stored = kind_def.validate(subject, project=project, run_id=run_id)
-    reserved = kind_def.server_context
+    reserved = kind_def.server_context | {CHAT_SESSION_CONTEXT}
     context = {k: v for k, v in (context or {}).items() if k not in reserved} | dict(server_context or {})
     if request_id is not None and not valid_request_id(request_id):
         raise RequestInvalid(t("decisions.id_invalid", id=request_id))

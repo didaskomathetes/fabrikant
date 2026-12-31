@@ -329,6 +329,18 @@ function chatAdd(who, text) {
 }
 
 let chatAbort = null;
+// Project ("" = none selected) → id of the stored chat session this page continues there. Page memory only: a
+// reload starts new sessions until the session list exists (#741).
+let chatSessions = {};
+
+function clearChatSessions() {
+  chatSessions = {};
+}
+
+// Forget a session the server no longer knows, so that the next message starts a new one.
+function chatSessionLost(sessions, project, status) {
+  if (status === 404) delete sessions[project];
+}
 
 function chatPending() {
   const log = $("#chatlog");
@@ -348,7 +360,9 @@ async function chatSend(e) {
   if (e) e.preventDefault();
   const input = $("#chatinput");
   const msg = input.value.trim();
-  if (!msg) return;
+  if (!msg || chatAbort) return; // a session answers one message at a time: the text stays in the input
+  const project = state.selected || "";
+  const sessions = chatSessions; // a sign-out meanwhile replaces it: a late answer then changes nothing
   input.value = "";
   chatAdd("me", msg);
   const pend = chatPending();
@@ -369,19 +383,24 @@ async function chatSend(e) {
     const r = await api("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: msg, project: state.selected || "", req_id: reqId }),
+      body: JSON.stringify({ message: msg, project, req_id: reqId, session: sessions[project] || null }),
       signal: chatAbort.signal,
     });
+    if (r.session) sessions[project] = r.session;
     settle(chatFmt(r.reply));
   } catch (err) {
     if (err.name === "AbortError") {
       settle(null, t("chat.aborted"));
-      api("/api/chat/cancel", {
+      // Wait for it: the session is free for the next message once the cancel is recorded, and a first message's
+      // session is only known from this answer.
+      const c = await api("/api/chat/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ req_id: reqId }),
-      }).catch(() => {});
+      }).catch(() => null);
+      if (c && c.session) sessions[project] = c.session;
     } else {
+      chatSessionLost(sessions, project, err.status);
       settle(null, `✖ ${err.message}`);
     }
   }

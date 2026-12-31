@@ -17,6 +17,31 @@ to stay clear of the panel, and the chosen height is stored in the browser's `lo
 `approve`/`reject` decide nothing (ADR 0078 decision 5): they answer with the link to the page where the run's gate
 (or any other decision request, `approve dr_…`) is decided, approve or reject with a note.
 
+## Sessions
+
+A chat in the web UI or through `POST /api/chat` belongs to a stored **session** (#740) of one user and one project
+scope (the project selected with its first message, or none). `POST /api/chat` without `session` starts one and returns
+its id; with `session` it continues it, so the copilot knows what "yes" answers. Sessions and turns live in the run
+store's database and survive a restart. `fabrikant chat` stays one-shot: no session, nothing stored.
+
+- **Whose:** only the owner lists, opens, continues, cancels or deletes a session; anyone else, an `admin` included,
+  gets `404`. Local users, OIDC users and the API token have separate sessions even under the same name.
+  An OIDC user is known by issuer and `sub`, not by the name: a renamed user keeps the sessions, and a new user with an
+  old name does not get them. With `FABRIKANT_AUTH=none` all sessions belong to the one local operator.
+- **API:** `GET /api/chat/sessions` lists them, `GET /api/chat/sessions/<id>` returns one with its turns,
+  `DELETE /api/chat/sessions/<id>` deletes one ([api.md](api.md)). The web page continues one session per selected
+  project until it is reloaded; it has no session list yet (#741).
+- **Stored:** the message, the answer and each tool call (arguments up to 2 000 characters, result up to 4 000), masked
+  first and cut afterwards. Masking is the best-effort redaction of everything fabrikant hands to an agent.
+- **What the model sees again:** the newest answered turns that fit `FABRIKANT_CHAT_CONTEXT_TOKENS` (default 8000; `0` =
+  none). The count is an estimate (3 bytes per token) and covers the earlier turns only. Older turns stay stored but are
+  not sent; a newest turn over the budget is cut, not dropped. Commands, failed or cancelled turns and tool calls are
+  not sent again: the copilot reads anew what it needs. HTTP providers get the turns as messages, CLI providers as a
+  transcript in the prompt; no CLI's own session resume is used.
+- **One turn at a time:** a message to a session that is still answering gets `409`. That a turn runs, and that it was
+  cancelled, is stored, so any server process can cancel it. A turn whose server process died reads as failed after 30
+  seconds and no longer blocks its session.
+
 ## LLM copilot
 
 Everything that isn't a command goes to the **active** LLM provider (OpenAI-compatible). Providers are
@@ -45,8 +70,8 @@ makes a `spec_change` decision request ([below](#spec-changes)); nothing is writ
 holds for [project memory](memory.md): `propose_memory` makes a `memory_change` request. Thinking
 output (`reasoning_content`/`reasoning` or `<think>…</think>` in the answer) is kept out of the visible answer.
 While an LLM call is running, the chat shows animated
-dots + a **cancel** button (`POST /api/chat/cancel`); the request ends immediately; an HTTP call finishes in the
-background, a CLI is killed. The model dropdown sits in the chat's title bar. It lists the LLM providers above
+dots + a **cancel** button (`POST /api/chat/cancel`, only for the user's own request); the request ends immediately; an
+HTTP call finishes in the background and its answer is dropped, a CLI is killed. The model dropdown sits in the chat's title bar. It lists the LLM providers above
 plus LLM connections from Settings, not agent connections (the chat cannot call them); with none it links admins
 to Settings. The built-in `opencode` connection is listed but never active by fallback: while no provider is active,
 the dropdown starts with "choose a model". A provider whose connection carries a `models` list (ADR 0052
@@ -82,7 +107,7 @@ The two writes only ask: a human decides each request in the approvals inbox. No
 cancels or decides anything, or reaches connections, providers or secrets.
 Results are masked like everything fabrikant hands to an agent (secret-looking keys, secret patterns, known secret
 values; best effort) and capped at 24 000 characters: a log is cut to its tail, any other result over the cap is
-refused with a hint to narrow the query. Every call acts as the chat agent `chat:<user>` of the logged-in user (logged
+refused with a hint to narrow the query. Every call acts as the chat agent `chat:<user>/<session id>` of the logged-in user (logged
 with the user and role), which can never respond to a decision request. The registry checks the user's role on every
 call, for function calling and MCP alike.
 
@@ -102,8 +127,8 @@ call, for function calling and MCP alike.
 `create_spec_change` takes the project, the `_hash` from `get_spec`, a patch (`loops` merged per loop,
 `remove_loops`, `description`, `max_parallel`) and a reason. fabrikant renders the complete new spec, validates it,
 refuses a stale hash and secret values the change introduces (a masked value sent back keeps the spec's own), and
-stores a `spec_change` request (ADR 0078, stage 3) as the chat agent `chat:<user>` of the logged-in user (its
-`source` and requester); a `viewer` cannot call it. The copilot answers with the
+stores a `spec_change` request (ADR 0078, stage 3) as the chat agent `chat:<user>/<session id>` of the logged-in user (its
+`source` and requester), with the session id in its context (`chat_session`, which no API client can set); a `viewer` cannot call it. The copilot answers with the
 request's link. A human decides in the approvals inbox, where the review shows the whole diff and the complete new
 spec; a spec in the projects directory is written on approval, a spec in a target repository gets a pull request
 whose merge or close decides. A rejection needs a note, and the copilot's next prompt carries the latest decisions

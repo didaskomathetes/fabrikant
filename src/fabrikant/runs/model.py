@@ -79,6 +79,23 @@ class ApprovalReason(StrEnum):
     ESCALATION = "escalation"
 
 
+class ChatTurnStatus(StrEnum):
+    """State of a chat turn: one user message and its answer (#740).
+
+    ``QUEUED`` is for a turn that waits for an executor of its own (chat pods, #1217); the server answers in process
+    today, so its turns start ``RUNNING``."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    DONE = "done"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+#: A session has at most one turn in one of these states.
+ACTIVE_CHAT_TURNS = (ChatTurnStatus.QUEUED, ChatTurnStatus.RUNNING)
+
+
 class DecisionStatus(StrEnum):
     """State of a decision request (ADR proposal 0078, decision 1).
 

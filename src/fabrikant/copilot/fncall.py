@@ -15,7 +15,7 @@ import logging
 import threading
 import time
 import urllib.error
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -120,14 +120,16 @@ def answer(
     scope: ChatScope,
     timeout: float,
     max_tokens: int,
+    history: Sequence[dict] = (),
     cancel_event: threading.Event | None = None,
     clock: Clock = time.monotonic,
 ) -> Answer:
-    """Answer ``user`` on HTTP provider ``prov`` with the copilot's tools.
+    """Answer ``user`` on HTTP provider ``prov`` with the copilot's tools; ``history``: the conversation's earlier
+    messages, sent before it.
 
     Raises :class:`Cancelled`, :class:`DeadlineExceeded`, or the provider's transport error."""
     loop = _Loop(prov, scope, max_tokens, clock() + timeout, cancel_event, clock)
-    messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    messages: list[dict] = [{"role": "system", "content": system}, *history, {"role": "user", "content": user}]
     specs: list[dict] | None = openai_tools(scope)
     for round_no in range(MAX_ROUNDS):
         try:
