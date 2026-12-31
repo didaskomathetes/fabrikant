@@ -711,9 +711,9 @@ def test_rebuilt_merge_with_both_parents_at_boundary_has_one_parent(tmp_path):
         sandbox.discard_exchange(ex, str(wt))
 
 
-def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
-    """A ref with no shared history with the state cannot be grafted: it travels as it is (with
-    its whole history), the state stays shallow."""
+def test_exchange_ref_without_merge_base_travels_without_its_history(tmp_path):
+    """A ref with no shared history with the state cannot be grafted: it travels as one parentless commit of
+    its tree, so files deleted in its history stay on the host. The state stays shallow."""
     repo = tmp_path / "wt"
     repo.mkdir()
     _sh(repo, "git", "init", "-q")
@@ -728,8 +728,12 @@ def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
     _sh(other, "git", "config", "user.name", "t")
     _sh(other, "git", "config", "user.email", "t@t")
     (other / "o.txt").write_text("o\n")
+    (other / "secret.txt").write_text("s\n")
     _sh(other, "git", "add", "-A")
     _sh(other, "git", "commit", "-q", "-m", "o")
+    secret = _sh(other, "git", "rev-parse", "HEAD:secret.txt").strip()
+    _sh(other, "git", "rm", "-q", "secret.txt")
+    _sh(other, "git", "commit", "-q", "-m", "remove the secret")
     _sh(repo, "git", "fetch", "-q", str(other), "HEAD:refs/remotes/other/main")
     ex = sandbox.prepare_exchange("unrelated", str(repo), ("refs/remotes/other/main",))
     try:
@@ -746,10 +750,11 @@ def test_exchange_ref_without_merge_base_travels_as_is(tmp_path):
             f"+{ex.ref}:refs/heads/base",
             "+refs/remotes/*:refs/remotes/*",
         )
-        assert (
-            _sh(clone, "git", "rev-parse", "refs/remotes/other/main").strip()
-            == _sh(other, "git", "rev-parse", "HEAD").strip()
-        )  # the ref travels unchanged
+        assert _sh(clone, "git", "rev-parse", "refs/remotes/other/main^{tree}") == _sh(
+            other, "git", "rev-parse", "HEAD^{tree}"
+        )  # the tree travels unchanged
+        assert _sh(clone, "git", "rev-list", "--count", "refs/remotes/other/main").strip() == "1"
+        assert secret not in _sh(clone, "git", "cat-file", "--batch-all-objects", "--batch-check")
     finally:
         sandbox.discard_exchange(ex, str(repo))
 

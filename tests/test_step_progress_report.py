@@ -386,7 +386,7 @@ def test_shell_step_emits_structured_report_progress(monkeypatch, tmp_path):
     report = tmp_path / ".fabrikant-session" / "report.jsonl"
     report.parent.mkdir()
 
-    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None):
+    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None, output=None):
         assert progress is not None
         _write_lines(report, {"event": "test_start", "nodeid": "tests/test_a.py::test_x"})
         progress.sample()
@@ -426,7 +426,7 @@ def test_shell_step_sandboxed_ignores_report_log_and_warns(monkeypatch, tmp_path
     report.parent.mkdir()
     _write_lines(report, {"event": "test_start", "nodeid": "stale-host"})
 
-    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None):
+    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None, output=None):
         assert sandboxed is True and progress is not None
         _write_lines(report, {"event": "test_start", "nodeid": "tests/test_a.py::test_x"})
         progress.sample()
