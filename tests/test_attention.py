@@ -8,9 +8,9 @@ import pytest
 from helpers import put_run
 
 from fabrikant import config
+from fabrikant.runmodel import VERDICT_MERGED, VERDICT_QUEUED
 from fabrikant.runs import attention
 from fabrikant.runstore import parse_run
-from fabrikant.steps.pr_merge_queue import VERDICT_MERGED, VERDICT_QUEUED
 
 NOW = datetime(2026, 1, 10, 12, tzinfo=UTC)
 
@@ -40,6 +40,11 @@ def test_a_failure_stays_open_until_the_same_loop_takes_the_item_again():
     assert _open(_rec(1, status="pass", trigger="on_issue:#7"), old) == []  # the trigger names the issue
 
 
+def test_a_canceled_run_takes_nothing_over():
+    old = _rec(5, issue_number="7")
+    assert _open(_rec(1, status="canceled", issue_number="7"), old) == ["r5"]
+
+
 def test_a_later_merge_of_the_pr_settles_a_failure_of_any_loop():
     old = _rec(5, issue_number="7", pr_number="9")
     assert _open(_rec(1, loop="merge", status="pass", steps=[_merge()], pr_number="9"), old) == []
@@ -67,6 +72,21 @@ def test_overview_reads_all_projects_and_only_the_window():
         "failed": ["r2"],
         "finished": ["r3"],
     }
+
+
+def test_an_approved_run_waiting_for_a_slot_is_active_one_waiting_for_a_human_is_not():
+    put_run("p", _rec(1, status="needs_approval") | {"approval_queued": NOW.isoformat()})
+    put_run("p", _rec(2, status="needs_approval"))
+    assert [r["id"] for r in attention.runs_overview(NOW)["active"]] == ["r1"]
+
+
+def test_the_overview_is_limited(monkeypatch):
+    for limit in ("MAX_ACTIVE", "MAX_FAILED", "MAX_FINISHED"):
+        monkeypatch.setattr(attention, limit, 1)
+    for n, status in enumerate(["running", "running", "running", "fail", "fail", "pass", "pass"], start=1):
+        put_run("p", _rec(n, status=status, issue_number=str(n)))
+    overview = attention.runs_overview(NOW)
+    assert [[r["id"] for r in overview[k]] for k in ("active", "failed", "finished")] == [["r1"], ["r4"], ["r6"]]
 
 
 @pytest.fixture

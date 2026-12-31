@@ -1,6 +1,6 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
-let state = { projects: [], loaded: false, selected: null, runTimer: null, runPollGen: 0, openLoop: null, graphOpen: null, flowOpen: null, detailTab: "list", specOpen: false, openShelved: null, schedOpen: false, schedTimer: null };
+let state = { projects: [], loaded: false, selected: null, runTimer: null, runPollGen: 0, pendingRun: null, openLoop: null, graphOpen: null, flowOpen: null, detailTab: "list", specOpen: false, openShelved: null, schedOpen: false, schedTimer: null };
 // Cross-file shared globals: declared + initialised here (loaded early), assigned from the
 // split files below. They use `var` on purpose — Sonar javascript:S2703 requires a declaration
 // in every assigning file, and those files re-declare them with a bare `var` (which never
@@ -447,7 +447,7 @@ async function refresh(opts = {}) {
   // run history lies outside the re-rendered part and is always
   // updated in place (loaded pages + scroll position are preserved).
   if (!state.selected) {
-    if (startVisible()) void loadStart();
+    if (startVisible()) void loadStart({ poll: true });
     return;
   }
   // A project or flow URL opened before the projects were loaded has no page yet.

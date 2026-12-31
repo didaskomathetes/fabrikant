@@ -27,9 +27,11 @@ function parseProjectRoute(hash) {
   return { project, tab, run: qs.get("run") || "" };
 }
 
+// Id of the run that is open or being loaded.
+const shownRun = () => runPanelRec?.id || state.pendingRun?.id || "";
+
 // Show what the URL says. Without a route in the hash that is the start page.
 function applyProjectRoute(route) {
-  if (runPanelRec && runPanelRec.id !== route?.run) closeRun(); // "back" from a run closes it
   if (!route) {
     if (state.selected) deselectProject();
     renderStart();
@@ -38,7 +40,7 @@ function applyProjectRoute(route) {
   }
   if (state.selected !== route.project) selectProject(route.project);
   if (detailMode(route.project) !== route.tab) setViewMode(route.project, route.tab);
-  if (route.run && runPanelRec?.id !== route.run) openRun(route.run, route.project);
+  if (route.run && shownRun() !== route.run) openRun(route.run, route.project);
 }
 
 // Write the page's state into the URL without a new history entry (tab switch, run modal). Other views (inbox, flow
@@ -46,18 +48,22 @@ function applyProjectRoute(route) {
 function syncProjectHash() {
   const route = parseProjectRoute(location.hash);
   if (!route || route.project !== state.selected) return;
-  const run = runPanelRec?.project === state.selected ? runPanelRec.id : "";
+  const open = runPanelRec || state.pendingRun;
+  const run = open?.project === state.selected ? open.id : "";
   history.replaceState(null, "", projectHash({ project: state.selected, tab: detailMode(state.selected), run }));
 }
 
 // ---- Start page: what needs a decision, what runs, what failed and is still open, what comes next ----
 const START_API = "/api/start";
 const START_DECISIONS = 5;
-const startView = { data: null, error: "", html: "" };
+const START_POLL_MS = 15000; // slower than the 5-s refresh: the server reads the runs of a week for it
+const startView = { data: null, error: "", html: "", loadedAt: 0 };
 
 const startVisible = () => !state.selected && !$("#detail").classList.contains("hidden");
 
-async function loadStart() {
+async function loadStart({ poll = false } = {}) {
+  if (poll && Date.now() - startView.loadedAt < START_POLL_MS) return;
+  startView.loadedAt = Date.now();
   try {
     startView.data = await api(START_API);
     startView.error = "";
@@ -100,17 +106,22 @@ function startSection(key, rows, vars) {
   return `<section><h2 class="sectionhead">${esc(t(`start.${key}`))}</h2><div class="startlist">${rows.join("") || `<div class="histempty">${esc(t(`start.${key}Empty`, vars))}</div>`}</div></section>`;
 }
 
+function startTitle(n) {
+  if (inbox.items === null) return t("start.title");
+  if (!n) return t("start.noDecisions");
+  return n === 1 ? t("start.oneDecision") : t("start.decisions", { n });
+}
+
 function renderStart() {
   if (!startVisible()) return;
   const d = startView.data;
-  const items = (inbox.items || []).filter((i) => !inbox.decided.has(i.id));
-  const title = inbox.items === null ? t("start.title")
-    : items.length === 1 ? t("start.oneDecision") : items.length ? t("start.decisions", { n: items.length }) : t("start.noDecisions");
+  const items = visibleInboxItems();
   const sections = d ? `<div class="startgrid">
       <div>${startSection("active", d.active.map(startRunRow))}${startSection("failed", d.failed.map(startRunRow), { n: d.window_days })}</div>
       <div>${startSection("planned", d.planned.map(startPlannedRow))}${startSection("finished", d.finished.map(startRunRow), { n: d.window_days })}</div>
     </div>` : "";
-  const html = `<div class="detailhead"><h1>${esc(title)}</h1></div>${startDecisionsHtml(items)}
+  const html = `<div class="detailhead"><h1>${esc(startTitle(items.length))}</h1></div>
+    ${inbox.error ? `<div class="runerr">✖ ${esc(t("start.decisionsFailed", { error: inbox.error }))}</div>` : ""}${startDecisionsHtml(items)}
     ${startView.error ? `<div class="runerr">✖ ${esc(startView.error)}</div>` : ""}${sections}`;
   const el = $("#startpage");
   if (el && html === startView.html) return; // unchanged: keep focus, selection and scroll position

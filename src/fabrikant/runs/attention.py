@@ -1,8 +1,11 @@
 """What the start page shows about runs: what runs now, which failures nobody has dealt with, what finished last.
 
 A failed run is *settled* once a newer run took over (same loop on the same issue or PR; same loop for a run without
-one) or a later run merged its PR. Only runs are read, no code host: a PR merged by hand keeps its failure open until
-the failure is older than :data:`WINDOW_DAYS`.
+one) or a later run merged its PR. A canceled run takes nothing over: a person stopped it, the failure is still there.
+
+Only runs are read, no code host: a PR merged by hand, or by a merge queue after the run that enqueued it, keeps its
+failure open until the failure is older than :data:`WINDOW_DAYS`. Of a window with more than :data:`MAX_WINDOW_RUNS`
+runs only the newest are looked at.
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import TypedDict
 
-from .model import FAILED_RUN_STATUSES, Run, RunStatus, StepStatus
+from .model import APPROVAL_QUEUED_VIEW, FAILED_RUN_STATUSES, VERDICT_MERGED, Run, RunStatus, StepStatus
 from .query import RunQuery
 from .search import RunRow, run_items, run_row
 from .store import STORE
@@ -22,13 +25,13 @@ MAX_FAILED = 10
 MAX_FINISHED = 5
 MAX_ACTIVE = 50
 _MERGE_STEP = "pr_merge"
-_MERGED_VERDICTS = ("", "merged")  # a direct merge reports none; a merge queue also reports e.g. `queued`
+_MERGED_VERDICTS = ("", VERDICT_MERGED)  # a direct merge reports none; a merge queue also reports e.g. `queued`
 
 
 class RunsOverview(TypedDict):
     """Run rows of the start page, newest first."""
 
-    active: list[RunRow]  # running and queued
+    active: list[RunRow]  # running, queued, and approved but waiting for a slot
     failed: list[RunRow]  # failed and not settled, one per issue or PR
     finished: list[RunRow]  # passed
     window_days: int
@@ -52,7 +55,8 @@ def open_failures(runs: Iterable[Run]) -> list[Run]:
         if run.status in FAILED_RUN_STATUSES and not scopes & taken_over and not keys & done:
             out.append(run)
             done |= keys
-        taken_over |= scopes
+        if run.status is not RunStatus.CANCELED:
+            taken_over |= scopes
         if _merged(run):
             done |= keys
     return out
@@ -62,9 +66,8 @@ def runs_overview(now: datetime | None = None) -> RunsOverview:
     """The run part of ``GET /api/start``, over all projects."""
     since = (now or datetime.now(UTC)) - timedelta(days=WINDOW_DAYS)
     recent = STORE.search(RunQuery(lower=since, limit=MAX_WINDOW_RUNS))
-    active = STORE.search(
-        RunQuery(statuses=frozenset({RunStatus.RUNNING.value, RunStatus.QUEUED.value}), limit=MAX_ACTIVE)
-    )
+    under_way = frozenset({RunStatus.RUNNING.value, RunStatus.QUEUED.value, APPROVAL_QUEUED_VIEW})
+    active = STORE.search(RunQuery(statuses=under_way, limit=MAX_ACTIVE))[:MAX_ACTIVE]  # a search returns one more
     passed = [run for run in recent if run.status is RunStatus.PASS]
     return {
         "active": [run_row(run) for run in active],

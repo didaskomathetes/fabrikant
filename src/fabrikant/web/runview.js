@@ -618,22 +618,38 @@ function renderRunActions(status) {
 function nextRunPoll() {
   clearTimeout(state.runTimer);
   state.runPollGen += 1;
+  state.pendingRun = null;
   return state.runPollGen;
 }
 
 function openRun(id, project) {
   const gen = nextRunPoll();
+  state.pendingRun = { id, project }; // requested, not shown yet: keeps its place in the URL
+  syncProjectHash();
   const qs = project ? `?project=${encodeURIComponent(project)}` : "";
   void api(`/api/run/${encodeURIComponent(id)}${qs}`)
     .then((rec) => {
       if (gen !== state.runPollGen) return; // closed or another run opened meanwhile
+      state.pendingRun = null;
       openRunPanel(`${rec.project} / ${rec.loop} · ${id}`, rec.status);
       setRunRecord(rec);
       if (rec.status === "running" || rec.status === "queued") {
         state.runTimer = setTimeout(() => void pollRunById(rec.project, rec.id, gen), 1500);
       }
     })
-    .catch(() => setHealth(false));
+    .catch((e) => {
+      if (gen !== state.runPollGen) return;
+      if (e.status) showRunError(id, e.status === 404 ? t("run.notFound") : e.detail || e.message);
+      else setHealth(false); // no answer at all
+    });
+}
+
+// The server answered, but there is no run to show (deleted, mistyped link).
+function showRunError(id, message) {
+  stopRunStream();
+  runPanelRec = null;
+  openRunPanel(id, "");
+  $("#runlog").innerHTML = `<div class="runerr">✖ ${esc(message)}</div>`;
 }
 
 function closeRun() {

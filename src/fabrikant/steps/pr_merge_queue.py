@@ -15,14 +15,12 @@ from ..failures import classify_http, failed
 from ..hosting import HostingRefused, MergeQueue, MergeQueueStatus, Provider, PullRequest
 from ..hosting.base import EnqueueRejected, HostingNotSupported
 from ..i18n import t
-from ..runmodel import FailureKind
+from ..runmodel import VERDICT_MERGED, VERDICT_QUEUED, VERDICT_REMOVED, FailureKind
 from .pr_merge_update import _HOST_ERRORS, Emit
 
 QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER = "auto", "always", "never"
 _QUEUE_MODES = (QUEUE_AUTO, QUEUE_ALWAYS, QUEUE_NEVER)
 _QUEUE_CACHE_TTL_S = 600  # a ruleset change takes effect within this time
-# Step verdicts on the merge-queue path (run record, UI badge, run search); the direct merge reports none.
-VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
 # Context variable: a head of the trigger's PR that this run pushed itself and then checked (a `pr_review` fix round
 # it approved). The merge queue accepts it in place of the trigger's `pr_head_sha` (see `_trigger_head`).
 VERIFIED_HEAD_CTX = "pr_verified_head_sha"

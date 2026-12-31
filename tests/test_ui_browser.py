@@ -311,6 +311,47 @@ def test_unknown_project_in_the_url_says_so(page, fabrikant_url):
     page.wait_for_function("document.querySelector('#detail').textContent.includes('nicht gefunden')")
 
 
+def test_unknown_run_in_the_url_says_so(page, fabrikant_url):
+    """A deleted run or a mistyped link: the server answered, so the header does not turn offline."""
+    page.goto(f"{fabrikant_url}/#/project/uitest?tab=setup&run=nope")
+    page.wait_for_selector("#runpanel:not(.hidden) #runlog .runerr:has-text('Run nicht gefunden')")
+    assert page.evaluate("state.online") is True
+    page.click("#runclose")
+    assert page.evaluate("location.hash") == "#/project/uitest?tab=setup"
+
+
+def test_back_while_a_run_loads_does_not_open_it(page):
+    page.wait_for_selector("#startpage")
+    held = []
+    page.route(f"**/api/run/{RUN_ID}?*", lambda route: held.append(route))
+    page.evaluate("(id) => { location.hash = projectHash({ project: 'uitest', run: id }); }", RUN_ID)
+    page.wait_for_function("state.pendingRun !== null")
+    page.wait_for_timeout(200)  # the request reaches the route handler
+    page.go_back()
+    page.wait_for_selector("#startpage")
+    for route in held:
+        route.continue_()
+    page.wait_for_timeout(500)
+    assert held and page.is_hidden("#runpanel")
+
+
+def test_back_to_the_inbox_closes_the_run(page):
+    page.evaluate("location.hash = INBOX_ROUTE")
+    page.wait_for_selector("#inbox:not(.hidden)")
+    page.evaluate("(id) => { location.hash = projectHash({ project: 'uitest', run: id }); }", RUN_ID)
+    page.wait_for_selector("#runpanel:not(.hidden) .runstep")
+    page.go_back()
+    page.wait_for_selector("#inbox:not(.hidden)")
+    assert page.is_hidden("#runpanel")
+
+
+def test_the_start_page_says_when_decisions_cannot_be_loaded(page):
+    page.wait_for_selector("#startpage")
+    page.route("**/api/approvals", lambda route: route.fulfill(status=503, json={"error": "db down"}))
+    page.evaluate("refresh()")
+    page.wait_for_selector("#startpage .runerr:has-text('db down')")
+
+
 def test_a_click_elsewhere_on_the_selected_card_keeps_the_page(page):
     """Only the project's name closes its page, not the loop list in the same card."""
     _select_project(page)
@@ -1641,7 +1682,7 @@ def test_left_column_is_accordion_with_many_loops(page):
     # No nested scroll area.
     assert page.eval_on_selector("#projects .ploops", "el => getComputedStyle(el).overflowY") == "visible"
     page.locator("#projects .project").nth(0).click()
-    assert page.locator("#projects .ploop").count() == 2
+    page.wait_for_function("document.querySelectorAll('#projects .ploop').length === 2")  # after the hash change
 
 
 def _write_failed_run(home, run_id, kind, started, steps=()):
