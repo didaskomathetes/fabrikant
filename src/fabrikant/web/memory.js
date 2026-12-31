@@ -284,12 +284,9 @@ async function setRunState(project, loop, to) {
   }
 }
 
-// Close what is open on the project page. Flow mode goes with its URL: the flow route names the old project.
+// Close what is open on the project page.
 function resetDetailState() {
-  if (state.flowOpen) {
-    closeFlow();
-    history.replaceState(null, "", "#/");
-  }
+  if (state.flowOpen) closeFlow();
   state.openLoop = null;
   state.graphOpen = null;
   state.flowOpen = null;
@@ -297,13 +294,14 @@ function resetDetailState() {
   state.specOpen = false;
 }
 
-// A click on the selected project in the sidebar: back to the page without a project.
+// Back to the start page.
 function deselectProject() {
   resetDetailState();
   state.selected = null;
   ++detailRenderSeq; // a loop spec still loading must not write into the page
   renderProjects();
-  $("#detail").innerHTML = `<div id="placeholder" class="placeholder" data-i18n="placeholder.selectProject">${esc(t("placeholder.selectProject"))}</div>`;
+  $("#detail").innerHTML = "";
+  renderStart();
 }
 
 function selectProject(name) {
@@ -506,6 +504,7 @@ function renderDetail(name) {
   ++detailRenderSeq;
   const p = state.projects.find((x) => x.name === name);
   const el = $("#detail");
+  if (!p && !state.loaded) { el.innerHTML = ""; return; } // a project URL opened before the projects are there
   if (!p || p.error) { el.innerHTML = `<div class="placeholder">${esc(p ? p.error : t("detail.notFound"))}</div>`; return; }
   const sameProject = Boolean($("#detail-main") && $("#histview")?.dataset.project === name);
   const mode = detailMode(name);

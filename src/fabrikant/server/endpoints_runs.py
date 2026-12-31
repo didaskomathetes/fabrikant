@@ -123,6 +123,10 @@ class RunEndpointsMixin(HandlerBase):
         payload = {"started": not queued, "queued": queued, "project": name, "loop": lname, "run_id": run_id}
         return RunStartResult(payload, 202 if queued else 200)
 
+    def _get_start(self) -> None:
+        """GET /api/start"""
+        self._json(server_payloads.start_payload())
+
     def _get_schedule(self) -> None:
         """GET /api/schedule"""
         self._json(self._schedule_payload())

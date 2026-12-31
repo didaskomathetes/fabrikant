@@ -42,6 +42,10 @@ class RunStatus(StrEnum):
 APPROVAL_QUEUED_VIEW = "approval_queued"
 
 
+#: Step verdicts of ``pr_merge`` on the merge-queue path (run record, UI badge, run search); a direct merge reports none.
+VERDICT_QUEUED, VERDICT_MERGED, VERDICT_REMOVED = "queued", "merged", "removed"
+
+
 class StepStatus(StrEnum):
     """Status of a step."""
 

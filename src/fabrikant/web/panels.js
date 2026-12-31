@@ -812,9 +812,7 @@ document.addEventListener("click", (e) => {
   if (!link) return;
   e.preventDefault();
   if (!$("#runpanel").classList.contains("hidden")) closeRun();
-  if (location.hash && location.hash !== "#/") history.replaceState(null, "", "#/");
-  applyRoute();
-  selectProject(link.dataset.name);
+  location.hash = projectHash({ project: link.dataset.name });
 });
 $("#schedpanel").addEventListener("keydown", onSchedKeydown);
 // i18n: load catalogs, resolve the language (localStorage > browser > "en") and
