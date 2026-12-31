@@ -894,15 +894,7 @@ button[aria-busy="true"]::before {
 /* Dashboard view (dashboard.js): stat tiles, chart panels, per-loop table */
 .dashview { flex: 1; }
 
-/* ---- View modes of the project page (list | graph | flow) and the card canvases (cardstyle.js) ---- */
-.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-.seg button {
-  background: none; border: 0; border-left: 1px solid var(--line); color: var(--dim); padding: 4px 10px;
-  font-family: var(--mono); font-size: 13px; cursor: pointer;
-}
-.seg button:first-child { border-left: 0; }
-.seg button:hover { color: var(--text); background: var(--panel2); }
-.seg button.active { color: var(--acc); background: var(--panel2); }
+/* ---- Card canvases of the graph and flow tabs (cardstyle.js) ---- */
 .cardcanvas {
   background-color: var(--bg);
   background-image: radial-gradient(circle, #232932 1px, transparent 1.2px);

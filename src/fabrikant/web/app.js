@@ -285,8 +285,9 @@ function onProjectsClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "select-project":
-      if (d.name === state.selected) deselectProject();
-      else selectProject(d.name);
+      // Only its name closes the open project: the card also holds the loop list and the description.
+      if (d.name !== state.selected) selectProject(d.name);
+      else if (e.target.closest(".pname")) deselectProject();
       break;
     case "add-project":
       void addProject();

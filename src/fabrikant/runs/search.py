@@ -93,9 +93,11 @@ def _item(run: Run) -> RunItem | None:
 
 
 def _failed_step(run: Run) -> str:
+    """The step that ended a failed run: the last failed one, since a step that may fail (``gate: false``) lets the
+    run go on and a later one can still abort it."""
     if run.status not in FAILED_RUN_STATUSES:
         return ""
-    return next((step.name for step in run.steps if step.status in FAILED_STEP_STATUSES), "")
+    return next((step.name for step in reversed(run.steps) if step.status in FAILED_STEP_STATUSES), "")
 
 
 def _row(run: Run) -> RunRow:

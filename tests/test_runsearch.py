@@ -342,7 +342,7 @@ def test_cursor_roundtrip():
 
 
 def test_rows_name_the_work_item_and_the_failed_step():
-    """The row carries the issue or PR (variables, else the trigger) and the first failed step, never other variables."""
+    """The row carries the issue or PR (variables, else the trigger) and the failed step, never other variables."""
     failed = [
         {"name": "lint", "type": "shell", "status": "pass"},
         {"name": "test", "type": "shell", "status": "timeout"},
@@ -365,3 +365,14 @@ def test_rows_name_the_work_item_and_the_failed_step():
         (None, ""),
     ]
     assert "s3cret" not in str(page)
+
+
+def test_the_failed_step_is_the_aborting_one_not_a_tolerated_failure():
+    """A `gate: false` step fails and the run goes on; the row names the later step that ended it."""
+    steps = [
+        {"name": "soft", "type": "shell", "status": "fail"},
+        {"name": "build", "type": "shell", "status": "pass"},
+        {"name": "deploy", "type": "shell", "status": "fail"},
+    ]
+    put_run("p", _rec(1, status="fail", steps=steps))
+    assert [r["failed_step"] for r in runsearch.search_runs("p")["runs"]] == ["deploy"]

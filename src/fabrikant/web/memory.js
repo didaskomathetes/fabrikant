@@ -356,9 +356,15 @@ const fmtMetricNum = (n) => (n === null || n === undefined ? "—" : fmtTokens(M
 const fmtMetricUsd = (n) => (n === null || n === undefined ? "—" : `$${n.toFixed(4)}`);
 const fmtPercentiles = (d) => (d.median === null ? "—" : `${d.median.toFixed(1)} / ${d.p95.toFixed(1)} s`);
 
+function restoreStatsScroll(el, left) {
+  const wrap = el.querySelector(".tablewrap");
+  if (wrap) wrap.scrollLeft = left;
+}
+
 function renderModelStats() {
   const el = $("#modelstats");
   if (!el) return;
+  const left = el.querySelector(".tablewrap")?.scrollLeft || 0;
   const active = el.contains(document.activeElement) ? document.activeElement : null;
   const activeId = active?.id || "";
   const activeSort = active?.dataset?.msSort || "";
@@ -377,6 +383,7 @@ function renderModelStats() {
     ${s.error ? `<div class="proposal-err">${esc(s.error)}</div>` : ""}
     <div class="tablewrap"><table class="conntable"><thead><tr>${head}</tr></thead>
     <tbody>${body || `<tr><td colspan="${MODEL_STATS_COLUMNS.length}">${esc(t("modelStats.empty"))}</td></tr>`}</tbody></table></div>`;
+  restoreStatsScroll(el, left);
   if (activeId) document.getElementById(activeId)?.focus();
   else if (activeSort) el.querySelector(`[data-ms-sort="${activeSort}"]`)?.focus();
 }
@@ -503,6 +510,7 @@ function renderDetail(name) {
   const sameProject = Boolean($("#detail-main") && $("#histview")?.dataset.project === name);
   const mode = detailMode(name);
   const oldStats = mode === "models" && sameProject && modelStatsState.project === name ? $("#modelstats") : null;
+  const statsLeft = oldStats?.querySelector(".tablewrap")?.scrollLeft || 0; // lost while the node is detached
   const statsFocus = oldStats?.contains(document.activeElement)
     ? { id: document.activeElement.id || "", sort: document.activeElement.dataset?.msSort || "" }
     : null;
@@ -522,6 +530,7 @@ function renderDetail(name) {
   if (oldStats) {
     const slot = $("#modelstats");
     if (slot) slot.replaceWith(oldStats);
+    restoreStatsScroll(oldStats, statsLeft);
     if (statsFocus?.id) document.getElementById(statsFocus.id)?.focus();
     else if (statsFocus?.sort) oldStats.querySelector(`[data-ms-sort="${statsFocus.sort}"]`)?.focus();
   }

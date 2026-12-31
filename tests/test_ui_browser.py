@@ -270,6 +270,29 @@ def test_click_on_the_selected_project_deselects_it(page):
     assert page.get_attribute("button[data-mode='list']", "aria-pressed") == "true"
 
 
+def test_a_click_elsewhere_on_the_selected_card_keeps_the_page(page):
+    """Only the project's name closes its page, not the loop list in the same card."""
+    _select_project(page)
+    page.click("button[data-mode='setup']")
+    page.click("#projects .project.active .ploopname")
+    assert page.get_attribute("button[data-mode='setup']", "aria-pressed") == "true"
+
+
+def test_the_models_table_keeps_its_scroll_position(page):
+    """Neither the auto-refresh nor a re-sort scrolls the wide table back to its first column."""
+    page.set_viewport_size({"width": 700, "height": 800})
+    _select_project(page)
+    page.click("button[data-mode='models']")
+    page.wait_for_selector("#modelstats .conntable")
+    box = "document.querySelector('#modelstats .tablewrap')"
+    left = page.evaluate(f"({box}.scrollLeft = 60, {box}.scrollLeft)")
+    assert left > 0, "the table must be wider than its box"
+    page.evaluate("renderDetail(state.selected)")
+    assert page.evaluate(f"{box}.scrollLeft") == left
+    page.evaluate("renderModelStats()")
+    assert page.evaluate(f"{box}.scrollLeft") == left
+
+
 def test_action_menu_stays_open_on_refresh_and_does_not_expand_the_loop(page):
     """The "⋯" menu of a loop row: the auto-refresh keeps it, a click elsewhere or Escape closes it."""
     _select_project(page)
