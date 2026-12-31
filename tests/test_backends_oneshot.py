@@ -2062,3 +2062,78 @@ def test_docker_runtime_stop_agent_timeout_and_os_error_raise(monkeypatch):
     monkeypatch.setattr(docker.subprocess, "run", lambda argv, **kw: (_ for _ in ()).throw(OSError("no docker")))
     with pytest.raises(sandbox.SandboxError, match="no docker"):
         DockerRuntime().stop_agent("sid-1", 3.0)
+
+
+def test_one_shot_streams_output_to_a_sink_and_redacts_a_split_secret(tmp_path):
+    from fabrikant.live_output import LiveOutput
+    from fabrikant.secrets import REDACTED, register_secret, unregister_secret
+
+    secret = "oneshot-live-secret-123456"
+    register_secret(secret)
+
+    class _Streaming(OneShotCliBackend):
+        name = "streaming"
+
+        def _cli(self) -> str:
+            return sys.executable
+
+        def _build_cmd(self) -> list[str]:
+            first, rest = secret[:10], secret[10:]
+            script = (
+                "import sys, time; sys.stdin.read();"
+                f"sys.stdout.write('ready {first}'); sys.stdout.flush(); time.sleep(0.05);"
+                f"sys.stdout.write('{rest}\\n'); sys.stdout.flush()"
+            )
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "done" if returncode == 0 else "failed", "text": out}
+
+    be = _Streaming()
+    sid = be.create_task(str(tmp_path), "t")
+    lines: list[str] = []
+    be.set_output_sink(sid, LiveOutput(lines.append))
+    try:
+        be.send_prompt(sid, "prompt", str(tmp_path))
+        deadline = time.monotonic() + _POLL_DEADLINE_S
+        res = be.poll(sid, str(tmp_path))
+        while res["status"] == "running" and time.monotonic() < deadline:
+            time.sleep(0.05)
+            res = be.poll(sid, str(tmp_path))
+    finally:
+        unregister_secret(secret)
+    assert res["status"] == "done"
+    joined = "\n".join(lines)
+    assert "ready" in joined and secret not in joined and REDACTED in joined
+    assert all(secret[:10] not in line for line in lines)
+
+
+def test_one_shot_flushes_a_partial_line_on_cancel_and_unknown_sink_is_ignored(tmp_path):
+    from fabrikant.live_output import LiveOutput
+
+    class _Partial(OneShotCliBackend):
+        name = "partial"
+
+        def _cli(self) -> str:
+            return sys.executable
+
+        def _build_cmd(self) -> list[str]:
+            script = "import sys, time; sys.stdin.read(); sys.stdout.write('partial-no-newline'); sys.stdout.flush(); time.sleep(30)"
+            return [sys.executable, "-c", script]
+
+        def _parse(self, out: str, err: str, returncode: int) -> dict:
+            return {"status": "done", "text": out}
+
+    be = _Partial()
+    be.set_output_sink("unknown-session", LiveOutput(lambda line: None))  # no-op for unknown sessions
+    sid = be.create_task(str(tmp_path), "t")
+    lines: list[str] = []
+    sink = LiveOutput(lines.append)
+    be.set_output_sink(sid, sink)
+    try:
+        be.send_prompt(sid, "prompt", str(tmp_path))
+        assert _wait_for(lambda: bool(be.partial_output(sid).get("stdout_tail")))
+    finally:
+        be.cancel(sid, str(tmp_path))
+    assert "partial-no-newline" in lines
+    be._flush_output({"output": sink})  # fallback path without a drain, idempotent

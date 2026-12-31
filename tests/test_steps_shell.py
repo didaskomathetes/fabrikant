@@ -400,11 +400,15 @@ def test_shell_logs_template_not_substituted(tmp_path):
     substituted command — substituted values can contain secrets."""
     emitted = []
     secret = "super-secret-token-value"
-    res = _step_shell(
-        _ctx(tmp_path, token=secret),
-        {"type": "shell", "cmd": "echo {token}"},
-        emitted.append,
-    )
+    secrets.register_secret(secret)
+    try:
+        res = _step_shell(
+            _ctx(tmp_path, token=secret),
+            {"type": "shell", "cmd": "echo {token}"},
+            emitted.append,
+        )
+    finally:
+        secrets.unregister_secret(secret)
     assert res["ok"] is True
     log_lines = [m for m in emitted if m.startswith("  $ ")]
     assert log_lines, "Command must be logged"
@@ -705,7 +709,7 @@ def test_shell_sandboxed_env_cannot_choose_identity_or_token_file(tmp_path, monk
 def _capture_run_shell(monkeypatch):
     calls = []
 
-    def fake(session_id, cmd, workdir, env, timeout, helper_files=()):
+    def fake(session_id, cmd, workdir, env, timeout, helper_files=(), **kwargs):
         calls.append({"cmd": cmd, "workdir": workdir, "env": env, "helper_files": helper_files})
         return subprocess.CompletedProcess([], 0, "in-container\n", "")
 
@@ -1202,7 +1206,7 @@ def test_artifact_stage_is_removed_however_the_command_ends(tmp_path, monkeypatc
     monkeypatch.setattr(shell_step, "_use_sandbox", lambda step, emit: True)
     monkeypatch.setattr(shell_step.step_artifacts, "stage_sandbox_exchange", lambda *a: (stage, [], []))
     monkeypatch.setattr(shell_step.step_artifacts, "collect_sandbox_outputs", collect)
-    monkeypatch.setattr(shell_step, "_execute", lambda *a: subprocess.CompletedProcess("sh", 0, "ok\n", ""))
+    monkeypatch.setattr(shell_step, "_execute", lambda *a, **kw: subprocess.CompletedProcess("sh", 0, "ok\n", ""))
     step = {"type": "shell", "cmd": "true", "artifacts": [{"kind": "coverage", "path": "coverage.xml"}]}
     if error:
         with pytest.raises(RuntimeError, match="collect"):
@@ -1210,3 +1214,33 @@ def test_artifact_stage_is_removed_however_the_command_ends(tmp_path, monkeypatc
     else:
         assert _step_shell(_ctx(tmp_path), step, NOOP)["ok"] is True
     assert not stage.exists()
+
+
+def test_shell_streams_output_to_the_run_log_with_split_secret_redaction(tmp_path):
+    """Shell output reaches the run log while running; a secret split across chunks is masked."""
+    from fabrikant.secrets import REDACTED, register_secret, unregister_secret
+
+    secret = "split-live-secret-123456"
+    register_secret(secret)
+    messages: list[str] = []
+    try:
+        cmd = (
+            "printf 'out-before %s' \"${MY_SECRET%%-*}\"; sleep 0.05; "
+            "printf '%s\\n' \"-${MY_SECRET#*-}\"; echo err-line >&2"
+        )
+        res = _step_shell(
+            _ctx(tmp_path),
+            {"type": "shell", "cmd": cmd, "env": {"MY_SECRET": secret}},
+            messages.append,
+        )
+    finally:
+        unregister_secret(secret)
+    assert res["ok"] is True
+    joined = "\n".join(messages)
+    assert any("out-before" in line for line in messages)
+    assert any("err-line" in line for line in messages)
+    assert secret not in joined
+    assert any(REDACTED in line for line in messages)
+    assert "split" not in joined or "[REDACTED]" in joined
+    # The step record keeps its own redaction too.
+    assert secret not in res["output"] and REDACTED in res["output"]

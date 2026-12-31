@@ -341,9 +341,14 @@ Can be enabled individually; see the ADRs.
 - **Per-run agent sandbox (ADR 0054, under revision):** with `FABRIKANT_SANDBOX=1`, every one-shot CLI agent run
   executes in a hardened Docker container (`--cap-drop ALL`, no-new-privileges, resource caps, read-only root fs,
   egress only via the ADR 0051 proxy). The worktree is not mounted: the state goes in as a git bundle —
-  shallow (#148): the worktree state instead of the repository history; a step that diffs against a ref gets
+  shallow (#148): the worktree state and the remote default branch (`origin/HEAD`, else `origin/main|master`) as
   a grafted history above one parentless boundary commit (the merge-base tree), so merge-base and three-dot
-  diffs keep working in the container — deleted files and old secrets stay on the host — the result
+  diffs keep working in the container. The history below the merge-base (deleted files, old secrets) stays on the
+  host; the commits above it travel with everything they add or delete. Without a visible merge-base (unrelated
+  histories, a shallow clone) the default branch travels as one commit without history. On the branch the
+  session starts on, use the ref as it is: that branch is rebuilt too, and a freshly fetched default branch shares no
+  history with it. Only after checking out a branch fetched from the remote, fetch the default branch as well, with a
+  forced refspec (`+main:refs/remotes/origin/main`), before diffing against it or merging it. The result
   comes back as a bundle; fabrikant checks it and applies the diff to the worktree. A step `workdir` that goes
   through a symlink leaving its git worktree is rejected, so repository content cannot redirect the exchange to
   another repository. The other host content is
