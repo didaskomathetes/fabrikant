@@ -51,7 +51,7 @@ class RunRow(TypedDict):
     decision_request: str  # the request a waiting run is decided on (ADR 0078), "" if none
     approval_queued: str  # approved, waiting for a slot since (ISO time; issue #397), "" otherwise
     item: RunItem | None  # the issue or PR the run works on
-    failed_step: str  # the first failed step of a failed run, "" otherwise
+    failed_step: str  # the step that ended a failed run, "" otherwise
 
 
 class RunPage(TypedDict):
