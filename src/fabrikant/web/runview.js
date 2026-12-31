@@ -639,6 +639,7 @@ function openRun(id, project) {
     })
     .catch((e) => {
       if (gen !== state.runPollGen) return;
+      state.pendingRun.failed = true; // stays in the URL; the next look at the route asks again (e.g. after a login)
       if (e.status) showRunError(id, e.status === 404 ? t("run.notFound") : e.detail || e.message);
       else setHealth(false); // no answer at all
     });

@@ -40,7 +40,7 @@ function applyProjectRoute(route) {
   }
   if (state.selected !== route.project) selectProject(route.project);
   if (detailMode(route.project) !== route.tab) setViewMode(route.project, route.tab);
-  if (route.run && shownRun() !== route.run) openRun(route.run, route.project);
+  if (route.run && (shownRun() !== route.run || state.pendingRun?.failed)) openRun(route.run, route.project);
 }
 
 // Write the page's state into the URL without a new history entry (tab switch, run modal). Other views (inbox, flow

@@ -199,6 +199,7 @@ async function startRun(project, loop) {
     // OLD run, whose terminal status stopped the polling immediately.)
     const gen = nextRunPoll();
     if (r.run_id) {
+      state.pendingRun = { id: r.run_id, project }; // "back" closes the panel before the first record is there
       openRunPanel(`${project} / ${loop} · ${r.run_id}`, r.queued ? "queued" : "running");
       void pollRunById(project, r.run_id, gen);
     } else {
@@ -218,6 +219,7 @@ async function pollRunById(project, runId, gen = state.runPollGen) {
   try {
     const rec = await api(`/api/run/${encodeURIComponent(runId)}?project=${encodeURIComponent(project)}`);
     if (gen !== state.runPollGen) return;
+    state.pendingRun = null;
     openRunPanel(`${project} / ${rec.loop} · ${runId}`, rec.status);
     setRunRecord(rec);
   } catch (e) { /* ignore */ }

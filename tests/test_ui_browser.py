@@ -335,6 +335,32 @@ def test_back_while_a_run_loads_does_not_open_it(page):
     assert held and page.is_hidden("#runpanel")
 
 
+def test_back_right_after_a_start_closes_the_panel(page):
+    """The panel is open before the first record of the new run is there."""
+    page.wait_for_selector("#startpage")
+    _select_project(page)
+    page.route("**/api/runs", lambda route: route.fulfill(status=202, json={"run_id": "new-run"}))
+    page.route("**/api/run/new-run?*", lambda route: route.fulfill(status=404, json={"error": "not yet"}))
+    page.once("dialog", lambda dlg: dlg.accept(""))  # no initial variables
+    page.evaluate("startRun('uitest', 'lint')")
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.go_back()
+    page.wait_for_selector("#startpage")
+    assert page.is_hidden("#runpanel")
+
+
+def test_a_failed_run_request_is_repeated_with_the_route(page):
+    """E.g. the session expired: after the login the same route loads the run."""
+    page.wait_for_selector("#startpage")
+    url = f"**/api/run/{RUN_ID}?*"
+    page.route(url, lambda route: route.fulfill(status=500, json={"error": "boom"}))
+    page.evaluate("(id) => { location.hash = projectHash({ project: 'uitest', run: id }); }", RUN_ID)
+    page.wait_for_selector("#runlog .runerr:has-text('boom')")
+    page.unroute(url)
+    page.evaluate("applyRoute()")
+    page.wait_for_selector("#runpanel:not(.hidden) .runstep")
+
+
 def test_back_to_the_inbox_closes_the_run(page):
     page.evaluate("location.hash = INBOX_ROUTE")
     page.wait_for_selector("#inbox:not(.hidden)")

@@ -101,6 +101,21 @@ def cron_projects(tmp_path, monkeypatch):
         )
 
 
+def test_start_plans_one_time_runs_too(cron_projects):
+    """Also of a paused loop, which a one-time run starts; not of a disabled one."""
+    from fabrikant import pause, schedule
+    from fabrikant.server.payloads import start_payload
+
+    soon = datetime.now() + timedelta(seconds=30)
+    schedule.add_onetime("one", "nightly", soon)
+    schedule.add_onetime("two", "nightly", soon)
+    pause.set_state("one", None, "paused", actor="test")
+    pause.set_state("two", None, "disabled", actor="test")
+    assert [(p["project"], p["next_due"]) for p in start_payload()["planned"]] == [
+        ("one", soon.isoformat(timespec="seconds"))
+    ]
+
+
 def test_start_endpoint_plans_only_active_loops(cron_projects, live_server):
     from fabrikant import pause
 

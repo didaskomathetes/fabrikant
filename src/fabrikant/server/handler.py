@@ -443,7 +443,7 @@ ROUTES: tuple[Route, ...] = (
         "Start page over all projects: `active` (running and queued runs, also approved ones waiting for a slot), `failed` (failed runs of the last "
         "`window_days` days that no later run of the loop took over and no later run merged, one per issue or PR), "
         "`finished` (last passed runs), each as rows of the `/api/runs` search, and `planned` (next cron fires of "
-        "active loops: `project`, `loop`, `next_due`)",
+        "active loops and scheduled one-time runs: `project`, `loop`, `next_due`)",
     ),
     Route(
         "GET",

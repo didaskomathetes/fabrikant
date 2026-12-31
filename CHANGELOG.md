@@ -9,7 +9,7 @@ All notable changes to fabrikant are documented here. The format follows
 ### Added
 
 - Start page (`#/`, shown while no project is selected) and `GET /api/start`: open decisions first, then what runs now,
-  failed runs of the last 7 days that no later run took over or merged, the next cron fires and the last passed runs,
+  failed runs of the last 7 days that no later run took over or merged, the next planned runs and the last passed ones,
   over all projects. Projects, their tabs and an open run have a URL (`#/project/<name>?tab=&run=`) that survives a
   reload; the "Projects" link in the header is now "Start".
 - Project page in tabs: **Runs & loops** shows the latest runs first, titled by the issue or PR they work on, with the
