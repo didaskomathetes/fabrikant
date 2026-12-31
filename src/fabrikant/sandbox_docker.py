@@ -35,6 +35,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING
 
 from .i18n import t
+from .quantities import cpu_cores
 from .sandbox_config import (
     DOCKER_GH_DIR,
     IN_BUNDLE,
@@ -67,6 +68,12 @@ def _runtime() -> SandboxRuntime:
     from .execution.registry import create_runtime  # local: the registry's adapters import this module
 
     return create_runtime()
+
+
+def _docker_cpus(cpus: str) -> str:
+    """Docker ``--cpus`` value: ``500m`` is Kubernetes syntax and rejected by Docker, so convert it to cores."""
+    cores = cpu_cores(cpus) if cpus.endswith("m") else None
+    return cpus if cores is None else f"{cores:f}"
 
 
 def render_docker_cmd(
@@ -120,7 +127,7 @@ def render_docker_cmd(
         "--pull",
         "never",  # the image is a deployment artifact; no silent pulling at runtime
         "--cpus",
-        cfg.cpus,
+        _docker_cpus(cfg.cpus),
         "--pids-limit",
         str(cfg.pids_limit),
         "--read-only",

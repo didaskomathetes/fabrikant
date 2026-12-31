@@ -85,6 +85,20 @@ def test_get_projects(fabrikant_url):
     assert data[0]["loops"][0]["name"] == "t"
 
 
+def test_get_project_overview(fabrikant_url, fabrikant_home):
+    """GET /api/projects/<name> exposes the project overview (issue #642)."""
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/uitest")
+    assert status == 200
+    data = json.loads(body)
+    assert data["project"] == "uitest"
+    assert data["identity"]["spec"]["path"].endswith("uitest.fabrikant.yaml")
+    assert data["identity"]["branch"] == "main"
+    assert "worktrees_dir" in data["execution"]
+    assert data["env_names"] == []
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/nope")
+    assert status == 404
+
+
 def test_get_projects_reports_degraded_trigger(fabrikant_url):
     """A rejected polling credential is visible in the project payload (ADR 0077)."""
     from fabrikant import trigger_health
@@ -1518,6 +1532,36 @@ def test_metrics_export_includes_kpis(fabrikant_url):
 def test_get_kpis_costs_bad_date(fabrikant_url):
     status, _, _ = _get(f"{fabrikant_url}/api/kpis/costs?from=nope")
     assert status == 400
+
+
+def test_get_model_stats(fabrikant_url):
+    put_run(
+        "uitest",
+        {
+            "id": "20260103T000000Z-t-ms",
+            "project": "uitest",
+            "loop": "t",
+            "status": "pass",
+            "started": "2026-01-03T00:00:00Z",
+            "finished": "2026-01-03T00:01:00Z",
+            "steps": [
+                {
+                    "name": "build",
+                    "type": "agent",
+                    "status": "pass",
+                    "duration_s": 12.0,
+                    "usage": {"provider": "opencode", "model": "m1", "total_tokens": 10, "cost_usd": 0.5},
+                }
+            ],
+        },
+    )
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/uitest/model-stats?loop=t&since=2026-01-01")
+    assert status == 200
+    data = json.loads(body)
+    assert data["rows"][0]["model"] == "m1" and data["rows"][0]["runs"] == 1
+    status, body, _ = _get(f"{fabrikant_url}/api/projects/uitest/model-stats?loop=other")
+    assert status == 200 and json.loads(body)["rows"] == []
+    assert _get(f"{fabrikant_url}/api/projects/uitest/model-stats?since=nope")[0] == 400
 
 
 def test_spec_file_stays_inside_the_projects_directory(fabrikant_url, fabrikant_home):

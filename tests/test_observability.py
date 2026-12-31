@@ -98,6 +98,15 @@ def test_pipeline_redacts_once_before_every_sink_and_isolates_failures(known_sec
     assert second.events == first.events == [returned]
 
 
+def test_pipeline_remove_sink_stops_delivery_and_is_idempotent():
+    sink = _Collect()
+    pipeline = EventPipeline([sink])
+    pipeline.remove_sink(sink)
+    pipeline.remove_sink(sink)
+    pipeline.emit(log_event("gone", Correlation()))
+    assert sink.events == []
+
+
 def test_run_log_sink_renders_log_lines_and_skips_other_kinds():
     store = _Store()
     sink = RunLogSink("proj", "run-1", store)

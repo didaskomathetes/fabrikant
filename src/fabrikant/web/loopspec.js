@@ -229,11 +229,208 @@ function formatRunCost(cost) {
   return `<div class="runmetabox"><div class="appr-row"><span class="appr-k">${esc(t("run.cost"))}</span><span class="appr-v">${esc(total)}</span></div>${rows}</div>`;
 }
 
-const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶" };
+const STEP_ICONS = { pass: "✔", skipped: "–", waiting: "⏸", running: "▶", pending: "○", canceled: "⊘" };
+function stepIcon(state) {
+  return STEP_ICONS[state] || "✖";
+}
+const CHAIN_EXTRA_RE = /^(.*?) · (round|fix|retry|check) (\d+)$/;
+
+// A repeated step's extra record name ("review · round 2", "gate · retry 1"): base name, kind and iteration.
+// A fix check is not a round of its step (n = 0) and never advances the round badge.
+function splitChainExtraName(name) {
+  const m = CHAIN_EXTRA_RE.exec(typeof name === "string" ? name : "");
+  return m ? { base: m[1], kind: m[2], n: m[2] === "check" ? 0 : Number(m[3]) } : null;
+}
+
+// Effective status like steprecords.effective_status: a same-type extra record (gate retry) decides the
+// outcome, except a canceled base record; a fix-session extra never turns a failed gate green, but a
+// running extra marks the step as running.
+function chainEffectiveState(base, extras) {
+  if (!base) return "pending";
+  if (base.status === "canceled") return "canceled";
+  let state = base.status || "pending";
+  for (const extra of extras) {
+    if (!extra || !extra.status) continue;
+    if (extra.type === base.type) state = extra.status;
+    else if (extra.status === "running") state = "running";
+  }
+  return state;
+}
+
+// Chain entries joined with the run's recorded executions: base record, extras, effective state, round
+// number (for repeatable steps, 1 after the base record and the highest suffix seen so far).
+function resolveRunChain(rec) {
+  const chain = Array.isArray(rec?.chain) ? rec.chain : [];
+  if (!chain.length) return [];
+  const steps = Array.isArray(rec?.steps) ? rec.steps : [];
+  const used = new Set();
+  const out = [];
+  for (const raw of chain) {
+    if (!raw || typeof raw !== "object") continue;
+    const item = { name: String(raw.name || ""), type: String(raw.type || "?"), repeat: !!raw.repeat };
+    let idx = steps.findIndex((s, i) => !used.has(i) && s && s.name === item.name && s.type === item.type);
+    if (idx < 0) idx = steps.findIndex((s, i) => !used.has(i) && s && s.name === item.name);
+    const base = idx >= 0 ? steps[idx] : null;
+    if (idx >= 0) used.add(idx);
+    const extras = base && Array.isArray(base.extra_records)
+      ? base.extra_records.filter((x) => x && typeof x === "object")
+      : [];
+    const records = base ? [base, ...extras] : [];
+    let round = 0;
+    if (item.repeat && base) {
+      round = 1;
+      for (const r of records) {
+        const suffix = splitChainExtraName(r.name);
+        if (suffix && suffix.base === item.name) round = Math.max(round, suffix.n);
+      }
+    }
+    const latest = records.length ? records[records.length - 1] : null;
+    out.push({
+      item,
+      base,
+      extras,
+      state: chainEffectiveState(base, extras),
+      round,
+      traceName: latest && latest.name ? latest.name : base ? item.name : "",
+    });
+  }
+  return out;
+}
+
+function formatRunChain(rec) {
+  const entries = resolveRunChain(rec);
+  if (!entries.length) return "";
+  const rows = entries.map(({ item, state, round, traceName }) => {
+    const roundBadge = item.repeat && round ? `<span class="chainround">${esc(t("run.trace.round", { n: round }))}</span>` : "";
+    const trace = traceName ? ` data-trace-step="${esc(traceName)}" title="${esc(t("run.tab.trace"))}"` : "";
+    return `<div class="chainstep ${esc(state)}${item.repeat ? " repeat" : ""}"${trace}>
+      <span class="rsicon">${stepIcon(state)}</span>
+      <span class="rsname">${esc(item.name)}</span>
+      <span class="rstype">[${esc(item.type)}]</span>${roundBadge}
+    </div>`;
+  });
+  return `<div class="runchain">${rows.join("")}</div>`;
+}
+
+// ---- Project overview (issue #642): identity, execution, roles and path vars ----
+const OVERVIEW_REFRESH_MS = 60000;
+const overviewCache = {};
+const overviewLoadedAt = {};
+const overviewPending = {};
+const overviewError = {};
+// The user's choice per kind of view. Graph and flow need the height: there the card starts collapsed.
+const overviewOpen = { list: true, canvas: false };
+
+const overviewView = (project) => (state.graphOpen === project || state.flowOpen === project ? "canvas" : "list");
+
+function ensureProjectOverview(project) {
+  if (!project || overviewPending[project]) return;
+  if (overviewCache[project] && Date.now() - overviewLoadedAt[project] < OVERVIEW_REFRESH_MS) return;
+  overviewPending[project] = api(`/api/projects/${encodeURIComponent(project)}`)
+    .then((ov) => {
+      overviewCache[project] = ov;
+      overviewLoadedAt[project] = Date.now();
+      delete overviewError[project];
+    })
+    .catch((e) => { overviewError[project] = e.message; })
+    .then(() => {
+      delete overviewPending[project];
+      refreshOverviewDisplays(project);
+    });
+}
+
+// After a spec change: keep showing the old data until the next ensureProjectOverview has the new one.
+function invalidateProjectOverview(project) {
+  overviewLoadedAt[project] = 0;
+}
+
+// The data, or why there is none (yet).
+function overviewOr(project, html) {
+  if (overviewCache[project]) return html(overviewCache[project]);
+  if (overviewError[project]) return esc(t("overview.failed", { error: overviewError[project] }));
+  return esc(t("overview.loading"));
+}
+
+// Updates the overview in place. It must not render the views around it: those call ensureProjectOverview, so a
+// failed request would start the next one at once.
+function refreshOverviewDisplays(project) {
+  document.querySelectorAll("[data-project-summary]").forEach((el) => {
+    if (el.dataset.projectSummary === project) el.innerHTML = overviewOr(project, projectSummaryHtml);
+  });
+  const box = $("#project-overview");
+  if (box && box.dataset.project === project) box.innerHTML = overviewOr(project, projectOverviewHtml);
+}
+
+function projectSummaryHtml(ov) {
+  const id = ov.identity || {};
+  const spec = id.spec || {};
+  const repo = id.repo
+    ? (id.repo_url ? `<a href="${esc(id.repo_url)}" target="_blank" rel="noopener">${esc(id.repo)}</a>` : esc(id.repo))
+    : "—";
+  const folder = id.folder ? `${id.folder}/` : "./";
+  const specName = String(spec.path || "").split("/").pop();
+  const specLink = `<span title="${esc(spec.path || "")}">${esc(specName)}</span>`;
+  return `<a href="#/" data-act="open-project" data-name="${esc(ov.project)}">${esc(ov.project)}</a>
+    · ${repo}@${esc(id.branch || "-")} · <span title="${esc(t("overview.folderTitle"))}">${esc(folder)}</span> · ${specLink}`;
+}
+
+function locationSummaryHtml(project) {
+  return `<div class="projectsummary" data-project-summary="${esc(project)}">${overviewOr(project, projectSummaryHtml)}</div>`;
+}
+
+function overviewLink(url, text) {
+  return url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(text)}</a>` : esc(text || "—");
+}
+
+function projectOverviewHtml(ov) {
+  const id = ov.identity || {};
+  const spec = id.spec || {};
+  const ex = ov.execution || {};
+  const sb = ex.sandbox || {};
+  const resources = [["cpus", sb.cpus], ["memory", sb.memory], ["cpuRequest", sb.cpu_request],
+    ["memoryRequest", sb.memory_request]]
+    .filter(([, n]) => n).map(([key, n]) => t(`overview.resource.${key}`, { n })).join(" · ");
+  const identity = [
+    apprRow(t("overview.specSource"), `${esc(spec.kind || "file")} · <span class="mono">${esc(spec.path || "—")}</span>`),
+    apprRow(t("overview.specHash"), `<span class="mono" title="${esc(spec.hash || "")}">${esc(String(spec.hash || "").slice(0, 12) || "—")}</span>`),
+    apprRow(t("overview.repo"), overviewLink(id.repo_url, id.repo)),
+    apprRow(t("overview.branch"), esc(id.branch || "-")),
+    apprRow(t("overview.root"), `<span class="mono">${esc(id.root || "—")}</span>`),
+    apprRow(t("overview.folder"), `<span class="mono">${esc(id.folder ? `${id.folder}/` : "./")}</span>`),
+  ].join("");
+  const execution = [
+    apprRow(t("overview.sandboxImage"), `<span class="mono">${esc(sb.image || "—")}</span>`),
+    apprRow(t("overview.sandboxResources"), esc(resources || "—")),
+    apprRow(t("overview.worktrees"), `<span class="mono">${esc(ex.worktrees_dir || "—")}</span>`),
+    apprRow(t("overview.egress"), esc(ex.egress || "—")),
+    apprRow(t("overview.maxParallel"), esc(ex.max_parallel == null ? "—" : ex.max_parallel)),
+  ].join("");
+  const roles = (ov.roles || []).length
+    ? (ov.roles || []).map((r) => apprRow(r.role, `${esc(r.backend || "—")}${r.model ? ` / ${esc(r.model)}` : ""}${r.connection ? ` (${esc(r.connection)})` : ""}${r.connection_ok ? "" : ` <span class="badge warn">${esc(t("overview.badConnection"))}</span>`}`)).join("")
+    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
+  const pathVars = (ov.path_vars || []).length
+    ? (ov.path_vars || []).map((p) => `<div class="appr-row"><span class="appr-k">${esc(p.name)}</span>
+        <span class="appr-v"><span class="mono">${esc(p.value)}</span> ${p.exists
+          ? `<span class="badge pass">${esc(t("overview.exists"))}</span>`
+          : `<span class="badge warn">${esc(t("overview.missing"))}</span>`}</span></div>`).join("")
+    : `<div class="appr-row"><span class="appr-v">${esc(t("overview.none"))}</span></div>`;
+  const envNames = (ov.env_names || []).length
+    ? `<div class="appr-row"><span class="appr-k">${esc(t("overview.envNames"))}</span><span class="appr-v">${esc((ov.env_names || []).join(", "))}</span></div>`
+    : "";
+  const view = overviewView(ov.project);
+  return `<details${overviewOpen[view] ? " open" : ""} class="overviewcard"><summary data-act="toggle-overview" data-view="${view}">${esc(t("overview.title"))}</summary>
+    <div class="overviewgrid">
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.identity"))}</div>${identity}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.execution"))}</div>${execution}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.roles"))}</div>${roles}</div>
+      <div class="runmetabox"><div class="appr-title">${esc(t("overview.pathVars"))}</div>${pathVars}${envNames}</div>
+    </div></details>`;
+}
 
 function formatRun(rec) {
   if (!rec) return t("run.noRecord");
   let out = `<div class="runmeta">${esc(rec.id)} · ${badge(statusLabel(rec.status), rec.status)}${kindBadge(rec)}${verdictBadge(rec)} · ${esc(rec.trigger)} · ${esc(fmtDateTime(rec.started))}</div>`;
+  out += locationSummaryHtml(rec.project || "");
   // Retry chain (ADR 0036, decision 6): "attempt n/max, next at …".
   if (rec.retry) {
     const st = rec.retry.state;
@@ -263,10 +460,11 @@ function formatRun(rec) {
     // else its run gate.
     out += `<div class="appr-inbox"><a href="${esc(decideHash(rec))}" data-act="run-to-inbox">${esc(t("run.openInInbox"))} →</a></div>`;
   }
+  out += formatRunChain(rec);
   // A step's extra visible records (ADR 0097: a gate's "· fix N" / "· retry N") follow it as rows of their own.
   for (const s of (rec.steps || []).flatMap((st) => [st, ...(st.extra_records || [])])) {
     out += `<div class="runstep ${esc(s.status)}" data-trace-step="${esc(s.name)}" title="${esc(t("run.tab.trace"))}">
-      <span class="rsicon">${STEP_ICONS[s.status] || "✖"}</span>
+      <span class="rsicon">${stepIcon(s.status)}</span>
       <span class="rsname">${esc(s.name)}</span>
       <span class="rstype">[${esc(s.type)}]</span>${kindBadge(s, FAILED_STEP_STATUSES)}${timeoutReasonBadge(s)}${verdictBadge(s)}
       ${s.duration_s ? `<span class="rsdur">${s.duration_s}s</span>` : ""}
@@ -292,11 +490,30 @@ function timeoutReasonBadge(s) {
 function setRunRecord(rec) {
   const isNew = !runPanelRec || runPanelRec.id !== rec.id;
   runPanelRec = rec;
+  ensureProjectOverview(rec.project || "");
   setRunStatus(rec.status);
   renderRunActions(rec.status);
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
-  else if (runTab === "overview") $("#runlog").innerHTML = formatRun(runPanelRec);
+  else if (runTab === "overview") updateRunOverview();
+  else if (runTab === "log" && runLogView) runLogView.render(); // chips without a log line (skipped) follow the record
+}
+
+// Refresh the open overview for a polled record without moving the reader: an unchanged overview stays as it is
+// (text selection), a changed one keeps the scroll position of the panel and of each step's output box.
+let runOverviewHtml = null;
+function updateRunOverview() {
+  const html = formatRun(runPanelRec);
+  if (html === runOverviewHtml) return;
+  const box = $("#runlog");
+  const outputs = () => [...box.querySelectorAll(".runstep .rsoutput")];
+  const key = (el) => el.parentElement.dataset.traceStep;
+  const top = box.scrollTop;
+  const tops = new Map(outputs().map((el) => [key(el), el.scrollTop]));
+  box.innerHTML = html;
+  runOverviewHtml = html;
+  for (const el of outputs()) el.scrollTop = tops.get(key(el)) || 0;
+  box.scrollTop = top;
 }
 
 let runTab = "overview";
@@ -304,10 +521,12 @@ let runTab = "overview";
 // (Sonar javascript:S2703); a second `let`/`const` across scripts would be a SyntaxError.
 var runStream = null; // EventSource of the log tab
 var runLogPoll = null; // polling fallback (timer id)
+var runLogView = null; // step bar and segments of the open log tab
 
 function stopRunStream() {
   if (runStream) runStream.close();
   runStream = null;
+  runLogView = null;
   clearTimeout(runLogPoll);
   runLogPoll = null;
 }
@@ -322,7 +541,12 @@ function showRunTab(tab) {
   $("#runfollowlabel").classList.toggle("hidden", tab !== "log");
   const box = $("#runlog");
   if (!runPanelRec) return;
-  if (tab === "overview") box.innerHTML = formatRun(runPanelRec);
+  if (tab === "overview") {
+    runOverviewHtml = null; // the box showed another tab or run
+    box.innerHTML = ""; // its output scroll positions do not apply here
+    updateRunOverview();
+    box.scrollTop = 0;
+  }
   else if (tab === "log") startRunLog(box);
   else if (tab === "trace") void loadTrace(box);
   else void loadTranscript(box);

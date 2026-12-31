@@ -129,6 +129,63 @@ def test_start_priority_run_busy_transports_distinct_operator_note(held, runs_di
     _wait_free("prio")
 
 
+def test_start_priority_run_transports_mcp_note_origin_when_queued(held, runs_dir, monkeypatch):
+    started = threading.Event()
+    finish = threading.Event()
+    calls = []
+
+    def fake_run_loop(*a, **k):
+        calls.append(k)
+        started.set()
+        finish.wait(5)
+
+    monkeypatch.setattr(engine, "run_loop", fake_run_loop)
+    assert (
+        engine.start_priority_run(
+            "prio",
+            "l",
+            "manual",
+            run_id="r1",
+            note="MCP NOTE",
+            note_origin="mcp",
+            initial_vars={"x": "y"},
+        )
+        is True
+    )
+    rec = runs.get_run("r1", "prio")
+    assert rec["note_origin"] == "mcp"
+    held.release()
+    assert started.wait(5)
+    assert calls[0]["note_origin"] == "mcp"
+    finish.set()
+    _wait_free("prio")
+
+
+def test_requeue_preserves_recorded_mcp_note_origin(held, runs_dir, monkeypatch):
+    put_run(
+        "prio",
+        {
+            "id": "r1",
+            "project": "prio",
+            "loop": "l",
+            "trigger": "approve",
+            "note": "MCP NOTE",
+            "note_origin": "mcp",
+            "status": "queued",
+            "queued_vars": {"k": "v"},
+            "started": "2026",
+        },
+    )
+    done = threading.Event()
+    calls = []
+    monkeypatch.setattr(engine, "run_loop", lambda *a, **k: (calls.append(k), done.set()))
+    assert engine.requeue_queued_runs() == ["r1"]
+    held.release()
+    assert done.wait(5)
+    assert calls[0]["note_origin"] == "mcp"
+    _wait_free("prio")
+
+
 def test_requeue_queued_runs_decodes_operator_note(held, runs_dir, monkeypatch):
     from fabrikant.runrequest import QUEUED_OPERATOR_NOTE_KEY
 

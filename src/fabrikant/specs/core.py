@@ -102,13 +102,7 @@ from . import snapshot as snapshot
 from . import sources
 from .expand import expand_spec
 from .validation import (
-    _CPU_RE as _CPU_RE,
-)
-from .validation import (
     _IMAGE_STEP_TYPES as _IMAGE_STEP_TYPES,
-)
-from .validation import (
-    _MEMORY_RE as _MEMORY_RE,
 )
 from .validation import (
     _STEP_PUSH_GATE_KEYS as _STEP_PUSH_GATE_KEYS,
@@ -181,6 +175,9 @@ from .validation import (
 )
 from .validation import (
     _review_model_warnings as _review_model_warnings,
+)
+from .validation import (
+    _sandbox_memory_warnings as _sandbox_memory_warnings,
 )
 from .validation import (
     _unconfigured_sandbox_images as _unconfigured_sandbox_images,

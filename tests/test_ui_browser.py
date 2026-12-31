@@ -221,6 +221,49 @@ def _zindex(page, sel):
     return int(page.eval_on_selector(sel, "el => getComputedStyle(el).zIndex"))
 
 
+def test_project_overview_panel_and_run_location_summary(page):
+    """Issue #642: the project page shows the overview and the run view links to it."""
+    _select_project(page)
+    page.wait_for_selector("#project-overview .overviewcard")
+    panel = page.locator("#project-overview").inner_text()
+    assert "uitest.fabrikant.yaml" in panel
+    assert "main" in panel
+    assert "uitest" in panel
+    # All three sections show for a local-only spec (no github repository).
+    assert "Identität" in panel
+    assert "Ausführung" in panel
+    assert "Rollen und Modelle" in panel
+    assert "develop/changes" in panel and "opencode" in panel
+    _open_run(page, RUN_ID)
+    page.wait_for_selector("#runlog .projectsummary a[data-act='open-project']")
+    summary = page.locator("#runlog .projectsummary").inner_text()
+    assert "uitest" in summary and "@main" in summary and "uitest.fabrikant.yaml" in summary
+    page.click("#runlog .projectsummary a[data-act='open-project']")
+    page.wait_for_selector("#detail:not(.hidden) #project-overview .overviewcard")
+    # The graph needs the height: the card starts collapsed there, and is open again in the list.
+    page.click("button[data-mode='graph']")
+    page.wait_for_selector("#graphcanvas")
+    assert page.locator("#project-overview .overviewcard").get_attribute("open") is None
+    page.click("button[data-mode='list']")
+    page.wait_for_selector("#project-overview .overviewcard[open]")
+    # A collapsed card stays collapsed when the view renders again.
+    page.click("#project-overview summary")
+    page.evaluate("renderDetail(state.selected)")
+    assert page.locator("#project-overview .overviewcard").get_attribute("open") is None
+
+
+def test_project_overview_reloads_after_a_spec_change_and_shows_a_failure(page):
+    """The card is not frozen at the first answer, and an error does not read "loading" for ever."""
+    _select_project(page)
+    page.wait_for_selector("#project-overview .overviewcard")
+    page.route("**/api/projects/uitest", lambda route: route.fulfill(status=500, json={"error": "boom"}))
+    page.evaluate("invalidateProjectOverview('uitest'); ensureProjectOverview('uitest')")
+    page.wait_for_function("overviewError.uitest !== undefined")
+    assert page.locator("#project-overview .overviewcard").count() == 1  # the last good answer stays
+    page.evaluate("delete overviewCache.uitest; refreshOverviewDisplays('uitest')")
+    assert "boom" in page.locator("#project-overview").inner_text()
+
+
 def test_project_view_shows_approval_count_badge(page):
     """The project view shows the number of open approval requests as a badge."""
     badge = page.locator("#projects .project .apprbadge")
@@ -490,6 +533,419 @@ def test_run_modal_tabs_log_and_transcript(page):
     assert not page.is_visible("#runfollow")
     page.click('#runtabs [data-tab="overview"]')
     page.wait_for_function("document.querySelector('#runlog .runrawlog') === null")
+
+
+def test_run_overview_shows_planned_chain_from_snapshot(page, fabrikant_home):
+    """#259: the overview shows the full planned chain from the run's spec snapshot, not the current spec;
+    pending, repeated (collapsed with round), pulsing running, pass/fail and skipped states are visible."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    run_id = "20260104T000000Z-uitest-chain"
+    spec = {
+        "name": "uitest",
+        "loops": {
+            "lint": {
+                "steps": [
+                    {"name": "prepare", "type": "git"},
+                    {"name": "review", "type": "pr_review", "max_rounds": 3},
+                    {"name": "gate", "type": "shell", "fix_round": {"max": 2}},
+                    {"name": "deploy", "type": "shell"},
+                    {"name": "skipped step", "type": "shell"},
+                    {"name": "active", "type": "agent"},
+                    {"name": "later", "type": "shell"},
+                ]
+            }
+        },
+    }
+    put_run(
+        "uitest",
+        {
+            "id": run_id,
+            "project": "uitest",
+            "loop": "lint",
+            "status": "running",
+            "trigger": "manual",
+            "started": "2026-01-04T00:00:00Z",
+            "steps": [
+                {"name": "prepare", "type": "git", "status": "pass", "summary": "ok"},
+                {
+                    "name": "review",
+                    "type": "pr_review",
+                    "status": "pass",
+                    "summary": "ok",
+                    "extra_records": [
+                        {"name": "review · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "review · check 1", "type": "shell", "status": "pass"},
+                        {"name": "review · round 2", "type": "agent", "status": "pass"},
+                        {"name": "review · fix 2", "type": "agent", "status": "pass"},
+                        {"name": "review · check 4", "type": "shell", "status": "pass"},
+                        {"name": "review · round 3", "type": "agent", "status": "pass"},
+                    ],
+                },
+                {
+                    "name": "gate",
+                    "type": "shell",
+                    "status": "fail",
+                    "summary": "red",
+                    "extra_records": [
+                        {"name": "gate · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "gate · retry 1", "type": "shell", "status": "pass", "summary": "green"},
+                    ],
+                },
+                {"name": "deploy", "type": "shell", "status": "fail", "summary": "boom"},
+                {"name": "skipped step", "type": "shell", "status": "skipped", "summary": "not needed"},
+                {"name": "active", "type": "agent", "status": "running"},
+            ],
+        },
+    )
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .runchain .chainstep")
+    steps = page.evaluate(
+        """() => [...document.querySelectorAll('#runlog .runchain .chainstep')].map((el) => ({
+            name: el.querySelector('.rsname').textContent,
+            cls: el.className,
+            icon: el.querySelector('.rsicon').textContent,
+            round: el.querySelector('.chainround')?.textContent || '',
+            trace: el.dataset.traceStep || '',
+        }))"""
+    )
+    # Snapshot order (the current project spec's lint loop has only a "check" step).
+    assert [s["name"] for s in steps] == [
+        "prepare",
+        "review",
+        "gate",
+        "deploy",
+        "skipped step",
+        "active",
+        "later",
+    ]
+    by_name = {s["name"]: s for s in steps}
+    assert "pass" in by_name["prepare"]["cls"].split()
+    assert {"pass", "repeat"} <= set(by_name["review"]["cls"].split())
+    assert by_name["review"]["round"] == "Runde 3"
+    assert {"pass", "repeat"} <= set(by_name["gate"]["cls"].split())  # passing retry decides the gate
+    assert by_name["gate"]["round"] == "Runde 1"
+    assert "fail" in by_name["deploy"]["cls"].split()
+    assert "skipped" in by_name["skipped step"]["cls"].split() and by_name["skipped step"]["icon"] == "–"
+    assert "running" in by_name["active"]["cls"].split()
+    assert "pending" in by_name["later"]["cls"].split() and by_name["later"]["icon"] == "○"
+    assert by_name["later"]["trace"] == ""
+    assert page.eval_on_selector("#runlog .chainstep.running", "el => getComputedStyle(el).animationName") != "none"
+
+
+def test_run_overview_live_repeated_step_shows_current_round_running(page, fabrikant_home):
+    """A running repeated step is one chain element marked running with its live round (not a check)."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    run_id = "20260105T000000Z-uitest-live-round"
+    spec = {
+        "name": "uitest",
+        "loops": {
+            "lint": {
+                "steps": [
+                    {"name": "review", "type": "pr_review", "max_rounds": 3},
+                    {"name": "later", "type": "shell"},
+                ]
+            }
+        },
+    }
+    put_run(
+        "uitest",
+        {
+            "id": run_id,
+            "project": "uitest",
+            "loop": "lint",
+            "status": "running",
+            "trigger": "manual",
+            "started": "2026-01-05T00:00:00Z",
+            "steps": [
+                {
+                    "name": "review",
+                    "type": "pr_review",
+                    "status": "running",
+                    "extra_records": [
+                        {"name": "review · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "review · check 1", "type": "shell", "status": "pass"},
+                        {"name": "review · round 2", "type": "agent", "status": "running"},
+                    ],
+                }
+            ],
+        },
+    )
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .runchain .chainstep")
+    steps = page.evaluate(
+        """() => [...document.querySelectorAll('#runlog .runchain .chainstep')].map((el) => ({
+            name: el.querySelector('.rsname').textContent,
+            cls: el.className,
+            icon: el.querySelector('.rsicon').textContent,
+            round: el.querySelector('.chainround')?.textContent || '',
+            trace: el.dataset.traceStep || '',
+        }))"""
+    )
+    assert [s["name"] for s in steps] == ["review", "later"]
+    review, later = steps
+    assert {"running", "repeat"} <= set(review["cls"].split())
+    assert review["icon"] == "▶"
+    assert review["round"] == "Runde 2"
+    assert review["trace"] == "review · round 2"
+    assert "pending" in later["cls"].split() and later["icon"] == "○"
+    assert page.eval_on_selector("#runlog .chainstep.running", "el => getComputedStyle(el).animationName") != "none"
+
+
+def test_opened_running_run_polls_and_updates_the_overview_chain(page, fabrikant_home):
+    """A running run opened from the run list keeps polling: the overview chain advances to its live state."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    run_id = "20260106T000000Z-uitest-opened-running"
+    spec = {
+        "name": "uitest",
+        "loops": {
+            "lint": {
+                "steps": [
+                    {"name": "gate", "type": "shell", "fix_round": {"max": 2}},
+                    {"name": "later", "type": "shell"},
+                ]
+            }
+        },
+    }
+    put_run(
+        "uitest",
+        {
+            "id": run_id,
+            "project": "uitest",
+            "loop": "lint",
+            "status": "running",
+            "trigger": "manual",
+            "started": "2026-01-06T00:00:00Z",
+            "steps": [
+                {
+                    "name": "gate",
+                    "type": "shell",
+                    "status": "fail",
+                    "summary": "red",
+                    "extra_records": [
+                        {"name": "gate · fix 1", "type": "agent", "status": "pass"},
+                        {"name": "gate · retry 1", "type": "shell", "status": "fail", "summary": "red"},
+                        {"name": "gate · fix 2", "type": "agent", "status": "running"},
+                    ],
+                }
+            ],
+        },
+    )
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .runchain .chainstep.running")
+    gate = page.evaluate(
+        """() => {
+            const el = document.querySelector('#runlog .runchain .chainstep');
+            return {
+                cls: el.className,
+                round: el.querySelector('.chainround')?.textContent || '',
+                icon: el.querySelector('.rsicon').textContent,
+            };
+        }"""
+    )
+    assert {"running", "repeat"} <= set(gate["cls"].split())
+    assert gate["round"] == "Runde 2" and gate["icon"] == "▶"
+
+    rec = stored_run(run_id, "uitest")
+    rec["status"] = "pass"
+    rec["steps"][0]["extra_records"] = [
+        {"name": "gate · fix 1", "type": "agent", "status": "pass"},
+        {"name": "gate · retry 1", "type": "shell", "status": "fail", "summary": "red"},
+        {"name": "gate · fix 2", "type": "agent", "status": "pass"},
+        {"name": "gate · retry 2", "type": "shell", "status": "pass", "summary": "green"},
+    ]
+    rec["steps"].append({"name": "later", "type": "shell", "status": "pass", "summary": "ok"})
+    put_run("uitest", rec)
+    page.wait_for_function(
+        """() => {
+            const el = document.querySelector('#runlog .runchain .chainstep');
+            return el && el.classList.contains('pass') && !el.classList.contains('running');
+        }""",
+        timeout=6000,
+    )
+    steps = page.evaluate(
+        """() => [...document.querySelectorAll('#runlog .runchain .chainstep')].map((el) => ({
+            name: el.querySelector('.rsname').textContent,
+            cls: el.className,
+            round: el.querySelector('.chainround')?.textContent || '',
+        }))"""
+    )
+    assert [(s["name"], "pass" in s["cls"].split(), s["round"]) for s in steps] == [
+        ("gate", True, "Runde 2"),
+        ("later", True, ""),
+    ]
+
+
+def _put_chain_run(run_id, steps, status="running"):
+    """A stored run of a loop with the planned steps ``first``, ``second`` and ``third``."""
+    from fabrikant.runstore import STORE
+    from fabrikant.specs.snapshot import build_snapshot
+
+    names = ("first", "second", "third")
+    spec = {"name": "uitest", "loops": {"lint": {"steps": [{"name": n, "type": "shell"} for n in names]}}}
+    record = {
+        "id": run_id,
+        "project": "uitest",
+        "loop": "lint",
+        "status": status,
+        "trigger": "manual",
+        "started": "2026-01-07T00:00:00Z",
+        "steps": steps,
+    }
+    put_run("uitest", record)
+    assert STORE.put_spec_snapshot(run_id, build_snapshot(spec))
+
+
+def test_step_bar_of_a_live_run_shows_steps_skipped_at_its_end(page, fabrikant_home):
+    """Skipped steps have no log line: the step bar takes them from the record once the run has ended."""
+    run_id = "20260107T000000Z-uitest-live-skipped"
+    _put_chain_run(run_id, [{"name": "first", "type": "shell", "status": "running"}])
+    _select_project(page)
+    _open_run(page, run_id)
+    page.wait_for_selector("#runlog .logchip.pending:has-text('third')")
+
+    rec = stored_run(run_id, "uitest")
+    rec["status"] = "pass"
+    rec["steps"] = [
+        {"name": "first", "type": "shell", "status": "pass"},
+        {"name": "second", "type": "shell", "status": "skipped"},
+        {"name": "third", "type": "shell", "status": "skipped"},
+    ]
+    put_run("uitest", rec)
+    page.wait_for_selector("#runlog .logchip.skipped:has-text('third')", timeout=6000)
+    assert page.locator("#runlog .logchip.skipped").count() == 2
+    assert page.locator("#runlog .logchip.pending").count() == 0
+
+
+def test_polling_keeps_the_scroll_position_of_the_overview(page, fabrikant_home):
+    run_id = "20260108T000000Z-uitest-scroll"
+    output = "line\n" * 400
+    _put_chain_run(run_id, [{"name": "first", "type": "shell", "status": "running", "output": output}])
+    _select_project(page)
+    _open_run(page, run_id)
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .chainstep.running")
+    page.add_style_tag(content="#runlog .rsoutput { max-height: none !important; }")
+    assert page.eval_on_selector("#runlog", "el => el.scrollHeight > el.clientHeight + 200")
+    page.eval_on_selector("#runlog", "el => { el.scrollTop = 40; }")
+
+    rec = stored_run(run_id, "uitest")
+    rec["steps"][0]["status"] = "pass"
+    rec["steps"].append({"name": "second", "type": "shell", "status": "running"})
+    put_run("uitest", rec)
+    page.wait_for_selector("#runlog .chainstep.running:has-text('second')", timeout=6000)
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 40
+
+
+def test_output_scroll_positions_do_not_carry_over_to_another_run(page, fabrikant_home):
+    ids = ["20260108T000002Z-uitest-scroll-a", "20260108T000003Z-uitest-scroll-b"]
+    for run_id in ids:
+        _put_chain_run(run_id, [{"name": "first", "type": "shell", "status": "pass", "output": f"{run_id}\n" * 200}])
+    _select_project(page)
+    _open_run(page, ids[0])
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .rsoutput")
+    page.eval_on_selector("#runlog .rsoutput", "el => { el.scrollTop = 120; }")
+    page.evaluate("(rec) => setRunRecord({...rec, status: 'pass'})", stored_run(ids[1], "uitest"))
+    assert ids[1] in page.locator("#runlog .rsoutput").inner_text()
+    assert page.eval_on_selector("#runlog .rsoutput", "el => el.scrollTop") == 0
+
+
+def test_polling_keeps_the_scroll_position_inside_a_step_output(page, fabrikant_home):
+    run_id = "20260108T000001Z-uitest-inner-scroll"
+    first = {"name": "first", "type": "shell", "status": "running", "output": "line\n" * 200}
+    _put_chain_run(run_id, [first])
+    _select_project(page)
+    _open_run(page, run_id)
+    page.click('#runtabs [data-tab="overview"]')
+    page.wait_for_selector("#runlog .rsoutput")
+    page.eval_on_selector("#runlog .rsoutput", "el => { el.scrollTop = 50; window.outputBox = el; }")
+    # An unchanged record leaves the elements alone, so a text selection survives as well.
+    page.evaluate("() => setRunRecord({...runPanelRec})")
+    assert page.evaluate("() => window.outputBox.isConnected && window.outputBox.scrollTop") == 50
+
+    rec = stored_run(run_id, "uitest")
+    rec["steps"][0]["status"] = "pass"
+    rec["steps"].append({"name": "second", "type": "shell", "status": "running"})
+    put_run("uitest", rec)
+    page.wait_for_selector("#runlog .chainstep.running:has-text('second')", timeout=6000)
+    assert page.eval_on_selector("#runlog .rsoutput", "el => el.scrollTop") == 50
+
+
+def test_polling_does_not_scroll_the_log_without_new_text(page, fabrikant_home):
+    """Following scrolls for new log text only: a poll that refreshes the step bar leaves the reader in place."""
+    page.evaluate(
+        """() => {
+            openRunPanel('uitest / lint', 'running');
+            runTab = 'log';
+            runPanelRec = {id: 'r-log', project: 'uitest', loop: 'lint', status: 'running', steps: [],
+                chain: [{name: 'first', type: 'shell', repeat: false}, {name: 'second', type: 'shell', repeat: false}]};
+            runLogView = new RunLogView(document.querySelector('#runlog'));
+            runLogView.append('[00:00:01] ▶ first [shell]\\n' + '[00:00:02]   line\\n'.repeat(300));
+        }"""
+    )
+    assert page.is_checked("#runfollow")
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") > 100
+    page.eval_on_selector("#runlog", "el => { el.scrollTop = 100; }")
+    page.evaluate(
+        """() => setRunRecord({...runPanelRec, steps: [
+            {name: 'first', type: 'shell', status: 'running'}, {name: 'second', type: 'shell', status: 'skipped'}]})"""
+    )
+    assert page.locator("#runlog .logchip.skipped").count() == 1
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") == 100
+    page.evaluate("() => runLogView.append('[00:00:03]   more\\n')")
+    assert page.eval_on_selector("#runlog", "el => el.scrollTop") > 100
+
+
+@pytest.mark.parametrize("action", ["close", "open_other"])
+def test_a_late_poll_answer_does_not_bring_back_its_run(page, fabrikant_home, action):
+    """The answer of a poll that was on its way when the panel was closed or another run opened is dropped."""
+    polled, other = "20260109T000000Z-uitest-polled", "20260109T000001Z-uitest-other"
+    _put_chain_run(polled, [{"name": "first", "type": "shell", "status": "running"}])
+    _put_chain_run(other, [{"name": "first", "type": "shell", "status": "pass"}], status="pass")
+    _select_project(page)
+    _open_run(page, polled)
+    page.wait_for_selector("#runpanel:not(.hidden)")
+    page.evaluate(
+        """(id) => {
+            const real = window.api;
+            const gate = new Promise((resolve) => { window.releasePoll = resolve; });
+            window.api = async (path, ...rest) => {
+                if (path.includes(id)) await gate;
+                return real(path, ...rest);
+            };
+            window.latePoll = pollRunById('uitest', id);
+        }""",
+        polled,
+    )
+    if action == "close":
+        page.evaluate("() => closeRun()")
+    else:
+        page.evaluate("(id) => openRun(id, 'uitest')", other)
+        page.wait_for_function("(id) => runPanelRec && runPanelRec.id === id", arg=other)
+    page.evaluate("async () => { window.releasePoll(); await window.latePoll; }")
+    if action == "close":
+        assert "hidden" in page.get_attribute("#runpanel", "class").split()
+    else:
+        assert page.evaluate("() => runPanelRec.id") == other
+        assert other in page.inner_text("#runtitle")
 
 
 def test_run_modal_trace_tab(page, fabrikant_home):

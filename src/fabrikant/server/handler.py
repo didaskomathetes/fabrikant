@@ -265,6 +265,8 @@ _ONETIME = "/api/schedule/onetime"
 ROUTES: tuple[Route, ...] = (
     # Login and liveness
     Route("GET", "/api/health", _H._get_health, "Liveness"),
+    Route("GET", "/api/openapi.json", _H._get_openapi, "OpenAPI 3.1 document of this HTTP API"),
+    Route("GET", "/api/docs", _H._get_api_docs, "Interactive API documentation"),
     Route("GET", "/api/session", _H._get_session, "Auth mode and, when logged in, user, role and CSRF token"),
     Route(
         "POST",
@@ -300,6 +302,14 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         "GET",
+        _PROJECT,
+        _H._get_project,
+        "Project overview: spec source (path, kind, hash), repo/branch/root/folder, sandbox, worktree root, "
+        "egress profile, max_parallel, roles/models from vars and agent steps (with the connection a run would "
+        "use), path vars with an existence hint, and env variable names (never secret values)",
+    ),
+    Route(
+        "GET",
         f"{_PROJECT}/spec",
         _H._get_spec,
         "Full (expanded) spec + `_hash` (optimistic lock). With `raw=1` the unexpanded spec (vars verbatim, "
@@ -328,6 +338,14 @@ ROUTES: tuple[Route, ...] = (
         _H._get_template_params,
         "Parameters (`params:` block) of a loop template; with `project`, project-local templates take precedence",
         query="project=",
+    ),
+    Route(
+        "GET",
+        f"{_PROJECT}/model-stats",
+        _H._get_model_stats,
+        "Run outcome statistics per loop and builder model: pass rate excluding environment/transient "
+        "failures, failures by step and kind, review/fix rounds, cost/tokens and duration percentiles",
+        query="loop=&since=",
     ),
     Route("GET", f"{_PROJECT}/branches", _H._get_branches, "Available branches + current branch (ADR 0004)"),
     Route(
@@ -368,8 +386,10 @@ ROUTES: tuple[Route, ...] = (
         "/api/run/<id>",
         _H._get_run,
         "Run record (steps, output) + `cost`: token/cost sum from the step usages, broken down per step and "
-        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). An approved run "
-        "waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of `queue.queued_resumes`)",
+        "backend; `unpriced_steps` > 0 = the backend reported no cost (the sum is a lower bound). When the run's "
+        "spec snapshot is available, `chain` lists the loop's planned steps in order (`name`, `type`, `repeat`). "
+        "An approved run waiting for a slot (`approval_queued`) also has `queued_resume` (its entry of "
+        "`queue.queued_resumes`)",
         query="project=",
     ),
     Route(

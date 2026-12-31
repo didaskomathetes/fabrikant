@@ -273,11 +273,13 @@
         },
         "memory": {
           "type": "string",
-          "description": "Memory limit for this project's executions (e.g. \"8g\")."
+          "pattern": "^$|^([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][0-9]{1,2}| ?([kKmMgGtTpPeE]([iI]?[bB]?)|[bB]))?$",
+          "description": "Memory limit for this project's executions (e.g. \"8g\"). A limit below the size of the /work tmpfs is reported as a warning."
         },
         "cpus": {
           "type": "string",
-          "description": "CPU limit for this project's executions (e.g. \"4\")."
+          "pattern": "^$|^([0-9]+([.][0-9]*)?|[.][0-9]+)m?$",
+          "description": "CPU limit for this project's executions (e.g. \"4\" or \"500m\")."
         },
         "cpu_request": {
           "type": "string",

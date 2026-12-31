@@ -8,10 +8,38 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
+  is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`
+  tmpfs logs a warning. `cpus: "500m"` now works on Docker too. The `fabrikant-steps` chart has an optional
+  `LimitRange` (`limitRange.enabled`, off by default) that caps the resources of every container (#414).
+- Project overview panel (`GET /api/projects/<name>`): shows spec source/path/hash, repository/branch/root/folder,
+  sandbox image and resources, worktree root, egress profile, `max_parallel`, role backends/models from vars and
+  agent steps, path variables with an exists/missing hint (warning only), and environment variable names
+  (never secrets); runs and decision requests link to it and show a one-line project · repo@branch · folder · spec
+  summary (#642).
+- Helm chart: the bundled PostgreSQL pod has its own `postgresql.nodeSelector`, `postgresql.tolerations` and
+  `postgresql.affinity` values (empty by default); the top-level scheduling values still apply to the server and
+  dispatcher only (#1149).
+- HTTP API docs (issue #634): `GET /api/openapi.json` publishes an OpenAPI 3.1 document generated from the
+  route table (method, path, description, query/body schemas and session-cookie + CSRF-header / bearer-token
+  auth), and `GET /api/docs` serves a small self-hosted interactive explorer (no CDN) that the footer's
+  **api** link now opens instead of `/api/health`.
+- The run overview and the log tab's step bar show the run's full planned step chain from its stored spec snapshot: pending future steps, repeated steps collapsed into one step with their current round, a pulsing running step, and pass/fail/skipped states (#259).
+- Run outcome statistics per loop and builder model (#939): `GET /api/projects/<name>/model-stats?loop=&since=`,
+  `fabrikant_model_*` gauges on `/api/metrics`, and a sortable, date-filtered table in the project view show
+  runs/passed runs, pass rate over decided runs excluding `environment`/`transient` failures, failures by step and
+  `failure_kind`, review and fix rounds with reviewer attribution, cost/tokens per run and per passed run, and
+  median/p95 builder-step and run durations, attributed to the builder step's recorded usage.
+- Trusted kill-switch signal sources share a dedicated sample pipeline (`emit_kill_switch_sample`,
+  `KILL_SWITCH_PIPELINE`, `register_kill_switch_source`) consumed by the orchestrator switch, kept
+  separate from the alert tail and event counters so sample traffic cannot feed the error rate it
+  measures; samples are aggregated per interval and every trusted source must sample in each one (#609).
 - The `issue` step's `create` action accepts an optional `dedup_key` (substituted, empty/whitespace = off): an open issue in the same repository carrying that hidden key and written by the step's own login gets one comment with this run's title and body instead of a duplicate, and the emit variables name the existing issue; lookup/comment failures or an unknown own login fail the step without creating anything, and a truncated lookup creates the issue with a warning (#82).
 - Run notes are now delivered to every LLM prompt built during a run (`agent`, `review`, `pr_review` review and fix
-  rounds, `llm` and gate-fix sessions) as a trusted operator-instructions section, unless the template places
-  `{note}` itself; `extra_context: false` does not suppress it (#597).
+  rounds, `llm` and gate-fix sessions) unless the template places `{note}` itself; `extra_context: false` does not
+  suppress it. A note from the run API, the CLI, the scheduler or chat is a trusted operator-instructions section; a
+  note from an MCP `start_run` is delivered as marked untrusted data, and its origin is recorded with the run so it
+  stays untrusted across queueing, requeue, resume, retry and replay (#597, #1197).
 
 - CI check for dead code paths and Markdown links in accepted, non-superseded ADRs (`scripts/check-adr-links.py`,
   run as an ADR invariant in `tests/test_adr_index.py`); existing dead references on main are listed in
@@ -65,8 +93,16 @@ All notable changes to fabrikant are documented here. The format follows
 - Shell steps can set `stale_after` (seconds, off by default): a step whose output is silent and whose CPU stays near idle for that window ends as `timeout` with `timeout_reason: idle` (SIGTERM grace, then kill) instead of waiting for `timeout`; `timeout` records `timeout_reason: deadline`. The record keeps the last progress sample and running test nodeids; the counter `fabrikant_shell_step_timeouts_total` separates the reasons (#675).
 - The published server image now installs the `oidc` extra explicitly, so `auth.mode: oidc` no longer relies on `mcp` pulling in PyJWT; the Helm and auth docs say the image supports both login modes.
 - The golden eval report shows why a timed-out step of the evaluated run timed out: its `timeout_reason` (`deadline` or `idle`) and, for `idle`, the nodeids of tests still running from the step record's progress sample (#1160). The comparison, golden file format and pass/fail result are unchanged.
+- `fabrikant validate` and spec loading warn when a spec uses a checkout-only path under `{fabrikant_home}`: `{fabrikant_home}/scripts/…` points at `{fabrikant_scripts}` and `{fabrikant_home}/.venv/…` at `{fabrikant_python}`, both of which also exist in the container image; existing checkout deployments keep working (warning only, no error) (#572).
 
 ### Changed
+
+- Self-improve exports now include a step's extra records (fix/review rounds, gate retries and fix checks) in
+  `runs.json` (`extra_records`) and in the step/model aggregates, grouped without round numbers (e.g.
+  `review · check`); base and extra tokens/cost are counted once (#1200).
+- Engine internals: step execution types its run bundle as `_Run`, gate/step outcomes are enums, and the
+  step/setup traceback limits are named constants; a setup error keeps naming its failing function in the
+  run log (no behaviour change).
 
 - Approving an irreversible merge in the inbox UI, with `fabrikant approve` or with `fabrikant requests approve` now
   asks for explicit confirmation naming the merge action and head commit; the confirmation is skipped by `--yes`
@@ -85,6 +121,16 @@ All notable changes to fabrikant are documented here. The format follows
   once, capped at 64 MiB); an over-cap file keeps its leading bytes up to the cap even when the new append is
   rejected; once a database log exists it is authoritative and the file is no longer consulted. This supersedes
   the 0.4.0 warning that existing file logs are not migrated or shown (#533).
+
+### Fixed
+
+- A start variable named `root` no longer replaces the project root: the engine keeps the spec's root for fresh runs and resumes and logs that the variable was ignored (#1134).
+- Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
+  uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
+- Recovering a checkpoint when the remote work branch already carries part of its work and the base branch moved no
+  longer ends in a rejected non-fast-forward push: the branch merges the remote work branch without rewriting its
+  commits, keeps the checkpoint's unpushed work and, when the checkpoint had uncommitted changes, turns its snapshot
+  back into uncommitted changes (#1198).
 
 ### Breaking changes
 
@@ -215,6 +261,9 @@ All notable changes to fabrikant are documented here. The format follows
   before a final hung attempt reported it. Retries and their backoff now share one deadline, and no new session
   starts once it is used up. A timed-out agent step now has the status `timeout` instead of `fail` in the run
   record and the `step_done` event.
+- Git network commands whose TLS handshake fails or is aborted (GnuTLS and OpenSSL wordings) are classified
+  `transient` and retried instead of failing the run at once; certificate problems keep the `environment` class
+  (#1199).
 - Chat CLI providers on Docker are refused with a clear message naming the fix (turn authentication on with
   `FABRIKANT_AUTH=local` or `oidc`, set `FABRIKANT_CHAT_MCP_LISTEN` and `FABRIKANT_CHAT_MCP_URL`, then run
   `fabrikant egress start`) when the chat egress profile is not deployed (`FABRIKANT_CHAT_MCP_URL` unset, notably
@@ -570,9 +619,7 @@ No env variable, API route, CLI command or flag, or Helm value was removed or re
   overrides the global `FABRIKANT_SANDBOX_*` deployment defaults for that project's sandboxed steps. `image` names an
   operator-configured image (#163): the deployment maps names to references (`FABRIKANT_SANDBOX_IMAGE_<NAME>`, ideally
   digest-pinned), never the other way round — a spec can come from a target repository (ADR 0047), so the image choice
-  stays with the operator. E.g. pinning a heavier Godot+MCP execution image (engine, MCP server, software rendering)
-  for a game project while every other project stays on the lightweight sandbox image, with the extra cores and memory
-  software rendering needs. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
+  stays with the operator. Empty or missing fields keep the deployment defaults, so existing specs are unaffected.
 
 - Project memory, stage 1 (ADR 0079, #380; ADR 0079 amended: the identifiers of the stored versions): approved facts,
   decisions, goals, conventions and gotchas in the run-store database (SQLite and PostgreSQL). Every version is an immutable row (`memory_id` across versions, `version`, `supersedes_id`,
