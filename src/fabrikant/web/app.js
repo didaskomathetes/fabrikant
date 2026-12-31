@@ -286,7 +286,9 @@ function onProjectsClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "select-project":
-      location.hash = d.name === state.selected ? START_ROUTE : projectHash({ project: d.name });
+      // Only its name closes the open project: the card also holds the loop list and the description.
+      if (d.name !== state.selected) location.hash = projectHash({ project: d.name });
+      else if (e.target.closest(".pname")) location.hash = START_ROUTE;
       break;
     case "add-project":
       void addProject();

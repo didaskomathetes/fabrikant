@@ -51,7 +51,7 @@ class RunRow(TypedDict):
     decision_request: str  # the request a waiting run is decided on (ADR 0078), "" if none
     approval_queued: str  # approved, waiting for a slot since (ISO time; issue #397), "" otherwise
     item: RunItem | None  # the issue or PR the run works on
-    failed_step: str  # the first failed step of a failed run, "" otherwise
+    failed_step: str  # the step that ended a failed run, "" otherwise
 
 
 class RunPage(TypedDict):
@@ -99,9 +99,11 @@ def _item(run: Run) -> RunItem | None:
 
 
 def _failed_step(run: Run) -> str:
+    """The step that ended a failed run: the last failed one, since a step that may fail (``gate: false``) lets the
+    run go on and a later one can still abort it."""
     if run.status not in FAILED_RUN_STATUSES:
         return ""
-    return next((step.name for step in run.steps if step.status in FAILED_STEP_STATUSES), "")
+    return next((step.name for step in reversed(run.steps) if step.status in FAILED_STEP_STATUSES), "")
 
 
 def run_row(run: Run) -> RunRow:

@@ -1,4 +1,4 @@
-// Flow map: the project page's third view mode (list | graph | flow) at #/flow/<project>[?loop=&node=]: how issues and
+// Flow map: the last tab of the project page at #/flow/<project>[?loop=&node=]: how issues and
 // PRs travel between a project's loops, read-only, over GET /api/projects/<name>/flow (ADR 0092). Loaded after
 // cardstyle.js and before app.js; only defines names. inbox.js routes to it, memory.js renders its host (#flowhost);
 // app.js provides $, esc, t, tOr, api, graph.js trigLabel, memory.js memoryHash.
