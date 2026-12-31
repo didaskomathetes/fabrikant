@@ -5,6 +5,8 @@
 
 **Amends:** ADR 0099 (decision 2 / Consequences: in `dispatcher` mode the dispatcher, not the server's resume worker, executes approved resumes)
 
+**Amendment proposed 2026-12-30 by ADR 0111 (pending):** the dispatcher also starts the chat session pods.
+
 ## Context
 
 ADR 0075 separates the server (UI, API, scheduler, approvals) from the dispatcher that claims queued runs
