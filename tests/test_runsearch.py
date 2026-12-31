@@ -339,3 +339,40 @@ def test_sql_search_under_200ms_with_10k_runs(runs_dir, monkeypatch):
 def test_cursor_roundtrip():
     cur = runsearch.encode_cursor("2026-01-02T03:04:05+00:00", "proj", "run-1")
     assert runsearch.decode_cursor(cur) == ("2026-01-02T03:04:05+00:00", "proj", "run-1")
+
+
+def test_rows_name_the_work_item_and_the_failed_step():
+    """The row carries the issue or PR (variables, else the trigger) and the failed step, never other variables."""
+    failed = [
+        {"name": "lint", "type": "shell", "status": "pass"},
+        {"name": "test", "type": "shell", "status": "timeout"},
+    ]
+    both = {"issue_number": 7, "issue_title": "Fix it", "pr_number": "9", "api_token": "s3cret"}
+    recs = [
+        _rec(1, vars=both, status="fail", steps=failed),
+        _rec(2, vars={"pr_number": "9"}, steps=failed),
+        _rec(3, trigger="on_pr:#12"),
+        _rec(4, trigger="cron"),
+    ]
+    for rec in recs:
+        put_run("p", rec)
+    page = runsearch.search_runs("p")
+    rows = {r["id"]: (r["item"], r["failed_step"]) for r in page["runs"]}
+    assert [rows[r["id"]] for r in recs] == [
+        ({"kind": "issue", "number": "7", "title": "Fix it"}, "test"),
+        ({"kind": "pr", "number": "9", "title": ""}, ""),  # a passed run has no failed step
+        ({"kind": "pr", "number": "12", "title": ""}, ""),
+        (None, ""),
+    ]
+    assert "s3cret" not in str(page)
+
+
+def test_the_failed_step_is_the_aborting_one_not_a_tolerated_failure():
+    """A `gate: false` step fails and the run goes on; the row names the later step that ended it."""
+    steps = [
+        {"name": "soft", "type": "shell", "status": "fail"},
+        {"name": "build", "type": "shell", "status": "pass"},
+        {"name": "deploy", "type": "shell", "status": "fail"},
+    ]
+    put_run("p", _rec(1, status="fail", steps=steps))
+    assert [r["failed_step"] for r in runsearch.search_runs("p")["runs"]] == ["deploy"]

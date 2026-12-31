@@ -168,7 +168,7 @@ Details and parameters: [template library](src/fabrikant/templates/README.md).
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/screenshots/ui-project.png" alt="Project view: loops with their last run, cron triggers, run buttons and the run list"></td>
+    <td width="50%"><img src="docs/screenshots/ui-project.png" alt="Project view: the latest runs, then the loops with their last run, triggers and run buttons"></td>
     <td width="50%"><img src="docs/screenshots/ui-dashboard.png" alt="Dashboard: runs, success rate, shipped commits, approval rate, cost and cycle time"></td>
   </tr>
   <tr>

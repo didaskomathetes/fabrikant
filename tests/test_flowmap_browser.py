@@ -107,12 +107,12 @@ def _tap(page, node_id):
 
 def test_flow_map_navigation(page):
     page.click("#projects .project")
-    page.click(".seg button:has-text('flow')")
+    page.click(".detailtabs button:has-text('flow')")
     page.wait_for_function("location.hash === '#/flow/flowtest'")
     _wait_drawn(page)
     # Flow is a view mode of the project page: sidebar and header stay, the mode control shows it.
     assert page.is_visible("#projects") and page.is_visible("#detail #flowhost")
-    assert page.inner_text(".seg button.active").strip().endswith("flow")
+    assert page.inner_text(".detailtabs button.active").strip() == "Flow"
 
     nodes = _ids(page, "node")
     assert {
@@ -179,7 +179,7 @@ def test_flow_map_navigation(page):
             assert not (a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]), (a, b)
 
     # Leaving the mode: list shows the loops again, the URL leaves the flow route.
-    page.click(".seg button:has-text('list')")
+    page.click(".detailtabs button:has-text('Runs')")
     page.wait_for_selector("#detail .loop")
     assert not page.evaluate("location.hash").startswith("#/flow")
 
@@ -262,7 +262,7 @@ def test_graph_edit_round_trip_invalidates_the_flow_map(page, fabrikant_home):
     assert "polish:" in (fabrikant_home / "projects" / "flowtest.fabrikant.yaml").read_text()
 
     # Back to Flow: without the cache invalidation the pre-edit map (loop:refine) would redraw.
-    page.click(".seg button:has-text('flow')")
+    page.click(".detailtabs button:has-text('flow')")
     _wait_drawn(page)
     page.wait_for_function("flow.cy.getElementById('loop:polish').length > 0", timeout=5000)
     assert page.evaluate("flow.cy.getElementById('loop:refine').empty()")
