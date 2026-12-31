@@ -221,6 +221,49 @@ def _zindex(page, sel):
     return int(page.eval_on_selector(sel, "el => getComputedStyle(el).zIndex"))
 
 
+def test_project_overview_panel_and_run_location_summary(page):
+    """Issue #642: the project page shows the overview and the run view links to it."""
+    _select_project(page)
+    page.wait_for_selector("#project-overview .overviewcard")
+    panel = page.locator("#project-overview").inner_text()
+    assert "uitest.fabrikant.yaml" in panel
+    assert "main" in panel
+    assert "uitest" in panel
+    # All three sections show for a local-only spec (no github repository).
+    assert "Identität" in panel
+    assert "Ausführung" in panel
+    assert "Rollen und Modelle" in panel
+    assert "develop/changes" in panel and "opencode" in panel
+    _open_run(page, RUN_ID)
+    page.wait_for_selector("#runlog .projectsummary a[data-act='open-project']")
+    summary = page.locator("#runlog .projectsummary").inner_text()
+    assert "uitest" in summary and "@main" in summary and "uitest.fabrikant.yaml" in summary
+    page.click("#runlog .projectsummary a[data-act='open-project']")
+    page.wait_for_selector("#detail:not(.hidden) #project-overview .overviewcard")
+    # The graph needs the height: the card starts collapsed there, and is open again in the list.
+    page.click("button[data-mode='graph']")
+    page.wait_for_selector("#graphcanvas")
+    assert page.locator("#project-overview .overviewcard").get_attribute("open") is None
+    page.click("button[data-mode='list']")
+    page.wait_for_selector("#project-overview .overviewcard[open]")
+    # A collapsed card stays collapsed when the view renders again.
+    page.click("#project-overview summary")
+    page.evaluate("renderDetail(state.selected)")
+    assert page.locator("#project-overview .overviewcard").get_attribute("open") is None
+
+
+def test_project_overview_reloads_after_a_spec_change_and_shows_a_failure(page):
+    """The card is not frozen at the first answer, and an error does not read "loading" for ever."""
+    _select_project(page)
+    page.wait_for_selector("#project-overview .overviewcard")
+    page.route("**/api/projects/uitest", lambda route: route.fulfill(status=500, json={"error": "boom"}))
+    page.evaluate("invalidateProjectOverview('uitest'); ensureProjectOverview('uitest')")
+    page.wait_for_function("overviewError.uitest !== undefined")
+    assert page.locator("#project-overview .overviewcard").count() == 1  # the last good answer stays
+    page.evaluate("delete overviewCache.uitest; refreshOverviewDisplays('uitest')")
+    assert "boom" in page.locator("#project-overview").inner_text()
+
+
 def test_project_view_shows_approval_count_badge(page):
     """The project view shows the number of open approval requests as a badge."""
     badge = page.locator("#projects .project .apprbadge")

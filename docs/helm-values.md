@@ -69,6 +69,9 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `postgresql.resources.requests.ephemeral-storage` | string | `"256Mi"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
 | `postgresql.resources.limits.memory` | string | `"1Gi"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
 | `postgresql.resources.limits.ephemeral-storage` | string | `"512Mi"` | — | Requests and limits of the database pod. ephemeral-storage covers the run/tmp emptyDirs and the server logs (the run store itself is the data volume, persistence.size); Sonar S6897/S6870. |
+| `postgresql.nodeSelector` | object | `{}` | type `"object"` | Scheduling of the database pod. The top-level `nodeSelector`, `tolerations` and `affinity` do not cover the database pod: a volume already bound to a node limits where its pod can run, so applying the server's placement automatically could leave the database pod Pending after an upgrade. Node selector of the database pod. |
+| `postgresql.tolerations` | list | `[]` | type `"array"` | Tolerations of the database pod. |
+| `postgresql.affinity` | object | `{}` | type `"object"` | Affinity of the database pod. |
 | `database.existingSecret` | string | `""` | type `"string"` | Secret in the release namespace with the SQLAlchemy URL, e.g. postgresql+psycopg://host:5432/fabrikant (user and password in the URL). |
 | `database.urlKey` | string | `"url"` | type `"string"`; min length `1` | Key of that Secret that holds the URL. |
 | `database.tls.caSecret` | string | `""` | type `"string"` | The server verifies the database's certificate and host name (PGSSLMODE=verify-full). Without a CA Secret the system's trusted CAs apply (managed databases); with one, its key `caKey`. |
@@ -176,6 +179,8 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `memoryGateway.resources.requests` | object |  | type `"object"` | — |
 | `memoryGateway.resources.limits` | object |  | type `"object"` | — |
 | `executor` | object |  | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace. |
+| `limitRange` | object |  | type `"object"` | Optional LimitRange for containers in this namespace (#414): caps execution pods at the given maximum so per-project sandbox overrides cannot exceed the deployment ceiling. Off by default. |
+| `limitRange.max` | object |  | type `"object"` | Maximum per container; adjust to the deployment's sandbox limits. |
 | `metrics` | object |  | — | Optional CPU/memory usage samples of step pods (issue #681): adds a Role/RoleBinding in this namespace allowing the executor service accounts get/list on pods.metrics.k8s.io. Off by default: existing setups and runs behave exactly as before. The server samples only when FABRIKANT_K8S_POD_METRICS=true as well. |
 | `installation` | string | `"default"` | — | FABRIKANT_K8S_INSTALLATION of the server: the label that tells its pods apart. |
 | `image.repository` | string | `"ghcr.io/didaskomathetes/fabrikant"` | — | The fabrikant image: renders the proxy's filter rules (fabrikant.egress) and runs `helm test`. Pin it by digest. |
@@ -226,6 +231,9 @@ Generated from the commented `values.yaml` and the `values.schema.json` of each 
 | `memoryGateway.resources.limits.memory` | string | `"256Mi"` | — | Requests and limits of the gateway pod (ephemeral-storage: the /tmp emptyDir and logs). |
 | `memoryGateway.resources.limits.ephemeral-storage` | string | `"64Mi"` | — | Requests and limits of the gateway pod (ephemeral-storage: the /tmp emptyDir and logs). |
 | `executor.serviceAccounts` | list | `[]` | — | The accounts that create execution pods here (the server's ServiceAccount), e.g. - {name: fabrikant, namespace: fabrikant} They get a Role limited to pods, pods/exec and reading the egress allowlist ConfigMap in this namespace. |
+| `limitRange.enabled` | boolean | `false` | type `"boolean"` | Optional LimitRange for containers in this namespace (#414): caps execution pods at the given maximum so per-project sandbox overrides cannot exceed the deployment ceiling. Off by default. |
+| `limitRange.max.cpu` | string | `"4"` | — | Maximum per container; adjust to the deployment's sandbox limits. |
+| `limitRange.max.memory` | string | `"8Gi"` | — | Maximum per container; adjust to the deployment's sandbox limits. |
 | `metrics.enabled` | boolean | `false` | type `"boolean"` | Optional CPU/memory usage samples of step pods (issue #681): adds a Role/RoleBinding in this namespace allowing the executor service accounts get/list on pods.metrics.k8s.io. Off by default: existing setups and runs behave exactly as before. The server samples only when FABRIKANT_K8S_POD_METRICS=true as well. |
 
 <!-- [[[end]]] -->

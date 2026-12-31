@@ -11,6 +11,8 @@ The POSTs are held with a Playwright route until the test releases them (continu
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from helpers import stored_run
 from test_inbox_browser import stub_kind, two_projects  # noqa: F401
@@ -82,6 +84,21 @@ def _click_again_by_force(page, selector: str) -> None:
     """A control re-enabled behind the guard's back (as a stale render could) is clicked: nothing may be sent."""
     page.evaluate(f"(() => {{ const b = document.querySelector({selector!r}); b.disabled = false; b.click(); }})()")
     page.wait_for_timeout(300)
+
+
+def test_a_failed_project_overview_is_not_requested_in_a_loop(page, fabrikant_url, two_projects):
+    """Issue #642: the location line of a request says why it is empty, and one page view sends few requests."""
+    sent = []
+
+    def fail(route):
+        sent.append(route.request.url)
+        route.fulfill(status=404, json={"error": "boom"})
+
+    page.route(re.compile(r"/api/projects/[^/?]+$"), fail)
+    page.goto(f"{fabrikant_url}/#/requests/{two_projects.id}")
+    page.wait_for_function("document.querySelector('#inbox .projectsummary')?.textContent.includes('boom')")
+    page.wait_for_timeout(500)
+    assert 1 <= len(sent) <= 3, len(sent)
 
 
 def test_a_git_push_approval_is_sent_once_and_busy_until_it_is_decided(page, fabrikant_url, two_projects, stub_kind):

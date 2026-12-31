@@ -202,6 +202,22 @@
         }
       }
     },
+    "limitRange": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Deploy an optional LimitRange capping container resources in the steps namespace; off by default."
+        },
+        "max": {
+          "type": "object",
+          "properties": {
+            "cpu": {},
+            "memory": {}
+          }
+        }
+      }
+    },
     "metrics": {
       "properties": {
         "enabled": {

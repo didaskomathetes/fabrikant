@@ -30,6 +30,7 @@ from urllib.parse import urlsplit
 from .. import sandbox
 from ..agentenv import EXTRA_ALLOWLIST_VAR, extra_allowlist_names
 from ..i18n import t
+from ..quantities import kubernetes_memory
 from ..runrequest import RUN_REQUEST_ENV
 from . import netcheck
 from .request import PodRequest, dispatch_label, job_name, pod_name, run_label, session_label, step_label
@@ -129,24 +130,11 @@ code=$?
 {KILL_LEFTOVERS}
 exit $code
 """
-_DOCKER_SIZE_RE = re.compile(r"^(\d+)([kKmMgGtT])([bB])?$")
 
 
 def quantity(docker_size: str) -> str:
-    """Docker size (``4g``, ``512m``) as a Kubernetes quantity (``4Gi``); other values unchanged.
-
-    Only Docker forms are rewritten: lowercase bare suffixes (``4g``) and any form with a byte
-    suffix (``2GB``, ``500MB``) are binary. An uppercase bare suffix (``500M``, ``2G``) is
-    Kubernetes decimal SI and passes through, matching ``_memory_bytes``' decimal parsing —
-    except bare ``K``, which Kubernetes does not accept (decimal kilo is lowercase ``k``),
-    so it is lowered to ``k``."""
-    m = _DOCKER_SIZE_RE.match(docker_size.strip())
-    if m:
-        if m[3] or m[2].islower():
-            return f"{m[1]}{m[2].upper()}i"
-        if m[2] == "K":
-            return f"{m[1]}k"
-    return docker_size.strip()
+    """Docker size (``4g``) as a Kubernetes quantity (``4Gi``), see :func:`fabrikant.quantities.kubernetes_memory`."""
+    return kubernetes_memory(docker_size)
 
 
 def component(profile: str) -> str:
