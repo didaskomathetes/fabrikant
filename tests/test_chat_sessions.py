@@ -580,7 +580,7 @@ def test_an_answer_that_cannot_be_stored_is_still_shown(stub, project, url, monk
 
 
 def test_a_tool_call_is_stored_masked_and_limited(stub, projects_dir, project, url, monkeypatch):
-    monkeypatch.setattr(chat_sessions, "CALL_RESULT_MAX_CHARS", 300)
+    monkeypatch.setattr(chat_sessions, "CALL_RESULT_MAX_CHARS", 100)  # below any spec, however short its path
     stub.script = [
         {
             "content": "",
@@ -594,7 +594,7 @@ def test_a_tool_call_is_stored_masked_and_limited(stub, projects_dir, project, u
     [turn] = user.open(session)["turns"]
     good, bad = turn["tool_calls"]
     assert (good["tool"], json.loads(good["arguments"])["project"], good["error"]) == ("get_spec", "p", False)
-    assert good["result"].endswith("[truncated]") and len(good["result"]) < 330
+    assert good["result"].endswith("[truncated]") and len(good["result"]) < 130
     assert SECRET not in json.dumps(turn)
     assert bad["error"] is True and "no" in bad["result"]
     user.say("go on", session)
