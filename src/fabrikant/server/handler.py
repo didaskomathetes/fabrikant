@@ -261,6 +261,7 @@ class FabrikantHandler(
 _H = FabrikantHandler
 _PROJECT = "/api/projects/<name>"
 _DECISION = DECISIONS_PATH + "/<id>"
+_CHAT_SESSION = CHAT_SESSIONS_PATH + "/<id>"
 _CONNECTION = auth.CONNECTIONS_PREFIX + "/<name>"
 _ONETIME = "/api/schedule/onetime"
 
@@ -534,14 +535,14 @@ ROUTES: tuple[Route, ...] = (
     ),
     Route(
         "GET",
-        CHAT_SESSIONS_PATH + "/<id>",
+        _CHAT_SESSION,
         _H._get_chat_session,
         "One of the caller's chat sessions with its `turns` (message, answer, status, tool calls), secrets masked; "
         "`404` for any other",
     ),
     Route(
         "DELETE",
-        CHAT_SESSIONS_PATH + "/<id>",
+        _CHAT_SESSION,
         _H._delete_chat_session,
         "Delete one of the caller's chat sessions with its turns; a running turn is stopped",
     ),

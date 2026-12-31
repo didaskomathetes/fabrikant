@@ -127,6 +127,7 @@ def _nullable_in_enum(column: str, enum_cls: type[StrEnum]) -> str:
     return f"{column} IS NULL OR {in_enum(column, enum_cls)}"
 
 
+_ID_NOT_EMPTY = "id <> ''"
 _FAILED_RUN = "status IN ('fail', 'error')"
 _FAILED_STEP = "status IN ('fail', 'timeout', 'error')"
 
@@ -185,7 +186,7 @@ runs = Table(
     Column("cancel_requested_at", Text),
     Column("cancel_requested_by", Text),
     Column("cancel_requested_note", Text),
-    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint(_ID_NOT_EMPTY, name="id_not_empty"),
     CheckConstraint("project <> ''", name="project_not_empty"),
     CheckConstraint(in_enum("status", RunStatus), name="status"),
     CheckConstraint(_nullable_in_enum("failure_kind", FailureKind), name="failure_kind"),
@@ -487,7 +488,7 @@ decision_requests = Table(
     Column("blocks", Boolean, nullable=False, server_default="0"),
     Column("effect_started_at", Text),
     Column("effect_owner", Text),
-    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint(_ID_NOT_EMPTY, name="id_not_empty"),
     CheckConstraint("kind <> ''", name="kind_not_empty"),
     CheckConstraint(in_enum("status", DecisionStatus), name="status"),
 )
@@ -523,7 +524,7 @@ memories = Table(
     Column("expired_at", Text),
     Column("expired_by", Text),
     Column("expire_request_id", Text),
-    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint(_ID_NOT_EMPTY, name="id_not_empty"),
     CheckConstraint("memory_id <> ''", name="memory_id_not_empty"),
     CheckConstraint("kind <> ''", name="kind_not_empty"),
     CheckConstraint("title <> ''", name="title_not_empty"),
@@ -787,7 +788,7 @@ api_tokens = Table(
     Column("last_used_at", Text, nullable=True),
     Column("revoked_at", Text, nullable=True),
     Column("revoked_by", Text, nullable=True),
-    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint(_ID_NOT_EMPTY, name="id_not_empty"),
     CheckConstraint("username <> ''", name="username_not_empty"),
     CheckConstraint("token_hash <> ''", name="token_hash_not_empty"),
 )
@@ -804,7 +805,7 @@ chat_sessions = Table(
     Column("title", Text, nullable=False, server_default=""),
     Column("created_at", Text, nullable=False),
     Column("updated_at", Text, nullable=False),
-    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint(_ID_NOT_EMPTY, name="id_not_empty"),
     CheckConstraint("owner <> ''", name="owner_not_empty"),
 )
 Index("ix_chat_sessions_owner_order", chat_sessions.c.owner, chat_sessions.c.updated_at, chat_sessions.c.id)
@@ -823,7 +824,7 @@ chat_turns = Table(
     Column("heartbeat", Float, nullable=False),
     Column("started_at", Text, nullable=False),
     Column("finished_at", Text),
-    CheckConstraint("id <> ''", name="id_not_empty"),
+    CheckConstraint(_ID_NOT_EMPTY, name="id_not_empty"),
     CheckConstraint(in_enum("status", ChatTurnStatus), name="status"),
     UniqueConstraint("session_id", "seq"),
 )

@@ -3,9 +3,10 @@
 Only a logged-in user's chat request gets tools (ADR 0064 "Profiles": no hosted MCP without authentication): the
 scope carries that user's name and role (ADR 0030), and the tools the role allows. A chat request acts as the chat
 agent ``chat:<user>/<session id>`` (an agent actor: it reads and creates requests, never responds). For a CLI provider
-the server mints a token for the request: 256 random bits, kept only as a hash in this process, bound to the scope (principal, tools, expiry, call budget) and revoked when the request ends. While
-it is live the token is registered as a secret, so redaction masks it wherever it would appear; revoking it, or
-dropping it once expired, unregisters it again, so the secret list does not grow with every chat request.
+the server mints a token for the request: 256 random bits, kept only as a hash in this process, bound to the scope
+(principal, tools, expiry, call budget) and revoked when the request ends. While it is live the token is registered as
+a secret, so redaction masks it wherever it would appear; revoking it, or dropping it once expired, unregisters it
+again, so the secret list does not grow with every chat request.
 """
 
 from __future__ import annotations

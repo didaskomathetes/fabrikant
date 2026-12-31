@@ -20,13 +20,14 @@ import base64
 import binascii
 import json
 import logging
+import re
 import secrets
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, delete, func, insert, or_, select, update
+from sqlalchemy import RowMapping, and_, delete, func, insert, or_, select, update
 
 from . import config
 from .auth import Principal
@@ -40,15 +41,19 @@ from .runschema import chat_turns as turns_table
 from .runstore import RunStoreError
 from .secrets import redact_for_agent
 
+if TYPE_CHECKING:  # pragma: no cover
+    from .runs.store_state import RunStateHost
+
 _logger = logging.getLogger(__name__)
 
 SESSION_PREFIX = "cs_"
 TURN_PREFIX = "ct_"
 ID_HEX_BYTES = 12
+_SESSION_ID_RE = re.compile(rf"{SESSION_PREFIX}[0-9a-f]{{{2 * ID_HEX_BYTES}}}")
 #: Owner of the sessions of a server without authentication (everyone who reaches it is the local operator).
 LOCAL_OWNER = "local"
-#: An active turn whose process has not checked in for this long is lost. Compared in both directions, so that a
-#: clock slightly off on another host does not matter.
+#: An active turn whose process has not checked in for this long is lost. Measured with the
+#: database's clock (:func:`_clock`), and in both directions, in case that clock was set back.
 TURN_STALE_S = 30.0
 TITLE_MAX_CHARS = 80
 #: Characters stored of a tool call's arguments and of its result: the call is a trace, not a copy of the output.
@@ -190,12 +195,19 @@ def _title(message: str) -> str:
     return line if len(line) <= TITLE_MAX_CHARS else line[: TITLE_MAX_CHARS - 1] + "…"
 
 
-def _lost(row: Mapping[str, Any], now: float) -> bool:
+def _clock(conn: Any) -> float:
+    """Now, in epoch seconds, by the clock all server processes share: PostgreSQL's. A SQLite file has one host."""
+    if conn.dialect.name != "postgresql":
+        return time.time()
+    return float(conn.execute(select(func.extract("epoch", func.clock_timestamp()))).scalar_one())
+
+
+def _lost(row: RowMapping, now: float) -> bool:
     """Whether an active turn's process is gone (no heartbeat for :data:`TURN_STALE_S`)."""
     return row["status"] in _ACTIVE and abs(now - row["heartbeat"]) > TURN_STALE_S
 
 
-def _turn(row: Mapping[str, Any], now: float, calls: Sequence[ToolCall] = ()) -> ChatTurn:
+def _turn(row: RowMapping, now: float, calls: Sequence[ToolCall] = ()) -> ChatTurn:
     return ChatTurn(
         id=row["id"],
         session_id=row["session_id"],
@@ -211,7 +223,7 @@ def _turn(row: Mapping[str, Any], now: float, calls: Sequence[ToolCall] = ()) ->
     )
 
 
-def _session(row: Mapping[str, Any], *, running: bool) -> ChatSession:
+def _session(row: RowMapping, *, running: bool) -> ChatSession:
     return ChatSession(
         id=row["id"],
         owner=row["owner"],
@@ -232,7 +244,7 @@ def _decode_cursor(cursor: str) -> tuple[str, str]:
         at, session_id = json.loads(base64.urlsafe_b64decode(cursor.encode()))
     except (binascii.Error, ValueError, TypeError) as e:
         raise ChatSessionError(t("decisions.bad_cursor")) from e
-    if not isinstance(at, str) or not isinstance(session_id, str):
+    if not isinstance(at, str) or not isinstance(session_id, str) or stored_text(at + session_id) != at + session_id:
         raise ChatSessionError(t("decisions.bad_cursor"))
     return at, session_id
 
@@ -240,7 +252,7 @@ def _decode_cursor(cursor: str) -> tuple[str, str]:
 class ChatSessionStore:
     """Sessions and turns on the SQL run store's engine (shares its transactions and migrations)."""
 
-    def __init__(self, sql_store: Any):
+    def __init__(self, sql_store: RunStateHost):
         self._sql = sql_store
 
     # ---------------------------------------------------------------- the running turn
@@ -287,7 +299,7 @@ class ChatSessionStore:
                     req_id=turn.req_id,
                     status=str(turn.status),
                     message=turn.message,
-                    heartbeat=time.time(),
+                    heartbeat=_clock(conn),
                     started_at=turn.started_at,
                 )
             )
@@ -300,7 +312,7 @@ class ChatSessionStore:
         row = conn.execute(select(turns_table).where(active)).mappings().first()
         if row is None:
             return
-        if not _lost(row, time.time()):
+        if not _lost(row, _clock(conn)):
             raise SessionConflict(t("chat.session_busy"))
         conn.execute(update(turns_table).where(active).values(status=str(ChatTurnStatus.FAILED), finished_at=utc_now()))
 
@@ -310,7 +322,7 @@ class ChatSessionStore:
         active = and_(turns_table.c.id == turn_id, turns_table.c.status.in_(_ACTIVE))
         if beat:
             with self._sql.write_tx() as conn:
-                return conn.execute(update(turns_table).where(active).values(heartbeat=time.time())).rowcount > 0
+                return conn.execute(update(turns_table).where(active).values(heartbeat=_clock(conn))).rowcount > 0
         with self._sql.read_tx() as conn:
             return conn.execute(select(turns_table.c.id).where(active)).first() is not None
 
@@ -319,6 +331,12 @@ class ChatSessionStore:
         the answer is dropped."""
         now = utc_now()
         with self._sql.write_tx() as conn:
+            # Session before turn, the lock order of `begin` and `delete`: the other way round, storing an answer and
+            # deleting its session could deadlock (PostgreSQL).
+            session_id = conn.execute(select(turns_table.c.session_id).where(turns_table.c.id == turn_id)).scalar()
+            mine = sessions_table.c.id == session_id
+            if conn.execute(select(sessions_table.c.id).where(mine).with_for_update()).first() is None:
+                return False
             ended = conn.execute(
                 update(turns_table)
                 .where(turns_table.c.id == turn_id, turns_table.c.status.in_(_ACTIVE))
@@ -326,8 +344,7 @@ class ChatSessionStore:
             )
             if not ended.rowcount:
                 return False
-            session_id = select(turns_table.c.session_id).where(turns_table.c.id == turn_id).scalar_subquery()
-            conn.execute(update(sessions_table).where(sessions_table.c.id == session_id).values(updated_at=now))
+            conn.execute(update(sessions_table).where(mine).values(updated_at=now))
         return True
 
     def cancel(self, owner: str, req_id: str) -> list[ChatTurn]:
@@ -343,7 +360,8 @@ class ChatSessionStore:
                 )
                 .with_for_update()
             ).mappings()
-            found = [_turn(row, time.time()) for row in rows]
+            now = _clock(conn)
+            found = [_turn(row, now) for row in rows]
             conn.execute(
                 update(turns_table)
                 .where(turns_table.c.id.in_([turn.id for turn in found]))
@@ -375,7 +393,9 @@ class ChatSessionStore:
     # ---------------------------------------------------------------- reading and deleting
 
     @staticmethod
-    def _owned(conn: Any, owner: str, session_id: str, *, lock: bool = False) -> Mapping[str, Any]:
+    def _owned(conn: Any, owner: str, session_id: str, *, lock: bool = False) -> RowMapping:
+        if not _SESSION_ID_RE.fullmatch(session_id):  # may hold what the driver cannot encode (lone surrogates, NUL)
+            raise SessionNotFound(t("chat.session_not_found", id=stored_text(session_id)))
         query = select(sessions_table).where(sessions_table.c.id == session_id, sessions_table.c.owner == owner)
         row = conn.execute(query.with_for_update() if lock else query).mappings().first()
         if row is None:
@@ -390,7 +410,7 @@ class ChatSessionStore:
         s = sessions_table.c
         query = select(sessions_table).where(s.owner == owner)
         if project is not None:
-            query = query.where(s.project == project)
+            query = query.where(s.project == stored_text(project))
         if cursor:
             at, last_id = _decode_cursor(cursor)
             query = query.where(or_(s.updated_at < at, and_(s.updated_at == at, s.id < last_id)))
@@ -402,7 +422,7 @@ class ChatSessionStore:
                     turns_table.c.session_id.in_([row["id"] for row in page]), turns_table.c.status.in_(_ACTIVE)
                 )
             ).mappings()
-            now = time.time()
+            now = _clock(conn)
             running = {row["session_id"] for row in active if not _lost(row, now)}
         items = [_session(row, running=row["id"] in running) for row in page]
         return SessionPage(items, _encode_cursor(items[-1]) if len(rows) > limit else None)
@@ -424,7 +444,7 @@ class ChatSessionStore:
                 calls.setdefault(row["turn_id"], []).append(
                     ToolCall(row["tool"], row["arguments"], row["result"], bool(row["error"]), row["called_at"])
                 )
-        now = time.time()
+            now = _clock(conn)
         turns = [_turn(row, now, calls.get(row["id"], ())) for row in rows]
         return _session(session, running=any(turn.status in ACTIVE_CHAT_TURNS for turn in turns)), turns
 
@@ -443,7 +463,8 @@ class ChatSessionStore:
                 .order_by(turns_table.c.seq.desc())
                 .limit(limit)
             ).mappings()
-            return [_turn(row, time.time()) for row in rows]
+            now = _clock(conn)
+            return [_turn(row, now) for row in rows]
 
     def delete(self, owner: str, session_id: str) -> None:
         """Delete a session with its turns and tool calls; a running turn stops at its next check-in."""

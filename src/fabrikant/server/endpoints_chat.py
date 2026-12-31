@@ -10,7 +10,7 @@ import contextlib
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from .. import auth, chat_sessions, config
 from ..chat import _cancel_chat, _chat, _finish_chat, _register_chat
@@ -96,7 +96,7 @@ class ChatEndpointsMixin(HandlerBase):
         return chat_sessions.owner_of(self._who, via_token=self._via_token)
 
     @contextlib.contextmanager
-    def _chat_errors(self):
+    def _chat_errors(self) -> Iterator[None]:
         """Answer a refused session operation with its status and a store failure with ``503``."""
         try:
             yield
