@@ -82,14 +82,20 @@ def decode_cursor(cursor: str) -> SortKey:
     return started, project, run_id
 
 
-def _item(run: Run) -> RunItem | None:
-    """The run's issue, else its PR (a run on an issue may open one), else what the trigger names. Only these
-    variables leave the record: the others may hold anything."""
-    for kind in ("issue", "pr"):
-        if number := str(run.vars.get(f"{kind}_number") or "").strip():
-            return {"kind": kind, "number": number, "title": str(run.vars.get(f"{kind}_title") or "").strip()}
+def run_items(run: Run) -> list[tuple[str, str]]:
+    """``(kind, number)`` of the issue and the PR a run works on: its variables, else what the trigger names."""
+    numbers = ((kind, str(run.vars.get(f"{kind}_number") or "").strip()) for kind in ("issue", "pr"))
+    items = [(kind, number) for kind, number in numbers if number]
     match = _TRIGGER_ITEM_RE.match(run.trigger)
-    return {"kind": match[1], "number": match[2], "title": ""} if match else None
+    return items or ([(match[1], match[2])] if match else [])
+
+
+def _item(run: Run) -> RunItem | None:
+    """The run's issue, else its PR (a run on an issue may open one). Only these variables leave the record: the
+    others may hold anything."""
+    for kind, number in run_items(run):
+        return {"kind": kind, "number": number, "title": str(run.vars.get(f"{kind}_title") or "").strip()}
+    return None
 
 
 def _failed_step(run: Run) -> str:
@@ -98,7 +104,8 @@ def _failed_step(run: Run) -> str:
     return next((step.name for step in run.steps if step.status in FAILED_STEP_STATUSES), "")
 
 
-def _row(run: Run) -> RunRow:
+def run_row(run: Run) -> RunRow:
+    """The list row of a run."""
     return {
         "id": run.id,
         "project": run.project,
@@ -161,4 +168,4 @@ def search_runs(
     hits = STORE.search(query)
     page = hits[:limit]
     next_cursor = encode_cursor(*sort_key(page[-1])) if len(hits) > limit else None
-    return {"runs": [_row(r) for r in page], "next_cursor": next_cursor}
+    return {"runs": [run_row(r) for r in page], "next_cursor": next_cursor}

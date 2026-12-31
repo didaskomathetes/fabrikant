@@ -642,5 +642,6 @@ function closeRun() {
   stopRunStream();
   $("#runpanel").classList.add("hidden");
   $("#runbackdrop").classList.add("hidden");
+  syncProjectHash();
 }
 

@@ -261,13 +261,54 @@ def test_click_on_the_selected_project_deselects_it(page):
     page.click("button[data-mode='graph']")
     page.wait_for_selector("#graphcanvas")
     page.click("#projects .project .pname")
-    page.wait_for_selector("#detail #placeholder")
+    page.wait_for_selector("#detail #startpage")
     page.evaluate("refresh()")
     page.wait_for_timeout(300)
     assert page.locator("#projects .project.active").count() == 0
     assert page.locator("#detail-main").count() == 0
     _select_project(page)
     assert page.get_attribute("button[data-mode='list']", "aria-pressed") == "true"
+
+
+def test_start_page_links_decisions_and_runs(page):
+    """Without a project the page shows what matters across projects; a run row opens the run on its project page."""
+    page.wait_for_selector("#startpage .needrow")
+    assert page.inner_text("#startpage h1") == "2 Entscheidungen warten auf dich"
+    assert page.locator("#startpage .needrow").count() == 2
+    page.evaluate(
+        "(id) => { startView.data.finished = [{ id, project: 'uitest', loop: 'lint', status: 'pass' }]; renderStart(); }",
+        RUN_ID,
+    )
+    page.click("#startpage .startrow .histtitle:has-text('lint')")
+    page.wait_for_selector("#runpanel:not(.hidden) .runstep")
+    assert page.evaluate("location.hash") == f"#/project/uitest?run={RUN_ID}"
+    page.go_back()
+    page.wait_for_selector("#startpage")
+    assert page.is_hidden("#runpanel")
+
+
+def test_project_tab_and_run_survive_a_reload(page):
+    """The URL names the project, its tab and the open run."""
+    _select_project(page)
+    assert page.evaluate("location.hash") == "#/project/uitest"
+    for tab, content in (("setup", "#project-overview .ovcard"), ("graph", "#graphcanvas canvas")):
+        page.click(f"button[data-mode='{tab}']")
+        assert page.evaluate("location.hash") == f"#/project/uitest?tab={tab}"
+        page.reload()
+        page.wait_for_selector(content)
+    page.click("button[data-mode='list']")
+    _open_run(page, RUN_ID)
+    page.wait_for_selector("#runlog .runstep")
+    page.reload()
+    page.wait_for_selector("#runlog .runstep")
+    page.wait_for_selector("#detail .loop")
+    page.click("#runclose")
+    assert page.evaluate("location.hash") == "#/project/uitest"
+
+
+def test_unknown_project_in_the_url_says_so(page, fabrikant_url):
+    page.goto(f"{fabrikant_url}/#/project/nope")
+    page.wait_for_function("document.querySelector('#detail').textContent.includes('nicht gefunden')")
 
 
 def test_action_menu_stays_open_on_refresh_and_does_not_expand_the_loop(page):
@@ -507,8 +548,7 @@ def test_chat_panel_is_resizable_clamped_and_persisted(page):
     _drag_chat_edge(page, -220)  # 180 → 400
     assert page.evaluate("localStorage.getItem('fabrikant.chatHeight')") == "400"
     page.reload()
-    page.wait_for_selector("#projects .project")
-    _select_project(page)
+    page.wait_for_selector("#detail .loop")  # the URL keeps the project open
     _open_chat(page)
     m = _chat_metrics(page)
     assert m["height"] == 400

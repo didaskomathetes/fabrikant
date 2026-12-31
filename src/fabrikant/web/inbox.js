@@ -116,6 +116,7 @@ function applyRoute() {
   if (dashRoute) openDashboard(dashRoute);
   else closeDashboard();
   applyFlowRoute(flowRoute);
+  if (projectView && !flowRoute) applyProjectRoute(parseProjectRoute(location.hash));
   if (!r) return;
   if (r.id) {
     void loadInboxDetail(r);

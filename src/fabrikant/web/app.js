@@ -1,6 +1,6 @@
 // fabrikant UI — vanilla JS, no build
 const $ = (s) => document.querySelector(s);
-let state = { projects: [], selected: null, runTimer: null, runPollGen: 0, openLoop: null, graphOpen: null, flowOpen: null, detailTab: "list", specOpen: false, openShelved: null, schedOpen: false, schedTimer: null };
+let state = { projects: [], loaded: false, selected: null, runTimer: null, runPollGen: 0, openLoop: null, graphOpen: null, flowOpen: null, detailTab: "list", specOpen: false, openShelved: null, schedOpen: false, schedTimer: null };
 // Cross-file shared globals: declared + initialised here (loaded early), assigned from the
 // split files below. They use `var` on purpose — Sonar javascript:S2703 requires a declaration
 // in every assigning file, and those files re-declare them with a bare `var` (which never
@@ -94,6 +94,7 @@ function i18nApply() {
     if (hv) delete hv.dataset.project;
     renderDetail(state.selected);
   }
+  renderStart();
   if (state.online !== undefined) setHealth(state.online);
   renderInboxCount();
   renderDashboard();
@@ -285,8 +286,7 @@ function onProjectsClick(e) {
   const d = el.dataset;
   switch (d.act) {
     case "select-project":
-      if (d.name === state.selected) deselectProject();
-      else selectProject(d.name);
+      location.hash = d.name === state.selected ? START_ROUTE : projectHash({ project: d.name });
       break;
     case "add-project":
       void addProject();
@@ -431,22 +431,26 @@ function setHealth(online) {
 async function refresh(opts = {}) {
   try {
     state.projects = await api("/api/projects");
+    state.loaded = true;
   } catch (e) {
     setHealth(false);
     return;
   }
   setHealth(true);
   renderProjects();
-  void refreshInbox();
+  void refreshInbox().then(renderStart);
   // Re-render the detail view only if nothing is open in it (detailInUse)
   // — otherwise
   // the auto-refresh (5 s) would discard the open spec or menu. The
   // run history lies outside the re-rendered part and is always
   // updated in place (loaded pages + scroll position are preserved).
-  if (!state.selected) return;
-  // Flow mode keeps its canvas too, but a flow URL opened before the projects were loaded has no page yet.
-  const flowPending = state.flowOpen && !$("#flowhost");
-  if (opts.force || flowPending || !detailInUse()) renderDetail(state.selected);
+  if (!state.selected) {
+    if (startVisible()) void loadStart();
+    return;
+  }
+  // A project or flow URL opened before the projects were loaded has no page yet.
+  const pagePending = !$("#detail-main") || (state.flowOpen && !$("#flowhost"));
+  if (opts.force || pagePending || !detailInUse()) renderDetail(state.selected);
   void loadHistory(state.selected, "refresh");
 }
 
@@ -564,8 +568,9 @@ function setViewMode(name, mode) {
   if (leavingFlow) {
     state.flowOpen = null;
     closeFlow();
-    history.replaceState(null, "", "#/");
+    history.replaceState(null, "", projectHash({ project: name, tab: mode }));
   }
   if ((mode === "graph") !== (state.graphOpen === name)) toggleGraph(name);
   else renderDetail(name);
+  syncProjectHash();
 }

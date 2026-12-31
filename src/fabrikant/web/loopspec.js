@@ -369,7 +369,7 @@ function projectSummaryHtml(ov) {
   const folder = id.folder ? `${id.folder}/` : "./";
   const specName = String(spec.path || "").split("/").pop();
   const specLink = `<span title="${esc(spec.path || "")}">${esc(specName)}</span>`;
-  return `<a href="#/" data-act="open-project" data-name="${esc(ov.project)}">${esc(ov.project)}</a>
+  return `<a href="${esc(projectHash({ project: ov.project }))}" data-act="open-project" data-name="${esc(ov.project)}">${esc(ov.project)}</a>
     · ${repo}@${esc(id.branch || "-")} · <span title="${esc(t("overview.folderTitle"))}">${esc(folder)}</span> · ${specLink}`;
 }
 
@@ -495,6 +495,7 @@ function setRunRecord(rec) {
   ensureProjectOverview(rec.project || "");
   setRunStatus(rec.status);
   renderRunActions(rec.status);
+  syncProjectHash();
   // Running runs open directly in the log tab (the step bar shows the active step).
   if (isNew) showRunTab(rec.status === "running" ? "log" : "overview");
   else if (runTab === "overview") updateRunOverview();

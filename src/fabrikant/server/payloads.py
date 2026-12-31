@@ -31,6 +31,7 @@ from ..observability import mask_run_state
 from ..runmodel import DecisionStatus
 from ..runs import (
     LOCK_KEY_SEP,
+    attention,
     awaits_human,
     get_run,
     last_run_per_loop,
@@ -47,6 +48,7 @@ from ..specs import load_project, load_projects
 
 #: Parameters that switch GET /api/runs into the paginated search mode.
 RUN_SEARCH_PARAMS = ("q", "from", "to", "status", "loop", "cursor", "failure_kind")
+START_PLANNED = 5  # next cron fires on the start page
 LEGACY_RUNS_LIMIT = 50  # default `limit` of the simple /api/runs list
 _logger = logging.getLogger(__name__)
 
@@ -408,6 +410,18 @@ def loop_limit_payload(specs: dict[str, dict[str, Any]], snap: dict[str, Any]) -
                 }
             )
     return out
+
+
+def start_payload() -> dict[str, Any]:
+    """GET /api/start: runs of all projects that matter now (:func:`attention.runs_overview`) and the next cron fires
+    of active loops (``planned``)."""
+    loops = schedule.outlook(load_projects(), [])["loops"]
+    planned = [
+        {"project": loop["project"], "loop": loop["loop"], "next_due": loop["next_due"]}
+        for loop in loops
+        if loop["next_due"] and loop["effective_state"] == pause.ACTIVE
+    ]
+    return {**attention.runs_overview(), "planned": planned[:START_PLANNED]}
 
 
 def schedule_payload() -> dict[str, Any]:
