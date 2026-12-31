@@ -14,6 +14,8 @@ decision requests; `--allow-spec-write` gates creating them with `create_decisio
 Amendment 2026-12-16 (#589): the general hosted profile — `/api/mcp` on the main server (`FABRIKANT_MCP_HTTP=1`,
 refused without authentication), per-user API tokens (hashed, optional expiry, revocable), audit actor
 `mcp:<user>`, ADR 0030 roles per call with operators also allowed `spec_change` requests (see *Profiles*).
+Amendment 2026-12-25 (ADR 0078, "Amendment 2026-12-25"): API tokens get scopes; a person can let a token decide some
+requests or write specs directly. `--allow-spec-write` is retired: asking for a spec change needs no switch.
 **Betrifft:** ADR 0034 (run store), ADR 0030 (auth/roles), ADR 0061 (replay)
 
 ## Context
@@ -158,7 +160,8 @@ tools of this server over the SDK's streamable-HTTP app in stateless JSON mode, 
   `spec_change`**, which the local profile keeps behind `--allow-spec-write` — and memory proposals; `admin`
   everything (no tool is admin-only). This changes "operator start/approve/reject, admin the rest" above:
   approving is gone (ADR 0078), and asking a human for a spec change is an operator's act as in the chat
-  (ADR 0078 "Chat copilot"), since a human still decides it. A `tools/call` outside the role is `403` before the
+  (ADR 0078 "Chat copilot"), since a human still decides it *(since 2026-12-25 also a token with
+  `decide:spec_change`, within limits)*. A `tools/call` outside the role is `403` before the
   tool runs, `tools/list` names only permitted tools, and the writing tools check the role again themselves.
   `FABRIKANT_MCP_READONLY` limits every caller to the read tools.
 - **Audit and masking:** the actor is `mcp:<user>` (run `started_by`, request `requested_by`); results are masked
@@ -215,7 +218,8 @@ access is a larger risk than one that can only start runs. Therefore:
   or rejects it with `fabrikant proposals list|show|apply|reject`**; nothing is written before that.
   Apply uses the regular `save_spec`: atomic write, previous file kept as `<spec>.bak`, comments
   preserved. The record keeps `proposed_by=mcp` and `decided_by=cli:<user>`;
-- there is **no direct write**: an agent can never change a spec without a human decision. A
+- there is **no direct write**: an agent can never change a spec without a human decision *(exception since
+  2026-12-25: an API token with the scope `spec:write`, ADR 0078)*. A
   one-call propose-and-apply tool was considered and dropped (see *Alternatives considered*);
 - the tools edit **existing** specs only: creating a new project spec and deleting one are out of scope
   (a loop can be removed through `remove_loops` in a patch); applying proposals from the web UI is a

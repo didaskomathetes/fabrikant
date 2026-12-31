@@ -30,7 +30,9 @@ server (ADR 0075).
    exchange off for that step.
 4. **What a live run reads:** the active memories of its project and the global ones — never superseded, expired or
    sealed versions. A memory a run read once keeps that version for the rest of the run.
-5. **Memories are trusted input.** They are human-approved; the gateway hands them over as trusted context (marked
+5. **Memories are trusted input.** They are human-approved *(since 2026-12-25 a scoped API token can approve one too; such a
+   memory stays unapproved data until a person approves it, ADR 0078, "Amendment 2026-12-25")*; the
+   gateway hands them over as trusted context (marked
    with the run's nonce, like a `<human_decision>` block), not as untrusted data. The repository and the spec still
    win over a memory that contradicts them (ADR 0079 decision 5).
 6. **Every read is recorded** (`run_memory_refs`: memory, version, content hash). That is the run's frozen set.
@@ -97,3 +99,6 @@ Tool results keep the server's result and add its trust label (`trusted` for app
 `memory_proposed_in_run`) and the session's nonce. The gateway keeps session registrations in memory only and
 revokes them when the session ends; its configuration is environment-only (server URL, credential, listen
 address) and the engine reaches it at `FABRIKANT_MEMORY_GATEWAY_URL`.
+
+*(Note 2026-12-25: "exactly the four read tools" describes the memory part. Fetch is added as the second tool provider of
+the same gateway, decision 9 and ADR 0060.)*
