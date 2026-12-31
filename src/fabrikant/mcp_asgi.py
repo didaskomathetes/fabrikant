@@ -31,6 +31,7 @@ UNAUTHORIZED = -32001
 BUDGET = -32002
 FORBIDDEN = -32003
 INVALID_REQUEST = -32600
+INTERNAL_ERROR = -32603
 #: Request headers never handed to the app (credentials stay with the endpoint; the host is fixed).
 _DROPPED_HEADERS = ("authorization", "cookie", "host")
 # Fixed English errors of the hosted MCP-shaped endpoints (model inputs never depend on FABRIKANT_LANG).

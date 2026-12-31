@@ -20,8 +20,10 @@ reachable through the chat proxy — answered by the endpoint's own listener, no
 from __future__ import annotations
 
 import contextlib
+import functools
 import os
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -31,7 +33,8 @@ from pathlib import Path
 
 PROXY_ENV = "FABRIKANT_NETCHECK_PROXY"  # host:port
 UNREACHABLE_ENV = "FABRIKANT_NETCHECK_UNREACHABLE"  # host:port that must not answer (chat pods: the step proxy)
-MCP_ENV = "FABRIKANT_NETCHECK_MCP"  # http URL the chat proxy must forward to the chat MCP listener
+MCP_ENV = "FABRIKANT_NETCHECK_MCP"  # http(s) URL the chat proxy must forward to the chat MCP listener
+MCP_CA_ENV = "FABRIKANT_NETCHECK_MCP_CA"  # PEM of the CA an https MCP URL is verified with
 HTTPS_ONLY_ENV = "FABRIKANT_NETCHECK_HTTPS_ONLY"  # set when the proxy's chart value drops ConnectPort 80
 # Built into both allowlists; port 80 must be refused by the proxy's ConnectPort list when HTTPS-only is on.
 HTTPS_ONLY_PROBE = "api.anthropic.com:80"
@@ -98,18 +101,41 @@ def _proxy_status(proxy: tuple[str, int], target: str) -> str:
         return ""
 
 
-def _via_proxy(proxy: tuple[str, int], url: str) -> str:
-    """The response head of an HTTP POST of ``url`` (no body, no token) through the proxy ("" without an answer)."""
-    host = url.split("://", 1)[-1].split("/", 1)[0]
+def _exchange(s: socket.socket, request: str) -> str:
+    """Send ``request`` (no body) and return the response head, as far as it came."""
     head = b""
+    with contextlib.suppress(OSError):
+        s.sendall(request.encode())
+        while b"\r\n\r\n" not in head and len(head) < 8192 and (chunk := s.recv(1024)):
+            head += chunk
+    return head.decode(errors="replace").partition("\r\n\r\n")[0]
+
+
+def _via_proxy(proxy: tuple[str, int], url: str, ca: str = "") -> str:
+    """The response head of an HTTP POST of ``url`` (no body, no token) through the proxy ("" without an answer).
+
+    ``https``: through a CONNECT tunnel, the certificate verified against ``ca`` (else the image's CAs) and the host
+    name. A refused tunnel returns the proxy's answer, a failed handshake its reason."""
+    scheme, _, rest = url.partition("://")
+    host, _, path = rest.partition("/")
+    post = "POST {} HTTP/1.1\r\nHost: " + host + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     try:
         with socket.create_connection(proxy, timeout=TIMEOUT_S) as s:
-            s.sendall(f"POST {url} HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
-            while b"\r\n\r\n" not in head and len(head) < 8192 and (chunk := s.recv(1024)):
-                head += chunk
+            if scheme != "https":
+                return _exchange(s, post.format(url))
+            name, _, port = host.partition(":")
+            target = f"{name}:{port or 443}"
+            answer = _exchange(s, f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
+            if " 200 " not in f"{answer.partition(chr(13))[0]} ":
+                return answer
+            context = ssl.create_default_context(cadata=ca or None)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            with context.wrap_socket(s, server_hostname=name) as tls:
+                return _exchange(tls, post.format(f"/{path}"))
+    except ssl.SSLError as e:
+        return f"TLS: {e}"
     except OSError:
-        pass
-    return head.decode(errors="replace").partition("\r\n\r\n")[0]
+        return ""
 
 
 def mcp_reachable(proxy: tuple[str, int], url: str, via: Callable[[tuple[str, int], str], str] = _via_proxy) -> Check:
@@ -260,7 +286,8 @@ def main(argv: list[str] | None = None) -> int:
     https_only = os.environ.get(HTTPS_ONLY_ENV, "").strip().lower() in _TRUE_VALUES
 
     def extra() -> list[Check]:
-        return chat_checks(proxy, unreachable, mcp_url) if proxy else []
+        via = functools.partial(_via_proxy, ca=os.environ.get(MCP_CA_ENV, ""))
+        return chat_checks(proxy, unreachable, mcp_url, via=via) if proxy else []
 
     if GATE_FLAG in args:
         problem = gate(proxy, _api_address(), extra=extra)

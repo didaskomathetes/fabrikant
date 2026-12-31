@@ -11,7 +11,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from . import auth, config, llm_cli, pause
+from . import auth, config, egress, llm_cli, pause
 from . import llm as llm_registry
 from .approval import ApprovalRequest
 from .auth import Principal
@@ -755,7 +755,7 @@ def _ask_cli(
         res = llm_registry.complete(prov, sys_prompt, message, chat_sandbox=True, **common)
         return res["text"], res["finish_reason"]
     with copilot_scope.minted(scope) as token:
-        access = llm_cli.McpAccess(mcp_http.endpoint_url(), token, tuple(sorted(scope.tools)))
+        access = llm_cli.McpAccess(mcp_http.endpoint_url(), token, tuple(sorted(scope.tools)), egress.chat_mcp_ca())
         res = llm_registry.complete(prov, sys_prompt, message, mcp=access, **common)
     return res["text"], res["finish_reason"]
 

@@ -14,6 +14,10 @@ All notable changes to fabrikant are documented here. The format follows
   (default 8000) limits the earlier turns sent to the model. Cancelling works across server processes and only for the
   user's own request. The chat agent's audit name is now `chat:<user>/<session id>`, and the requests it creates carry
   the session id.
+- The chat MCP listener can speak TLS (#365): `FABRIKANT_CHAT_MCP_TLS_CERT`, `FABRIKANT_CHAT_MCP_TLS_KEY` and
+  `FABRIKANT_CHAT_MCP_CA`, in the charts `chatMcp.tls.secretName` and `chat.mcpCa`. The chat token is then encrypted from
+  the chat container to the server, and the CLI and the chat pod's isolation gate verify the certificate. A renewed
+  certificate needs no restart. Off by default.
 - Shell steps and one-shot CLI agents stream their stdout/stderr into the run log while the command runs, through the run-log port (ADR 0075/0083, #532), on the host, Docker and Kubernetes; output is redacted safely across chunk boundaries (a secret split between reads never reaches the log) and partial output survives timeout and cancel (ADR 0081).
 - Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
   is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`

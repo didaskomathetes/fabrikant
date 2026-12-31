@@ -114,6 +114,9 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_CHAT_CONTEXT_TOKENS` | `8000` | Token budget (estimated) of the earlier turns a chat request sends to the model: the newest that fit; `0` sends none |
 | `FABRIKANT_CHAT_MCP_URL` | — | Base URL of the chat MCP endpoint's own listener as the chat sandbox reaches it (CLI providers' tools; needs authentication) |
 | `FABRIKANT_CHAT_MCP_LISTEN` | — | `host:port` of the chat MCP endpoint's own listener (only `POST /api/chat/mcp`), for the chat containers' network; needs authentication |
+| `FABRIKANT_CHAT_MCP_TLS_CERT` | — | PEM file with the chat MCP listener's certificate (chain): it then speaks TLS and `FABRIKANT_CHAT_MCP_URL` must be `https://`; a renewed file is picked up without a restart |
+| `FABRIKANT_CHAT_MCP_TLS_KEY` (secret) | — | PEM file with the private key of `FABRIKANT_CHAT_MCP_TLS_CERT` |
+| `FABRIKANT_CHAT_MCP_CA` | — | PEM file with the CA that signed the chat MCP listener's certificate; handed to the chat containers, which trust it besides their own list (unset: only publicly trusted certificates) |
 | `FABRIKANT_MEMORY_GATEWAY_TOKEN` (secret) | — | Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent session; unset: agents cannot read memory during a run |
 | `FABRIKANT_MEMORY_GATEWAY_SERVER_URL` | `FABRIKANT_URL` | Memory gateway service: base URL of the fabrikant server it forwards reads to |
 | `FABRIKANT_MEMORY_GATEWAY_LISTEN` | — | Memory gateway service (`fabrikant memory-gateway serve`): `host:port` it listens on |
@@ -201,12 +204,14 @@ The tables are generated from `ENV_VARS` in `fabrikant/config.py` ([how](develop
 | `FABRIKANT_RUN_ID` | Id of the current run, set by fabrikant in every shell step's env and every one-shot CLI agent step's env on the host and in the sandbox/step pod (a step's own `env:` wins; the shared `opencode serve` backend gets it in the prompt instead); `pr-status.py review-check`/`post-review` match the review marker's `run=` against it (#608, #623) |
 | `FABRIKANT_NETCHECK_UNREACHABLE` | Isolation gate of a chat pod: `host:port` (the step proxy) that must be unreachable, set in its pod spec |
 | `FABRIKANT_NETCHECK_MCP` | Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec |
+| `FABRIKANT_NETCHECK_MCP_CA` | Isolation gate of a chat pod: PEM of the CA an https chat MCP URL is verified with, set in its pod spec |
 | `FABRIKANT_NETCHECK_HTTPS_ONLY` | Isolation gate check pod: `1` also proves the proxy refuses CONNECT on port 80, set in its pod spec |
 | `FABRIKANT_NETCHECK_PROXY` | Egress proxy `host:port` for the isolation gate and the check pod, set in their pod spec |
 | `FABRIKANT_EXECUTION_ENV_<NAME>` (secret) | Kubernetes runtime: the execution environment in the client process, kept apart from its own settings |
 | `FABRIKANT_RUN_REQUEST` | Serialized run request read by `fabrikant run-job` in the orchestrator container |
 | `FABRIKANT_SANDBOX_AGENT_ID` | Marker of one sandbox run on the agent's processes, used to stop all of them |
 | `FABRIKANT_CHAT_MCP_TOKEN` (secret) | Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory) |
+| `FABRIKANT_CHAT_MCP_CA_PEM` | Chat copilot: the content of `FABRIKANT_CHAT_MCP_CA`, inside the sandbox container only |
 | `FABRIKANT_HOSTING` | The spec's `hosting`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_GITLAB_BASE_URL` | The spec's `gitlab_base_url`, set for the shell steps of a run (`pr-status.py` chooses the same provider) |
 | `FABRIKANT_PROJECT_ENV_FILE` | Marks the env file as project-specific for subprocesses of a run |

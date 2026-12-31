@@ -176,6 +176,11 @@ spec:
               mountPath: /etc/fabrikant/db-ca
               readOnly: true
             {{- end }}
+            {{- if include "fabrikant.chatMcpTlsSecret" . }}
+            - name: chat-mcp-tls
+              mountPath: /etc/fabrikant/chat-mcp-tls
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -192,6 +197,16 @@ spec:
             secretName: {{ .Values.database.tls.caSecret }}
             items:
               - {key: {{ .Values.database.tls.caKey }}, path: ca.crt}
+        {{- end }}
+        {{- with include "fabrikant.chatMcpTlsSecret" . }}
+        - name: chat-mcp-tls
+          secret:
+            secretName: {{ . }}
+            defaultMode: 0440
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+              - {key: ca.crt, path: ca.crt}
         {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
