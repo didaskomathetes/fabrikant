@@ -162,6 +162,7 @@ class KubernetesRuntime:
             user=cfg.user,
             profile=EGRESS_CHAT if chat else "",
             mcp_url=self.settings.chat_mcp_url if chat else "",
+            mcp_ca=self.settings.chat_mcp_ca if chat else "",
             gh_token_file=gh_token_file,
             gh_token_key=gh_token_key,
         )

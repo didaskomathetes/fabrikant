@@ -124,6 +124,11 @@ FABRIKANT_K8S_CHAT_PROXY_URL: {{ default (printf "http://steps-fabrikant-steps-c
 {{- default 8766 ((.Values.chatMcp).port) -}}
 {{- end }}
 
+{{/* Secret with the chat MCP listener's certificate; empty: plain HTTP (also for reused values without `tls`). */}}
+{{- define "fabrikant.chatMcpTlsSecret" -}}
+{{- if (.Values.chatMcp).enabled }}{{ ((.Values.chatMcp).tls).secretName }}{{ end -}}
+{{- end }}
+
 {{- define "fabrikant.chatMcpPodSelector" -}}
 {{- default (dict "fabrikant.dev/component" "chat-egress-proxy") ((.Values.chatMcp).chatProxyPodSelector) | toYaml -}}
 {{- end }}
@@ -136,7 +141,13 @@ endpoint, also in dispatcher mode — it is the one process that answers HTTP. *
 {{- fail "chatMcp.enabled needs auth.mode local or oidc: the chat MCP endpoint never runs without authentication" }}
 {{- end }}
 FABRIKANT_CHAT_MCP_LISTEN: {{ printf "0.0.0.0:%d" (int (include "fabrikant.chatMcpPort" .)) | quote }}
-FABRIKANT_CHAT_MCP_URL: {{ printf "http://%s-chat-mcp.%s.svc:%d" (include "fabrikant.fullname" .) .Release.Namespace (int (include "fabrikant.chatMcpPort" .)) | quote }}
+{{- $tls := include "fabrikant.chatMcpTlsSecret" . }}
+{{- if $tls }}
+FABRIKANT_CHAT_MCP_TLS_CERT: /etc/fabrikant/chat-mcp-tls/tls.crt
+FABRIKANT_CHAT_MCP_TLS_KEY: /etc/fabrikant/chat-mcp-tls/tls.key
+FABRIKANT_CHAT_MCP_CA: /etc/fabrikant/chat-mcp-tls/ca.crt
+{{- end }}
+FABRIKANT_CHAT_MCP_URL: {{ printf "%s://%s-chat-mcp.%s.svc:%d" (ternary "https" "http" (not (empty $tls))) (include "fabrikant.fullname" .) .Release.Namespace (int (include "fabrikant.chatMcpPort" .)) | quote }}
 {{- end }}
 {{- end }}
 

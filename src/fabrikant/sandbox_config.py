@@ -126,7 +126,8 @@ _REF_PREFIX = "refs/fabrikant/sandbox/"
 # Remote-tracking refs that `prepare_exchange(extra_refs=…)` adds to the bundle (e.g. `origin/main` as
 # the diff base of test steps); the entrypoint fetches them into the clone when present. They travel
 # shallow like the base (#148): rebuilt above the boundary at their merge-base with the state, so
-# merge-based diffs work in the container without the history below that point.
+# merge-based diffs work in the container without the history below that point. Without a visible
+# merge-base only the ref's tree travels, as one parentless commit.
 _REMOTE_REFS = "refs/remotes/"
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]")
 _GIT_NAME = "fabrikant-sandbox"

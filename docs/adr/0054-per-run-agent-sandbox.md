@@ -24,6 +24,8 @@ Clarified 2026-12-24: after an agent timeout the sandbox still hands over its re
 the host reads it, as after a normal end (ADR 0082, #1077).
 Addition 2026-12-28 to the same amendment: `sandbox.cpu_request` and `sandbox.memory_request` set the Kubernetes requests
 of the project's sandbox pods; the limits are unchanged.
+Amendment 2026-12-30: agent sessions get the remote default branch, as shell steps do; a ref without a visible merge-base
+travels as one parentless commit; see the amendment below.
 **Affects:** security (code execution, OWASP ASI05), one-shot CLI backends, deployment.
 **Issue:** the per-run agent sandbox issue (replaces/refines the earlier "Worker Service + Per-Run Sandbox" issue).
 
@@ -178,7 +180,8 @@ host.
 What the container gets, beyond the agent case:
 
 - **The remote default branch** (`origin/HEAD`, else `origin/main|master`) in the bundle, under the same
-  ref name, so diff-based scripts (`--base origin/main`) work in the clone.
+  ref name, so diff-based scripts (`--base origin/main`) work in the clone. Since 2026-12-30 agent sessions get it
+  too (see the amendment below).
 - **fabrikant's `scripts/`** (`FABRIKANT_HOME/scripts`) mounted read-only at its host path: specs call
   helpers as `{fabrikant_home}/scripts/…`, and the path must exist in the container too. Spec helpers
   named literally in `cmd` are mounted the same way; substituted context values never add mounts, and
@@ -358,3 +361,26 @@ so the push policy's existing own-base model treats published merged commits as 
 their changes out of the run's patch. Unpublished merge parents are not published commits: their
 changes stay part of the run's own net change and protected-path checks apply as before. Ordinary
 agent commits are still squashed; the content checks and host-computed diff are unchanged.
+
+## Amendment 2026-12-30: agent sessions get the default branch
+
+**Problem.** Only sandboxed shell steps got the remote default branch in the bundle. In an agent session, the
+repository's own diff-based checks and agent hooks (`git merge-base origin/main HEAD`) failed with exit 128, so the
+agent spent its time on an error it had not caused.
+
+**Decision.** Agent sessions get the same ref as shell steps, grafted above the merge-base (#148). The commits between
+the merge-base and the two tips therefore travel into the container, including files added and deleted again in that
+range; the history below still stays on the host. A ref without a visible merge-base (unrelated histories, or a shallow
+clone that cuts it off) travels as one parentless commit of its tree, for shell steps too: before, it travelled with its
+whole history, which failed in a shallow clone.
+
+The exchange remembers which host commit the rebuilt tip stands for: when the agent merges that tip or fast-forwards to
+it, `MERGE_HEAD` gets the published commit, so the rule from #832 holds. This covers the tip only: a merge of an older
+commit of the ref (`origin/main~1`), or one that reaches the branch through a side branch, is still flattened. The
+result checks are unchanged.
+
+**Consequence.** The container's `origin/main` is not the published commit, and the branch the session starts on is
+rebuilt too. On that branch the ref must be used as it is: a freshly fetched default branch shares no history with it, so
+`git merge-base` and `git merge` fail. A prompt that checks out the real PR branch must do the opposite and fetch the
+default branch before diffing against it or merging it. An unforced fetch into the ref is rejected
+(`+main:refs/remotes/origin/main` works, as does the default refspec of a configured remote).
