@@ -607,9 +607,9 @@ Run gates become `step_run` requests. This section settles what decisions 2, 5, 
 
 ## Chat copilot: read-only tools, always sandboxed (amendment 2026-12-07)
 
-> **Amendment proposed 2026-12-30 by ADR 0111 (pending):** the tools come from the tool gateway (#724) instead of a
-> registry of the chat's own, a write call becomes a decision request whose subject is that call, and the token per
-> request becomes a token per chat session.
+> **Amendment proposed 2026-12-30 by ADR 0111 (pending):** the chat's tool registry is extended to the API's
+> read routes, and the token per request becomes a token per chat session. Later the tools come from the tool gateway
+> (#724), where a write call becomes a decision request whose subject is that call.
 
 Decision 12 says the chat copilot answers with read-only tools and creates `spec_change` requests on a human's
 request. Until now it had no tools: the server pasted every spec file (unmasked) and the log tails of recent failed
