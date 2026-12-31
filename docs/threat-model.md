@@ -191,7 +191,7 @@ itself goes only to the user who asked.
 **Denial of service.** Per token 64 calls; per request 8 rounds, 8 calls per round, the chat timeout; per user two
 chat CLI executions. No global cap on chat sandboxes or concurrent HTTP-provider loops, no rate limit (#366).
 
-**The dedicated listener.** It serves one path, over TLS once a certificate is set (else plain HTTP), only chat tokens, and 404 while authentication is off;
+**The dedicated listener.** It serves one path, over TLS once a certificate is set (else plain HTTP), only chat tokens, and 404 while authentication is off. With an `https://` URL the chat proxy also permits tunnels to that port on the other allowlisted hosts (its `ConnectPort` is not tied to a host);
 the main server stays on loopback. Docker: bind it to the host side of the chat proxy's own bridge
 (`fabrikant-chat-egress`), which no other container is on — not `docker0`, which every container on the default
 bridge reaches; with rootless Docker or Docker Desktop that bridge is not a host address, and the residual risk is

@@ -52,8 +52,6 @@ POD_METRICS_VAR = "FABRIKANT_K8S_POD_METRICS"
 POD_METRICS_VALUES = {"": False, "true": True, "false": False}
 #: The chat egress proxy (ADR 0078 "Chat copilot"): chat execution pods use it instead of the step proxy.
 CHAT_PROXY_URL_VAR = "FABRIKANT_K8S_CHAT_PROXY_URL"
-#: The chat MCP endpoint's URL (as the chat proxy reaches it): the isolation gate of a chat pod checks it.
-CHAT_MCP_URL_VAR = "FABRIKANT_CHAT_MCP_URL"
 RUN_JOB_IMAGE_VAR = "FABRIKANT_K8S_RUN_JOB_IMAGE"
 RUN_JOB_SERVICE_ACCOUNT_VAR = "FABRIKANT_K8S_RUN_JOB_SERVICE_ACCOUNT"
 RUN_JOB_TTL_VAR = "FABRIKANT_K8S_RUN_JOB_TTL_SECONDS"
@@ -272,7 +270,7 @@ class K8sSettings:
         )
         return cls(
             chat_proxy_url=chat_proxy_url,
-            chat_mcp_url=env.get(CHAT_MCP_URL_VAR, "").strip(),
+            chat_mcp_url=env.get(egress.CHAT_MCP_URL_VAR, "").strip(),
             chat_mcp_ca=chat_mcp_ca,
             memory_gateway_url=memory_gateway_url,
             run_job_image=env.get(RUN_JOB_IMAGE_VAR, "").strip(),

@@ -33,7 +33,7 @@ from pathlib import Path
 
 PROXY_ENV = "FABRIKANT_NETCHECK_PROXY"  # host:port
 UNREACHABLE_ENV = "FABRIKANT_NETCHECK_UNREACHABLE"  # host:port that must not answer (chat pods: the step proxy)
-MCP_ENV = "FABRIKANT_NETCHECK_MCP"  # http URL the chat proxy must forward to the chat MCP listener
+MCP_ENV = "FABRIKANT_NETCHECK_MCP"  # http(s) URL the chat proxy must forward to the chat MCP listener
 MCP_CA_ENV = "FABRIKANT_NETCHECK_MCP_CA"  # PEM of the CA an https MCP URL is verified with
 HTTPS_ONLY_ENV = "FABRIKANT_NETCHECK_HTTPS_ONLY"  # set when the proxy's chart value drops ConnectPort 80
 # Built into both allowlists; port 80 must be refused by the proxy's ConnectPort list when HTTPS-only is on.

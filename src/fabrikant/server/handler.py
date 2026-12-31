@@ -821,9 +821,7 @@ def serve(port: int | None = None, host: str | None = None):
     load_projects()
     server = ThreadingHTTPServer((host, port), FabrikantHandler)
     if listener := mcp_http.start_listener():  # the chat MCP endpoint's own listener, only that path
-        host_port = listener.server_address[:2]
-        scheme = "https" if mcp_http.tls_files() else "http"
-        _logger.info(t("server.chat_mcp_listening", url=f"{scheme}://{host_port[0]}:{host_port[1]}"))
+        _logger.info(t("server.chat_mcp_listening", url=mcp_http.listener_url(listener)))
     if mcp_hosted.active():
         url = f"http://{host}:{port}{mcp_hosted.PATH}"  # NOSONAR # local loopback listener URL in log
         _logger.info(t("server.mcp_hosted", url=url))

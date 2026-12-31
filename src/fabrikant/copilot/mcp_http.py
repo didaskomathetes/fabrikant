@@ -36,8 +36,10 @@ from ..mcp_asgi import (
     BODY_TOO_LARGE,
     BUDGET,
     FORBIDDEN,
+    INTERNAL_ERROR,
     INVALID_REQUEST,
     MAX_BODY_BYTES,
+    REQUEST_TIMEOUT_S,
     UNAUTHORIZED,
     AsgiBridge,
     HttpResponse,
@@ -168,13 +170,16 @@ def check_config() -> None:
 
 def tls_files() -> tuple[Path, Path] | None:
     """The listener's certificate and key files; ``None`` without TLS. ``ValueError`` for only one of the two, and
-    for a certificate while the containers are told an ``http://`` URL."""
+    for a certificate or a CA while the containers are told an ``http://`` URL."""
     cert, key = (os.environ.get(v, "").strip() for v in (TLS_CERT_VAR, TLS_KEY_VAR))
+    scheme = urlsplit(endpoint_url()).scheme
     if not cert and not key:
+        if scheme == "http" and os.environ.get(egress.CHAT_MCP_CA_VAR, "").strip():
+            raise ValueError(t("copilot.ca_url_scheme", var=egress.CHAT_MCP_URL_VAR, ca_var=egress.CHAT_MCP_CA_VAR))
         return None
     if not cert or not key:
         raise ValueError(t("copilot.tls_incomplete", cert_var=TLS_CERT_VAR, key_var=TLS_KEY_VAR))
-    if urlsplit(endpoint_url()).scheme == "http":
+    if scheme == "http":
         raise ValueError(t("copilot.tls_url_scheme", var=egress.CHAT_MCP_URL_VAR, cert_var=TLS_CERT_VAR))
     return Path(cert), Path(key)
 
@@ -193,7 +198,8 @@ class _Certificate:
     def _load(self) -> ssl.SSLContext:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(*self._files)
+        # An encrypted key must fail, not ask for its passphrase on the terminal (on a renewal: in the accept loop).
+        context.load_cert_chain(*self._files, password=lambda: "")
         return context
 
     def context(self) -> ssl.SSLContext:
@@ -227,8 +233,12 @@ class _TlsServer(ThreadingHTTPServer):
             request.settimeout(_HANDSHAKE_TIMEOUT_S)
             request.do_handshake()
             request.settimeout(None)
-            super().finish_request(request, client_address)
         except (ssl.SSLError, ConnectionError, TimeoutError) as e:
+            log.debug("chat mcp: TLS handshake with %s failed: %s", client_address, e)
+            return
+        try:
+            super().finish_request(request, client_address)
+        except (ssl.SSLError, ConnectionError) as e:
             # With TLS 1.3 a client that rejects the certificate shows up only at the first read, after the handshake.
             log.debug("chat mcp: TLS connection from %s failed: %s", client_address, e)
 
@@ -262,12 +272,24 @@ class _ListenerHandler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_BODY_BYTES:
             self._send(_error(413, INVALID_REQUEST, BODY_TOO_LARGE.format(limit=MAX_BODY_BYTES)))
             return
-        self._send(handle(dict(self.headers.items()), self.rfile.read(length) if length else b""))
+        body = self.rfile.read(length) if length else b""
+        try:
+            resp = handle(dict(self.headers.items()), body)
+        except TimeoutError:  # http.server would drop the connection and only note it at debug level
+            log.warning("chat mcp: a request was not answered within %.0f s", REQUEST_TIMEOUT_S)
+            resp = _error(504, INTERNAL_ERROR, "the request timed out")
+        self._send(resp)
 
     do_GET = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _not_found  # noqa: N815
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 — http.server's signature
         log.debug("chat mcp: " + format, *args)
+
+
+def listener_url(listener: ThreadingHTTPServer) -> str:
+    """Address of a started listener with the scheme it speaks."""
+    host, port = listener.server_address[:2]
+    return f"{'https' if isinstance(listener, _TlsServer) else 'http'}://{host!s}:{port}"
 
 
 def start_listener(address: tuple[str, int] | None = None) -> ThreadingHTTPServer | None:
@@ -279,13 +301,17 @@ def start_listener(address: tuple[str, int] | None = None) -> ThreadingHTTPServe
         return None
     if auth.mode() == auth.MODE_NONE:
         raise auth.AuthError(t("copilot.mcp_needs_auth", vars=LISTEN_VAR))
-    files = tls_files()
-    try:
-        listener = (
-            _TlsServer(address, _Certificate(*files)) if files else ThreadingHTTPServer(address, _ListenerHandler)
-        )
-    except ssl.SSLError as e:
-        raise ValueError(t("copilot.tls_unusable", cert_var=TLS_CERT_VAR, key_var=TLS_KEY_VAR, error=e)) from e
+    listener: ThreadingHTTPServer
+    if files := tls_files():
+        try:  # apart from the bind below, whose errors say nothing about the certificate
+            certificate = _Certificate(*files)
+        except OSError as e:  # includes ssl.SSLError
+            raise ValueError(t("copilot.tls_unusable", cert_var=TLS_CERT_VAR, key_var=TLS_KEY_VAR, error=e)) from e
+        listener = _TlsServer(address, certificate)
+    else:
+        if urlsplit(endpoint_url()).scheme == "https":
+            log.warning(t("copilot.tls_elsewhere", var=egress.CHAT_MCP_URL_VAR, cert_var=TLS_CERT_VAR))
+        listener = ThreadingHTTPServer(address, _ListenerHandler)
     listener.daemon_threads = True
     threading.Thread(target=listener.serve_forever, daemon=True, name="fabrikant-chat-mcp-listener").start()
     return listener

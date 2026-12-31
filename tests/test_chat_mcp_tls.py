@@ -213,6 +213,10 @@ def test_the_pod_check_verifies_the_listener_through_the_tunnel(port, ca, tunnel
         ({mcp_http.TLS_KEY_VAR: ""}, mcp_http.TLS_KEY_VAR),
         ({egress.CHAT_MCP_URL_VAR: "http://localhost:8766"}, "https://"),
         ({egress.CHAT_MCP_CA_VAR: "/does/not/exist"}, egress.CHAT_MCP_CA_VAR),
+        (
+            {mcp_http.TLS_CERT_VAR: "", mcp_http.TLS_KEY_VAR: "", egress.CHAT_MCP_URL_VAR: "http://localhost:8766"},
+            egress.CHAT_MCP_CA_VAR,
+        ),
     ],
 )
 def test_incomplete_settings_are_refused_at_start(tls_env, monkeypatch, changes, message):
@@ -226,6 +230,81 @@ def test_an_unusable_certificate_is_refused_at_start(tls_env):
     (tls_env / "tls.crt").write_text("not a certificate")
     with pytest.raises(ValueError, match=mcp_http.TLS_CERT_VAR):
         mcp_http.start_listener(("127.0.0.1", 0))
+
+
+@pytest.mark.parametrize("name", ["tls.crt", "tls.key"])
+def test_a_missing_certificate_file_is_refused_at_start(tls_env, name):
+    (tls_env / name).unlink()
+    with pytest.raises(ValueError, match=mcp_http.TLS_CERT_VAR):
+        mcp_http.start_listener(("127.0.0.1", 0))
+
+
+def test_a_port_in_use_is_not_reported_as_a_certificate_problem(tls_env):
+    with socket.create_server(("127.0.0.1", 0)) as taken, pytest.raises(OSError):
+        mcp_http.start_listener(("127.0.0.1", taken.getsockname()[1]))
+
+
+def test_an_encrypted_key_is_refused_without_a_prompt(tls_env):
+    key = serialization.load_pem_private_key((tls_env / "tls.key").read_bytes(), None)
+    (tls_env / "tls.key").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(b"secret"),
+        )
+    )
+    with pytest.raises(ValueError, match=mcp_http.TLS_KEY_VAR):
+        mcp_http.start_listener(("127.0.0.1", 0))
+
+
+def test_an_https_url_without_a_certificate_warns(tls_env, monkeypatch, caplog):
+    for name in (mcp_http.TLS_CERT_VAR, mcp_http.TLS_KEY_VAR):
+        monkeypatch.delenv(name)
+    server = not_none(mcp_http.start_listener(("127.0.0.1", 0)))
+    try:
+        assert mcp_http.listener_url(server).startswith("http://127.0.0.1:")
+        assert mcp_http.TLS_CERT_VAR in caplog.text
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_timeout_of_the_request_is_answered_and_logged(port, ca, monkeypatch, caplog):
+    """Not logged away as a failed TLS connection."""
+
+    def handle(*_):
+        raise TimeoutError
+
+    monkeypatch.setattr(mcp_http, "handle", handle)
+    assert _status(port, ca.pem) == 504
+    assert [r.levelname for r in caplog.records if "not answered within" in r.message] == ["WARNING"]
+
+
+@pytest.mark.parametrize("content", [b"", b"\n", "# Prüfstelle\n".encode()])
+def test_an_empty_or_non_ascii_ca_file_is_refused(tls_env, content, ca):
+    (tls_env / "ca.crt").write_bytes(content + (ca.pem.encode() if content.strip() else b""))
+    with pytest.raises(ValueError, match=egress.CHAT_MCP_CA_VAR):
+        egress.chat_mcp_ca()
+
+
+def test_the_pod_check_refuses_another_host_name_and_reports_a_refused_tunnel(port, ca, tunnel):
+    proxy, _ = tunnel
+    via = functools.partial(netcheck._via_proxy, ca=ca.pem)
+    wrong = netcheck.mcp_reachable(
+        proxy, f"https://127.1:{port}", via
+    )  # reaches 127.0.0.1, not a name of the certificate
+    assert not wrong.ok and "mismatch" in wrong.detail.lower()
+    with socket.create_server(("127.0.0.1", 0)) as refusing:
+
+        def refuse():
+            client, _ = refusing.accept()
+            with client:
+                client.recv(1024)
+                client.sendall(b"HTTP/1.0 403 Access violation\r\n\r\n")
+
+        threading.Thread(target=refuse, daemon=True).start()
+        refused = netcheck.mcp_reachable(refusing.getsockname(), f"https://localhost:{port}", via)
+    assert not refused.ok and "403" in refused.detail
 
 
 def test_a_private_key_never_passes_as_the_ca(tls_env, monkeypatch, ca):

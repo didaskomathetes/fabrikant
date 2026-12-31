@@ -152,8 +152,10 @@ server (`FABRIKANT_HOST`) stays where it is, loopback included: never expose it 
 **TLS.** `FABRIKANT_CHAT_MCP_TLS_CERT` and `FABRIKANT_CHAT_MCP_TLS_KEY` (PEM files) make the listener speak TLS;
 `FABRIKANT_CHAT_MCP_URL` must then be `https://` with a host name of the certificate. The connection is encrypted from
 the CLI to the server: the chat proxy forwards it as a tunnel and sees neither token nor content. For a private CA set
-`FABRIKANT_CHAT_MCP_CA`: the server hands that certificate to the container, where the CLI trusts it besides its own list
-(`NODE_EXTRA_CA_CERTS`). A renewed certificate is used from the next connection on, without a restart. On Kubernetes set
+`FABRIKANT_CHAT_MCP_CA`: the server hands that certificate to the container, where the CLI is told to trust it besides
+its own list (`NODE_EXTRA_CA_CERTS`; not checked with the Copilot CLI, which fails to connect if it ignores the
+variable). A CA with an `http://` URL is refused at start. An `https://` URL without a certificate logs a warning: it
+only works if something in front of the listener terminates TLS. The key must not have a passphrase. A renewed certificate is used from the next connection on, without a restart. On Kubernetes set
 `chatMcp.tls.secretName` ([server chart](../deploy/helm/fabrikant/README.md)). Without a certificate the listener speaks
 plain HTTP, and whoever can read the traffic between the proxy and the server can replay the token while it lives.
 

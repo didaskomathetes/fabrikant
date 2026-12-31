@@ -357,8 +357,10 @@ def chat_mcp_ca(env: Mapping[str, str] | None = None) -> str:
         return ""
     try:
         pem = Path(path).read_text()
+        if not pem.strip():  # `cadata=""` would mean "not given"
+            raise ValueError(t("egress.empty_file"))
         ssl.create_default_context(cadata=pem)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, TypeError) as e:  # TypeError: non-ASCII text in the PEM
         raise ValueError(t("egress.bad_chat_mcp_ca", var=CHAT_MCP_CA_VAR, path=path, error=e)) from e
     if "PRIVATE KEY" in pem:  # the file goes into every chat container
         raise ValueError(t("egress.bad_chat_mcp_ca", var=CHAT_MCP_CA_VAR, path=path, error="PRIVATE KEY"))
