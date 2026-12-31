@@ -89,6 +89,7 @@ from ..gitops import (
 )
 from ..hosting.gitlab import TOKEN_ENV as GITLAB_TOKEN_ENV
 from ..i18n import t
+from ..live_output import LiveOutput
 from ..runmodel import (
     FailureKind,
     register_created_issues,
@@ -169,6 +170,7 @@ def _execute(
     helpers: list[str],
     cancel=None,
     progress=None,
+    output=None,
 ):
     """Execute the command through the sandbox runtime port (ADR 0075): isolated through the ADR 0054 exchange
     (`sandbox.run_shell`), otherwise on the host in the worktree. Sandbox errors, timeouts and cancellation
@@ -180,6 +182,8 @@ def _execute(
             options["cancel"] = cancel
         if progress is not None:
             options["progress"] = progress
+        if output is not None:
+            options["output"] = output
         return sandbox.run_shell(session_id, cmd, workdir, env, timeout, tuple(helpers), **options)
     request = ExecutionRequest(session_id=session_id, cmd=("sh", "-c", cmd), workdir=workdir, env=env, shell_step=True)
     options = {}
@@ -187,6 +191,8 @@ def _execute(
         options["cancel"] = cancel
     if progress is not None:
         options["progress"] = progress
+    if output is not None:
+        options["output"] = output
     return run_execution(runtime_for(isolated=False), request, timeout, **options)
 
 
@@ -524,8 +530,13 @@ def _execute_prepared(
     if progress is not None:
         progress.start()
     try:
-        exec_options = {} if progress is None else {"progress": progress}
-        p = _execute(exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx), **exec_options)
+        exec_options = {}
+        if progress is not None:
+            exec_options["progress"] = progress
+        output = LiveOutput(emit)
+        p = _execute(
+            exec_cmd, workdir, env, timeout, sandboxed, helpers, _cancel_check(ctx), output=output, **exec_options
+        )
         artifacts.collect()
     finally:
         if progress is not None:

@@ -1,8 +1,9 @@
 """Run one execution to its end: start, wait with a timeout, finish or discard.
 
-The single path for commands whose output is collected at the end (shell steps, sandboxed or not). The
-client process runs in its own process group (:func:`fabrikant.procs.run_group`): a timeout kills the
-whole group and re-raises :class:`subprocess.TimeoutExpired` with the output read so far.
+The single path for commands run by shell steps, sandboxed or not. The client process runs in its own
+process group (:func:`fabrikant.procs.run_group`): a timeout kills the whole group and re-raises
+:class:`subprocess.TimeoutExpired` with the output read so far. When given an ``output`` sink, the
+command's stdout/stderr is streamed live while it runs and the sink is flushed on end, timeout or cancel.
 """
 
 from __future__ import annotations
@@ -21,12 +22,17 @@ def run(
     stdin: int | None = None,
     cancel: Callable[[], bool] | None = None,
     progress=None,
+    output=None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``request`` on ``runtime`` and return the command's exit code and output.
 
     ``stdin`` is passed to the client process (``None``: inherited). A runtime failure without a result
     is a :class:`~fabrikant.sandbox.SandboxError`, never the command's outcome: the exit code alone
     cannot tell "the command failed" from "the exchange failed" (port contract).
+
+    ``output`` (optional): a live-output sink (ADR 0075/0083) fed while the command runs and flushed
+    on end, timeout or cancel; the runtime's client process streams the command's stdout/stderr live
+    on every adapter (host, Docker, Kubernetes).
 
     Raises:
         subprocess.TimeoutExpired: the command ran longer than ``timeout``; the execution is discarded.
@@ -42,6 +48,8 @@ def run(
         if progress is not None:
             _bind_cpu_source(progress, runtime, request)
             options["activity"] = progress
+        if output is not None:
+            options["output"] = output
         proc = run_group(
             execution.argv,
             timeout=timeout,
@@ -55,6 +63,8 @@ def run(
     except BaseException:
         execution.discard()
         raise
+    if output is not None:
+        output.flush()
     if not execution.finish():
         detail = _client_detail(proc)
         if proc.returncode == EX_UNAVAILABLE:

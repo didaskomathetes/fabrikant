@@ -204,7 +204,8 @@ class _PipeDrain:
     session ends, deliberately: `_parse` needs the whole stdout, and the error and
     diagnostics detection read the whole stderr (as `communicate()` did)."""
 
-    def __init__(self, proc: subprocess.Popen):
+    def __init__(self, proc: subprocess.Popen, output=None):
+        self._output = output
         self._lock = threading.Lock()
         self._out = bytearray()
         self._err = bytearray()
@@ -229,10 +230,17 @@ class _PipeDrain:
             return self._output_bytes
 
     def _append(self, err: bool, chunk: bytes) -> None:
+        if self._output is not None:
+            self._output.feed("stderr" if err else "stdout", chunk)
         with self._lock:
             (self._err if err else self._out).extend(chunk)
             self._last_activity = time.monotonic()
             self._output_bytes += len(chunk)
+
+    def flush_output(self) -> None:
+        """Flush the live-output sink (end, timeout, cancel) if one is attached."""
+        if self._output is not None:
+            self._output.flush()
 
     def _read_stream(self, stream, err: bool) -> None:
         read1 = getattr(stream, "read1", stream.read)
@@ -272,6 +280,8 @@ class _PipeDrain:
             proc.wait()
         except BaseException as e:  # noqa: BLE001 — re-raise in the caller thread
             self._error = e
+        finally:
+            self.flush_output()
 
     def snapshot(self) -> PartialOutput:
         """Partial output so far: tails of both streams plus liveness (`idle_s`, `output_bytes`).
@@ -535,12 +545,19 @@ class OneShotCliBackend:
         # hardened container or pod; the worktree state goes in via git bundle and the result comes back
         # in poll() (no mount of the worktree).
         runtime = runtime_for(sandbox.sandbox_enabled())
+        extra_refs: tuple[str, ...] = ()
+        if runtime.isolated:
+            # Like sandboxed shell steps: the repo's own diff-based checks (`git merge-base origin/main HEAD`)
+            # and agent hooks need the default branch in the clone.
+            sandbox.reject_escaping_symlinks(directory)  # before git follows the path to a worktree
+            extra_refs = sandbox.default_branch_refs(directory)
         request = ExecutionRequest(
             session_id=session_id,
             cmd=tuple(self._build_cmd()),
             workdir=directory,
             env=env,
             egress=self.egress,
+            extra_refs=extra_refs,
             result_refs=self.result_refs,
         )
         execution = runtime.start(request)
@@ -562,7 +579,23 @@ class OneShotCliBackend:
         # (otherwise: ValueError: flush of closed file).
         proc.stdin = None
         s["proc"] = proc
-        s["drain"] = _PipeDrain(proc)
+        s["drain"] = _PipeDrain(proc, s.get("output"))
+
+    def set_output_sink(self, session_id: str, output) -> None:
+        """Attach a live-output sink (``feed(stream, bytes)`` / ``flush()``) to a session before it starts."""
+        s = self._sessions.get(session_id)
+        if s is not None:
+            s["output"] = output
+
+    def _flush_output(self, s: dict) -> None:
+        """Flush a session's live output sink once (idempotent)."""
+        drain = s.get("drain")
+        if drain is not None and callable(getattr(drain, "flush_output", None)):
+            drain.flush_output()
+            return
+        output = s.get("output")
+        if output is not None:
+            output.flush()
 
     def poll(self, session_id: str, directory: str) -> dict:
         """→ {status: running|done|failed, text, tokens, cost, tools}
@@ -632,8 +665,9 @@ class OneShotCliBackend:
 
     def _poll_finished(self, s: dict, proc: object, rc: int, base: dict) -> dict:
         procs.untrack(cast(subprocess.Popen, proc))
-        drain = s.get("drain") or _PipeDrain(cast(subprocess.Popen, proc))
+        drain = s.get("drain") or _PipeDrain(cast(subprocess.Popen, proc), s.get("output"))
         out_b, err_b = drain.result()
+        self._flush_output(s)
         out, err = _decoded(out_b), _decoded(err_b)
         execution: Execution | None = s.pop("execution", None)
         not_started = self._execution_not_started(execution)
@@ -1003,6 +1037,7 @@ class OneShotCliBackend:
         elif proc is not None:
             procs.untrack(cast(subprocess.Popen, proc))
         if drain is not None:
+            cast("_PipeDrain", drain).flush_output()
             session["partial"] = cast("_PipeDrain", drain).snapshot()
         if diagnostics:
             session["partial"] = {**(session.get("partial") or {}), "execution_diagnostics": diagnostics}
@@ -1087,6 +1122,7 @@ class OneShotCliBackend:
         if drain is not None and drain.join(timeout=_CANCEL_DRAIN_JOIN_S):
             # EOF after the kill: refresh so bytes printed during shutdown are kept too.
             s["partial"] = drain.snapshot()
+        self._flush_output(s)
         # Capture pod/execution diagnostics before discard deletes the pod (ADR 0081, #466):
         # OOMKilled/restart status is gone with it. The client may already
         # have written them to stderr (cancel after a failed poll — the pod is gone by now):

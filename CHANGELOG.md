@@ -8,6 +8,7 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Added
 
+- Shell steps and one-shot CLI agents stream their stdout/stderr into the run log while the command runs, through the run-log port (ADR 0075/0083, #532), on the host, Docker and Kubernetes; output is redacted safely across chunk boundaries (a secret split between reads never reaches the log) and partial output survives timeout and cancel (ADR 0081).
 - Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
   is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`
   tmpfs logs a warning. `cpus: "500m"` now works on Docker too. The `fabrikant-steps` chart has an optional
@@ -124,6 +125,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Sandboxed agent sessions get the remote default branch (`origin/main`) in their clone, like sandboxed shell steps, so
+  a repository's diff-based checks and agent hooks (`git merge-base origin/main HEAD`) no longer crash there. When the
+  agent merges the tip of that ref or fast-forwards to it, the host records the published commit as the merge parent.
+- A sandboxed step no longer fails in a shallow clone that cuts off the merge-base with the default branch, and a default
+  branch without shared history no longer brings its whole history into the container: only its current files travel.
 - A start variable named `root` no longer replaces the project root: the engine keeps the spec's root for fresh runs and resumes and logs that the variable was ignored (#1134).
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
