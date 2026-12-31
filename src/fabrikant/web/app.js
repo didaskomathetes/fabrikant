@@ -284,7 +284,10 @@ function onProjectsClick(e) {
   if (!el) return;
   const d = el.dataset;
   switch (d.act) {
-    case "select-project": selectProject(d.name); break;
+    case "select-project":
+      if (d.name === state.selected) deselectProject();
+      else selectProject(d.name);
+      break;
     case "add-project":
       void addProject();
       break;

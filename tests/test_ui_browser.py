@@ -255,6 +255,21 @@ def test_project_overview_panel_and_run_location_summary(page):
     assert page.get_attribute("button[data-mode='models']", "aria-pressed") == "true"
 
 
+def test_click_on_the_selected_project_deselects_it(page):
+    """The second click closes the project page, also after a refresh; the next one opens it on the first tab."""
+    _select_project(page)
+    page.click("button[data-mode='graph']")
+    page.wait_for_selector("#graphcanvas")
+    page.click("#projects .project .pname")
+    page.wait_for_selector("#detail #placeholder")
+    page.evaluate("refresh()")
+    page.wait_for_timeout(300)
+    assert page.locator("#projects .project.active").count() == 0
+    assert page.locator("#detail-main").count() == 0
+    _select_project(page)
+    assert page.get_attribute("button[data-mode='list']", "aria-pressed") == "true"
+
+
 def test_action_menu_stays_open_on_refresh_and_does_not_expand_the_loop(page):
     """The "⋯" menu of a loop row: the auto-refresh keeps it, a click elsewhere or Escape closes it."""
     _select_project(page)

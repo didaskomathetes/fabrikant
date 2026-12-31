@@ -284,19 +284,30 @@ async function setRunState(project, loop, to) {
   }
 }
 
-function selectProject(name) {
-  if (state.selected !== name) {
-    // Another project from the sidebar leaves flow mode, URL included (the flow route names the old project).
-    if (state.flowOpen) {
-      closeFlow();
-      history.replaceState(null, "", "#/");
-    }
-    state.openLoop = null;
-    state.graphOpen = null;
-    state.flowOpen = null;
-    state.detailTab = "list";
-    state.specOpen = false;
+// Close what is open on the project page. Flow mode goes with its URL: the flow route names the old project.
+function resetDetailState() {
+  if (state.flowOpen) {
+    closeFlow();
+    history.replaceState(null, "", "#/");
   }
+  state.openLoop = null;
+  state.graphOpen = null;
+  state.flowOpen = null;
+  state.detailTab = "list";
+  state.specOpen = false;
+}
+
+// A click on the selected project in the sidebar: back to the page without a project.
+function deselectProject() {
+  resetDetailState();
+  state.selected = null;
+  ++detailRenderSeq; // a loop spec still loading must not write into the page
+  renderProjects();
+  $("#detail").innerHTML = `<div id="placeholder" class="placeholder" data-i18n="placeholder.selectProject">${esc(t("placeholder.selectProject"))}</div>`;
+}
+
+function selectProject(name) {
+  if (state.selected !== name) resetDetailState();
   state.selected = name;
   renderProjects();
   renderDetail(name);

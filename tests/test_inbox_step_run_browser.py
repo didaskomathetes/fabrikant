@@ -159,7 +159,6 @@ def test_no_surface_offers_a_one_click_approve_or_reject(page, fabrikant_url, ga
     assert service.get(request_id).status is S.PENDING
     assert get_run(rec["id"], PROJECT)["status"] == "needs_approval"
     assert page.locator("button:has-text('ablehnen'), button:has-text('reject')").count() == 0
-    _select_project(page)
 
 
 def test_a_step_name_with_markup_is_shown_as_text(page, fabrikant_url, fabrikant_home):
