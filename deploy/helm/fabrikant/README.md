@@ -288,6 +288,20 @@ helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set c
 helm test steps -n fabrikant-steps   # both profiles: the step pods' and the chat pods' isolation
 ```
 
+**TLS for the chat listener.** Without it the chat token crosses the pod network in clear text. Put a certificate for
+`<release>-chat-mcp.<namespace>.svc` into a Secret with the keys `tls.crt`, `tls.key` and `ca.crt`; a cert-manager
+`Certificate` of a private CA issuer writes exactly that. Then set it in both charts:
+
+```bash
+kubectl -n fabrikant get secret chat-mcp-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > chat-mcp-ca.crt   # public
+helm upgrade steps deploy/helm/fabrikant-steps -n fabrikant-steps --reuse-values \
+  --set chat.mcpUrl=https://fabrikant-chat-mcp.fabrikant.svc:8766 --set-file chat.mcpCa=chat-mcp-ca.crt
+helm upgrade fabrikant deploy/helm/fabrikant -n fabrikant --reuse-values --set chatMcp.tls.secretName=chat-mcp-tls
+```
+
+The chat pods verify the certificate and the host name; the chat proxy only forwards the tunnel. A renewed certificate
+is picked up without a restart. A new CA needs a restart of the server and the new `chat.mcpCa`.
+
 Connections created in the web UI (ADR 0052) live in the server's state database; a step pod/worker without that
 database does not see them. Configure a complete env provider instead (`FABRIKANT_LLM_PROVIDERS`,
 `FABRIKANT_LLM_<NAME>_URL`, `FABRIKANT_LLM_<NAME>_MODEL`): an `llm` step selects it with `provider: <env-provider>`

@@ -167,8 +167,9 @@ until it expires; the model cannot read it because the CLIs get no tool besides 
 strict MCP config; `copilot`: the allowlist `--available-tools` names only the fabrikant tools, and shell, write,
 read, url and memory are denied besides; `opencode`: no tools in the chat at all). For copilot 1.0.129 the tool list
 of a request, a call of an offered tool and the refusal of other calls were checked with a stand-in model; a model
-reply through the real service is not checked yet, and none of it runs in CI (#370). On the network it travels in
-clear text between the chat proxy and the listener (#365). With Docker, `docker inspect` shows it while the container lives (docker socket = host root, #369).
+reply through the real service is not checked yet, and none of it runs in CI (#370). On the network it is
+encrypted from the CLI to the listener when the listener has a certificate (`FABRIKANT_CHAT_MCP_TLS_CERT`, #365);
+without one it travels in clear text between the container, the chat proxy and the listener. With Docker, `docker inspect` shows it while the container lives (docker socket = host root, #369).
 
 **Prompt injection** (issue text in run logs, agent output, spec comments). The worst case: the model reads more
 fabrikant data (masked, the same the user sees in the UI) and answers the user with it, or — with `spec_change`
@@ -190,7 +191,7 @@ itself goes only to the user who asked.
 **Denial of service.** Per token 64 calls; per request 8 rounds, 8 calls per round, the chat timeout; per user two
 chat CLI executions. No global cap on chat sandboxes or concurrent HTTP-provider loops, no rate limit (#366).
 
-**The dedicated listener.** It serves one path, plain HTTP, only chat tokens, and 404 while authentication is off;
+**The dedicated listener.** It serves one path, over TLS once a certificate is set (else plain HTTP), only chat tokens, and 404 while authentication is off. With an `https://` URL the chat proxy also permits tunnels to that port on the other allowlisted hosts (its `ConnectPort` is not tied to a host);
 the main server stays on loopback. Docker: bind it to the host side of the chat proxy's own bridge
 (`fabrikant-chat-egress`), which no other container is on — not `docker0`, which every container on the default
 bridge reaches; with rootless Docker or Docker Desktop that bridge is not a host address, and the residual risk is

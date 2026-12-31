@@ -49,6 +49,7 @@ class PodRequest:
     user: str = ""  # "uid:gid"; empty: the unprivileged default
     profile: str = ""  # egress profile (settings.PROFILES): "" (steps and agents) or "chat" (chat copilot, ADR 0078)
     mcp_url: str = ""  # chat: the MCP endpoint the pod must reach through the chat proxy (its gate checks it)
+    mcp_ca: str = ""  # chat: PEM of the CA the gate verifies an https MCP endpoint with (public)
     # `github_identity`: the server's token file and key the client keeps the pod's token fresh from (#573)
     gh_token_file: str = ""
     gh_token_key: str = ""

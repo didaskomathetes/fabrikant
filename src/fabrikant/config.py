@@ -958,6 +958,21 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "network; needs authentication",
     ),
     EnvVar(
+        "FABRIKANT_CHAT_MCP_TLS_CERT",
+        _L,
+        "PEM file with the chat MCP listener's certificate (chain): it then speaks TLS and `FABRIKANT_CHAT_MCP_URL` must "
+        "be `https://`; a renewed file is picked up without a restart",
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_TLS_KEY", _L, "PEM file with the private key of `FABRIKANT_CHAT_MCP_TLS_CERT`", secret=True
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_CA",
+        _L,
+        "PEM file with the CA that signed the chat MCP listener's certificate; handed to the chat containers, which "
+        "trust it besides their own list (unset: only publicly trusted certificates)",
+    ),
+    EnvVar(
         "FABRIKANT_MEMORY_GATEWAY_TOKEN",
         _L,
         "Credential of the memory gateway (ADR 0095): enables `POST /api/memory-gateway` and a run token per agent "
@@ -1012,6 +1027,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         "FABRIKANT_NETCHECK_MCP",
         _X,
         "Isolation gate of a chat pod: the chat MCP URL that must answer through the chat proxy, set in its pod spec",
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_NETCHECK_MCP_CA",
+        _X,
+        "Isolation gate of a chat pod: PEM of the CA an https chat MCP URL is verified with, set in its pod spec",
         internal=True,
     ),
     EnvVar(
@@ -1205,6 +1226,12 @@ ENV_VARS: tuple[EnvVar, ...] = (
         _X,
         "Chat copilot: the MCP token of one chat request, inside its sandbox container only (memory)",
         secret=True,
+        internal=True,
+    ),
+    EnvVar(
+        "FABRIKANT_CHAT_MCP_CA_PEM",
+        _X,
+        "Chat copilot: the content of `FABRIKANT_CHAT_MCP_CA`, inside the sandbox container only",
         internal=True,
     ),
     EnvVar("FABRIKANT_CHAT_SANDBOX_SUBNET", _X, "Subnet of the chat sandbox network", "`172.29.0.0/16`"),
