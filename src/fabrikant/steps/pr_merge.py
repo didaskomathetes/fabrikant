@@ -33,7 +33,7 @@ from ..context import _substitute
 from ..failures import ConfigError, classify_http, failed
 from ..hosting import HostingNotSupported, HostingRefused, Provider, get_provider
 from ..i18n import t
-from ..runmodel import FailureKind
+from ..runmodel import VERDICT_MERGED, VERDICT_QUEUED, VERDICT_REMOVED, FailureKind
 from .pr_merge_direct import (
     _BREAKING_MISMATCH_MODES,
     _BREAKING_REQUEST_MAX_CHARS,
@@ -75,9 +75,6 @@ from .pr_merge_queue import (
     QUEUE_ALWAYS,
     QUEUE_AUTO,
     QUEUE_NEVER,
-    VERDICT_MERGED,
-    VERDICT_QUEUED,
-    VERDICT_REMOVED,
     VERIFIED_HEAD_CTX,
     _cache_key,
     _cached_queue,

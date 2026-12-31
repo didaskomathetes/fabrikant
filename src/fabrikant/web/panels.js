@@ -822,20 +822,16 @@ document.addEventListener("keydown", onFlowKey);
 window.addEventListener("hashchange", applyRoute);
 // Leaving the run modal for its inbox entry: close the modal, the hash change renders the entry.
 document.addEventListener("click", (e) => { if (e.target.closest("[data-act='run-to-inbox']")) closeRun(); });
-// Keep the user's choice: the auto-refresh renders the card again (the click comes before the browser toggles it).
-document.addEventListener("click", (e) => {
-  const summary = e.target.closest("[data-act='toggle-overview']");
-  if (summary) overviewOpen[summary.dataset.view] = !summary.parentElement.open;
-});
+// "⋯" menus: a click elsewhere, on an item or Escape closes them.
+document.addEventListener("click", (e) => closeMenus(e.target.closest("details.menu > summary")?.parentElement));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenus(); });
 // Project overview link (run view / decision request): leave the inbox or modal and select the project.
 document.addEventListener("click", (e) => {
   const link = e.target.closest("[data-act='open-project']");
   if (!link) return;
   e.preventDefault();
   if (!$("#runpanel").classList.contains("hidden")) closeRun();
-  if (location.hash && location.hash !== "#/") history.replaceState(null, "", "#/");
-  applyRoute();
-  selectProject(link.dataset.name);
+  location.hash = projectHash({ project: link.dataset.name });
 });
 $("#schedpanel").addEventListener("keydown", onSchedKeydown);
 // i18n: load catalogs, resolve the language (localStorage > browser > "en") and

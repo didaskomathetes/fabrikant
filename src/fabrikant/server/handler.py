@@ -374,8 +374,8 @@ ROUTES: tuple[Route, ...] = (
         _H._runs_response,
         "Run list, newest first (`limit`). With any of `q`, `from`, `to`, `status`, `failure_kind`, `loop` or "
         "`cursor`, the history search: free text (run ID, loop, trigger, status, note, who started it, step summaries; not the "
-        "log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}` "
-        "(ADR 0034, 0035)",
+        "log), date range, status/failure class (comma-separated)/loop; cursor-paginated → `{runs, next_cursor}`; each row "
+        "has the run's issue or PR as `item` (`{kind, number, title}` or `null`) and the `failed_step` (ADR 0034, 0035)",
         query="project=&limit=&q=&from=&to=&status=&failure_kind=&loop=&cursor=",
     ),
     Route(
@@ -440,6 +440,15 @@ ROUTES: tuple[Route, ...] = (
         "`project`, `requested_at`, `link` and `actions`. With `status` other than `open`: past decision requests, "
         "newest first, cursor-paged (`next_cursor`), with `decided_by`, `decided_at`, `note`, `result`",
         query="project=&kind=&status=&limit=&cursor=",
+    ),
+    Route(
+        "GET",
+        "/api/start",
+        _H._get_start,
+        "Start page over all projects: `active` (running and queued runs, also approved ones waiting for a slot), `failed` (failed runs of the last "
+        "`window_days` days that no later run of the loop took over and no later run merged, one per issue or PR), "
+        "`finished` (last passed runs), each as rows of the `/api/runs` search, and `planned` (next cron fires of "
+        "active loops and scheduled one-time runs: `project`, `loop`, `next_due`)",
     ),
     Route(
         "GET",

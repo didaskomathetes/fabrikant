@@ -7,7 +7,7 @@ Decision and rationale: [ADR 0092](adr/0092-flow-map.md).
 The flow map shows how work items (issues and pull requests) travel between a project's loops. It is derived from
 the expanded spec, read-only, and answers "where does this issue go next?" without reading every trigger and step.
 
-It is the third view mode of a project page (**List | Graph | Flow** in the header), with its own URL
+It is a tab of the project page (**Runs & loops | Setup | Models | Graph | Flow**), with its own URL
 `#/flow/<project>`. The data comes from
 `GET /api/projects/<name>/flow` ([api.md](api.md)).
 

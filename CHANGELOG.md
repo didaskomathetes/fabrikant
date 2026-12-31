@@ -14,6 +14,14 @@ All notable changes to fabrikant are documented here. The format follows
   (default 8000) limits the earlier turns sent to the model. Cancelling works across server processes and only for the
   user's own request. The chat agent's audit name is now `chat:<user>/<session id>`, and the requests it creates carry
   the session id.
+- Start page (`#/`, shown while no project is selected) and `GET /api/start`: open decisions first, then what runs now,
+  failed runs of the last 7 days that no later run took over or merged, the next planned runs and the last passed ones,
+  over all projects. Projects, their tabs and an open run have a URL (`#/project/<name>?tab=&run=`) that survives a
+  reload; the "Projects" link in the header is now "Start".
+- Project page in tabs: **Runs & loops** shows the latest runs first, titled by the issue or PR they work on, with the
+  failed step and the duration, then one compact row per loop. The project overview moved to **Setup**, the run outcome
+  statistics to **Models**, pause/disable into a "⋯" menu. A click on the name of the selected project deselects it.
+  The rows of `GET /api/runs` searches have `item` and `failed_step`.
 - The chat MCP listener can speak TLS (#365): `FABRIKANT_CHAT_MCP_TLS_CERT`, `FABRIKANT_CHAT_MCP_TLS_KEY` and
   `FABRIKANT_CHAT_MCP_CA`, in the charts `chatMcp.tls.secretName` and `chat.mcpCa`. The chat token is then encrypted from
   the chat container to the server, and the CLI and the chat pod's isolation gate verify the certificate. A renewed

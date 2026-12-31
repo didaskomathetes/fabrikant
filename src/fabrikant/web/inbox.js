@@ -103,6 +103,8 @@ function applyRoute() {
   const dashRoute = parseDashRoute(location.hash);
   const flowRoute = parseFlowRoute(location.hash);
   const projectView = !r && !mr && !dashRoute;
+  const projectRoute = projectView && !flowRoute ? parseProjectRoute(location.hash) : null;
+  if (shownRun() && shownRun() !== projectRoute?.run) closeRun(); // "back" from a run closes it, whatever comes next
   $("#inbox").classList.toggle("hidden", !r);
   $("#memory").classList.toggle("hidden", !mr);
   $("#dashboard").classList.toggle("hidden", !dashRoute);
@@ -116,6 +118,7 @@ function applyRoute() {
   if (dashRoute) openDashboard(dashRoute);
   else closeDashboard();
   applyFlowRoute(flowRoute);
+  if (projectView && !flowRoute) applyProjectRoute(projectRoute);
   if (!r) return;
   if (r.id) {
     void loadInboxDetail(r);

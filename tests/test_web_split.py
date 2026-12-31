@@ -28,6 +28,7 @@ EXPECTED_SCRIPTS = [
     "inbox.js",
     "memory.js",
     "history.js",
+    "start.js",
     "graph.js",
     "editor.js",
     "editor-forms.js",

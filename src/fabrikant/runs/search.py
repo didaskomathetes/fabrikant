@@ -17,9 +17,20 @@ from typing import TypedDict
 
 from ..costs import CostSummary, run_cost
 from ..i18n import t
-from .model import Run, RunStatus
+from .model import FAILED_RUN_STATUSES, FAILED_STEP_STATUSES, Run, RunStatus
 from .query import RunQuery, SortKey, date_bounds, sort_key
 from .store import STORE
+
+#: Trigger of a run on an issue or PR: ``on_issue:#N`` / ``on_pr:#N``.
+_TRIGGER_ITEM_RE = re.compile(r"on_(issue|pr):#(\d+)")
+
+
+class RunItem(TypedDict):
+    """The issue or PR a run works on."""
+
+    kind: str  # "issue" | "pr"
+    number: str
+    title: str  # "" when the run does not know it
 
 
 class RunRow(TypedDict):
@@ -39,6 +50,8 @@ class RunRow(TypedDict):
     cost: CostSummary  # Consumption from the step usages (issue #126)
     decision_request: str  # the request a waiting run is decided on (ADR 0078), "" if none
     approval_queued: str  # approved, waiting for a slot since (ISO time; issue #397), "" otherwise
+    item: RunItem | None  # the issue or PR the run works on
+    failed_step: str  # the last failed step of a failed run, "" otherwise
 
 
 class RunPage(TypedDict):
@@ -69,7 +82,32 @@ def decode_cursor(cursor: str) -> SortKey:
     return started, project, run_id
 
 
-def _row(run: Run) -> RunRow:
+def run_items(run: Run) -> list[tuple[str, str]]:
+    """``(kind, number)`` of the issue and the PR a run works on: its variables, else what the trigger names."""
+    numbers = ((kind, str(run.vars.get(f"{kind}_number") or "").strip()) for kind in ("issue", "pr"))
+    items = [(kind, number) for kind, number in numbers if number]
+    match = _TRIGGER_ITEM_RE.match(run.trigger)
+    return items or ([(match[1], match[2])] if match else [])
+
+
+def _item(run: Run) -> RunItem | None:
+    """The run's issue, else its PR (a run on an issue may open one). Only these variables leave the record: the
+    others may hold anything."""
+    for kind, number in run_items(run):
+        return {"kind": kind, "number": number, "title": str(run.vars.get(f"{kind}_title") or "").strip()}
+    return None
+
+
+def _failed_step(run: Run) -> str:
+    """The last failed step of a failed run: a step that may fail (``gate: false``) lets the run go on, and a later one
+    can still abort it. A run that broke off outside its steps can only name a step that failed before."""
+    if run.status not in FAILED_RUN_STATUSES:
+        return ""
+    return next((step.name for step in reversed(run.steps) if step.status in FAILED_STEP_STATUSES), "")
+
+
+def run_row(run: Run) -> RunRow:
+    """The list row of a run."""
     return {
         "id": run.id,
         "project": run.project,
@@ -87,6 +125,8 @@ def _row(run: Run) -> RunRow:
         if run.approval and run.status is RunStatus.NEEDS_APPROVAL
         else "",
         "approval_queued": run.approval_queued if run.status is RunStatus.NEEDS_APPROVAL else "",
+        "item": _item(run),
+        "failed_step": _failed_step(run),
     }
 
 
@@ -130,4 +170,4 @@ def search_runs(
     hits = STORE.search(query)
     page = hits[:limit]
     next_cursor = encode_cursor(*sort_key(page[-1])) if len(hits) > limit else None
-    return {"runs": [_row(r) for r in page], "next_cursor": next_cursor}
+    return {"runs": [run_row(r) for r in page], "next_cursor": next_cursor}

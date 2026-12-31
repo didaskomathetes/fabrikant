@@ -284,17 +284,28 @@ async function setRunState(project, loop, to) {
   }
 }
 
+// Close what is open on the project page.
+function resetDetailState() {
+  if (state.flowOpen) closeFlow();
+  state.openLoop = null;
+  state.graphOpen = null;
+  state.flowOpen = null;
+  state.detailTab = "list";
+  state.specOpen = false;
+}
+
+// Back to the start page.
+function deselectProject() {
+  resetDetailState();
+  state.selected = null;
+  ++detailRenderSeq; // a loop spec still loading must not write into the page
+  renderProjects();
+  $("#detail").innerHTML = "";
+  renderStart();
+}
+
 function selectProject(name) {
-  if (state.selected !== name) {
-    // Another project from the sidebar leaves flow mode, URL included (the flow route names the old project).
-    if (state.flowOpen) {
-      closeFlow();
-      history.replaceState(null, "", "#/");
-    }
-    state.openLoop = null;
-    state.graphOpen = null;
-    state.flowOpen = null;
-  }
+  if (state.selected !== name) resetDetailState();
   state.selected = name;
   renderProjects();
   renderDetail(name);
@@ -343,9 +354,15 @@ const fmtMetricNum = (n) => (n === null || n === undefined ? "—" : fmtTokens(M
 const fmtMetricUsd = (n) => (n === null || n === undefined ? "—" : `$${n.toFixed(4)}`);
 const fmtPercentiles = (d) => (d.median === null ? "—" : `${d.median.toFixed(1)} / ${d.p95.toFixed(1)} s`);
 
+function restoreStatsScroll(el, left) {
+  const wrap = el.querySelector(".tablewrap");
+  if (wrap) wrap.scrollLeft = left;
+}
+
 function renderModelStats() {
   const el = $("#modelstats");
   if (!el) return;
+  const left = el.querySelector(".tablewrap")?.scrollLeft || 0;
   const active = el.contains(document.activeElement) ? document.activeElement : null;
   const activeId = active?.id || "";
   const activeSort = active?.dataset?.msSort || "";
@@ -359,13 +376,14 @@ function renderModelStats() {
   });
   const head = MODEL_STATS_COLUMNS.map((c) => `<th><button class="ghost" data-ms-sort="${esc(c.key)}">${esc(t(`modelStats.${c.key}`))}${c.key === s.sort ? (s.desc ? " ▾" : " ▴") : ""}</button></th>`).join("");
   const body = rows.map((r) => `<tr>${MODEL_STATS_COLUMNS.map((c) => `<td>${esc(String(c.text(r)))}</td>`).join("")}</tr>`).join("");
-  el.innerHTML = `<h4>${esc(t("modelStats.title"))}</h4>
+  el.innerHTML = `<h2 class="sectionhead">${esc(t("modelStats.title"))}</h2>
     <div class="histfilters"><label>${esc(t("modelStats.since"))} <input id="ms-since" type="date" value="${esc(s.since)}"></label></div>
     ${s.error ? `<div class="proposal-err">${esc(s.error)}</div>` : ""}
     <div class="tablewrap"><table class="conntable"><thead><tr>${head}</tr></thead>
     <tbody>${body || `<tr><td colspan="${MODEL_STATS_COLUMNS.length}">${esc(t("modelStats.empty"))}</td></tr>`}</tbody></table></div>`;
+  restoreStatsScroll(el, left);
   if (activeId) document.getElementById(activeId)?.focus();
-  else if (activeSort) el.querySelector(`[data-ms-sort="${activeSort}"]`)?.focus();
+  else if (activeSort) el.querySelector(`[data-ms-sort="${activeSort}"]`)?.focus({ preventScroll: true });
 }
 
 async function loadModelStats(name) {
@@ -387,46 +405,59 @@ async function loadModelStats(name) {
   renderModelStats();
 }
 
-// Detail view = re-rendered header/loops (#detail-main) + run history
-// (#histview). The history is only rebuilt on project switch, so that
-// auto-refresh renders neither discard the filter focus nor the loaded pages.
-function renderDetail(name) {
-  ++detailRenderSeq;
-  const p = state.projects.find((x) => x.name === name);
-  const el = $("#detail");
-  if (!p || p.error) { el.innerHTML = `<div class="placeholder">${esc(p ? p.error : t("detail.notFound"))}</div>`; return; }
-  const sameProject = Boolean($("#detail-main") && $("#histview")?.dataset.project === name);
-  const oldStats = sameProject && modelStatsState.project === name ? $("#modelstats") : null;
-  const statsFocus = oldStats?.contains(document.activeElement)
-    ? { id: document.activeElement.id || "", sort: document.activeElement.dataset?.msSort || "" }
-    : null;
-  if (!$("#detail-main") || $("#histview").dataset.project !== name) {
-    el.innerHTML = `<div id="detail-main"></div><div id="histview" class="histview"></div>`;
-    openHistory(name);
-  }
-  // View modes: the loop list, the spec graph (replaces the list) or the flow map (#/flow/<project>, flowmap.js).
-  const flowMode = state.flowOpen === name;
-  const graphMode = !flowMode && state.graphOpen === name;
-  const mode = flowMode ? "flow" : graphMode ? "graph" : "list";
-  const modeButton = (m, text, title = "") =>
-    `<button class="${m === mode ? "active" : ""}" data-act="view-mode" data-mode="${m}" data-name="${esc(p.name)}" aria-pressed="${m === mode}"${title ? ` title="${esc(title)}"` : ""}>${esc(text)}</button>`;
-  $("#detail-main").innerHTML = `
-    <div class="row" style="margin-bottom:14px">
+// Tabs of the project page. "list" (runs and loops), "setup" and "models" are kept in state.detailTab; the spec graph
+// and the flow map (#/flow/<project>, flowmap.js) have a state of their own.
+const DETAIL_TABS = ["list", "setup", "models", "graph", "flow"];
+
+function detailMode(name) {
+  if (state.flowOpen === name) return "flow";
+  if (state.graphOpen === name) return "graph";
+  return state.detailTab;
+}
+
+// Something the user has open that an auto-refresh render would close or scroll back.
+function detailInUse() {
+  return Boolean(state.openLoop || state.graphOpen || state.flowOpen || state.specOpen || $("#detail details.menu[open]"));
+}
+
+// "⋯" menu for the actions that are not needed at a glance.
+function actionMenu(label, itemsHtml) {
+  return `<details class="menu"><summary class="ghost" title="${esc(label)}" aria-label="${esc(label)}">⋯</summary><div class="menuitems">${itemsHtml}</div></details>`;
+}
+
+function closeMenus(except) {
+  document.querySelectorAll("details.menu[open]").forEach((m) => { if (m !== except) m.open = false; });
+}
+
+function detailHeadHtml(p, mode) {
+  const tab = (m) =>
+    `<button class="${m === mode ? "active" : ""}" data-act="view-mode" data-mode="${m}" data-name="${esc(p.name)}" aria-pressed="${m === mode}"${m === "flow" ? ` title="${esc(t("detail.flowTitle"))}"` : ""}>${esc(t(`detail.${m}`))}</button>`;
+  const waiting = (p.pending_approvals || []).length;
+  const need = waiting && mode === "list"
+    ? `<a class="needbar" href="${esc(inboxHash({ project: p.name, kind: "" }))}"><b>${esc(t("detail.waiting", { n: waiting }))}</b><span>${esc(t("run.decideInInbox"))} →</span></a>`
+    : "";
+  return `<div class="detailhead">
       <div>
-        <div style="font-family:var(--mono);font-size:17px;font-weight:700">${esc(p.name)}</div>
-        <div style="color:var(--dim);font-size:12px">${esc(p.description)} · ${esc(p.root)}</div>
+        <h1>${esc(p.name)}${stateBadge(p.state)}</h1>
+        <div class="detailsub">${esc(p.description)}<span data-project-repo="${esc(p.name)}">${projectRepoHtml(p.name)}</span></div>
       </div>
-      <span class="row" style="margin-left:auto">${stateBadge(p.state)}${stateButtons(p.name, null, p.state)}</span>
-      <button class="ghost" data-act="toggle-spec" data-name="${esc(p.name)}">${esc(t("detail.spec"))}</button>
-      <span class="seg" role="group" aria-label="${esc(t("detail.viewMode"))}">${modeButton("list", t("detail.list"))}${modeButton("graph", t("detail.graph"))}${modeButton("flow", t("detail.flow"), t("detail.flowTitle"))}</span>
+      ${actionMenu(t("detail.more"), stateButtons(p.name, null, p.state))}
     </div>
-    <div id="project-overview" class="projectoverview" data-project="${esc(p.name)}">${overviewOr(p.name, projectOverviewHtml)}</div>
-    <div id="modelstats" class="modelstats"></div>
-    <div id="specview" class="specview hidden"></div>
-    ${flowMode
-      ? `<div id="flowhost" class="flowhost"></div>`
-      : graphMode
-      ? `<div id="graphview" class="graphview cardcanvas">
+    <div class="detailtabs" role="group" aria-label="${esc(t("detail.viewMode"))}">${DETAIL_TABS.map(tab).join("")}</div>${need}`;
+}
+
+function detailBodyHtml(p, mode) {
+  switch (mode) {
+    case "setup":
+      return `<div id="project-overview" class="projectoverview" data-project="${esc(p.name)}">${overviewOr(p.name, projectOverviewHtml)}</div>
+        <button class="ghost" data-act="toggle-spec" data-name="${esc(p.name)}">${esc(t("detail.spec"))}</button>
+        <div id="specview" class="specview hidden"></div>`;
+    case "models":
+      return `<div id="modelstats" class="modelstats"></div>`;
+    case "flow":
+      return `<div id="flowhost" class="flowhost"></div>`;
+    case "graph":
+      return `<div id="graphview" class="graphview cardcanvas">
           <div id="graphcanvas" class="graphcanvas"></div>
           <div id="graphnode" class="graphnode hidden" role="dialog" aria-labelledby="graphnode-title"></div>
           <div id="graphbar" class="graphbar hidden" role="status">
@@ -435,34 +466,76 @@ function renderDetail(name) {
             <button class="ghost" title="${esc(t("graph.discardTitle"))}" data-act="graph-discard">${esc(t("graph.discard"))}</button>
             <button class="run" data-act="graph-save">${esc(t("graph.save"))}</button>
           </div>
-        </div>`
-      : p.loops.map((l) => `
-      <div class="loop ${l.effective_state === "disabled" ? "disabled" : ""}" id="loop-${esc(l.name)}" data-act="toggle-loop-spec" data-name="${esc(p.name)}" data-loop="${esc(l.name)}" title="${esc(t("detail.loopSpecHint"))}">
-        <div class="row" style="margin-bottom:4px">
-          <h3 style="margin:0">${esc(l.name)}<span class="loophint">▸ spec</span>${stateBadge({ state: l.effective_state, until: l.effective_until })}</h3>
-          <span style="margin-left:auto">${l.triggers.map((tr) => badge(tr, "trig")).join("")}</span>
-        </div>
-        <div class="ldesc">${esc(l.description)}</div>
-        <div class="row">
-          ${l.steps.map((s) => `<span class="stepchip">${esc(s)}</span>`).join("")}
-          ${l.last ? badge(statusLabel(runStatusKey(l.last)) + " · " + fmtDateTime(l.last.finished), runStatusKey(l.last)) + kindBadge(l.last) + verdictBadge(l.last) : badge(t("detail.neverRun"))}
-          ${stateButtons(p.name, l.name, l.state)}
-          ${l.effective_state === "disabled"
-            ? `<span class="runlock" title="${esc(runLockReason(p))}" data-stop><button class="run" disabled>${esc(t("detail.run"))}</button></span>`
-            : `<button class="run" data-act="start-run" data-name="${esc(p.name)}" data-loop="${esc(l.name)}">${esc(t("detail.run"))}</button>`}
+        </div>`;
+    default:
+      return "";
+  }
+}
+
+// One loop as a compact row; a click expands its spec (steps, triggers, settings).
+function loopRowHtml(p, l) {
+  const disabled = l.effective_state === "disabled";
+  const status = l.last ? runStatusKey(l.last) : "";
+  const last = l.last
+    ? `${badge(statusLabel(status), status)}${kindBadge(l.last)}${verdictBadge(l.last)}<span class="looptime">${esc(fmtDateTime(l.last.finished))}</span>`
+    : `<span class="looptime">${esc(t("detail.neverRun"))}</span>`;
+  const run = disabled
+    ? `<span class="runlock" title="${esc(runLockReason(p))}" data-stop><button class="run quiet" disabled>${esc(t("detail.run"))}</button></span>`
+    : `<button class="run quiet" data-act="start-run" data-name="${esc(p.name)}" data-loop="${esc(l.name)}">${esc(t("detail.run"))}</button>`;
+  return `
+      <div class="loop ${disabled ? "disabled" : ""}" id="loop-${esc(l.name)}" data-act="toggle-loop-spec" data-name="${esc(p.name)}" data-loop="${esc(l.name)}" title="${esc(t("detail.loopSpecHint"))}">
+        <div class="looprow">
+          <div class="loopmain">
+            <h3>${esc(l.name)}${stateBadge({ state: l.effective_state, until: l.effective_until })}<span class="looptrig">${esc(l.triggers.join(" · "))}</span></h3>
+            <div class="ldesc">${esc(l.description)}</div>
+          </div>
+          <div class="looplast">${last}</div>
+          ${run}
+          ${actionMenu(t("detail.more"), stateButtons(p.name, l.name, l.state))}
         </div>
         <div class="loopspec hidden" id="loopspec-${esc(l.name)}"></div>
-      </div>`).join("")}`;
+      </div>`;
+}
+
+// Detail view = re-rendered header and tab content (#detail-main), run history (#histview) and loops (#detail-loops).
+// The history is only rebuilt on project switch, so that auto-refresh renders neither discard the filter focus nor
+// the loaded pages; the other tabs hide it.
+function renderDetail(name) {
+  ++detailRenderSeq;
+  const p = state.projects.find((x) => x.name === name);
+  const el = $("#detail");
+  if (!p && !state.loaded) { el.innerHTML = ""; return; } // a project URL opened before the projects are there
+  if (!p || p.error) { el.innerHTML = `<div class="placeholder">${esc(p ? p.error : t("detail.notFound"))}</div>`; return; }
+  const sameProject = Boolean($("#detail-main") && $("#histview")?.dataset.project === name);
+  const mode = detailMode(name);
+  const oldStats = mode === "models" && sameProject && modelStatsState.project === name ? $("#modelstats") : null;
+  const statsLeft = oldStats?.querySelector(".tablewrap")?.scrollLeft || 0; // lost while the node is detached
+  const statsFocus = oldStats?.contains(document.activeElement)
+    ? { id: document.activeElement.id || "", sort: document.activeElement.dataset?.msSort || "" }
+    : null;
+  if (!sameProject) {
+    el.innerHTML = `<div id="detail-main"></div><div id="histview" class="histview"></div><div id="detail-loops"></div>`;
+    openHistory(name);
+  }
+  const graphMode = mode === "graph";
+  const flowMode = mode === "flow";
+  $("#detail-main").innerHTML = detailHeadHtml(p, mode) + detailBodyHtml(p, mode);
+  $("#histview").classList.toggle("hidden", mode !== "list");
+  $("#detail-loops").innerHTML = mode === "list"
+    ? `<h2 class="sectionhead">${esc(t("detail.loops"))}</h2>${p.loops.map((l) => loopRowHtml(p, l)).join("")}`
+    : "";
   ensureProjectOverview(name);
   // Keep the model stats table (and its focus/filter state) across auto-refresh renders.
   if (oldStats) {
     const slot = $("#modelstats");
     if (slot) slot.replaceWith(oldStats);
+    restoreStatsScroll(oldStats, statsLeft);
     if (statsFocus?.id) document.getElementById(statsFocus.id)?.focus();
-    else if (statsFocus?.sort) oldStats.querySelector(`[data-ms-sort="${statsFocus.sort}"]`)?.focus();
+    else if (statsFocus?.sort) oldStats.querySelector(`[data-ms-sort="${statsFocus.sort}"]`)?.focus({ preventScroll: true });
   }
   // Restore the kept-open loop spec after a re-render (auto-refresh).
   if (state.openLoop) void openLoopSpec(name, state.openLoop);
+  if (state.specOpen && mode === "setup") void showSpec(name);
   // Restore the open graph after a (forced) re-render
   // (from graphDrafts — no own fetch, so parallel renders don't race).
   if (graphMode) void loadGraph(name);
@@ -482,6 +555,7 @@ function renderDetail(name) {
     modelStatsState.loadedAt = 0;
     modelStatsState.seq++;
   }
+  if (mode !== "models") return;
   if (projectChanged || !oldStats) {
     renderModelStats();
     const ms = $("#modelstats");

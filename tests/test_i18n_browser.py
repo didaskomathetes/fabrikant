@@ -71,12 +71,17 @@ def i18n_page(fabrikant_url):
     yield open
 
 
+def _wait_title(pg, text: str) -> None:
+    """The start page says ``text`` once the open decisions are loaded."""
+    pg.wait_for_function("(text) => document.querySelector('#startpage h1')?.textContent === text", arg=text)
+
+
 def test_german_browser_gets_german_ui(i18n_page):
     """Browser language de → <html lang="de"> + German example texts."""
     with i18n_page("de-DE") as pg:
         pg.wait_for_function("document.documentElement.lang === 'de'")
         assert pg.get_attribute("html", "lang") == "de"
-        assert pg.inner_text("#placeholder") == "Projekt wählen"
+        _wait_title(pg, "Nichts wartet auf dich")
         assert pg.inner_text("#langtoggle") == "DE"
         assert pg.inner_text("#chattoggle") == "✉ Chat"
         assert pg.inner_text("#chatpanel .chatbar [data-i18n='chat.title']") == "fabrikant-copilot"
@@ -87,7 +92,7 @@ def test_english_browser_gets_english_ui(i18n_page):
     with i18n_page("en-US") as pg:
         pg.wait_for_function("document.documentElement.lang === 'en'")
         assert pg.get_attribute("html", "lang") == "en"
-        assert pg.inner_text("#placeholder") == "Select a project"
+        _wait_title(pg, "Nothing is waiting for you")
         assert pg.inner_text("#langtoggle") == "EN"
 
 
@@ -95,7 +100,7 @@ def test_unknown_browser_language_falls_back_to_english(i18n_page):
     """Unknown browser language (e.g. fr) → 'en' fallback."""
     with i18n_page("fr-FR") as pg:
         pg.wait_for_function("document.documentElement.lang === 'en'")
-        assert pg.inner_text("#placeholder") == "Select a project"
+        _wait_title(pg, "Nothing is waiting for you")
 
 
 def test_toggle_switches_language_and_persists(i18n_page):
@@ -104,17 +109,17 @@ def test_toggle_switches_language_and_persists(i18n_page):
         pg.wait_for_function("document.documentElement.lang === 'de'")
         pg.click("#langtoggle")
         pg.wait_for_function("document.documentElement.lang === 'en'")
-        assert pg.inner_text("#placeholder") == "Select a project"
+        _wait_title(pg, "Nothing is waiting for you")
         assert pg.inner_text("#langtoggle") == "EN"
         assert pg.evaluate("localStorage.getItem('fabrikant.lang')") == "en"
         # Second click back to de.
         pg.click("#langtoggle")
         pg.wait_for_function("document.documentElement.lang === 'de'")
-        assert pg.inner_text("#placeholder") == "Projekt wählen"
+        _wait_title(pg, "Nichts wartet auf dich")
         # Reload: the stored choice (de) wins over the browser language.
         pg.reload()
         pg.wait_for_function("document.documentElement.lang === 'de'")
-        assert pg.inner_text("#placeholder") == "Projekt wählen"
+        _wait_title(pg, "Nichts wartet auf dich")
 
 
 def test_stored_choice_wins_over_browser_language(i18n_page):
@@ -124,7 +129,7 @@ def test_stored_choice_wins_over_browser_language(i18n_page):
         pg.evaluate("localStorage.setItem('fabrikant.lang', 'en')")
         pg.reload()
         pg.wait_for_function("document.documentElement.lang === 'en'")
-        assert pg.inner_text("#placeholder") == "Select a project"
+        _wait_title(pg, "Nothing is waiting for you")
 
 
 def test_detail_view_renders_in_active_language(i18n_page):
@@ -135,7 +140,7 @@ def test_detail_view_renders_in_active_language(i18n_page):
         pg.wait_for_selector("#detail .loop")
         # Detail-view buttons in English.
         assert pg.locator("#detail button:has-text('graph')").count() >= 1
-        assert pg.locator("#detail button:has-text('spec')").count() >= 1
+        assert pg.locator("#detail button:has-text('Setup')").count() == 1
         # Language switch → same view in German, buttons translated.
         pg.click("#langtoggle")
         pg.wait_for_function("document.documentElement.lang === 'de'")
