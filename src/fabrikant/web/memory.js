@@ -385,7 +385,7 @@ function renderModelStats() {
     <tbody>${body || `<tr><td colspan="${MODEL_STATS_COLUMNS.length}">${esc(t("modelStats.empty"))}</td></tr>`}</tbody></table></div>`;
   restoreStatsScroll(el, left);
   if (activeId) document.getElementById(activeId)?.focus();
-  else if (activeSort) el.querySelector(`[data-ms-sort="${activeSort}"]`)?.focus();
+  else if (activeSort) el.querySelector(`[data-ms-sort="${activeSort}"]`)?.focus({ preventScroll: true });
 }
 
 async function loadModelStats(name) {
@@ -532,7 +532,7 @@ function renderDetail(name) {
     if (slot) slot.replaceWith(oldStats);
     restoreStatsScroll(oldStats, statsLeft);
     if (statsFocus?.id) document.getElementById(statsFocus.id)?.focus();
-    else if (statsFocus?.sort) oldStats.querySelector(`[data-ms-sort="${statsFocus.sort}"]`)?.focus();
+    else if (statsFocus?.sort) oldStats.querySelector(`[data-ms-sort="${statsFocus.sort}"]`)?.focus({ preventScroll: true });
   }
   // Restore the kept-open loop spec after a re-render (auto-refresh).
   if (state.openLoop) void openLoopSpec(name, state.openLoop);

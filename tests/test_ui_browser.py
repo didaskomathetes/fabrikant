@@ -291,6 +291,13 @@ def test_the_models_table_keeps_its_scroll_position(page):
     assert page.evaluate(f"{box}.scrollLeft") == left
     page.evaluate("renderModelStats()")
     assert page.evaluate(f"{box}.scrollLeft") == left
+    # A focused sort button that is scrolled out of view keeps the focus without pulling the table back.
+    page.evaluate("document.querySelector('#modelstats [data-ms-sort]').focus({ preventScroll: true })")
+    end = page.evaluate(f"({box}.scrollLeft = 10000, {box}.scrollLeft)")
+    for render in ("renderDetail(state.selected)", "renderModelStats()"):
+        page.evaluate(render)
+        assert page.evaluate(f"{box}.scrollLeft") == end
+        assert page.evaluate("document.activeElement.dataset.msSort")
 
 
 def test_action_menu_stays_open_on_refresh_and_does_not_expand_the_loop(page):
