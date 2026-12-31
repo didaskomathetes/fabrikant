@@ -84,13 +84,18 @@ class SessionConflict(ChatSessionError):
 
 
 def owner_of(who: Principal | None, *, via_token: bool = False) -> str:
-    """The owner key of a caller. Namespaced, so an OIDC name, the API token or the local operator never reaches the
-    sessions of a local user of the same name."""
+    """The owner key of a caller. Namespaced, so an OIDC user, the API token or the local operator never reaches the
+    sessions of a local user of the same name. An OIDC user is known by the permanent identity, not by the name: the
+    IdP can change a name and give it to someone else."""
     if who is None:
         return LOCAL_OWNER
     if via_token:
         return f"api:{who.name}"
-    return f"{'oidc' if who.external else 'user'}:{who.name}"
+    if who.external:
+        if not who.subject:
+            raise ValueError("OIDC session without a subject")  # never fall back to the name
+        return f"oidc:{who.subject}"
+    return f"user:{who.name}"
 
 
 def stored_text(text: str) -> str:

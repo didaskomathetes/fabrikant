@@ -25,8 +25,9 @@ its id; with `session` it continues it, so the copilot knows what "yes" answers.
 store's database and survive a restart. `fabrikant chat` stays one-shot: no session, nothing stored.
 
 - **Whose:** only the owner lists, opens, continues, cancels or deletes a session; anyone else, an `admin` included,
-  gets `404`. Local users, OIDC users and the API token have separate sessions even under the same name. With
-  `FABRIKANT_AUTH=none` all sessions belong to the one local operator.
+  gets `404`. Local users, OIDC users and the API token have separate sessions even under the same name.
+  An OIDC user is known by issuer and `sub`, not by the name: a renamed user keeps the sessions, and a new user with an
+  old name does not get them. With `FABRIKANT_AUTH=none` all sessions belong to the one local operator.
 - **API:** `GET /api/chat/sessions` lists them, `GET /api/chat/sessions/<id>` returns one with its turns,
   `DELETE /api/chat/sessions/<id>` deletes one ([api.md](api.md)). The web page continues one session per selected
   project until it is reloaded; it has no session list yet (#741).

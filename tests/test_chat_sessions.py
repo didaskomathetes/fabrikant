@@ -472,10 +472,15 @@ def test_callers_of_the_same_name_do_not_share_sessions():
     owners = {
         chat_sessions.owner_of(None),
         chat_sessions.owner_of(auth.Principal(name, ADMIN)),
-        chat_sessions.owner_of(auth.Principal(name, ADMIN, external=True)),
+        chat_sessions.owner_of(auth.Principal(name, ADMIN, external=True, subject=name)),
         chat_sessions.owner_of(auth.Principal(name, ADMIN), via_token=True),
     }
     assert len(owners) == 4
+
+
+def test_an_oidc_user_without_the_permanent_id_owns_nothing():
+    with pytest.raises(ValueError):
+        chat_sessions.owner_of(auth.Principal("ada", ADMIN, external=True))
 
 
 def test_the_api_token_has_sessions_of_its_own(stub, project, url, monkeypatch):

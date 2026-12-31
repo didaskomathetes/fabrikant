@@ -794,8 +794,8 @@ api_tokens = Table(
 )
 Index("ix_api_tokens_username", api_tokens.c.username)
 
-# Chat sessions (#740). ``owner`` is the namespaced caller (``user:ada``), ``project`` '' = no project scope; times
-# are fixed-width ISO-8601 UTC, so text order is time order.
+# Chat sessions (#740). ``owner`` is the namespaced caller (``user:ada``, ``oidc:<issuer>|<sub>``), ``project`` '' =
+# no project scope; times are fixed-width ISO-8601 UTC, so text order is time order.
 chat_sessions = Table(
     "chat_sessions",
     metadata,
