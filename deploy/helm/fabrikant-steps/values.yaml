@@ -133,6 +133,15 @@ memoryGateway:
 executor:
   serviceAccounts: []
 
+# Optional LimitRange for containers in this namespace (#414): caps execution pods at the given maximum so
+# per-project sandbox overrides cannot exceed the deployment ceiling. Off by default.
+limitRange:
+  enabled: false
+  # Maximum per container; adjust to the deployment's sandbox limits.
+  max:
+    cpu: "4"
+    memory: "8Gi"
+
 # Optional CPU/memory usage samples of step pods (issue #681): adds a Role/RoleBinding in this namespace
 # allowing the executor service accounts get/list on pods.metrics.k8s.io. Off by default: existing setups
 # and runs behave exactly as before. The server samples only when FABRIKANT_K8S_POD_METRICS=true as well.

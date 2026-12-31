@@ -30,3 +30,7 @@ jobs:
         run: docker build --build-arg "BASE_IMAGE=$BASE_IMAGE" --tag "$GODOT_IMAGE" deploy/agent-sandbox-godot
       - name: Check Godot and its agent module
         run: docker run --rm --network none "$GODOT_IMAGE"
+      - name: Start the Godot MCP stack
+        run: |
+          docker run --rm --network none "$GODOT_IMAGE" sh -c '
+            mkdir /tmp/project && touch /tmp/project/project.godot && godot-mcp-stack /tmp/project'

@@ -33,6 +33,10 @@ updates:
     directory: /deploy/agent-sandbox-godot
     schedule:
       interval: weekly
+  - package-ecosystem: pip
+    directory: /deploy/agent-sandbox-godot
+    schedule:
+      interval: weekly
   - package-ecosystem: docker
     directory: /tests/sandbox_stub
     schedule:

@@ -73,6 +73,7 @@ def test_dependabot_covers_agent_clis_and_sandbox_images():
         ("docker", "/"),
         ("docker", "/deploy/agent-sandbox"),
         ("docker", "/deploy/agent-sandbox-godot"),
+        ("pip", "/deploy/agent-sandbox-godot"),
         ("docker", "/tests/sandbox_stub"),
     ):
         assert entries[(ecosystem, directory)]["schedule"]["interval"] == "weekly"

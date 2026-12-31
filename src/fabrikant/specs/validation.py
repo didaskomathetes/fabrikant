@@ -10,7 +10,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import re
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -45,6 +44,7 @@ from ..hosting import HostingConfigError, registered_providers, repo_host
 from ..hosting.gitlab import GITLAB_ROLE_TOKEN_ENV
 from ..hosting.select import HOSTING_KEY, resolve_kind
 from ..i18n import t as _t
+from ..quantities import cpu_cores, memory_bytes
 from ..runs import LOCK_KEY_SEP
 from ..sandbox import (  # by name: tests/test_spec_key_types.py resolves module constants
     RESTART_ON_LOST_SANDBOX_KEY,
@@ -436,9 +436,9 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
     known model as the last ``agent`` step before it (:func:`_review_model_warnings`); on GitLab, an unbalanced
     pair of role tokens (one set, the other falling back to the general token) and a sandboxed step opting into a
     static GitLab token (:func:`_gitlab_identity_warnings`); settings left unset although their
-    default changed or will change (:mod:`fabrikant.specs.changing_defaults`); checkout-only
-    ``{fabrikant_home}/scripts`` and ``{fabrikant_home}/.venv`` paths (:mod:`fabrikant.specs.checkout_paths`).
-    Warnings only, never validation errors.
+    default changed or will change (:mod:`fabrikant.specs.changing_defaults`); a ``sandbox.memory`` below the size
+    of the ``/work`` tmpfs (:func:`_sandbox_memory_warnings`); checkout-only ``{fabrikant_home}/scripts`` and
+    ``{fabrikant_home}/.venv`` paths (:mod:`fabrikant.specs.checkout_paths`). Warnings only, never validation errors.
 
     The ``github_identity`` token-readable warning is a validation error since 0.3.0
     (see :func:`_validate_step_common`); it is no longer listed here."""
@@ -468,6 +468,7 @@ def identity_warnings(spec: dict, *, check_push: bool = True) -> list[str]:
         + _review_model_warnings(spec)
         + _gitlab_identity_warnings(spec)
         + changing_default_warnings(spec)
+        + _sandbox_memory_warnings(spec)
         + checkout_paths.checkout_path_warnings(spec)
     )
 
@@ -937,32 +938,31 @@ def _validate_spec_hosting(spec: dict) -> list[str]:
     return []
 
 
-_MEMORY_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:([kmgt])([ib])?)?", re.IGNORECASE)
-_CPU_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(m?)")
-
-
 def _memory_bytes(size: str) -> Decimal | None:
-    """A memory quantity in bytes; None: another format.
-
-    Binary forms are 1024-based: ``*i`` suffixes (``4Gi``) and Docker-style lowercase bare suffixes
-    (``4g``, what :func:`fabrikant.k8s.manifests.quantity` rewrites to ``4Gi``). A bare uppercase
-    suffix (``500M``, ``2G``) is Kubernetes decimal SI, 1000-based — the two must not be conflated,
-    or a decimal request would be compared as if it were larger than it is."""
-    m = _MEMORY_RE.fullmatch(size)
-    if not m:
-        return None
-    value, suffix, marker = Decimal(m[1]), m[2], m[3]
-    if suffix is None:
-        return value
-    power = " kmgt".index(suffix.lower())
-    base = 1000 if marker is None and suffix.isupper() else 1024
-    return value * base**power
+    """A memory quantity in bytes; None: another format (:func:`fabrikant.quantities.memory_bytes`)."""
+    return memory_bytes(size)
 
 
 def _cpu_cores(cpus: str) -> Decimal | None:
-    """A CPU quantity (``2``, ``0.5``, ``500m``) in cores; None: another format."""
-    m = _CPU_RE.fullmatch(cpus)
-    return Decimal(m[1]) / (1000 if m[2] else 1) if m else None
+    """A CPU quantity in cores; None: another format (:func:`fabrikant.quantities.cpu_cores`)."""
+    return cpu_cores(cpus)
+
+
+def _sandbox_memory_warnings(spec: dict) -> list[str]:
+    """A memory limit below the ``/work`` tmpfs size: it works until the work tree outgrows the limit.
+
+    Only for the Docker runtime: on Kubernetes ``/work`` is on disk. This runs for every loaded project, also a
+    broken one, so it reads only its own two values and never raises."""
+    block = spec.get(sandbox.SANDBOX_SPEC_KEY)
+    memory = str(block.get("memory") or "") if isinstance(block, dict) else ""
+    if not memory or configured_runtime() == KUBERNETES_RUNTIME:
+        return []
+    work_size = os.environ.get(sandbox.WORK_SIZE_VAR) or sandbox.DEFAULT_WORK_SIZE
+    # Docker ignores the case of the unit: ``2G`` is 2 GiB there, not the decimal SI of Kubernetes.
+    limit_bytes, work_bytes = _memory_bytes(memory.lower()), _memory_bytes(work_size.lower())
+    if limit_bytes is None or work_bytes is None or limit_bytes >= work_bytes:
+        return []
+    return [_t("specs.sandbox_memory_below_work_size", memory=memory, work_size=work_size)]
 
 
 def _validate_sandbox_requests(spec: dict) -> list[str]:
