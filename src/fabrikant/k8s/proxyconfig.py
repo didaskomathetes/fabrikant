@@ -29,6 +29,7 @@ def write(directory: Path, profile: egress.ProxyProfile = egress.AGENT_PROFILE) 
         max_clients=egress.max_clients_from_env(),
         idle_timeout=egress.idle_timeout_from_env(),
         https_only=egress.https_only_from_env(),
+        connect_ports=egress.chat_mcp_connect_ports() if profile is egress.CHAT_PROFILE else (),
     )
     directory.mkdir(parents=True, exist_ok=True)
     (directory / Path(egress.CONF_PATH).name).write_text(

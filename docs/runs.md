@@ -402,7 +402,9 @@ relational one since 0.3.0 ([#62](https://github.com/didaskomathetes/fabrikant/i
   `SELECT`. Run logs go through the run log port (ADR 0083): files (`runs/<project>/<id>.log`, or under
   `FABRIKANT_RUN_LOG_DIR`) by default, and with `FABRIKANT_RUN_LOG_STORE=database` (the default on
   Kubernetes) as coalesced 64 KiB `BLOB`/`bytea` chunks with byte offsets in `run_log_heads`/
-  `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port. With the
+  `run_log_chunks` (capped at 64 MiB per run); live streaming reads through the same port. Shell steps
+  and one-shot CLI agents append their stdout/stderr while the command runs (ADR 0075/0083), redacted
+  safely across chunk boundaries, and flush partial output on timeout or cancel (ADR 0081, #532). With the
   `database` store, a run that has no database log yet falls back to its legacy file at the `file` store
   location (`runs/<project>/<id>.log`, or under `FABRIKANT_RUN_LOG_DIR`), and the first append seeds the
   database with the legacy bytes (up to the 64 MiB cap) before the new bytes, exactly once even under racing

@@ -16,6 +16,11 @@ All notable changes to fabrikant are documented here. The format follows
   failed step and the duration, then one compact row per loop. The project overview moved to **Setup**, the run outcome
   statistics to **Models**, pause/disable into a "⋯" menu. A click on the name of the selected project deselects it.
   The rows of `GET /api/runs` searches have `item` and `failed_step`.
+- The chat MCP listener can speak TLS (#365): `FABRIKANT_CHAT_MCP_TLS_CERT`, `FABRIKANT_CHAT_MCP_TLS_KEY` and
+  `FABRIKANT_CHAT_MCP_CA`, in the charts `chatMcp.tls.secretName` and `chat.mcpCa`. The chat token is then encrypted from
+  the chat container to the server, and the CLI and the chat pod's isolation gate verify the certificate. A renewed
+  certificate needs no restart. Off by default.
+- Shell steps and one-shot CLI agents stream their stdout/stderr into the run log while the command runs, through the run-log port (ADR 0075/0083, #532), on the host, Docker and Kubernetes; output is redacted safely across chunk boundaries (a secret split between reads never reaches the log) and partial output survives timeout and cancel (ADR 0081).
 - Per-project `sandbox:` overrides: a `memory` or `cpus` value that neither Docker nor Kubernetes accepts (e.g. `lots`)
   is reported when the spec is loaded instead of when a step starts, and a `memory` limit below the size of the `/work`
   tmpfs logs a warning. `cpus: "500m"` now works on Docker too. The `fabrikant-steps` chart has an optional
@@ -132,6 +137,11 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- Sandboxed agent sessions get the remote default branch (`origin/main`) in their clone, like sandboxed shell steps, so
+  a repository's diff-based checks and agent hooks (`git merge-base origin/main HEAD`) no longer crash there. When the
+  agent merges the tip of that ref or fast-forwards to it, the host records the published commit as the merge parent.
+- A sandboxed step no longer fails in a shallow clone that cuts off the merge-base with the default branch, and a default
+  branch without shared history no longer brings its whole history into the container: only its current files travel.
 - A start variable named `root` no longer replaces the project root: the engine keeps the spec's root for fresh runs and resumes and logs that the variable was ignored (#1134).
 - Gate fix rounds no longer commit a builder message with unrendered placeholders when the loop's git step message
   uses variables the run does not have yet; they use the neutral fallback message instead (#1201).
@@ -263,6 +273,12 @@ All notable changes to fabrikant are documented here. The format follows
 
 ### Fixed
 
+- The agent step `timeout` now covers the whole step instead of each attempt (#384). A stale or failed attempt
+  that restarted the session used to give the retry a fresh, full `timeout` budget, and the retry backoff was not
+  counted against the deadline, so attempts and their backoff could overrun the configured timeout by many minutes
+  before a final hung attempt reported it. Retries and their backoff now share one deadline, and no new session
+  starts once it is used up. A timed-out agent step now has the status `timeout` instead of `fail` in the run
+  record and the `step_done` event.
 - Git network commands whose TLS handshake fails or is aborted (GnuTLS and OpenSSL wordings) are classified
   `transient` and retried instead of failing the run at once; certificate problems keep the `environment` class
   (#1199).

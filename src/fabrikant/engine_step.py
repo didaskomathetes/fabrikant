@@ -294,12 +294,16 @@ def _step_pass(rn: _Run, step: dict, step_record: dict, i: int, res: dict, dur: 
 
 
 def _step_fail(rn: _Run, step: dict, step_record: dict, res: dict, dur: float) -> None:
-    """Record a failed step (ok=False) in the record/log."""
+    """Record a failed step (ok=False) in the record/log.
+
+    A failed result that reports the step as ``timeout`` (e.g. an agent session that hit its timeout)
+    keeps that status instead of being flattened to ``fail`` (ADR 0075, ADR 0101)."""
     sname = step_record["name"]
-    step_record.update(status="fail", duration_s=dur, summary=res.get("summary", ""), output=res.get("output", ""))
+    status = StepStatus.TIMEOUT.value if res.get("status") == StepStatus.TIMEOUT.value else StepStatus.FAIL.value
+    step_record.update(status=status, duration_s=dur, summary=res.get("summary", ""), output=res.get("output", ""))
     step_record.update(from_result(res).fields())
     extra = {"usage": res["usage"]} if "usage" in res else {}  # Usage also on failure (cost/debugging)
-    rn.log.event("step_done", step_name=sname, step_type=step["type"], status="fail", duration_s=dur, **extra)
+    rn.log.event("step_done", step_name=sname, step_type=step["type"], status=status, duration_s=dur, **extra)
     rn.emit(f"✖ {sname} failed (exit {res.get('exit_code', '?')}) — {res.get('summary', '')}", Level.WARNING)
     out = (res.get("output") or "").strip()
     if out:

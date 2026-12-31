@@ -490,7 +490,7 @@ def test_shell_step_emits_step_progress_events_and_stops_sampling(monkeypatch, t
         def event(self, kind, attributes=None, step="", level=Level.INFO):
             events.append((kind, dict(attributes or {}), step))
 
-    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None):
+    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None, output=None):
         assert progress is not None
         progress.record_output("stdout", 5)
         progress.sample()
@@ -514,7 +514,7 @@ def test_shell_step_emits_step_progress_events_and_stops_sampling(monkeypatch, t
 def test_shell_step_progress_disabled_without_emitter_or_interval(monkeypatch, tmp_path):
     from fabrikant.steps import shell as shell_step
 
-    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None):
+    def fake_execute(cmd, workdir, env, timeout, sandboxed, helpers, cancel=None, progress=None, output=None):
         assert progress is None
         return subprocess.CompletedProcess(["sh"], 0, "ok\n", "")
 
